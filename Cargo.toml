@@ -39,9 +39,9 @@ needless_update = "allow"
 busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "388a69ce1d56dcdd6487ea6db271ae14b4c752de" }
 busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "388a69ce1d56dcdd6487ea6db271ae14b4c752de" }
 "busbar-core-connector" = { "features" = ["test-support"], git = "https://github.com/GetBusbar/busbar", rev = "388a69ce1d56dcdd6487ea6db271ae14b4c752de" }
-"busbar-transport-http" = { git = "https://github.com/GetBusbar/busbar-transport-http", rev = "a5c8e6133f19f710a5e69c8e359a36308d69c88b" }
-"busbar-transport-tcp" = { git = "https://github.com/GetBusbar/busbar-transport-tcp", rev = "1d93867534bbe5e727454d338e47acbb731f85e8" }
-"busbar-transport-ws" = { git = "https://github.com/GetBusbar/busbar-transport-ws", rev = "dd50baedf7fa60bf08dcce9e6f86af76454993c6" }
+"busbar-transport-http" = { git = "https://github.com/GetBusbar/busbar-transport-http", rev = "76f5a2183a19ddf4a5c263eaf14539ddc48d1f3f" }
+"busbar-transport-tcp" = { git = "https://github.com/GetBusbar/busbar-transport-tcp", rev = "022538c0010bd1f1e527b9da91065586f9675053" }
+"busbar-transport-ws" = { git = "https://github.com/GetBusbar/busbar-transport-ws", rev = "ed37fce7c957d7dfb12a00945c6366a0bb8676e9" }
 # busbar's root [workspace.dependencies], third-party rows, at 1a8a677b84a1667fbb6d7603b3586ad6ffe4f23e
 arc-swap = "1"
 async-trait = "0.1"
