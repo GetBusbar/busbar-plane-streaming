@@ -41,7 +41,7 @@ busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "1ae
 "busbar-core-connector" = { "features" = ["test-support"], git = "https://github.com/GetBusbar/busbar", rev = "1aee6aac848ad7fc093bbdcadbacdcb9ddc6dfa0" }
 "busbar-transport-http" = { git = "https://github.com/GetBusbar/busbar-transport-http", rev = "7feb18ecba851399a70678f4c58e9a65f556ec73" }
 "busbar-transport-tcp" = { git = "https://github.com/GetBusbar/busbar-transport-tcp", rev = "4baac273098fce20e0563ba5c0aadf23256d4797" }
-"busbar-transport-ws" = { git = "https://github.com/GetBusbar/busbar-transport-ws", rev = "bbcdc954c7c73372cee675eaf9c8852f3fe0c95f" }
+"busbar-transport-ws" = { git = "https://github.com/GetBusbar/busbar-transport-ws", rev = "7ee9d4d45d587ed0afe2d26be65bc1f11edd6cf7" }
 # busbar's root [workspace.dependencies], third-party rows, at 1a8a677b84a1667fbb6d7603b3586ad6ffe4f23e
 arc-swap = "1"
 async-trait = "0.1"
