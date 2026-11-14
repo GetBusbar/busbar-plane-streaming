@@ -453,138 +453,6 @@ impl Route {
     }
 }
 
-/// Judge a settings blob with the plane's grammar; an empty blob is the default section.
-pub fn read_settings(settings: &[u8]) -> Result<StreamsCfg, String> {
-    if settings.is_empty() {
-        return Ok(StreamsCfg::default());
-    }
-    checked(serde_json::from_slice::<StreamsCfg>(settings).map_err(|e| e.to_string())?)
-}
-
-/// THE SECTION'S OWN RULE, on whichever form handed it: its two token ceilings must both hold.
-fn checked(cfg: StreamsCfg) -> Result<StreamsCfg, String> {
-    match cfg.ceilings_conflict() {
-        Some(reason) => Err(reason),
-        None => Ok(cfg),
-    }
-}
-
-/// The settings the host hands, read: the plane's grammar over its own `streams:` section, with
-/// the session model's provider wire model resolved from the `models` section beside it.
-pub fn read_dealt(settings: &[u8]) -> Result<StreamsCfg, String> {
-    let Ok(serde_json::Value::Object(mut keyed)) =
-        serde_json::from_slice::<serde_json::Value>(settings)
-    else {
-        return read_settings(settings);
-    };
-    let Some(section) = keyed.remove(SECTION) else {
-        if keyed.contains_key(PROVIDERS_SECTION) || keyed.contains_key(MODELS_SECTION) {
-            return Err(format!(
-                "the settings name the `{PROVIDERS_SECTION}`/`{MODELS_SECTION}` sections the \
-                 plane reads but no `{SECTION}` section"
-            ));
-        }
-        return read_settings(settings);
-    };
-    let mut cfg = if section.is_null() {
-        StreamsCfg::default()
-    } else {
-        checked(serde_json::from_value::<StreamsCfg>(section).map_err(|e| e.to_string())?)?
-    };
-    cfg.upstream_model = cfg
-        .session
-        .model
-        .as_deref()
-        .and_then(|model| {
-            keyed
-                .get(MODELS_SECTION)?
-                .get(model)?
-                .get(UPSTREAM_MODEL_KEY)
-        })
-        .and_then(serde_json::Value::as_str)
-        .filter(|wire| !wire.is_empty())
-        .map(str::to_owned);
-    cfg.provider_protocol = cfg
-        .session
-        .model
-        .as_deref()
-        .and_then(|model| keyed.get(MODELS_SECTION)?.get(model)?.get("provider"))
-        .and_then(serde_json::Value::as_str)
-        .and_then(|provider| {
-            keyed
-                .get(PROVIDERS_SECTION)
-                .and_then(|providers| providers.get(provider))
-                .and_then(|entry| entry.get("protocol"))
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| matches!(provider, "openai" | "gemini").then_some(provider))
-        })
-        .map(str::to_owned);
-    cfg.catalogued = cfg.session.model.as_deref().is_some_and(|model| {
-        keyed
-            .get(MODELS_SECTION)
-            .and_then(|m| m.get(model))
-            .is_some()
-    });
-    if cfg.provider_protocol.as_deref() == Some(GEMINI_PROVIDER) {
-        cfg.session.validate_gemini().map_err(str::to_owned)?;
-    }
-    Ok(cfg)
-}
-
-/// ONE READING of the public base URL: parse it and REPLACE the path wholesale, dropping query
-/// and fragment, so a public URL with a path of its own cannot produce a second spelling.
-#[must_use]
-pub fn absolute(public_url: &str, path: &str) -> Option<String> {
-    let mut u = url::Url::parse(public_url).ok()?;
-    u.set_path(path);
-    u.set_query(None);
-    u.set_fragment(None);
-    Some(u.to_string())
-}
-
-/// One generation's answer: the strings its snapshot names, read once from the public base URL.
-pub struct Generation {
-    generation: u64,
-    audience: String,
-    resource_metadata: String,
-}
-
-impl Generation {
-    /// The generation `generation` of a plane whose deployment states `public_url`.
-    #[must_use]
-    pub fn build(generation: u64, public_url: Option<&str>) -> Self {
-        let (audience, resource_metadata) = public_url
-            .and_then(|p| Some((absolute(p, MOUNT_PATH)?, absolute(p, METADATA_PATH)?)))
-            .unwrap_or_default();
-        Generation {
-            generation,
-            audience,
-            resource_metadata,
-        }
-    }
-
-    /// Its generation.
-    #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// Its snapshot as the plane publishes it: every door claimed and the audience and metadata
-    /// URL bound, or, with no receiving side, nothing claimed.
-    #[must_use]
-    pub fn snapshot(&self) -> SnapshotSpec {
-        if self.audience.is_empty() {
-            return SnapshotSpec::default();
-        }
-        SnapshotSpec {
-            claims: ROUTES.iter().map(Route::claim).collect(),
-            audience: Some(self.audience.clone()),
-            resource_metadata: Some(self.resource_metadata.clone()),
-            ..SnapshotSpec::default()
-        }
-    }
-}
-
 /// The plane's refusal code for an arrival on a claim it does not publish: no door of the plane
 /// serves it (a 404).
 pub(crate) const REFUSAL_NO_DOOR: u32 = 1;
@@ -675,7 +543,7 @@ enum MintGrant {
     /// The key is not granted the entry named: the caller is refused, explained.
     NotGranted(String),
     /// The host could not check the grant.
-    Unchecked(String),
+    Unchecked(&'static str),
 }
 
 /// The request units in flight, by the kernel's unit key, and the tickets their pieces crossed on,
@@ -1143,7 +1011,7 @@ impl Plane {
     /// WHETHER THE UNIT'S KEY IS GRANTED `entry` (`entitlement.check` over the pool scope, the
     /// one the kernel's pool guard judges a routed entry by): a mint routes nowhere (it dials
     /// nothing), so the plane asks before it mints, never after.
-    fn mint_granted(&self, entry: &str) -> Result<bool, String> {
+    fn mint_granted(&self, entry: &str) -> Result<bool, &'static str> {
         #[cfg(test)]
         crate::counts::bump(&crate::counts::MINT_GRANT_ASKS);
         let Some(services) = self.services.as_ref() else {
@@ -1172,37 +1040,16 @@ impl Plane {
         }
         let entry = member.unwrap_or(&model.name);
         match self.mint_granted(entry) {
-            Ok(false) => MintGrant::NotGranted(entry.to_owned()),
+            Ok(false) => MintGrant::NotGranted(crate::cold::owned(entry)),
             Err(why) => MintGrant::Unchecked(why),
             Ok(true) => MintGrant::Granted,
         }
     }
 
-    /// TAKE what admitted the unit this crossing serves (`ticket.take`): `Some` a ticket's
-    /// record, `None` a key, or the host's refusal (no such unit, or taken already).
-    fn take_ticket(&self) -> Result<Option<Vec<u8>>, String> {
-        let services = self
-            .services
-            .as_ref()
-            .ok_or("the host handed the plane no services")?;
-        // A pooled room; the guard wipes what the host wrote before it goes back, on every exit.
-        let mut room = self.ticket_rooms.take();
-        let taken = services
-            .ticket_take(UNTICKETED, &mut room)
-            .map(|r| r.map(<[u8]>::to_vec));
-        match &taken {
-            Ok(Some(record)) => room.written(record.len()),
-            // No ticket admitted the unit: the host wrote no record.
-            Ok(None) => room.written(0),
-            // A failed take may have written anywhere: the whole room is wiped.
-            Err(_) => {}
-        }
-        taken.map_err(|cause| format!("the host's ticket take failed ({cause:?})"))
-    }
-
-    /// The session config the ticket that admitted this crossing's unit locks; `None` for a unit
-    /// a key admitted. A failure is said in one log line and answered as `Err` with the words the
-    /// caller is refused in.
+    /// The session config the ticket that admitted this crossing's unit locks (`ticket.take`:
+    /// `Some` a ticket's record, `None` a key, or the host's refusal: no such unit, or taken
+    /// already); `None` for a unit a key admitted. A failure is said in one log line and
+    /// answered as `Err` with the words the caller is refused in.
     fn ticketed(&self) -> Result<Option<SessionConfig>, &'static str> {
         let Some(services) = self.services.as_ref() else {
             tracing::warn!(
@@ -1210,9 +1057,21 @@ impl Plane {
             );
             return Err(TICKET_UNREAD_TEXT);
         };
-        let mut room = vec![0u8; busbar_contract::abi::host::service::MAX_TICKET_RECORD as usize];
-        let record = match services.ticket_take(UNTICKETED, &mut room) {
-            Ok(record) => record,
+        // A pooled room; the guard wipes what the host wrote before it goes back, on every exit
+        // (a failed take may have written anywhere, so it wipes the whole room).
+        let mut room = self.ticket_rooms.take();
+        let (written, locked) = match services.ticket_take(UNTICKETED, &mut room) {
+            Ok(record) => (
+                record.map_or(0, <[u8]>::len),
+                record
+                    .map(|record| {
+                        crate::ticket::locked_by(record).map_err(|why| {
+                            tracing::warn!("the realtime call's ticket could not be read: {why}");
+                            TICKET_UNREAD_TEXT
+                        })
+                    })
+                    .transpose(),
+            ),
             Err(cause) => {
                 tracing::warn!(
                     "the realtime call's ticket could not be taken: the host's ticket take failed ({cause:?})"
@@ -1220,14 +1079,8 @@ impl Plane {
                 return Err(TICKET_UNREAD_TEXT);
             }
         };
-        record
-            .map(|record| {
-                crate::ticket::locked_by(record).map_err(|why| {
-                    tracing::warn!("the realtime call's ticket could not be read: {why}");
-                    TICKET_UNREAD_TEXT
-                })
-            })
-            .transpose()
+        room.written(written);
+        locked
     }
 
     /// The session config the SDP door's session on `stream` is locked to: the one already
@@ -1405,7 +1258,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// One slot body on the SDK's safe surface over the instance's [`Plane`].
 macro_rules! slot {
-    ($name:ident, $in:ty, $out:ty, |$inst:pat_param, $input:pat_param, $o:pat_param| $body:block) => {
+    ($name:ident, $in:ty, $out:ty, |$inst:pat_param, $input:pat_param, $o:ident| $body:block) => {
         struct $name;
         impl SafeSlot for $name {
             type Kind = busbar_contract::plugin::markers::PlaneKind;
@@ -1577,7 +1430,7 @@ impl PlaneLife for Plane {
     }
 }
 
-slot!(Arrive, ArriveIn, ArriveOut, |instance, input, mut out| {
+slot!(Arrive, ArriveIn, ArriveOut, |instance, input, out| {
     let Some(a) = crate::driven::arrive(input.claim()) else {
         out.set(|o| &o.refusal, REFUSAL_NO_DOOR);
         out.set(|o| &o.refusal_status, 404);
@@ -1982,18 +1835,14 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
         head = live.short_head.take();
     }
     let recorded = head.is_some();
-    let emit: crate::session_door::Answer<'_> = match short {
-        Some(emit) => emit.into(),
-        None if head.is_some() => crate::session_door::Answer::default(),
+    let emit = match short {
+        Some(emit) => emit,
+        None if head.is_some() => crate::session_door::Emit::default(),
         None => {
             let caller_last = given.from() == FROM_CALLER && given.flags() & PIECE_LAST != 0;
             let bytes = input.bytes().bytes();
-            // The answer a caller's or far end's piece is written from, its frame borrowed
-            // from the piece where the session relays it unchanged.
-            let mut answered = None;
             match given.from() {
-                FROM_CALLER if caller_last => live.from_caller(bytes, true),
-                FROM_CALLER => answered = Some(live.answer_caller(bytes)),
+                FROM_CALLER => live.from_caller(bytes, caller_last),
 
                 FROM_FAR_END if door == Door::Sdp && given.flags() & PIECE_HAS_STATUS != 0 => {
                     if (200..300).contains(&given.status_code()) {
@@ -2023,7 +1872,7 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
                     if upgrade_accepted(given.flags(), given.status_code(), given.status_class()) {
                         live.accept();
                     }
-                    answered = Some(live.answer_far_end(bytes));
+                    live.from_far_end(bytes);
                     p.far_end_ended(door, given.flags(), live.call_id(), live.accepted());
                 }
                 FROM_KERNEL => {}
@@ -2031,16 +1880,14 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
             }
 
             if caller_last {
-                crate::session_door::Answer {
+                crate::session_door::Emit {
                     frame: None,
                     done: true,
                 }
-            } else if let Some(answered) = answered {
-                answered
             } else if given.from() == FROM_KERNEL && given.attempt_no() > 0 {
-                crate::session_door::Answer::default()
+                crate::session_door::Emit::default()
             } else {
-                live.next(near).into()
+                live.next(near)
             }
         }
     };
@@ -2048,14 +1895,14 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
         (input.fields_buf(), input.units_buf(), input.arena_buf());
 
     let floored = live.floored();
-    live.each_unit(|class, amount| {
+    for (class, amount) in live.unit_counts() {
         let floor = floored && class == crate::session_unit::TEXT_TOKENS_OUT;
         units.push(UnitCount {
             class,
             source: if floor { UNITS_FLOOR } else { UNITS_REPORTED },
             amount,
         });
-    });
+    }
     let target = match emit.frame {
         Some((Side::FarEnd, _)) => live.far_route(door, caller),
         _ => None,
@@ -2075,10 +1922,10 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
     drop(target);
     if busbar_contract::abi::sdk::plane::settle_piece(out, &fields, &units, &arena, None) {
         if near {
-            live.short_near = Some(emit.into_owned());
+            live.short_near = Some(emit);
             live.short_head = head;
         } else {
-            live.short_far = Some(emit.into_owned());
+            live.short_far = Some(emit);
         }
         return Outcome::Failed;
     }
@@ -2098,7 +1945,7 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
             } else {
                 EMIT_TO_FAR_END | PIECE_OUT_TEXT
             };
-            if let Err(words) = live.near.owe_frame(frame, flags, input, out) {
+            if let Err(words) = live.near.owe(frame, flags, input, out) {
                 out.error(words);
                 return Outcome::Failed;
             }
@@ -2107,7 +1954,7 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
         }
         Some((Side::Caller, frame)) => {
             let owed = if near { &mut live.near } else { &mut live.far };
-            if let Err(words) = owed.owe_frame(frame, PIECE_OUT_TEXT, input, out) {
+            if let Err(words) = owed.owe(frame, PIECE_OUT_TEXT, input, out) {
                 out.error(words);
                 return Outcome::Failed;
             }
@@ -2158,79 +2005,74 @@ fn upgrade_accepted(flags: u32, code: u32, class: u32) -> bool {
             || (code == 0 && class == u32::from(busbar_contract::abi::transport::STATUS_SUCCESS)))
 }
 
-slot!(
-    OnPiece,
-    OnPieceIn,
-    OnPieceOut,
-    |instance, input, mut out| {
-        let Some(p) = instance.get() else {
-            return Outcome::Failed;
-        };
-        let given = input;
-        // The refused piece (`TAIL_REFUSED_PIECE`): the kernel is about to refuse the unit (its
-        // member's credential is gone, or no member is left). What the door holds for it is
-        // forgotten; nothing it would emit reaches anyone, so it answers nothing.
-        if given.from() == FROM_KERNEL && given.flags() & PIECE_REFUSED != 0 {
-            p.end_unit(given.unit());
-            if given.stream() != 0 {
-                let mut sessions = lock(&p.sessions);
-                sessions.close(given.stream());
-                p.end_calls(&mut sessions);
-            }
-            return Outcome::Ready;
-        }
+slot!(OnPiece, OnPieceIn, OnPieceOut, |instance, input, out| {
+    let Some(p) = instance.get() else {
+        return Outcome::Failed;
+    };
+    let given = input;
+    // The refused piece (`TAIL_REFUSED_PIECE`): the kernel is about to refuse the unit (its
+    // member's credential is gone, or no member is left). What the door holds for it is
+    // forgotten; nothing it would emit reaches anyone, so it answers nothing.
+    if given.from() == FROM_KERNEL && given.flags() & PIECE_REFUSED != 0 {
+        p.end_unit(given.unit());
         if given.stream() != 0 {
-            return session_piece(p, input, &mut out);
+            let mut sessions = lock(&p.sessions);
+            sessions.close(given.stream());
+            p.end_calls(&mut sessions);
         }
-        let mut units = lock(&p.units);
-        if piece::is_recall(input) {
-            if let Some(held) = units.held.get_mut(&given.unit()) {
-                if held.owed.pending() {
-                    let paid = held.owed.pay(input, &mut out);
-                    if paid != Ok(false) {
-                        units.forget(given.unit());
-                        lock(&p.arrived).remove(&given.unit());
-                    }
-                    return match paid {
-                        Ok(_) => Outcome::Ready,
-                        Err(words) => {
-                            out.error(words);
-                            Outcome::Failed
-                        }
-                    };
+        return Outcome::Ready;
+    }
+    if given.stream() != 0 {
+        return session_piece(p, input, out);
+    }
+    let mut units = lock(&p.units);
+    if piece::is_recall(input) {
+        if let Some(held) = units.held.get_mut(&given.unit()) {
+            if held.owed.pending() {
+                let paid = held.owed.pay(input, out);
+                if paid != Ok(false) {
+                    units.forget(given.unit());
+                    lock(&p.arrived).remove(&given.unit());
                 }
+                return match paid {
+                    Ok(_) => Outcome::Ready,
+                    Err(words) => {
+                        out.error(words);
+                        Outcome::Failed
+                    }
+                };
             }
         }
-        if !units.held.contains_key(&given.unit()) {
-            let Some(held) = p.held(given.claim(), given.unit()) else {
+    }
+    if !units.held.contains_key(&given.unit()) {
+        let Some(held) = p.held(given.claim(), given.unit()) else {
+            return Outcome::Refused;
+        };
+        // At the bound a new unit is refused: no unit in flight is dropped to make room.
+        if !units.hold(given.unit(), held) {
+            return Outcome::Refused;
+        }
+    }
+    units.crossed(given.unit(), given.head().ticket());
+    let Some(held) = units.held.get_mut(&given.unit()) else {
+        return Outcome::Failed;
+    };
+    let answer = match held.short.take() {
+        Some(answer) => answer,
+        None => {
+            let Some(piece) = piece_of(input) else {
                 return Outcome::Refused;
             };
-            // At the bound a new unit is refused: no unit in flight is dropped to make room.
-            if !units.hold(given.unit(), held) {
-                return Outcome::Refused;
-            }
+            held.unit.on_piece(piece)
         }
-        units.crossed(given.unit(), given.head().ticket());
-        let Some(held) = units.held.get_mut(&given.unit()) else {
-            return Outcome::Failed;
-        };
-        let answer = match held.short.take() {
-            Some(answer) => answer,
-            None => {
-                let Some(piece) = piece_of(input) else {
-                    return Outcome::Refused;
-                };
-                held.unit.on_piece(piece)
-            }
-        };
-        let (outcome, done) = answer_piece(p, held, answer, input, &mut out);
-        if done || outcome == Outcome::Refused {
-            units.forget(given.unit());
-            lock(&p.arrived).remove(&given.unit());
-        }
-        outcome
+    };
+    let (outcome, done) = answer_piece(p, held, answer, input, out);
+    if done || outcome == Outcome::Refused {
+        units.forget(given.unit());
+        lock(&p.arrived).remove(&given.unit());
     }
-);
+    outcome
+});
 
 /// A refusal in the realtime dialects' error shape (the OpenAI REST error envelope, which both
 /// the session doors and the one-request doors answer a refused open in): the kernel's status
@@ -2323,6 +2165,21 @@ pub(crate) const BUDGET_EXHAUSTED_CODE: &str = "budget_exhausted";
 /// closes, Twilio Media Streams has no error event).
 #[must_use]
 pub(crate) fn session_cut_render(dialect: u32, text: &str) -> Vec<u8> {
+    /// The `error` event, its members in name order.
+    #[derive(serde::Serialize)]
+    struct Event<'a> {
+        error: Body<'a>,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    }
+    /// The event's `error`, its members in name order.
+    #[derive(serde::Serialize)]
+    struct Body<'a> {
+        code: &'static str,
+        message: &'a str,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    }
     if dialect != REALTIME_DIALECT {
         return Vec::new();
     }
@@ -2341,7 +2198,7 @@ slot!(
     RefusalSlot,
     RefusalIn,
     RefusalOut,
-    |instance, input, mut out| {
+    |instance, input, out| {
         let given = input;
         // A status out of range is read as a server fault, never as status 0.
         let status = u16::try_from(given.status()).unwrap_or(500);
@@ -2390,166 +2247,161 @@ slot!(Hydrate, GenIn, OutHead, |_, _, _out| { Outcome::Ready });
 
 slot!(Start, GenIn, OutHead, |_, _, _out| { Outcome::Ready });
 
-slot!(
-    Project,
-    ProjectIn,
-    ProjectOut,
-    |instance, input, mut out| {
-        let Some(p) = instance.get() else {
-            return Outcome::Failed;
-        };
-        let given = input;
-        let Some(door) = Door::of(given.claim()) else {
+slot!(Project, ProjectIn, ProjectOut, |instance, input, out| {
+    let Some(p) = instance.get() else {
+        return Outcome::Failed;
+    };
+    let given = input;
+    let Some(door) = Door::of(given.claim()) else {
+        return Outcome::Refused;
+    };
+    let Some(cfg) = p.cfg_for(given.unit()) else {
+        return Outcome::Refused;
+    };
+    let rewrite = input.rewrite().bytes();
+    // The kernel's own rewrite crossing (`{messages, tools}`) frames no session param: it is never
+    // merged into the locked session (core `plane_driver/hooks/mod.rs` `rewrite_bytes`).
+    let crossing = if rewrite.is_empty() {
+        None
+    } else {
+        hook_crossing(rewrite)
+    };
+    let not_applicable = crossing == Some(true);
+    let mut rewrite_rejection = None;
+    let (body, rewritten) = if door == Door::Sideband {
+        // This is control of an existing call, not a new session configuration. Project has no
+        // caller_ref to check ownership, so it must not reveal that call's private lock here.
+        if !rewrite.is_empty() && crossing.is_none() {
+            out.error("a sideband cannot rewrite an already-created call's session lock");
             return Outcome::Refused;
-        };
-        let Some(cfg) = p.cfg_for(given.unit()) else {
-            return Outcome::Refused;
-        };
-        let rewrite = input.rewrite().bytes();
-        // The kernel's own rewrite crossing (`{messages, tools}`) frames no session param: it is never
-        // merged into the locked session (core `plane_driver/hooks/mod.rs` `rewrite_bytes`).
-        let crossing = if rewrite.is_empty() {
-            None
-        } else {
-            hook_crossing(rewrite)
-        };
-        let not_applicable = crossing == Some(true);
-        let mut rewrite_rejection = None;
-        let (body, rewritten) = if door == Door::Sideband {
-            // This is control of an existing call, not a new session configuration. Project has no
-            // caller_ref to check ownership, so it must not reveal that call's private lock here.
-            if !rewrite.is_empty() && crossing.is_none() {
-                out.error("a sideband cannot rewrite an already-created call's session lock");
+        }
+        (None, false)
+    } else if door.is_session() {
+        let mut locked = Live::locked(door, &cfg);
+        // The SDP session is locked to its ticket: the hooks are shown the
+        // session the ticket's record locks, kept for the session the unit opens. A re-call after
+        // a short answer finds it kept (the ticket is taken once): the rewrite is patched over it
+        // again, which writes the same params (a patch over its own result changes nothing).
+        // Each later hook patches the session the preceding hook accepted, including recalls.
+        let stated = lock(&p.sessions).rewritten(given.unit()).cloned();
+        if let Some(stated) = stated {
+            locked = stated;
+        } else if door == Door::Sdp {
+            locked = match p.ticketed() {
+                Ok(Some(ticketed)) => ticketed,
+                Ok(None) => locked,
+                Err(words) => {
+                    out.error(words);
+                    return Outcome::Refused;
+                }
+            };
+            // Both admission kinds are taken once. Keep key-admitted defaults too, before a
+            // short answer or a generation change can make the next crossing take them again.
+            if !lock(&p.sessions).rewrite(given.unit(), locked.clone()) {
+                out.error(CALLS_FULL_TEXT);
                 return Outcome::Refused;
             }
-            (None, false)
-        } else if door.is_session() {
-            let mut locked = Live::locked(door, &cfg);
-            // The SDP session is locked to its ticket: the hooks are shown the
-            // session the ticket's record locks, kept for the session the unit opens. A re-call after
-            // a short answer finds it kept (the ticket is taken once): the rewrite is patched over it
-            // again, which writes the same params (a patch over its own result changes nothing).
-            // Each later hook patches the session the preceding hook accepted, including recalls.
-            let stated = lock(&p.sessions).rewritten(given.unit()).cloned();
-            if let Some(stated) = stated {
-                locked = stated;
-            } else if door == Door::Sdp {
-                locked = match p.ticketed() {
-                    Ok(Some(ticketed)) => ticketed,
-                    Ok(None) => locked,
-                    Err(words) => {
-                        out.error(words);
+        }
+        // Rejection preserves the session already accepted for this unit. Report it only when
+        // this projection completes, so a short answer and its recall do not warn twice.
+        let applied = if rewrite.is_empty() || crossing.is_some() {
+            None
+        } else {
+            match committed_session_config(&locked, rewrite) {
+                Ok(params) => Some(params),
+                Err(why) => {
+                    rewrite_rejection = Some(why);
+                    None
+                }
+            }
+        };
+        let rewritten = applied.is_some();
+        let params = match applied {
+            Some(params) => {
+                if door == Door::Gemini {
+                    if let Err(why) = params.validate_gemini() {
+                        out.error(why);
                         return Outcome::Refused;
                     }
-                };
-                // Both admission kinds are taken once. Keep key-admitted defaults too, before a
-                // short answer or a generation change can make the next crossing take them again.
-                if !lock(&p.sessions).rewrite(given.unit(), locked.clone()) {
+                }
+                if !lock(&p.sessions).rewrite(given.unit(), params.clone()) {
                     out.error(CALLS_FULL_TEXT);
                     return Outcome::Refused;
                 }
+                params
             }
-            // Rejection preserves the session already accepted for this unit. Report it only when
-            // this projection completes, so a short answer and its recall do not warn twice.
-            let applied = if rewrite.is_empty() || crossing.is_some() {
-                None
-            } else {
-                match committed_session_config(&locked, rewrite) {
-                    Ok(params) => Some(params),
-                    Err(why) => {
-                        rewrite_rejection = Some(why);
-                        None
-                    }
-                }
-            };
-            let rewritten = applied.is_some();
-            let params = match applied {
-                Some(params) => {
-                    if door == Door::Gemini {
-                        if let Err(why) = params.validate_gemini() {
-                            out.error(why);
-                            return Outcome::Refused;
-                        }
-                    }
-                    if !lock(&p.sessions).rewrite(given.unit(), params.clone()) {
-                        out.error(CALLS_FULL_TEXT);
-                        return Outcome::Refused;
-                    }
-                    params
-                }
-                None => locked,
-            };
-            let Ok(body) = serde_json::to_vec(&params) else {
-                return Outcome::Refused;
-            };
-            (Some(body), rewritten)
-        } else if rewrite.is_empty() {
-            (None, false)
-        } else {
+            None => locked,
+        };
+        let Ok(body) = serde_json::to_vec(&params) else {
             return Outcome::Refused;
         };
-        let (signals, mut arena, turns) =
-            (input.signals_buf(), input.arena_buf(), input.messages_buf());
-        let dialect = DIALECTS_BY_NAME
-            .get(door.dialect() as usize)
-            .map(|d| arena.span(d.as_bytes()));
-        let pool = cfg
-            .session
-            .model
-            .as_deref()
-            .map(|m| arena.span(m.as_bytes()));
-        let body = body.as_deref().map(|b| arena.span(b));
-        let short = !(signals.fits() && arena.fits() && turns.fits());
-        let (sw, snd) = signals.settle(short);
-        let (aw, and) = arena.settle(short);
-        let (tw, tnd) = turns.settle(short);
-        out.set(|o| &o.signals_needed, snd as u32);
-        out.set(|o| &o.arena_written, aw as u64);
-        out.set(|o| &o.arena_needed, and as u64);
-        out.set(|o| &o.messages_needed, tnd as u32);
-        let absent = Span {
-            offset: SPAN_ABSENT,
-            len: 0,
-        };
-        out.set(|o| &o.body, absent);
-        out.set(|o| &o.rewritten, absent);
-        if short {
-            // The driver re-calls once with the buffers this named, the same rewrite with it: patching
-            // it again over the params kept for the unit writes the same body.
-            return Outcome::Failed;
-        }
-        if let Some(pool) = pool {
-            out.host_str(|o| &o.view.pool, &arena, pool);
-        }
-        if let Some(dialect) = dialect {
-            out.host_str(|o| &o.view.ingress_dialect, &arena, dialect);
-        }
-        let applies = if not_applicable && door.is_session() {
-            PROJECT_REWRITE_NOT_APPLICABLE
-        } else {
-            0
-        };
-        out.set(
-            |o| &o.view.flags,
-            (if door.is_session() { REQUEST_STREAM } else { 0 }) | applies,
-        );
-        out.host_rows(|o| &o.view.signals, &signals);
-        out.set(|o| &o.view.signals_len, sw);
-        out.set(|o| &o.prompt.message_count, tw as u64);
-        out.host_rows(|o| &o.prompt.messages, &turns);
-        out.set(|o| &o.prompt.messages_len, tw);
-        if let Some(body) = body {
-            out.set(|o| &o.body, body);
-            if rewritten {
-                out.set(|o| &o.rewritten, body);
-            }
-        }
-        if let Some(why) = rewrite_rejection {
-            report_unapplied_rewrite(&why);
-        }
-        Outcome::Ready
+        (Some(body), rewritten)
+    } else if rewrite.is_empty() {
+        (None, false)
+    } else {
+        return Outcome::Refused;
+    };
+    let (signals, mut arena, turns) =
+        (input.signals_buf(), input.arena_buf(), input.messages_buf());
+    let dialect = DIALECTS_BY_NAME
+        .get(door.dialect() as usize)
+        .map(|d| arena.span(d.as_bytes()));
+    let pool = cfg
+        .session
+        .model
+        .as_deref()
+        .map(|m| arena.span(m.as_bytes()));
+    let body = body.as_deref().map(|b| arena.span(b));
+    let short = !(signals.fits() && arena.fits() && turns.fits());
+    let (sw, snd) = signals.settle(short);
+    let (aw, and) = arena.settle(short);
+    let (tw, tnd) = turns.settle(short);
+    out.set(|o| &o.signals_needed, snd as u32);
+    out.set(|o| &o.arena_written, aw as u64);
+    out.set(|o| &o.arena_needed, and as u64);
+    out.set(|o| &o.messages_needed, tnd as u32);
+    let absent = Span {
+        offset: SPAN_ABSENT,
+        len: 0,
+    };
+    out.set(|o| &o.body, absent);
+    out.set(|o| &o.rewritten, absent);
+    if short {
+        // The driver re-calls once with the buffers this named, the same rewrite with it: patching
+        // it again over the params kept for the unit writes the same body.
+        return Outcome::Failed;
     }
-);
+    if let Some(pool) = pool {
+        out.host_str(|o| &o.view.pool, &arena, pool);
+    }
+    if let Some(dialect) = dialect {
+        out.host_str(|o| &o.view.ingress_dialect, &arena, dialect);
+    }
+    let applies = if not_applicable && door.is_session() {
+        PROJECT_REWRITE_NOT_APPLICABLE
+    } else {
+        0
+    };
+    out.set(
+        |o| &o.view.flags,
+        (if door.is_session() { REQUEST_STREAM } else { 0 }) | applies,
+    );
+    out.host_rows(|o| &o.view.signals, &signals);
+    out.set(|o| &o.view.signals_len, sw);
+    out.set(|o| &o.prompt.message_count, tw as u64);
+    out.host_rows(|o| &o.prompt.messages, &turns);
+    out.set(|o| &o.prompt.messages_len, tw);
+    if let Some(body) = body {
+        out.set(|o| &o.body, body);
+        if rewritten {
+            out.set(|o| &o.rewritten, body);
+        }
+    }
+    if let Some(why) = rewrite_rejection {
+        report_unapplied_rewrite(&why);
+    }
+    Outcome::Ready
+});
 
 busbar_contract::statement_extensions!(
     /// The Statement's extensions: this plugin's whole `declares` document.

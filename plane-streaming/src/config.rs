@@ -132,7 +132,7 @@ pub struct StreamsCfg {
     pub max_output_tokens: u32,
     /// The wire model a session's provider dial names, when the catalog entry `session.model`
     /// names sets an `upstream_model` (a model entry's override, else its name). Read from the
-    /// `models` section the host hands beside this one ([`crate::plane_door::read_dealt`]), never a
+    /// `models` section the host hands beside this one ([`crate::lifecycle::read_dealt`]), never a
     /// key of `streams:`.
     #[serde(skip)]
     pub upstream_model: Option<String>,
@@ -140,7 +140,7 @@ pub struct StreamsCfg {
     #[serde(skip)]
     pub provider_protocol: Option<String>,
     /// The session model is an entry of the host's `models` catalogue handed beside this
-    /// section ([`crate::plane_door::read_dealt`]): core folds it into the plane's routes and its
+    /// section ([`crate::lifecycle::read_dealt`]): core folds it into the plane's routes and its
     /// Approve judges a key's grant of it by the pool kind, so the mint door does not ask again.
     #[serde(skip)]
     pub catalogued: bool,

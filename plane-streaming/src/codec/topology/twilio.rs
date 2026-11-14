@@ -12,7 +12,7 @@ use busbar_contract::media::base64_decode;
 use busbar_contract::media::base64_encode;
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::codec::ir::codec::peek::{base64_len, head_type, member, Lite};
+use crate::codec::ir::codec::peek::{base64_len, Head, Lite};
 use crate::codec::ir::codec::{wire, WireEvent};
 
 /// The most characters of a carrier-chosen string a log line repeats.
@@ -610,9 +610,9 @@ impl TwilioBridge {
         let envelope = self.envelope.as_ref()?;
         match kind {
             "response.output_audio.delta" | "response.audio.delta" => {
-                // The frame is read whole (as `Lite::read` reads it), keeping only its `delta`.
-                let audio = match member(frame, "delta")? {
-                    Some(Lite::Str(audio)) if base64_len(&audio).is_some() => Some(audio),
+                let top = Lite::read(frame)?;
+                let audio = match top.get("delta") {
+                    Some(Lite::Str(audio)) if base64_len(audio).is_some() => Some(audio.as_ref()),
                     _ => None,
                 };
                 if audio.is_none() && !self.told_unreadable.replace(true) {
@@ -621,43 +621,17 @@ impl TwilioBridge {
                          gap, and no later such frame on this call is said"
                     );
                 }
-                Some(envelope.media(&audio?))
+                let audio = audio?;
+                out.reserve(envelope.media_prefix.len() + audio.len() + MEDIA_SUFFIX.len());
+                out.put_slice(&envelope.media_prefix);
+                out.put_slice(audio.as_bytes());
+                out.put_slice(MEDIA_SUFFIX);
+                Some(out.split().freeze())
             }
             "input_audio_buffer.speech_started" => Some(envelope.clear.clone()),
             _ => None,
         }
     }
-
-    /// The Twilio media event carrying `audio` to the admitted stream:
-    /// `{"event":"media","streamSid":<sid>,"media":{"payload":"<audio>"}}`, written once into a
-    /// buffer of exactly its size.
-    fn media_frame(&self, audio: &str) -> Vec<u8> {
-        const HEAD: &[u8] = br#"{"event":"media","streamSid":"#;
-        const MIDDLE: &[u8] = br#","media":{"payload":""#;
-        const TAIL: &[u8] = br#""}}"#;
-        let mut out = Vec::with_capacity(
-            HEAD.len() + self.sid_json.len() + MIDDLE.len() + audio.len() + TAIL.len(),
-        );
-        out.extend_from_slice(HEAD);
-        out.extend_from_slice(self.sid_json.as_bytes());
-        out.extend_from_slice(MIDDLE);
-        out.extend_from_slice(audio.as_bytes());
-        out.extend_from_slice(TAIL);
-        out
-    }
-}
-
-/// The far end's uplink append carrying `audio`:
-/// `{"type":"input_audio_buffer.append","audio":"<audio>"}`, written once into a buffer of exactly
-/// its size (so the `Bytes` it becomes needs no header of its own).
-fn append_frame(audio: &str) -> Vec<u8> {
-    const HEAD: &[u8] = br#"{"type":"input_audio_buffer.append","audio":""#;
-    const TAIL: &[u8] = br#""}"#;
-    let mut out = Vec::with_capacity(HEAD.len() + audio.len() + TAIL.len());
-    out.extend_from_slice(HEAD);
-    out.extend_from_slice(audio.as_bytes());
-    out.extend_from_slice(TAIL);
-    out
 }
 
 /// The call-constant pieces of every envelope the bridge writes to the caller, the `streamSid`

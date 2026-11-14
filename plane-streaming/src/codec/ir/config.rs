@@ -657,7 +657,7 @@ fn level(
         .iter()
         .filter_map(|c| c.path.first().copied())
         .collect();
-    under.sort_unstable();
+    under.sort();
     under.dedup();
     for parent in under.into_iter().filter(|p| !set.contains_key(*p)) {
         let sub = below_caps(parent);

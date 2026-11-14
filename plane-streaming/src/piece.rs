@@ -86,33 +86,6 @@ impl Owed {
         self.pay(input, out)
     }
 
-    /// Owe `frame` under the `EMIT_*` `flags`, and pay what fits now, as [`Owed::owe`] does: a
-    /// borrowed frame is written straight from where it lies, and only what does not fit is
-    /// kept (owned) for the re-calls.
-    pub fn owe_frame(
-        &mut self,
-        frame: std::borrow::Cow<'_, [u8]>,
-        flags: u32,
-        input: Lent<'_, OnPieceIn>,
-        out: &mut Out<'_, OnPieceOut>,
-    ) -> Result<bool, &'static str> {
-        let frame = match frame {
-            std::borrow::Cow::Owned(bytes) => return self.owe(bytes, flags, input, out),
-            std::borrow::Cow::Borrowed(frame) => frame,
-        };
-        self.sealed = None;
-        self.flags = flags;
-        let n = input.reply_buf().stream(frame);
-        if n < frame.len() {
-            self.bytes = frame.to_vec();
-            self.at = n;
-        } else {
-            self.bytes = Vec::new();
-            self.at = 0;
-        }
-        self.paid(true, n, frame.len(), out)
-    }
-
     /// Write what is owed into the reply buffer, as much as fits: `more = 1` while any is left,
     /// and the owed flags on every write, `EMIT_DONE` held back until the last byte, and so is
     /// a far-bound message's `PIECE_OUT_TEXT` (the kernel gathers a far-bound message whole, so
@@ -137,22 +110,10 @@ impl Owed {
                 n
             }
         };
-        self.paid(first, n, self.bytes.len(), out)
-    }
-
-    /// The answer to a write of `n` bytes (the owed frame's first when `first`, of a frame of
-    /// `frame` bytes): its counts and flags, as [`Owed::pay`] states them.
-    fn paid(
-        &mut self,
-        first: bool,
-        n: usize,
-        frame: usize,
-        out: &mut Out<'_, OnPieceOut>,
-    ) -> Result<bool, &'static str> {
         let more = self.pending();
         if more && first && self.flags & (PIECE_OUT_TEXT | EMIT_TO_FAR_END) == PIECE_OUT_TEXT {
             tracing::warn!(
-                frame,
+                frame = self.bytes.len(),
                 window = n,
                 "a frame bound for the caller is wider than the host's reply window: it is \
                  written in pieces, and only its last piece is marked as text"
