@@ -3,7 +3,7 @@
 
 //! The second dialect, Google **Gemini Live** (`BidiGenerateContent`): what a session meters off each frame.
 
-use super::peek::{base64_len_any_alphabet, head_of, HeadKeys, Lite};
+use super::peek::{base64_len_any_alphabet, Head, Lite};
 use super::{billed_count, usage_floor, usage_object, DuplexReader, Metered};
 use crate::codec::ir::config::{IrVad, MaxOutputTokens, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
@@ -266,9 +266,13 @@ fn meter_value(frame: &[u8]) -> Result<Value, serde_json::Error> {
 }
 
 impl DuplexReader for GeminiLiveCodec {
+    /// A frame that names usage or a tool call is the one read whole.
+    const METERED_MEMBERS: &'static [&'static str] =
+        &["usageMetadata", "usage_metadata", "toolCall", "tool_call"];
+
     /// Each call a `toolCall` opens (a frame that is a `setupComplete` or a `serverContent` opens no calls).
-    fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
-        let metered = head_of::<MeteredKeys>(frame).is_none_or(|(keys, _)| keys.any);
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8]) -> Vec<Metered> {
+        let metered = head.is_none_or(|h| h.named);
         if !metered {
             return Vec::new();
         }
@@ -617,27 +621,6 @@ fn proto_text<'a, 'frame>(
         Some((_, Lite::Str(text))) => Ok(text),
         Some(_) => Err(crate::splice::Unmeterable),
         None => Ok(""),
-    }
-}
-
-/// A frame head's member names as `meter_down` reads them: counted, and whether any names a member
-/// the meter reads (usage or a tool call), without keeping them.
-#[derive(Default)]
-struct MeteredKeys {
-    count: usize,
-    any: bool,
-}
-
-impl<'a> HeadKeys<'a> for MeteredKeys {
-    fn push(&mut self, key: std::borrow::Cow<'a, str>) {
-        self.count += 1;
-        self.any |= matches!(
-            key.as_ref(),
-            "usageMetadata" | "usage_metadata" | "toolCall" | "tool_call"
-        );
-    }
-    fn count(&self) -> usize {
-        self.count
     }
 }
 
