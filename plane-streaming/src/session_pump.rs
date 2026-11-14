@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 
-use crate::codec::ir::codec::peek::Lite;
+use crate::codec::ir::codec::peek::{Head, Lite};
 use crate::codec::ir::codec::{DuplexReader, Metered, WireEvent};
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::media::AudioFormat;
@@ -102,12 +102,25 @@ where
     }
 
     /// A frame from the far end.
+    #[cfg(test)]
     pub fn on_server_frame(&mut self, frame: WireEvent, sink: &mut dyn TurnSink) -> Outbound {
+        let bytes = frame.0.clone();
+        self.on_server_frame_read(Head::read(&bytes).as_ref(), frame, sink)
+    }
+
+    /// A frame from the far end whose head the caller already read as `head` (`None`: it is not
+    /// a JSON object): the frame's one head read, shared with whatever envelope it is relayed in.
+    pub fn on_server_frame_read(
+        &mut self,
+        head: Option<&Head<'_>>,
+        frame: WireEvent,
+        sink: &mut dyn TurnSink,
+    ) -> Outbound {
         let mut out = Outbound::default();
         if frame.0.is_empty() {
             return out;
         }
-        for metered in self.codec.meter_down(&frame.0) {
+        for metered in self.codec.meter_head(head, &frame.0) {
             match metered {
                 Metered::Usage(u) => {
                     out.usage_unreadable |= u.floor;
@@ -206,6 +219,23 @@ where
             None => frame,
         });
         out
+    }
+
+    /// A caller frame known to be the dialect's plain uplink append
+    /// (`{"type":"input_audio_buffer.append","audio":"…"}`, no governed member) whose audio its
+    /// writer already counted as `audio_len` decoded bytes ([`DuplexReader::KNOWN_APPEND`]): the
+    /// tail [`Self::on_client_frame`] runs for such a frame (nothing to splice, nothing to refuse,
+    /// the audio counted in the session's format), without reading the frame again.
+    pub fn on_client_append(&mut self, frame: WireEvent, audio_len: usize) -> Outbound {
+        debug_assert!(
+            C::KNOWN_APPEND,
+            "only a dialect whose append the writer knows"
+        );
+        self.turn.admit_audio(self.audio_in, audio_len);
+        Outbound {
+            upstream: vec![frame],
+            ..Outbound::default()
+        }
     }
 
     /// A caller frame is not relayed because `why`: said once per session (a caller cannot fill
