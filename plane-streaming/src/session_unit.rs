@@ -7,6 +7,7 @@
 
 use bytes::Bytes;
 
+use crate::codec::ir::codec::peek::Head;
 use crate::codec::ir::codec::{DuplexReader, WireEvent};
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::usage::IrDuplexUsage;
@@ -145,12 +146,15 @@ where
             return Plan::default();
         }
         let (frame, mut to_far_end) = match self.twilio.as_mut() {
-            None => (Some(WireEvent(Bytes::copy_from_slice(bytes))), Vec::new()),
+            None => (
+                Some((WireEvent(Bytes::copy_from_slice(bytes)), None)),
+                Vec::new(),
+            ),
             Some(bridge) => {
                 let step = bridge.from_caller(bytes);
                 let started = bridge.started();
                 let frame = match step {
-                    CallerStep::Audio(w) => Some(w),
+                    CallerStep::Append { frame, audio_len } => Some((frame, Some(audio_len))),
                     CallerStep::Stop | CallerStep::Refused => return self.end(),
                     CallerStep::Nothing => None,
                 };
@@ -162,8 +166,13 @@ where
                 (frame, told)
             }
         };
-        if let Some(frame) = frame {
-            let out = self.pump.on_client_frame(frame);
+        if let Some((frame, audio_len)) = frame {
+            // The carrier's append was counted as it was written: the pump does not read it again
+            // where the far end's dialect is the one the append is written in.
+            let out = match audio_len {
+                Some(audio_len) if C::KNOWN_APPEND => self.pump.on_client_append(frame, audio_len),
+                _ => self.pump.on_client_frame(frame),
+            };
             to_far_end.extend(out.upstream.into_iter().map(|w| Vec::from(w.0)));
         }
         Plan {
@@ -179,10 +188,29 @@ where
         if self.ended {
             return Plan::default();
         }
-        let out = self
-            .pump
-            .on_server_frame(WireEvent(Bytes::copy_from_slice(bytes)), &mut self.units);
-        let to_caller = self.caller_frames(out.downlink);
+        // The frame's head is read once: the meter and the carrier's envelope both read it.
+        let head = if bytes.is_empty() {
+            None
+        } else {
+            Head::read(bytes)
+        };
+        let out = self.pump.on_server_frame_read(
+            head.as_ref(),
+            WireEvent(Bytes::copy_from_slice(bytes)),
+            &mut self.units,
+        );
+        // The pump relays the far end's frame itself, so every downlink frame is `bytes`.
+        let to_caller = match &self.twilio {
+            Some(bridge) => out
+                .downlink
+                .iter()
+                .filter_map(|w| {
+                    debug_assert_eq!(&w.0[..], bytes);
+                    bridge.to_caller_read(head.as_ref()?, &w.0)
+                })
+                .collect(),
+            None => out.downlink.into_iter().map(|w| Vec::from(w.0)).collect(),
+        };
         if out.usage_unreadable {
             self.unreadable = true;
             self.floored = true;
