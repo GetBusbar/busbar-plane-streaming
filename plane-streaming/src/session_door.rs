@@ -166,6 +166,10 @@ pub struct Live {
     placed: Option<String>,
     /// A sideband's payload-free initial dial is still owed on its empty opening crossing.
     attach_opening: bool,
+    /// A far-bound frame of the session was written whole: its first turn, which dials the far
+    /// end and carries the session's route. The kernel keeps that route for the session (core
+    /// SP-R4), so no later frame states one.
+    dialed: bool,
     /// What the frame a caller-side answer is writing still owes the reply buffer.
     pub(crate) near: crate::piece::Owed,
     /// What the frame a far-side answer is writing still owes the reply buffer.
@@ -264,6 +268,7 @@ impl Live {
             cached_target,
             placed: None,
             attach_opening: door == Door::Sideband,
+            dialed: false,
             near: crate::piece::Owed::default(),
             far: crate::piece::Owed::default(),
             short_near: None,
@@ -341,6 +346,33 @@ impl Live {
     pub fn open_far(&mut self, frame: Vec<u8>) {
         self.queued.push_front((Side::FarEnd, frame));
         self.opening = true;
+    }
+
+    /// The route `door` dials a far-bound frame of this session on (its verb, its target under
+    /// the member's base URL, and its head fields), `caller` the caller's reference: stated only
+    /// until the session has dialed ([`Self::dial`]); `None` after.
+    #[must_use]
+    pub fn far_route(
+        &self,
+        door: Door,
+        caller: Option<&str>,
+    ) -> Option<(&'static str, Cow<'_, str>, Vec<(&'static str, String)>)> {
+        if self.dialed {
+            return None;
+        }
+        let attempt = door.route(caller)?;
+        #[cfg(test)]
+        crate::counts::bump(&crate::counts::SESSION_ROUTES);
+        Some((
+            attempt.verb,
+            self.dial_target(attempt.target),
+            attempt.fields,
+        ))
+    }
+
+    /// A far-bound frame of this session was written whole: the session has dialed.
+    pub fn dial(&mut self) {
+        self.dialed = true;
     }
 
     /// Whether the far-bound frame being written is the session's opening call (once): the body

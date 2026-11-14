@@ -434,9 +434,16 @@ fn cases(p: &Plugin<Plane>, d: &Dispatcher) -> Vec<String> {
             let route = answer.rsplit_once(" verb=").expect("rendered route").1;
             let (verb, rest) = route.split_once(" target=").unwrap();
             let target = rest.rsplit_once(" fields=").unwrap().0;
+            // The lock frame dials the session and states its route; the kernel keeps that
+            // first turn's route, so a frame after it states none (SP-R4).
+            let dialed = label == "caller audio";
             assert_eq!(
                 (verb, target),
-                ("GET", "/v1/realtime?model=m-cap"),
+                if dialed {
+                    ("", "")
+                } else {
+                    ("GET", "/v1/realtime?model=m-cap")
+                },
                 "{label}"
             );
         }
