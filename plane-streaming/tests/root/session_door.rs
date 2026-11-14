@@ -1054,7 +1054,7 @@ pub(crate) mod session_door {
         let physical_row = crate::LINKED
             .transports
             .iter()
-            .find(|row| (row.key)() == physical_facts.name)
+            .find(|row| (row.claims)()[0] == physical_facts.name)
             .expect("the loaded physical framer has its actual linked Statement");
         assert_eq!((physical_row.claims)(), physical_facts.claims);
         let physical_points = (physical_row.offered)();
