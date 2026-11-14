@@ -605,7 +605,7 @@ fn object(
         .iter()
         .filter_map(|c| c.path.first().copied())
         .collect();
-    under.sort_unstable();
+    under.sort();
     under.dedup();
     let below = |parent: &str| -> Vec<Cap> {
         caps.iter()
