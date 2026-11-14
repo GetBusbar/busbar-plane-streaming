@@ -3,8 +3,9 @@
 
 //! The second dialect, Google **Gemini Live** (`BidiGenerateContent`): what a session meters off each frame.
 
-use super::peek::{base64_len_any_alphabet, Head, Lite};
-use super::{usage_floor, usage_object, DuplexReader, Metered, Unreadable};
+use super::peek::{base64_len_any_alphabet, head_of, HeadKeys, Lite};
+use super::{billed_count, usage_floor, usage_object, DuplexReader, Metered};
+use crate::codec::ir::config::{IrVad, MaxOutputTokens, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
 
@@ -17,7 +18,8 @@ use serde_json::{json, Value};
 
 /// The canonical message keys the usage conversion reads.
 mod wire {
-    pub const USAGE_METADATA: &str = "usageMetadata";
+    pub const SETUP: &str = "setup";
+    pub(crate) const USAGE_METADATA: &str = "usageMetadata";
 }
 
 /// THE Gemini Live DIALECT CODEC — the plane's SECOND dialect. A unit struct: stateless and
@@ -265,15 +267,8 @@ impl DuplexReader for GeminiLiveCodec {
         &["usageMetadata", "usage_metadata", "toolCall", "tool_call"];
 
     /// Each call a `toolCall` opens (a frame that is a `setupComplete` or a `serverContent` opens no calls).
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
-        let metered = head.is_none_or(|h| {
-            h.keys.iter().any(|k| {
-                matches!(
-                    k.as_ref(),
-                    "usageMetadata" | "usage_metadata" | "toolCall" | "tool_call"
-                )
-            })
-        });
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8]) -> Vec<Metered> {
+        let metered = head.is_none_or(|h| h.named);
         if !metered {
             return;
         }

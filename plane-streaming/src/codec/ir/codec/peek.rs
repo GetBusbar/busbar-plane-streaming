@@ -348,10 +348,10 @@ impl<'de> Visitor<'de> for LiteVisitor<'_> {
     }
 }
 
-/// A frame's head, read leniently: its `type` (the last one written, where that is a string) and
-/// whether any top-level member is one of the names the read was asked after. What a far-end frame
-/// says it is before anything reads what it carries; the member names are matched as they are
-/// read, never kept, so a head is read without allocating.
+/// A frame's top-level member names and its `type` (the last one written, where that is a
+/// string), read leniently: what a far-end frame says it is before anything reads what it carries.
+/// The tests' reading: the door reads a head through [`head_type`] or [`head_of`], keeping no name.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct Head<'a> {
     /// Whether a top-level member names one of the names the head was read for.
@@ -389,15 +389,21 @@ impl<'a> Head<'a> {
     }
 }
 
+/// A frame head's `type` alone: the same read as the tests' `Head::read` (the same refusals, the same `type`), with the
+/// member names counted rather than kept, so a frame's head is read without allocating.
+#[must_use]
+pub fn head_type(frame: &[u8]) -> Option<Option<Cow<'_, str>>> {
+    head_of::<Counted>(frame).map(|(_, ty)| ty)
+}
+
 /// What a head read does with each top-level member name, in the order written.
-pub(crate) trait HeadKeys<'a> {
+pub(crate) trait HeadKeys<'a>: Default {
     /// One more member name.
     fn push(&mut self, key: Cow<'a, str>);
     /// How many member names were pushed.
     fn count(&self) -> usize;
 }
 
-/// The tests' reading of a head: every member name kept.
 #[cfg(test)]
 impl<'a> HeadKeys<'a> for Vec<Cow<'a, str>> {
     fn push(&mut self, key: Cow<'a, str>) {
@@ -408,32 +414,24 @@ impl<'a> HeadKeys<'a> for Vec<Cow<'a, str>> {
     }
 }
 
-/// Member names counted, and matched against `names`, not kept.
-struct Named<'n> {
-    names: &'n [&'n str],
-    count: usize,
-    any: bool,
-}
+/// Member names counted, not kept.
+#[derive(Default)]
+pub(crate) struct Counted(usize);
 
-impl<'a> HeadKeys<'a> for Named<'_> {
-    fn push(&mut self, key: Cow<'a, str>) {
-        self.count += 1;
-        self.any |= self.names.contains(&key.as_ref());
+impl<'a> HeadKeys<'a> for Counted {
+    fn push(&mut self, _: Cow<'a, str>) {
+        self.0 += 1;
     }
     fn count(&self) -> usize {
-        self.count
+        self.0
     }
 }
 
-/// `frame`'s head, its member names handed to `keys`; `None` when it is not a JSON object.
-pub(crate) fn head_of<'a, K: HeadKeys<'a>>(
-    frame: &'a [u8],
-    keys: K,
-) -> Option<(K, Option<Cow<'a, str>>)> {
-    let mut de = serde_json::Deserializer::from_slice(frame);
-    let head = HeadVisitor(keys).deserialize(&mut de).ok()?;
-    de.end().ok()?;
-    Some((head.keys, head.ty))
+/// `frame`'s head, its member names handed to `K`; `None` when it is not a JSON object.
+pub(crate) fn head_of<'a, K: HeadKeys<'a>>(frame: &'a [u8]) -> Option<(K, Option<Cow<'a, str>>)> {
+    serde_json::from_slice::<HeadOf<'a, K>>(frame)
+        .ok()
+        .map(|h| (h.keys, h.ty))
 }
 
 /// A head read whose member names go to `K`.
@@ -442,15 +440,13 @@ struct HeadOf<'a, K> {
     ty: Option<Cow<'a, str>>,
 }
 
-impl<'de, K: HeadKeys<'de>> DeserializeSeed<'de> for HeadVisitor<K> {
-    type Value = HeadOf<'de, K>;
-
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_map(self)
+impl<'de, K: HeadKeys<'de>> Deserialize<'de> for HeadOf<'de, K> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_map(HeadVisitor(std::marker::PhantomData))
     }
 }
 
-struct HeadVisitor<K>(K);
+struct HeadVisitor<K>(std::marker::PhantomData<K>);
 
 impl<'de, K: HeadKeys<'de>> Visitor<'de> for HeadVisitor<K> {
     type Value = HeadOf<'de, K>;
@@ -461,7 +457,7 @@ impl<'de, K: HeadKeys<'de>> Visitor<'de> for HeadVisitor<K> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut head = HeadOf {
-            keys: self.0,
+            keys: K::default(),
             ty: None,
         };
         while let Some(k) = map.next_key::<Lite<'de>>()? {

@@ -123,48 +123,77 @@ where
     /// itself (the telephony carrier) is translated into.
     pub fn locked_update(&mut self) -> Option<WireEvent> {
         let frame = self.codec.locked_frame(self.locked_config.as_ref()?)?;
-        Some(WireEvent(frame))
+        Some(WireEvent(frame.into()))
     }
 
     /// A frame from the far end whose head the caller already read as `head` (`None`: it is not
-    /// a JSON object), its plan written into `out`: the frame's one head read, shared with
-    /// whatever envelope it is relayed in.
+    /// a JSON object, or it is empty): what it meters is settled. The frame itself, when it is not
+    /// empty, is relayed to the caller unchanged (the caller of this writes it, borrowed or owned,
+    /// in whatever envelope reads the same head).
     pub fn server_frame(
         &mut self,
         head: Option<&Head<'_>>,
         frame: &[u8],
         sink: &mut dyn TurnSink,
-        out: &mut Outbound,
-    ) {
-        if frame.0.is_empty() {
-            return;
+    ) -> Down {
+        let mut down = Down::default();
+        if frame.is_empty() {
+            return down;
         }
-        let mut metered = std::mem::take(&mut self.metered);
-        metered.clear();
-        self.codec.meter_head(head, &frame.0, &mut metered);
-        for m in metered.drain(..) {
-            match m {
+        for metered in self.codec.meter_head(head, frame) {
+            match metered {
                 Metered::Usage(u) => {
-                    out.usage_unreadable |= u.floor;
-                    self.settle_turn(sink, Some(&u), out);
+                    down.usage_unreadable |= u.floor;
+                    down.close |= self.settle_turn(sink, Some(&u));
                 }
-                Metered::Error => self.settle_turn(sink, None, out),
+                Metered::Error => down.close |= self.settle_turn(sink, None),
                 Metered::ToolOpen => self.turn.open_tool_call(),
             }
         }
-        self.metered = metered;
-        out.downlink.push(frame);
+        down
     }
 
-    /// A FRAME FROM THE CALLER, its plan written into `out`.
-    pub fn client_frame(&mut self, frame: WireEvent, out: &mut Outbound) {
+    /// A frame from the far end, as the tests read the plan: [`Self::server_frame`], the frame
+    /// relayed to the caller.
+    #[cfg(test)]
+    pub fn on_server_frame(&mut self, frame: WireEvent, sink: &mut dyn TurnSink) -> Outbound {
+        let down = self.server_frame(&frame.0, sink);
+        Outbound {
+            upstream: Vec::new(),
+            downlink: if frame.0.is_empty() {
+                Vec::new()
+            } else {
+                vec![frame]
+            },
+            close: down.close,
+            usage_unreadable: down.usage_unreadable,
+        }
+    }
+
+    /// A FRAME FROM THE CALLER, as the tests read the plan: [`Self::client_frame`].
+    #[cfg(test)]
+    pub fn on_client_frame(&mut self, frame: WireEvent) -> Outbound {
+        let upstream = match self.client_frame(Cow::Borrowed(&frame.0[..])) {
+            None => Vec::new(),
+            Some(Cow::Borrowed(_)) => vec![frame.clone()],
+            Some(Cow::Owned(edited)) => vec![WireEvent(edited.into())],
+        };
+        Outbound {
+            upstream,
+            ..Outbound::default()
+        }
+    }
+
+    /// A FRAME FROM THE CALLER: what the far end is sent for it (the frame itself, borrowed as it
+    /// came, or its governed splice), or `None` where it is not relayed.
+    pub fn client_frame<'a>(&mut self, frame: Cow<'a, [u8]>) -> Option<Cow<'a, [u8]>> {
         let mut switch = None;
 
         // A frame the meter cannot read (not JSON, or more values than it reads) is never
         // relayed: whatever audio it carries could not be counted.
         let Some(read) = Lite::read(&frame) else {
             self.dropped("it is not a JSON frame the meter reads");
-            return;
+            return None;
         };
         let plain =
             Lite::keys(&read).is_some_and(|mut keys| !keys.any(|k| C::GOVERNED.contains(&k)));
@@ -175,43 +204,43 @@ where
                 .and_then(|c| c.input_audio_format);
             let Ok(named) = self.codec.uplink_format(&frame) else {
                 self.dropped("it names an uplink audio format the plane cannot meter");
-                return;
+                return None;
             };
             match (locked_format, named) {
                 (Some(locked), Some(named)) if locked != named => {
                     self.dropped("it names an uplink audio format other than the locked one");
-                    return;
+                    return None;
                 }
                 (None, Some(named)) => switch = Some(named),
                 _ => {}
             }
             if self.locked_config.is_some() && self.codec.authors_instructions(&frame) {
                 self.dropped("it authors an instruction the locked session holds");
-                return;
+                return None;
             }
         }
 
-        // Each rule writes the frame its predecessor left into the other reused buffer.
-        let mut last: Option<usize> = None;
-        if !plain {
-            let [first, second] = &mut self.spliced;
-            for rule in self.configure.iter().chain(self.response.iter()) {
-                let (from, into): (&[u8], &mut Vec<u8>) = match last {
-                    None => (&frame.0[..], &mut *first),
-                    Some(0) => (&first[..], &mut *second),
-                    Some(_) => (&second[..], &mut *first),
+        let mut spliced = None;
+        if !plain && !self.rules.is_empty() {
+            let mut bytes = Cow::Borrowed(&frame[..]);
+            for rule in &self.rules {
+                let edited = match splice(&bytes, rule) {
+                    Some(Cow::Borrowed(_)) => None,
+                    Some(Cow::Owned(edited)) => Some(edited),
+                    None => {
+                        self.dropped("its governed object cannot be read as one JSON object");
+                        return None;
+                    }
                 };
-                into.clear();
-                if !splice_into(from, rule, into) {
-                    last = None;
-                    break;
+                if let Some(edited) = edited {
+                    bytes = Cow::Owned(edited);
                 }
                 last = Some(usize::from(last == Some(0)));
             }
-            let ruled = self.configure.is_some() || self.response.is_some();
-            if ruled && last.is_none() {
-                self.dropped("its governed object cannot be read as one JSON object");
-                return;
+
+            let bytes = bytes.into_owned();
+            if bytes[..] != frame[..] {
+                spliced = Some(bytes);
             }
         }
         let spliced = last
@@ -235,7 +264,7 @@ where
                      frame is not relayed, and nor is any like it on this session"
                 );
             }
-            return;
+            return None;
         }
         drop(read);
 
@@ -247,7 +276,10 @@ where
             self.audio_in = named;
         }
         self.turn = counted;
-        out.upstream.push(upstream);
+        Some(match spliced {
+            Some(bytes) => Cow::Owned(bytes),
+            None => frame,
+        })
     }
 
     /// A caller frame known to be the dialect's plain uplink append
@@ -255,30 +287,17 @@ where
     /// writer already counted as `audio_len` decoded bytes ([`DuplexReader::KNOWN_APPEND`]): the
     /// tail [`Self::client_frame`] runs for such a frame (nothing to splice, nothing to refuse,
     /// the audio counted in the session's format), without reading the frame again.
-    pub fn client_append(&mut self, frame: WireEvent, audio_len: usize, out: &mut Outbound) {
+    pub fn client_append<'a>(
+        &mut self,
+        frame: Cow<'a, [u8]>,
+        audio_len: usize,
+    ) -> Option<Cow<'a, [u8]>> {
         debug_assert!(
             C::KNOWN_APPEND,
             "only a dialect whose append the writer knows"
         );
         self.turn.admit_audio(self.audio_in, audio_len);
-        out.upstream.push(frame);
-    }
-
-    /// A frame from the far end: its plan.
-    #[cfg(test)]
-    pub fn on_server_frame(&mut self, frame: WireEvent, sink: &mut dyn TurnSink) -> Outbound {
-        let mut out = Outbound::default();
-        let bytes = frame.0.clone();
-        self.server_frame(Head::read(&bytes).as_ref(), frame, sink, &mut out);
-        out
-    }
-
-    /// A frame from the caller: its plan.
-    #[cfg(test)]
-    pub fn on_client_frame(&mut self, frame: WireEvent) -> Outbound {
-        let mut out = Outbound::default();
-        self.client_frame(frame, &mut out);
-        out
+        Some(frame)
     }
 
     /// A caller frame is not relayed because `why`: said once per session (a caller cannot fill
@@ -309,8 +328,7 @@ where
         if self.turn.is_empty() {
             return;
         }
-        let counters = self.turn.close();
-        sink.turn_closed(None, counters);
+        self.settle_turn(sink, None);
     }
 }
 

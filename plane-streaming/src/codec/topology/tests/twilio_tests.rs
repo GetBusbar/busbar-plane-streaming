@@ -358,7 +358,7 @@ fn the_written_envelopes_are_the_templates_bytes() {
             "streamSid": sid,
             "media": { "payload": "AQID" },
         }));
-        let CallerStep::Append { frame: append, .. } = bridge.from_caller(&media) else {
+        let CallerStep::Audio(append) = bridge.from_caller(&media) else {
             panic!("the admitted stream's media is audio");
         };
         assert_eq!(

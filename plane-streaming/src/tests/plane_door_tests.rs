@@ -897,73 +897,40 @@ fn settings_schema_integer_tokens_match_native_parser() {
     }
 }
 
-/// The settings a catalogue-folded session model is dealt under: `streams.session.model` names
-/// an entry of the host's `models` catalogue, which core folds into the plane's routes and
-/// judges by the pool kind at Approve.
-const CATALOGUED: &[u8] =
-    br#"{"streams":{"session":{"model":"m-cap"}},"models":{"m-cap":{"provider":"openai"}}}"#;
-
-/// A mint unit held under `settings` (dealt) as unit `unit`.
-fn mint_under(p: &Plane, unit: u64, settings: &[u8]) -> Held {
-    assert!(p.arrive_under(unit, Arc::new(read_dealt(settings).unwrap())));
-    p.held(0, unit).expect("a mint unit")
-}
-
-/// SP-AP5 / SP-V1: a catalogue model's mint reads the entry core lent the piece and asks the
-/// host no grant (core's Approve judged `pool:<entry>` for it microseconds earlier).
+/// A ticket room goes back wiped over what the host wrote, and only that: the record is admission
+/// material, and the wipe costs the record's length, not the room's.
 #[test]
-fn a_catalogue_mint_reads_cores_entry_and_asks_no_grant() {
-    use crate::counts::{get, MINT_ENTRY_READS, MINT_GRANT_ASKS};
-    let p = plane();
-    let held = mint_under(&p, 7, CATALOGUED);
-    let (reads, asks) = (get(&MINT_ENTRY_READS), get(&MINT_GRANT_ASKS));
-    assert_eq!(p.mint_grant(&held, Some("m-cap")), MintGrant::Granted);
-    assert_eq!(
-        get(&MINT_ENTRY_READS) - reads,
-        0,
-        "the entry is core's, not re-read off the config"
-    );
-    assert_eq!(
-        get(&MINT_GRANT_ASKS) - asks,
-        0,
-        "core judged the catalogue entry's pool grant"
-    );
-}
-
-/// SP-AP5: a session model that is no catalogue entry (core judged it by the session kind, not
-/// the pool kind: owner item O2), and a mint core lent no entry, keep the plane's one ask.
-#[test]
-fn a_mint_core_did_not_judge_by_pool_keeps_its_one_ask() {
-    use crate::counts::{get, MINT_GRANT_ASKS};
-    let p = plane();
-    let local = mint_under(&p, 7, br#"{"streams":{"session":{"model":"m-cap"}}}"#);
-    let catalogued = mint_under(&p, 8, CATALOGUED);
-    for (unit, held, member) in [
-        (7, &local, Some("m-cap")),
-        (7, &local, None),
-        (8, &catalogued, None),
-    ] {
-        let asks = get(&MINT_GRANT_ASKS);
-        assert_eq!(p.mint_grant(held, member), MintGrant::Granted);
-        assert_eq!(get(&MINT_GRANT_ASKS) - asks, 1, "unit {unit}, {member:?}");
-    }
-}
-
-/// SP-AP5: only a catalogue model core resolved is read as granted: `read_dealt` marks the
-/// session model a catalogue entry exactly when the dealt `models` section names it.
-#[test]
-fn a_session_model_is_catalogued_only_when_the_catalogue_names_it() {
-    assert!(read_dealt(CATALOGUED).unwrap().catalogued);
-    for settings in [
-        &br#"{"streams":{"session":{"model":"m-cap"}}}"#[..],
-        br#"{"streams":{"session":{"model":"m-cap"}},"models":{"other":{"provider":"openai"}}}"#,
-        br#"{"streams":{"session":{}},"models":{"m-cap":{"provider":"openai"}}}"#,
-        br#"{"session":{"model":"m-cap"}}"#,
-    ] {
-        assert!(
-            !read_dealt(settings).unwrap().catalogued,
-            "{}",
-            String::from_utf8_lossy(settings)
+fn a_ticket_room_is_wiped_over_the_record_and_reused() {
+    let rooms = TicketRooms::new();
+    let first = {
+        let mut room = rooms.take();
+        assert_eq!(
+            room.len(),
+            busbar_contract::abi::host::service::MAX_TICKET_RECORD as usize
         );
-    }
+        room.fill(0xA5);
+        room.written(512);
+        room.as_ptr()
+    };
+    let room = rooms.take();
+    assert_eq!(room.as_ptr(), first, "the same room comes back");
+    assert!(room[..512].iter().all(|b| *b == 0), "the record is wiped");
+    assert!(
+        room[512..].iter().all(|b| *b == 0xA5),
+        "past the record is untouched"
+    );
+}
+
+/// A take that never answered (a panic, a failed take) wipes the whole room.
+#[test]
+fn an_unanswered_ticket_room_is_wiped_whole() {
+    let rooms = TicketRooms::new();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut room = rooms.take();
+        room.fill(0xA5);
+        panic!("the take panics before it answers");
+    }));
+    assert!(panicked.is_err());
+    let room = rooms.take();
+    assert!(room.iter().all(|b| *b == 0), "every byte is wiped");
 }

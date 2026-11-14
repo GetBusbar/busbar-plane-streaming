@@ -3,13 +3,8 @@
 
 //! The meter's frame reads answer as the whole-frame reads they stand in for: the base64 length is
 
-use super::peek::{base64_len, Head, Lite};
-use serde_json::Value;
-
-/// The string member `key` of `v`, as a whole-frame read answers it; empty where there is none.
-fn str_at<'a>(v: &'a Value, key: &str) -> &'a str {
-    v.get(key).and_then(Value::as_str).unwrap_or_default()
-}
+use super::peek::{base64_len, head_type, member, Head, Lite, MAX_LITE_NODES};
+use super::*;
 
 #[test]
 fn the_counted_length_is_the_decoded_length_and_refuses_what_the_decode_refuses() {
@@ -132,24 +127,11 @@ fn lean_read_frames() -> Vec<Vec<u8>> {
 fn the_lean_head_reads_answer_the_type_the_head_read_answers() {
     for frame in lean_read_frames() {
         let shown = String::from_utf8_lossy(&frame[..frame.len().min(80)]).into_owned();
-        let kept = head_of(&frame, Vec::<std::borrow::Cow<'_, str>>::new());
-        for names in [
-            &[][..],
-            &["delta"][..],
-            &["type", "absent"][..],
-            &["absent"][..],
-        ] {
-            let lean = Head::read_naming(&frame, names);
-            assert_eq!(lean.is_some(), kept.is_some(), "{shown} / {names:?}");
-            if let (Some(lean), Some((keys, ty))) = (lean, &kept) {
-                assert_eq!(&lean.ty, ty, "{shown} / {names:?}");
-                assert_eq!(
-                    lean.named,
-                    keys.iter().any(|k| names.contains(&k.as_ref())),
-                    "{shown} / {names:?}"
-                );
-            }
-        }
+        assert_eq!(
+            head_type(&frame),
+            Head::read(&frame).map(|h| h.ty),
+            "{shown}"
+        );
     }
 }
 

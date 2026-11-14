@@ -582,23 +582,6 @@ impl Live {
     /// The session's cumulative units, as the door reports them: (class index, amount), the
     /// zero classes left out; the fee unit is `1` once the far end has answered, unless the
     /// session is attached to a call whose SDP offer already reported the call's fee.
-    pub fn unit_counts(&self) -> impl Iterator<Item = (u32, u64)> {
-        let units: CumulativeUnits = each!(&self.unit, |u| u.units());
-        // Provider events mirror the SDP data channel, but caller audio injected on an attached
-        // sideband was admitted only there and still contributes its own ingress seconds.
-        let attached = self.call_id.is_some();
-        let fee = (self.answered && !attached).then_some((PER_SESSION_CLASS, 1));
-        units
-            .reported_counts()
-            .filter(move |(class, _)| {
-                !attached
-                    || crate::session_unit::CLASSES[*class as usize]
-                        == crate::meta::CLASS_AUDIO_SECONDS_IN
-            })
-            .chain(fee)
-    }
-
-    /// The session's cumulative units, as a list of their own: the tests' reading.
     #[cfg(test)]
     #[must_use]
     pub fn units(&self) -> Vec<(u32, u64)> {
