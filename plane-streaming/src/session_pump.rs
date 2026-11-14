@@ -3,7 +3,7 @@
 
 //! The session pump: what one live session does with each frame, in both directions, sans I/O.
 
-use crate::codec::ir::codec::peek::Lite;
+use crate::codec::ir::codec::peek::{Head, Lite};
 use crate::codec::ir::codec::{DuplexReader, Metered, WireEvent};
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::media::AudioFormat;
@@ -114,14 +114,22 @@ where
         Some(WireEvent(frame))
     }
 
-    /// A frame from the far end, its plan written into `out`.
-    pub fn server_frame(&mut self, frame: WireEvent, sink: &mut dyn TurnSink, out: &mut Outbound) {
+    /// A frame from the far end whose head the caller already read as `head` (`None`: it is not
+    /// a JSON object), its plan written into `out`: the frame's one head read, shared with
+    /// whatever envelope it is relayed in.
+    pub fn server_frame(
+        &mut self,
+        head: Option<&Head<'_>>,
+        frame: WireEvent,
+        sink: &mut dyn TurnSink,
+        out: &mut Outbound,
+    ) {
         if frame.0.is_empty() {
             return;
         }
         let mut metered = std::mem::take(&mut self.metered);
         metered.clear();
-        self.codec.meter_down_into(&frame.0, &mut metered);
+        self.codec.meter_head(head, &frame.0, &mut metered);
         for m in metered.drain(..) {
             match m {
                 Metered::Usage(u) => {
@@ -229,11 +237,26 @@ where
         out.upstream.push(upstream);
     }
 
+    /// A caller frame known to be the dialect's plain uplink append
+    /// (`{"type":"input_audio_buffer.append","audio":"…"}`, no governed member) whose audio its
+    /// writer already counted as `audio_len` decoded bytes ([`DuplexReader::KNOWN_APPEND`]): the
+    /// tail [`Self::client_frame`] runs for such a frame (nothing to splice, nothing to refuse,
+    /// the audio counted in the session's format), without reading the frame again.
+    pub fn client_append(&mut self, frame: WireEvent, audio_len: usize, out: &mut Outbound) {
+        debug_assert!(
+            C::KNOWN_APPEND,
+            "only a dialect whose append the writer knows"
+        );
+        self.turn.admit_audio(self.audio_in, audio_len);
+        out.upstream.push(frame);
+    }
+
     /// A frame from the far end: its plan.
     #[cfg(test)]
     pub fn on_server_frame(&mut self, frame: WireEvent, sink: &mut dyn TurnSink) -> Outbound {
         let mut out = Outbound::default();
-        self.server_frame(frame, sink, &mut out);
+        let bytes = frame.0.clone();
+        self.server_frame(Head::read(&bytes).as_ref(), frame, sink, &mut out);
         out
     }
 

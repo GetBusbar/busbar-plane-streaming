@@ -252,5 +252,9 @@ mod ticket;
 #[cfg(test)]
 mod tests;
 
+/// Test-only occurrence counters: how many times a per-frame read ran, per test thread.
+#[cfg(test)]
+pub(crate) mod counts;
+
 /// The door: this plugin's one public item.
 pub use plane_door::{door, MACRO_DOOR};

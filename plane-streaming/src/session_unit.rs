@@ -7,6 +7,7 @@
 
 use bytes::Bytes;
 
+use crate::codec::ir::codec::peek::Head;
 use crate::codec::ir::codec::{DuplexReader, WireEvent};
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::usage::IrDuplexUsage;
@@ -108,10 +109,19 @@ pub struct SessionUnit<C> {
 
 /// The frames the pump bound for the caller, `frames`, as the caller's side carries them (the
 /// telephony carrier's envelope, where the session has one), pushed onto `to`.
-fn relay(twilio: &mut Option<TwilioBridge>, frames: &mut Vec<WireEvent>, to: &mut Vec<Bytes>) {
+fn relay(
+    twilio: &mut Option<TwilioBridge>,
+    head: Option<Option<&Head<'_>>>,
+    frames: &mut Vec<WireEvent>,
+    to: &mut Vec<Bytes>,
+) {
     for w in frames.drain(..) {
         let frame = match twilio.as_mut() {
-            Some(bridge) => bridge.to_caller(&w.0),
+            Some(bridge) => match head {
+                Some(Some(head)) => bridge.to_caller_read(head, &w.0),
+                Some(None) => None,
+                None => Head::read(&w.0).and_then(|head| bridge.to_caller_read(&head, &w.0)),
+            },
             None => Some(w.0),
         };
         to.extend(frame);
@@ -166,12 +176,12 @@ where
             return;
         }
         let frame = match self.twilio.as_mut() {
-            None => Some(WireEvent(Bytes::copy_from_slice(bytes))),
+            None => Some((WireEvent(Bytes::copy_from_slice(bytes)), None)),
             Some(bridge) => {
                 let step = bridge.from_caller(bytes);
                 let started = bridge.started();
                 let frame = match step {
-                    CallerStep::Audio(w) => Some(w),
+                    CallerStep::Append { frame, audio_len } => Some((frame, Some(audio_len))),
                     CallerStep::Stop | CallerStep::Refused => {
                         self.end_session();
                         plan.end = true;
@@ -187,9 +197,17 @@ where
                 frame
             }
         };
-        if let Some(frame) = frame {
+        if let Some((frame, audio_len)) = frame {
             self.outbound.clear();
-            self.pump.client_frame(frame, &mut self.outbound);
+            // The carrier's append was counted as it was written: the pump does not read it again
+            // where the far end's dialect is the one the append is written in.
+            match audio_len {
+                Some(audio_len) if C::KNOWN_APPEND => {
+                    self.pump
+                        .client_append(frame, audio_len, &mut self.outbound);
+                }
+                _ => self.pump.client_frame(frame, &mut self.outbound),
+            }
             plan.to_far_end
                 .extend(self.outbound.upstream.drain(..).map(|w| w.0));
         }

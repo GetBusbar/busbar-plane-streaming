@@ -39,6 +39,8 @@ impl<'a> Lite<'a> {
     /// [`MAX_LITE_NODES`] values.
     #[must_use]
     pub fn read(frame: &'a [u8]) -> Option<Self> {
+        #[cfg(test)]
+        crate::counts::bump(&crate::counts::LITE_READS);
         let budget = Cell::new(MAX_LITE_NODES);
         let mut de = serde_json::Deserializer::from_slice(frame);
         let lite = LiteSeed(&budget).deserialize(&mut de).ok()?;
@@ -360,6 +362,8 @@ impl<'a> Head<'a> {
     /// `frame`'s head; `None` when it is not a JSON object.
     #[must_use]
     pub fn read(frame: &'a [u8]) -> Option<Self> {
+        #[cfg(test)]
+        crate::counts::bump(&crate::counts::HEAD_READS);
         serde_json::from_slice(frame).ok()
     }
 }
@@ -405,6 +409,8 @@ impl<'de> Visitor<'de> for HeadVisitor {
 /// The length [`busbar_contract::media::base64_decode`] decodes `b64` to, counted without decoding or allocating the payload.
 #[must_use]
 pub fn base64_len(b64: &str) -> Option<usize> {
+    #[cfg(test)]
+    crate::counts::bump(&crate::counts::BASE64_LENS);
     digits_len(b64, b"+/")
 }
 
