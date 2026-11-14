@@ -194,6 +194,8 @@ impl<'de> Visitor<'de> for LiteVisitor<'_> {
 
 /// A frame's top-level member names and its `type` (the last one written, where that is a
 /// string), read leniently: what a far-end frame says it is before anything reads what it carries.
+/// The tests' reading: the door reads a head through [`head_type`] or [`head_of`], keeping no name.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct Head<'a> {
     /// The top-level member names, in the order written.
@@ -202,31 +204,86 @@ pub struct Head<'a> {
     pub ty: Option<Cow<'a, str>>,
 }
 
+#[cfg(test)]
 impl<'a> Head<'a> {
     /// `frame`'s head; `None` when it is not a JSON object.
     #[must_use]
     pub fn read(frame: &'a [u8]) -> Option<Self> {
-        serde_json::from_slice(frame).ok()
+        head_of::<Vec<Cow<'a, str>>>(frame).map(|(keys, ty)| Head { keys, ty })
     }
 }
 
-impl<'de> Deserialize<'de> for Head<'de> {
+/// A frame head's `type` alone: the same read as the tests' `Head::read` (the same refusals, the same `type`), with the
+/// member names counted rather than kept, so a frame's head is read without allocating.
+#[must_use]
+pub fn head_type(frame: &[u8]) -> Option<Option<Cow<'_, str>>> {
+    head_of::<Counted>(frame).map(|(_, ty)| ty)
+}
+
+/// What a head read does with each top-level member name, in the order written.
+pub(crate) trait HeadKeys<'a>: Default {
+    /// One more member name.
+    fn push(&mut self, key: Cow<'a, str>);
+    /// How many member names were pushed.
+    fn count(&self) -> usize;
+}
+
+#[cfg(test)]
+impl<'a> HeadKeys<'a> for Vec<Cow<'a, str>> {
+    fn push(&mut self, key: Cow<'a, str>) {
+        Vec::push(self, key);
+    }
+    fn count(&self) -> usize {
+        self.len()
+    }
+}
+
+/// Member names counted, not kept.
+#[derive(Default)]
+pub(crate) struct Counted(usize);
+
+impl<'a> HeadKeys<'a> for Counted {
+    fn push(&mut self, _: Cow<'a, str>) {
+        self.0 += 1;
+    }
+    fn count(&self) -> usize {
+        self.0
+    }
+}
+
+/// `frame`'s head, its member names handed to `K`; `None` when it is not a JSON object.
+pub(crate) fn head_of<'a, K: HeadKeys<'a>>(frame: &'a [u8]) -> Option<(K, Option<Cow<'a, str>>)> {
+    serde_json::from_slice::<HeadOf<'a, K>>(frame)
+        .ok()
+        .map(|h| (h.keys, h.ty))
+}
+
+/// A head read whose member names go to `K`.
+struct HeadOf<'a, K> {
+    keys: K,
+    ty: Option<Cow<'a, str>>,
+}
+
+impl<'de, K: HeadKeys<'de>> Deserialize<'de> for HeadOf<'de, K> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_map(HeadVisitor)
+        d.deserialize_map(HeadVisitor(std::marker::PhantomData))
     }
 }
 
-struct HeadVisitor;
+struct HeadVisitor<K>(std::marker::PhantomData<K>);
 
-impl<'de> Visitor<'de> for HeadVisitor {
-    type Value = Head<'de>;
+impl<'de, K: HeadKeys<'de>> Visitor<'de> for HeadVisitor<K> {
+    type Value = HeadOf<'de, K>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON object")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut head = Head::default();
+        let mut head = HeadOf {
+            keys: K::default(),
+            ty: None,
+        };
         while let Some(k) = map.next_key::<Lite<'de>>()? {
             let Lite::Str(k) = k else {
                 return Err(A::Error::custom("a member name that is not a string"));
@@ -239,12 +296,93 @@ impl<'de> Visitor<'de> for HeadVisitor {
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
-            if head.keys.len() >= MAX_LITE_NODES {
+            if head.keys.count() >= MAX_LITE_NODES {
                 return Err(A::Error::custom("too many frame members"));
             }
             head.keys.push(k);
         }
         Ok(head)
+    }
+}
+
+/// The top-level member `key` of `frame`, the last one written (as [`Lite::get`] answers it), read
+/// exactly as [`Lite::read`] reads the frame: `None` where that read fails (the same grammar, the
+/// same budget of values), `Some(None)` where the frame names no such member or is not an object.
+/// Only the member is kept: no other member of the object is held.
+#[must_use]
+pub fn member<'a>(frame: &'a [u8], key: &str) -> Option<Option<Lite<'a>>> {
+    let budget = Cell::new(MAX_LITE_NODES);
+    let mut de = serde_json::Deserializer::from_slice(frame);
+    let member = MemberSeed {
+        budget: &budget,
+        key,
+    }
+    .deserialize(&mut de)
+    .ok()?;
+    de.end().ok()?;
+    Some(member)
+}
+
+/// One whole frame read under [`Lite::read`]'s budget, keeping only its top-level member `key`.
+struct MemberSeed<'b, 'k> {
+    budget: &'b Cell<usize>,
+    key: &'k str,
+}
+
+impl<'de> DeserializeSeed<'de> for MemberSeed<'_, '_> {
+    type Value = Option<Lite<'de>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+/// Every value that is not an object is read as [`LiteVisitor`] reads it, and names no member.
+macro_rules! not_an_object {
+    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
+        $(
+            fn $name<E: Error>(self, $($arg: $ty),*) -> Result<Self::Value, E> {
+                LiteVisitor(self.budget).$name::<E>($($arg),*).map(|_| None)
+            }
+        )*
+    };
+}
+
+impl<'de> Visitor<'de> for MemberSeed<'_, '_> {
+    type Value = Option<Lite<'de>>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    not_an_object! {
+        visit_borrowed_str(v: &'de str);
+        visit_str(v: &str);
+        visit_string(v: String);
+        visit_bool(v: bool);
+        visit_i64(v: i64);
+        visit_u64(v: u64);
+        visit_f64(v: f64);
+        visit_unit();
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        LiteVisitor(self.budget).visit_seq(seq).map(|_| None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        LiteVisitor(self.budget).spend::<A::Error>()?;
+        let mut kept = None;
+        while let Some(k) = map.next_key_seed(LiteSeed(self.budget))? {
+            let Lite::Str(k) = k else {
+                return Err(A::Error::custom("a member name that is not a string"));
+            };
+            let v = map.next_value_seed(LiteSeed(self.budget))?;
+            if k == self.key {
+                kept = Some(v);
+            }
+        }
+        Ok(kept)
     }
 }
 
