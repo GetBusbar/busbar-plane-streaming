@@ -999,7 +999,7 @@ impl Plane {
         let unit = match RequestUnit::open(door, Arc::clone(&locked)) {
             Some(unit) => unit,
             None if door == Door::Sdp => {
-                let entry = crate::cold::owned(&cfg.session.model);
+                let entry = cfg.session.model.as_deref().map(crate::cold::owned);
                 RequestUnit::plain_offer(locked, entry)
             }
             None => return None,
