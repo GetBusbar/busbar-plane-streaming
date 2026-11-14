@@ -278,6 +278,27 @@ impl Live {
         self.opening = true;
     }
 
+    /// The route `door` dials a far-bound frame of this session on (its verb, its target under
+    /// the member's base URL, and its head fields), `caller` the caller's reference.
+    #[must_use]
+    pub fn far_route(
+        &self,
+        door: Door,
+        caller: Option<&str>,
+    ) -> Option<(&'static str, Cow<'_, str>, Vec<(&'static str, String)>)> {
+        let attempt = door.route(caller)?;
+        #[cfg(test)]
+        crate::counts::bump(&crate::counts::SESSION_ROUTES);
+        Some((
+            attempt.verb,
+            self.dial_target(attempt.target),
+            attempt.fields,
+        ))
+    }
+
+    /// A far-bound frame of this session was written whole.
+    pub fn dial(&mut self) {}
+
     /// Whether the far-bound frame being written is the session's opening call (once): the body
     /// of the open that dials the far end, never a text message on it.
     pub fn take_opening(&mut self) -> bool {

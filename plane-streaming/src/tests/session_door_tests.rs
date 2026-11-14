@@ -855,3 +855,41 @@ fn completed_terminal_custody_is_bounded_and_revoked_by_close() {
     );
     assert!(sessions.get_or_open(2, Door::Realtime, &cfg).is_none());
 }
+
+/// SP-R4: a session states its dial route once, on the far-bound frame that dials it; the
+/// kernel keeps that first turn's route for the session, so the 99 frames after it carry none.
+#[test]
+fn session_route_stated_once() {
+    use crate::counts::{get, SESSION_ROUTES};
+    for door in [Door::Realtime, Door::Sideband, Door::Twilio, Door::Gemini] {
+        let mut s = Live::open(door, &StreamsCfg::default()).expect("a session door");
+        let routes = get(&SESSION_ROUTES);
+        let first = s
+            .far_route(door, Some("c0ffee"))
+            .expect("the first frame dials");
+        assert_eq!(first.0, "GET");
+        assert_eq!(first.1, s.dial_target(door.route(None).unwrap().target));
+        drop(first);
+        s.dial();
+        for _ in 1..100 {
+            assert!(
+                s.far_route(door, Some("c0ffee")).is_none(),
+                "{door:?}: a dialed session's frame states no route"
+            );
+            s.dial();
+        }
+        assert_eq!(get(&SESSION_ROUTES) - routes, 1, "{door:?}");
+    }
+}
+
+/// SP-R4: a far-bound frame that was not written whole (its buffers short) dialed nothing, so
+/// the re-call that writes it states the route again.
+#[test]
+fn an_unwritten_first_frame_states_the_route_again() {
+    let s = Live::open(Door::Realtime, &StreamsCfg::default()).expect("a session door");
+    assert!(s.far_route(Door::Realtime, None).is_some());
+    assert!(
+        s.far_route(Door::Realtime, None).is_some(),
+        "nothing was written: the session has not dialed"
+    );
+}
