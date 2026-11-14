@@ -1,0 +1,2 @@
+# Sibling plugins these tests load; CI builds each at the pinned commit. Re-pin with the fleet.
+busbar-hook-webrequest 387c66f5e211eff5f0c0d2e10704f380fceb73a5 busbar-hook-webrequest-plugin
