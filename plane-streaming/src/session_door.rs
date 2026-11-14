@@ -4,9 +4,10 @@
 //! Live sessions through the door: a session is one unit with one line.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 use busbar_contract::abi::mechanism::ticket::Ticket;
+use foldhash::HashMap;
 
 use crate::codec::ir::codec::OpenAiRealtimeCodec;
 use crate::codec::ir::config::{MaxOutputTokens, SessionConfig};

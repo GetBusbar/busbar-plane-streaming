@@ -30,8 +30,10 @@
 
 type Services = KindServices<busbar_contract::plugin::markers::PlaneKind>;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
+
+use foldhash::{HashMap, HashMapExt};
 
 use crate::piece::{self, Owed};
 use busbar_contract::abi::hook::REQUEST_STREAM;
@@ -649,7 +651,7 @@ struct Held {
 #[derive(Default)]
 struct Units {
     held: BTreeMap<u64, Held>,
-    tickets: std::collections::HashMap<Ticket, u64>,
+    tickets: HashMap<Ticket, u64>,
 }
 
 impl Units {
