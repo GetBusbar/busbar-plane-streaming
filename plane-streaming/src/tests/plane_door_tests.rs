@@ -402,6 +402,32 @@ fn a_caller_at_its_cap_refuses_without_evicting_live_rows() {
     assert_eq!(brokered.owners.len(), MAX_CALLS_PER_CALLER + 2);
 }
 
+/// SP-P8: an SDP offer's caller cap is judged once, by the pre-check that refuses before
+/// anything is taken; recording the call the offer then places does not judge it again.
+#[test]
+fn an_offer_judges_its_callers_cap_once() {
+    use crate::counts::{get, CALLER_CAP_CHECKS};
+    let mut brokered = Brokered::default();
+    for i in 0..MAX_CALLS_PER_CALLER {
+        let checks = get(&CALLER_CAP_CHECKS);
+        assert!(brokered.admits_for(0, Some("tenant-a")));
+        assert!(brokered.record(format!("rtc_a{i}"), "tenant-a".to_string(), 0));
+        assert_eq!(get(&CALLER_CAP_CHECKS) - checks, 1, "offer {i}");
+    }
+    assert!(
+        !brokered.admits_for(0, Some("tenant-a")),
+        "the caller at its cap is refused before anything is taken"
+    );
+    assert!(
+        brokered.admits_for(0, Some("tenant-b")),
+        "another caller is not"
+    );
+    assert!(
+        brokered.admits_for(0, None),
+        "nor a call with no caller reference"
+    );
+}
+
 /// An instance holding [`MAX_BROKERED_CALLS`] rows recorded at the tick clock's reading 0,
 /// across as many callers as hold them at their cap.
 fn full_instance() -> Brokered {
