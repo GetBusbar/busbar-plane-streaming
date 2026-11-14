@@ -2012,9 +2012,7 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
         });
     });
     let target = match emit.frame {
-        Some((Side::FarEnd, _)) => door
-            .route(caller)
-            .map(|a| (a.verb, live.dial_target(a.target), a.fields)),
+        Some((Side::FarEnd, _)) => live.far_route(door, caller),
         _ => None,
     };
     let verb = target
@@ -2059,6 +2057,7 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
                 out.error(words);
                 return Outcome::Failed;
             }
+            live.dial();
             false
         }
         Some((Side::Caller, frame)) => {
