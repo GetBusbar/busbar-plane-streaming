@@ -76,12 +76,12 @@ fn a_one_request_door_opens_no_session() {
 fn the_sdp_sessions_call_is_owed_the_far_end_first() {
     let mut s = Live::open(Door::Sdp, &StreamsCfg::default()).expect("a session door");
     assert!(!s.ready(), "nothing owed at the open");
-    s.open_far(b"--form".to_vec());
+    s.open_far(Bytes::from_static(b"--form"));
     assert!(s.ready());
     assert_eq!(
         s.next(true),
         Emit {
-            frame: Some((Side::FarEnd, b"--form".to_vec())),
+            frame: Some((Side::FarEnd, Bytes::from_static(b"--form"))),
             done: false
         }
     );
@@ -767,7 +767,7 @@ fn plain_realtime_owes_its_lock_before_any_caller_or_provider_frame() {
     assert_eq!(s.next(true), Emit::default());
     let audio = uplink(1000);
     s.from_caller(&audio, false);
-    assert_eq!(s.next(true).frame, Some((Side::FarEnd, audio)));
+    assert_eq!(s.next(true).frame, Some((Side::FarEnd, Bytes::from(audio))));
     assert_eq!(s.units(), vec![(seconds(), 1)]);
 }
 
@@ -776,13 +776,16 @@ fn sideband_initial_crossing_opens_a_payload_free_socket_once() {
     let mut s = sideband();
     s.from_caller(&[], false);
     assert!(s.take_opening());
-    assert_eq!(s.next(true).frame, Some((Side::FarEnd, Vec::new())));
+    assert_eq!(s.next(true).frame, Some((Side::FarEnd, Bytes::new())));
     s.from_caller(&[], false);
     assert!(!s.take_opening());
     assert_eq!(s.next(true), Emit::default());
     let greeting = br#"{"type":"session.created","session":{}}"#;
     s.from_far_end(greeting);
-    assert_eq!(s.next(false).frame, Some((Side::Caller, greeting.to_vec())));
+    assert_eq!(
+        s.next(false).frame,
+        Some((Side::Caller, Bytes::from_static(greeting)))
+    );
 }
 
 #[test]

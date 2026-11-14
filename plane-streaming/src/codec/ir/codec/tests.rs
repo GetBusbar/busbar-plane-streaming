@@ -4,7 +4,7 @@
 //! CODEC UNIT TESTS — what the meter reads off the OpenAI Realtime GA dialect: the usage a
 
 use super::*;
-use serde_json::json;
+use serde_json::{json, Value};
 
 fn b64(bytes: &[u8]) -> String {
     busbar_contract::media::base64_encode(bytes)

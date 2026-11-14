@@ -30,6 +30,7 @@
 
 type Services = KindServices<busbar_contract::plugin::markers::PlaneKind>;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroize;
@@ -62,7 +63,7 @@ use busbar_contract::abi::sdk::door::{abi_str, statement};
 use busbar_contract::abi::sdk::life::Refusal;
 use busbar_contract::abi::sdk::plane::{cancel_disposition, UnitCancel};
 use busbar_contract::abi::sdk::plane_life::{self as life, PlaneLife};
-use busbar_contract::abi::sdk::publish::{ClaimSpec, ServedRoute, SnapshotSpec};
+use busbar_contract::abi::sdk::publish::{ClaimSpec, ServedRoute};
 use busbar_contract::abi::sdk::{
     Generations, HostBuf, Instance, Lent, Minted, Out, Safe, SafeSlot, Services as KindServices,
     StaticWake, Wake,
@@ -75,6 +76,9 @@ use crate::config::StreamsCfg;
 use crate::driven::{
     Door, Rejected, Reply, FIELD_CONTENT_LENGTH, FIELD_CONTENT_TYPE, JSON_CONTENT_TYPE,
 };
+#[cfg(test)]
+pub(crate) use crate::lifecycle::read_settings;
+pub(crate) use crate::lifecycle::{read_dealt, Generation};
 use crate::meta;
 use crate::provider::{GEMINI_LIVE, OPENAI_REALTIME, TWILIO_MEDIA_STREAMS};
 use crate::request_unit::{self, Answer, Piece, RequestUnit};
@@ -445,138 +449,6 @@ impl Route {
             refusal_dialect: self.refusal_dialect as u16,
             flags: spec.flags | if self.ticket { CLAIM_TICKET } else { 0 },
             ..spec
-        }
-    }
-}
-
-/// Judge a settings blob with the plane's grammar; an empty blob is the default section.
-pub fn read_settings(settings: &[u8]) -> Result<StreamsCfg, String> {
-    if settings.is_empty() {
-        return Ok(StreamsCfg::default());
-    }
-    checked(serde_json::from_slice::<StreamsCfg>(settings).map_err(|e| e.to_string())?)
-}
-
-/// THE SECTION'S OWN RULE, on whichever form handed it: its two token ceilings must both hold.
-fn checked(cfg: StreamsCfg) -> Result<StreamsCfg, String> {
-    match cfg.ceilings_conflict() {
-        Some(reason) => Err(reason),
-        None => Ok(cfg),
-    }
-}
-
-/// The settings the host hands, read: the plane's grammar over its own `streams:` section, with
-/// the session model's provider wire model resolved from the `models` section beside it.
-pub fn read_dealt(settings: &[u8]) -> Result<StreamsCfg, String> {
-    let Ok(serde_json::Value::Object(mut keyed)) =
-        serde_json::from_slice::<serde_json::Value>(settings)
-    else {
-        return read_settings(settings);
-    };
-    let Some(section) = keyed.remove(SECTION) else {
-        if keyed.contains_key(PROVIDERS_SECTION) || keyed.contains_key(MODELS_SECTION) {
-            return Err(format!(
-                "the settings name the `{PROVIDERS_SECTION}`/`{MODELS_SECTION}` sections the \
-                 plane reads but no `{SECTION}` section"
-            ));
-        }
-        return read_settings(settings);
-    };
-    let mut cfg = if section.is_null() {
-        StreamsCfg::default()
-    } else {
-        checked(serde_json::from_value::<StreamsCfg>(section).map_err(|e| e.to_string())?)?
-    };
-    cfg.upstream_model = cfg
-        .session
-        .model
-        .as_deref()
-        .and_then(|model| {
-            keyed
-                .get(MODELS_SECTION)?
-                .get(model)?
-                .get(UPSTREAM_MODEL_KEY)
-        })
-        .and_then(serde_json::Value::as_str)
-        .filter(|wire| !wire.is_empty())
-        .map(str::to_owned);
-    cfg.provider_protocol = cfg
-        .session
-        .model
-        .as_deref()
-        .and_then(|model| keyed.get(MODELS_SECTION)?.get(model)?.get("provider"))
-        .and_then(serde_json::Value::as_str)
-        .and_then(|provider| {
-            keyed
-                .get(PROVIDERS_SECTION)
-                .and_then(|providers| providers.get(provider))
-                .and_then(|entry| entry.get("protocol"))
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| matches!(provider, "openai" | "gemini").then_some(provider))
-        })
-        .map(str::to_owned);
-    cfg.catalogued = cfg.session.model.as_deref().is_some_and(|model| {
-        keyed
-            .get(MODELS_SECTION)
-            .and_then(|m| m.get(model))
-            .is_some()
-    });
-    if cfg.provider_protocol.as_deref() == Some(GEMINI_PROVIDER) {
-        cfg.session.validate_gemini().map_err(str::to_owned)?;
-    }
-    Ok(cfg)
-}
-
-/// ONE READING of the public base URL: parse it and REPLACE the path wholesale, dropping query
-/// and fragment, so a public URL with a path of its own cannot produce a second spelling.
-#[must_use]
-pub fn absolute(public_url: &str, path: &str) -> Option<String> {
-    let mut u = url::Url::parse(public_url).ok()?;
-    u.set_path(path);
-    u.set_query(None);
-    u.set_fragment(None);
-    Some(u.to_string())
-}
-
-/// One generation's answer: the strings its snapshot names, read once from the public base URL.
-pub struct Generation {
-    generation: u64,
-    audience: String,
-    resource_metadata: String,
-}
-
-impl Generation {
-    /// The generation `generation` of a plane whose deployment states `public_url`.
-    #[must_use]
-    pub fn build(generation: u64, public_url: Option<&str>) -> Self {
-        let (audience, resource_metadata) = public_url
-            .and_then(|p| Some((absolute(p, MOUNT_PATH)?, absolute(p, METADATA_PATH)?)))
-            .unwrap_or_default();
-        Generation {
-            generation,
-            audience,
-            resource_metadata,
-        }
-    }
-
-    /// Its generation.
-    #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    /// Its snapshot as the plane publishes it: every door claimed and the audience and metadata
-    /// URL bound, or, with no receiving side, nothing claimed.
-    #[must_use]
-    pub fn snapshot(&self) -> SnapshotSpec {
-        if self.audience.is_empty() {
-            return SnapshotSpec::default();
-        }
-        SnapshotSpec {
-            claims: ROUTES.iter().map(Route::claim).collect(),
-            audience: Some(self.audience.clone()),
-            resource_metadata: Some(self.resource_metadata.clone()),
-            ..SnapshotSpec::default()
         }
     }
 }
@@ -1122,16 +994,16 @@ impl Plane {
         handle: CompletionHandle,
         ttl_secs: u64,
         record: &[u8],
-    ) -> std::task::Poll<Result<Minted, String>> {
+    ) -> std::task::Poll<Result<Minted, &'static str>> {
         let Some(services) = self.services.as_ref() else {
             tracing::warn!("the host handed the plane no services: no ephemeral secret is minted");
-            return std::task::Poll::Ready(Err(MINTED_NONE.to_string()));
+            return std::task::Poll::Ready(Err(MINTED_NONE));
         };
         match services.ticket_mint(handle, ttl_secs, record) {
             std::task::Poll::Pending => std::task::Poll::Pending,
             std::task::Poll::Ready(answer) => std::task::Poll::Ready(answer.map_err(|cause| {
                 tracing::warn!(?cause, "the host's ticket mint failed");
-                MINTED_NONE.to_string()
+                MINTED_NONE
             })),
         }
     }
@@ -1139,9 +1011,7 @@ impl Plane {
     /// WHETHER THE UNIT'S KEY IS GRANTED `entry` (`entitlement.check` over the pool scope, the
     /// one the kernel's pool guard judges a routed entry by): a mint routes nowhere (it dials
     /// nothing), so the plane asks before it mints, never after.
-    fn mint_granted(&self, entry: &str) -> Result<bool, String> {
-        #[cfg(test)]
-        crate::counts::bump(&crate::counts::MINT_GRANT_ASKS);
+    fn mint_granted(&self, entry: &str) -> Result<bool, &'static str> {
         let Some(services) = self.services.as_ref() else {
             return Ok(true);
         };
@@ -1149,64 +1019,34 @@ impl Plane {
             .entitled(UNTICKETED, &format!("{POOL_SCOPE}:{entry}"))
             .map_err(|cause| {
                 tracing::warn!(?cause, "the host's entitlement check failed");
-                GRANT_UNCHECKED.to_string()
+                GRANT_UNCHECKED
             })
     }
 
-    /// Whether `held`'s mint may go on, `member` the entry core lent the piece (its scope
-    /// resolved at verify; absent where core resolved none). The entry is core's where it lent
-    /// one, else the session model `held` read off the unit's config once. A catalogue entry
-    /// core resolved was judged by the pool kind at core's Approve (the secondary scope it
-    /// seals for a catalogue-folded route), so it is not asked again; any other entry (a
-    /// session model core judged by the session kind, owner item O2) keeps the plane's ask.
-    fn mint_grant(&self, held: &Held, member: Option<&str>) -> MintGrant {
-        let Some(model) = held.model.as_ref() else {
-            return MintGrant::Granted;
-        };
-        if model.catalogued && member == Some(model.name.as_str()) {
-            return MintGrant::Granted;
-        }
-        let entry = member.unwrap_or(&model.name);
-        match self.mint_granted(entry) {
-            Ok(false) => MintGrant::NotGranted(entry.to_owned()),
-            Err(why) => MintGrant::Unchecked(why),
-            Ok(true) => MintGrant::Granted,
-        }
-    }
-
-    /// TAKE what admitted the unit this crossing serves (`ticket.take`): `Some` a ticket's
-    /// record, `None` a key, or the host's refusal (no such unit, or taken already).
-    fn take_ticket(&self) -> Result<Option<Vec<u8>>, String> {
-        let services = self
-            .services
-            .as_ref()
-            .ok_or("the host handed the plane no services")?;
-        // A pooled room; the guard wipes what the host wrote before it goes back, on every exit.
-        let mut room = self.ticket_rooms.take();
-        let taken = services
-            .ticket_take(UNTICKETED, &mut room)
-            .map(|r| r.map(<[u8]>::to_vec));
-        match &taken {
-            Ok(Some(record)) => room.written(record.len()),
-            // No ticket admitted the unit: the host wrote no record.
-            Ok(None) => room.written(0),
-            // A failed take may have written anywhere: the whole room is wiped.
-            Err(_) => {}
-        }
-        taken.map_err(|cause| format!("the host's ticket take failed ({cause:?})"))
-    }
-
-    /// The session config the ticket that admitted this crossing's unit locks; `None` for a unit
-    /// a key admitted. A failure is said in one log line and answered as `Err` with the words the
-    /// caller is refused in.
+    /// The session config the ticket that admitted this crossing's unit locks (`ticket.take`:
+    /// `Some` a ticket's record, `None` a key, or the host's refusal: no such unit, or taken
+    /// already); `None` for a unit a key admitted. A failure is said in one log line and
+    /// answered as `Err` with the words the caller is refused in.
     fn ticketed(&self) -> Result<Option<SessionConfig>, &'static str> {
-        let record = self.take_ticket().map_err(|why| {
-            tracing::warn!("the realtime call's ticket could not be taken: {why}");
-            TICKET_UNREAD_TEXT
-        })?;
+        let Some(services) = self.services.as_ref() else {
+            tracing::warn!(
+                "the realtime call's ticket could not be taken: the host handed the plane no services"
+            );
+            return Err(TICKET_UNREAD_TEXT);
+        };
+        let mut room = vec![0u8; busbar_contract::abi::host::service::MAX_TICKET_RECORD as usize];
+        let record = match services.ticket_take(UNTICKETED, &mut room) {
+            Ok(record) => record,
+            Err(cause) => {
+                tracing::warn!(
+                    "the realtime call's ticket could not be taken: the host's ticket take failed ({cause:?})"
+                );
+                return Err(TICKET_UNREAD_TEXT);
+            }
+        };
         record
             .map(|record| {
-                crate::ticket::locked_by(&record).map_err(|why| {
+                crate::ticket::locked_by(record).map_err(|why| {
                     tracing::warn!("the realtime call's ticket could not be read: {why}");
                     TICKET_UNREAD_TEXT
                 })
@@ -1239,16 +1079,16 @@ impl Plane {
     /// Busbar's own call id: opaque, from the host's randomness.
     fn new_call_id(&self) -> Option<String> {
         let mut random = [0u8; 16];
-        let drawn = match self.services.as_ref() {
-            Some(services) => services
-                .random_fill(UNTICKETED, &mut random)
-                .map_err(|cause| format!("{cause:?}")),
-            None => Err("the host handed the plane no services".to_string()),
+        let Some(services) = self.services.as_ref() else {
+            tracing::warn!(
+                "no call id could be drawn for a realtime call: the host handed the plane no services"
+            );
+            return None;
         };
-        match drawn {
+        match services.random_fill(UNTICKETED, &mut random) {
             Ok(()) => Some(crate::ticket::call_id(&random)),
-            Err(why) => {
-                tracing::warn!("no call id could be drawn for a realtime call: {why}");
+            Err(cause) => {
+                tracing::warn!("no call id could be drawn for a realtime call: {cause:?}");
                 None
             }
         }
@@ -1275,7 +1115,8 @@ impl Plane {
         let unit = match RequestUnit::open(door, Arc::clone(&locked)) {
             Some(unit) => unit,
             None if door == Door::Sdp => {
-                RequestUnit::plain_offer(locked, cfg.session.model.clone())
+                let entry = cfg.session.model.as_deref().map(crate::cold::owned);
+                RequestUnit::plain_offer(locked, entry)
             }
             None => return None,
         };
@@ -1400,6 +1241,8 @@ macro_rules! slot {
                 $input: Lent<'_, $in>,
                 $o: Out<'_, $out>,
             ) -> Outcome {
+                // The body writes through the slot's one output, whether or not it writes at all.
+                let $o: &mut Out<'_, $out> = &mut { $o };
                 $body
             }
         }
@@ -1432,7 +1275,7 @@ impl PlaneLife for Plane {
             .as_str()
             .ok()
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .map(crate::cold::owned);
         let wake = host.and_then(Wake::of);
         let services = host.and_then(Services::of);
         let plane = Plane {
@@ -1459,7 +1302,7 @@ impl PlaneLife for Plane {
     }
 
     fn retire(&self, generation: u64) {
-        lock(&self.generations).retain(|(_, _, g)| g.generation() != generation);
+        crate::lifecycle::retire(&mut *lock(&self.generations), generation);
     }
 
     fn tick(
@@ -1470,11 +1313,12 @@ impl PlaneLife for Plane {
         let given = input;
         let next = match instance.get() {
             Some(p) => {
-                let now_ms = given.now_ns() / NS_PER_MS;
+                let now_ns = given.now_ns();
+                let now_ms = now_ns / NS_PER_MS;
                 *lock(&p.driver) = (given.head().ticket(), now_ms);
                 let (owes, live_ceiling) = {
                     let mut sessions = lock(&p.sessions);
-                    let owes = sessions.tick(given.now_ns());
+                    let owes = sessions.tick(now_ns);
                     p.end_calls(&mut sessions);
                     (owes, sessions.any_ceiling())
                 };
@@ -1484,7 +1328,7 @@ impl PlaneLife for Plane {
                 // A live session keeps the ceiling of the generation it opened under, so its tick
                 // runs while it lives, whether or not a live generation still configures one.
                 let ceiling = if live_ceiling || p.any_ceiling() {
-                    Some(given.now_ns().saturating_add(CEILING_TICK_NS))
+                    Some(now_ns.saturating_add(CEILING_TICK_NS))
                 } else {
                     None
                 };
@@ -1514,9 +1358,9 @@ impl PlaneLife for Plane {
         let Some(p) = instance.get() else {
             return Outcome::Ready;
         };
-        let sessions = lock(&p.sessions);
+        let mut sessions = lock(&p.sessions);
         let mut buf = input.sessions_buf();
-        for stream in sessions.ready(usize::MAX) {
+        for stream in sessions.ready_streams() {
             buf.push(stream);
         }
         if !buf.fits() {
@@ -1696,17 +1540,27 @@ fn piece_of(input: Lent<'_, OnPieceIn>) -> Option<Piece> {
 }
 
 /// Write the head fields `pairs` (name, value) into the host's field buffer over its arena.
-fn push_fields(
+fn push_fields<V: AsRef<str>>(
     fields: &mut HostBuf<'_, OutField>,
     arena: &mut HostBuf<'_, u8>,
-    pairs: &[(&'static str, String)],
+    pairs: &[(&'static str, V)],
 ) {
     for (name, value) in pairs {
-        fields.push(OutField {
-            name: arena.span(name.as_bytes()),
-            value: arena.span(value.as_bytes()),
-        });
+        push_field(fields, arena, name, value.as_ref().as_bytes());
     }
+}
+
+/// One head field, its name and value written into the host's arena.
+fn push_field(
+    fields: &mut HostBuf<'_, OutField>,
+    arena: &mut HostBuf<'_, u8>,
+    name: &str,
+    value: &[u8],
+) {
+    fields.push(OutField {
+        name: arena.span(name.as_bytes()),
+        value: arena.span(value),
+    });
 }
 
 /// Write the plane's `answer` for `held` into the host's buffers, minting the ticket a mint
@@ -1722,11 +1576,15 @@ fn answer_piece(
         Answer::Nothing => (Outcome::Ready, false),
         Answer::Refused => (Outcome::Refused, true),
         Answer::Mint { ttl_secs, record } => {
-            let member = input.member().as_str().ok().filter(|m| !m.is_empty());
-            let answer = match p.mint_grant(held, member) {
-                MintGrant::NotGranted(entry) => held.unit.not_granted(&entry),
-                MintGrant::Unchecked(why) => held.unit.minted(Err(why)),
-                MintGrant::Granted => {
+            let cfg = p.cfg_for(input.unit());
+            let answer = match cfg
+                .as_deref()
+                .and_then(|cfg| cfg.session.model.as_deref())
+                .map(|entry| (p.mint_granted(entry), entry))
+            {
+                Some((Ok(false), entry)) => held.unit.not_granted(entry),
+                Some((Err(why), _)) => held.unit.minted(Err(why)),
+                _ => {
                     let handle = CompletionHandle {
                         ticket: input.head().ticket(),
                         seq: 0,
@@ -1763,9 +1621,19 @@ fn to_caller(
         input.records_buf(),
     );
 
-    let mut head = reply.fields.clone();
-    head.push((FIELD_CONTENT_LENGTH, reply.body.len().to_string()));
-    push_fields(&mut fields, &mut arena, &head);
+    push_fields(&mut fields, &mut arena, &reply.fields);
+    let mut digits = [0u8; 20];
+    let length = {
+        let mut at = &mut digits[..];
+        let _ = std::io::Write::write_fmt(&mut at, format_args!("{}", reply.body.len()));
+        20 - at.len()
+    };
+    push_field(
+        &mut fields,
+        &mut arena,
+        FIELD_CONTENT_LENGTH,
+        &digits[..length],
+    );
     if let Some(row) = &row {
         records.push(RecordWrite {
             kind: AUDIT_REJECTED,
@@ -1889,7 +1757,7 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
         live.attach(upstream);
     }
 
-    let mut head: Option<(u16, Vec<(&'static str, String)>)> = None;
+    let mut head: Option<crate::session_door::Head> = None;
     if let Some((id, form, locked)) = placed {
         {
             let mut brokered = lock(&p.brokered);
@@ -1900,18 +1768,18 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
             }
             brokered.lock_session(&id, Arc::new(locked), Arc::clone(&cfg));
         }
-        live.open_far(form);
+        live.open_far(bytes::Bytes::from(form));
         live.place(id.clone());
         head = Some((
             201,
             vec![
                 (
                     crate::driven::FIELD_LOCATION,
-                    crate::ticket::call_location(&id),
+                    Cow::Owned(crate::ticket::call_location(&id)),
                 ),
                 (
                     FIELD_CONTENT_TYPE,
-                    crate::ticket::SDP_CONTENT_TYPE.to_string(),
+                    Cow::Borrowed(crate::ticket::SDP_CONTENT_TYPE),
                 ),
             ],
         ));
@@ -2008,7 +1876,7 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
         (input.fields_buf(), input.units_buf(), input.arena_buf());
 
     let floored = live.floored();
-    live.each_unit(|class, amount| {
+    for (class, amount) in live.unit_counts() {
         let floor = floored && class == crate::session_unit::TEXT_TOKENS_OUT;
         units.push(UnitCount {
             class,
@@ -2139,17 +2007,25 @@ slot!(
             }
             return Outcome::Ready;
         }
-        if given.stream() != 0 {
-            return session_piece(p, input, &mut out);
-        }
-        let mut units = lock(&p.units);
-        if piece::is_recall(input) {
-            if let Some(held) = units.held.get_mut(&given.unit()) {
-                if held.owed.pending() {
-                    let paid = held.owed.pay(input, &mut out);
-                    if paid != Ok(false) {
-                        units.forget(given.unit());
-                        lock(&p.arrived).remove(&given.unit());
+        return Outcome::Ready;
+    }
+    if given.stream() != 0 {
+        return session_piece(p, input, out);
+    }
+    let mut units = lock(&p.units);
+    if piece::is_recall(input) {
+        if let Some(held) = units.held.get_mut(&given.unit()) {
+            if held.owed.pending() {
+                let paid = held.owed.pay(input, out);
+                if paid != Ok(false) {
+                    units.forget(given.unit());
+                    lock(&p.arrived).remove(&given.unit());
+                }
+                return match paid {
+                    Ok(_) => Outcome::Ready,
+                    Err(words) => {
+                        out.error(words);
+                        Outcome::Failed
                     }
                     return match paid {
                         Ok(_) => Outcome::Ready,
@@ -2170,25 +2046,11 @@ slot!(
                 return Outcome::Refused;
             }
         }
-        units.crossed(given.unit(), given.head().ticket());
-        let Some(held) = units.held.get_mut(&given.unit()) else {
-            return Outcome::Failed;
-        };
-        let answer = match held.short.take() {
-            Some(answer) => answer,
-            None => {
-                let Some(piece) = piece_of(input) else {
-                    return Outcome::Refused;
-                };
-                held.unit.on_piece(piece)
-            }
-        };
-        let (outcome, done) = answer_piece(p, held, answer, input, &mut out);
-        if done || outcome == Outcome::Refused {
-            units.forget(given.unit());
-            lock(&p.arrived).remove(&given.unit());
-        }
-        outcome
+    };
+    let (outcome, done) = answer_piece(p, held, answer, input, out);
+    if done || outcome == Outcome::Refused {
+        units.forget(given.unit());
+        lock(&p.arrived).remove(&given.unit());
     }
 );
 
@@ -2246,9 +2108,28 @@ fn error_envelope(status: u16, message: &str, code: Option<&str>) -> Vec<u8> {
 
 /// The OpenAI REST error envelope of type `kind`, `message` and `code` as given.
 fn error_shape(kind: &str, message: &str, code: Option<&str>) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "error": {"message": message, "type": kind, "param": null, "code": code}
-    }))
+    /// The envelope, its members in name order.
+    #[derive(serde::Serialize)]
+    struct Envelope<'a> {
+        error: Body<'a>,
+    }
+    /// The envelope's `error`, its members in name order (`param` is always `null`).
+    #[derive(serde::Serialize)]
+    struct Body<'a> {
+        code: Option<&'a str>,
+        message: &'a str,
+        param: (),
+        #[serde(rename = "type")]
+        kind: &'a str,
+    }
+    crate::cold::json(&Envelope {
+        error: Body {
+            code,
+            message,
+            param: (),
+            kind,
+        },
+    })
     .unwrap_or_default()
 }
 
@@ -2263,18 +2144,33 @@ pub(crate) const BUDGET_EXHAUSTED_CODE: &str = "budget_exhausted";
 /// `error` event naming the budget; nothing in a dialect with no in-band error (Gemini Live
 /// closes, Twilio Media Streams has no error event).
 #[must_use]
-pub(crate) fn session_cut_render(dialect: u32, text: &str) -> Vec<u8> {
+pub fn session_cut_render(dialect: u32, text: &str) -> Vec<u8> {
+    /// The `error` event, its members in name order.
+    #[derive(serde::Serialize)]
+    struct Event<'a> {
+        error: Body<'a>,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    }
+    /// The event's `error`, its members in name order.
+    #[derive(serde::Serialize)]
+    struct Body<'a> {
+        code: &'static str,
+        message: &'a str,
+        #[serde(rename = "type")]
+        kind: &'static str,
+    }
     if dialect != REALTIME_DIALECT {
         return Vec::new();
     }
-    serde_json::to_vec(&serde_json::json!({
-        "type": "error",
-        "error": {
-            "type": "invalid_request_error",
-            "code": BUDGET_EXHAUSTED_CODE,
-            "message": text,
-        }
-    }))
+    crate::cold::json(&Event {
+        error: Body {
+            code: BUDGET_EXHAUSTED_CODE,
+            message: text,
+            kind: "invalid_request_error",
+        },
+        kind: "error",
+    })
     .unwrap_or_default()
 }
 

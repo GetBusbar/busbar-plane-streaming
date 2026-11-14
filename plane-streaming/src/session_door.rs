@@ -4,10 +4,11 @@
 //! Live sessions through the door: a session is one unit with one line.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
 
 use busbar_contract::abi::mechanism::ticket::Ticket;
-use foldhash::HashMap;
+use bytes::Bytes;
 
 use crate::codec::ir::codec::OpenAiRealtimeCodec;
 use crate::codec::ir::config::{MaxOutputTokens, SessionConfig};
@@ -16,6 +17,8 @@ use crate::codec::ir::GeminiLiveCodec;
 use crate::config::StreamsCfg;
 use crate::driven::Door;
 use crate::session_unit::{CumulativeUnits, Plan, SessionUnit};
+
+pub use crate::codec::ir::config::{committed_session_config, hook_crossing};
 
 /// Nanoseconds per second, on the kernel's tick clock.
 const NS_PER_SEC: u64 = 1_000_000_000;
@@ -59,11 +62,14 @@ macro_rules! each {
     };
 }
 
+/// An answer's head: its status and its fields, in order.
+pub type Head = (u16, Vec<(&'static str, Cow<'static, str>)>);
+
 /// What one session answer carries.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Emit {
     /// The frame this answer writes, and the side it is bound for; `None` = nothing.
-    pub frame: Option<(Side, Vec<u8>)>,
+    pub frame: Option<(Side, Bytes)>,
     /// The session is over: this answer is its last.
     pub done: bool,
 }
@@ -137,8 +143,15 @@ impl<'a> crate::session_unit::Carry<'a> for Owing<'_, 'a> {
 #[derive(Debug)]
 pub struct Live {
     unit: Unit,
-    /// Frames owed a side, oldest first, past the one each answer carries.
-    queued: VecDeque<(Side, Vec<u8>)>,
+    /// Frames owed the far end past the one each answer carries, oldest first, each with the
+    /// order it was queued in among both sides' frames.
+    far_queue: VecDeque<(u64, Bytes)>,
+    /// Frames owed the caller, the same way.
+    caller_queue: VecDeque<(u64, Bytes)>,
+    /// The order the next queued frame takes (the opening call takes `0`, ahead of all).
+    queued: u64,
+    /// What the session's unit plans for one piece, reused piece to piece.
+    plan: Plan,
     /// The session's opening call ([`Live::open_far`]) is still owed: the first far-bound frame is
     /// the body of the open that dials the far end, not a message on it ([`Live::take_opening`]).
     opening: bool,
@@ -156,13 +169,13 @@ pub struct Live {
     /// fee unit was reported by the SDP offer that brokered it, so an attached session reports
     /// none of its own: one fee per call.
     call_id: Option<String>,
-    /// The model a session attached to no call names on its dial (`?model=`): the provider's wire
-    /// name for the session model its route was named for (the catalog entry's `upstream_model`,
-    /// else its name), on the plain realtime and telephony doors; `None` on the sideband
-    /// (it names its call) and on the Gemini Live socket (its model rides the setup frame).
-    dial_model: Option<String>,
     dial_path: &'static str,
-    cached_target: String,
+    /// The target the session dials: its socket's path, and, for a session attached to a call,
+    /// that call (`?call_id=`), or, for a plain or telephony session, the session's model
+    /// (`?model=`, the provider's wire name for the session model its route was named for: the
+    /// catalog entry's `upstream_model`, else its name). The sideband names its call; the Gemini
+    /// Live socket names no model (its model rides the setup frame).
+    cached_target: Cow<'static, str>,
     /// The call placed by an SDP session, released when that session ends.
     placed: Option<String>,
     /// A sideband's payload-free initial dial is still owed on its empty opening crossing.
@@ -182,7 +195,7 @@ pub struct Live {
     pub(crate) short_far: Option<Emit>,
     /// The open's head (its status and fields) a short caller-side answer did not write: the
     /// re-call answers it with the parked emit (the open happened once, and is answered whole).
-    pub(crate) short_head: Option<(u16, Vec<(&'static str, String)>)>,
+    pub(crate) short_head: Option<Head>,
     /// The tickets the session's pieces crossed on, so its close forgets only its own.
     tickets: Vec<Ticket>,
 }
@@ -225,7 +238,7 @@ impl Live {
         if door == Door::Gemini && locked.validate_gemini().is_err() {
             return None;
         }
-        let mut unit = match door {
+        let unit = match door {
             Door::Sideband | Door::Realtime | Door::Sdp => {
                 Unit::Realtime(SessionUnit::open(OpenAiRealtimeCodec, locked, false))
             }
@@ -233,30 +246,30 @@ impl Live {
             Door::Gemini => Unit::Gemini(SessionUnit::open(GeminiLiveCodec, locked, false)),
             Door::Mint => return None,
         };
-        let mut queued = VecDeque::new();
-        if door == Door::Realtime {
-            queued.extend(each!(&mut unit, |u| u.initial_lock()).map(|f| (Side::FarEnd, f)));
-        }
         let dial_model = match door {
             Door::Realtime | Door::Twilio => cfg
                 .upstream_model
-                .clone()
-                .or_else(|| cfg.session.model.clone()),
+                .as_deref()
+                .or(cfg.session.model.as_deref()),
             _ => None,
         };
         let dial_path = door.route(None)?.target;
-        let cached_target = dial_model.as_deref().map_or_else(
-            || dial_path.to_string(),
-            |model| {
-                format!(
-                    "{dial_path}?model={}",
-                    url::form_urlencoded::byte_serialize(model.as_bytes()).collect::<String>()
-                )
-            },
-        );
-        Some(Live {
+        let cached_target = match dial_model {
+            None => Cow::Borrowed(dial_path),
+            Some(model) => {
+                let mut target = String::new();
+                target.push_str(dial_path);
+                target.push_str("?model=");
+                target.extend(url::form_urlencoded::byte_serialize(model.as_bytes()));
+                Cow::Owned(target)
+            }
+        };
+        let mut live = Live {
             unit,
-            queued,
+            far_queue: VecDeque::new(),
+            caller_queue: VecDeque::new(),
+            queued: 1,
+            plan: Plan::default(),
             opening: false,
             ending: false,
             ceiling_secs: ceiling,
@@ -264,7 +277,6 @@ impl Live {
             answered: false,
             accepted: false,
             call_id: None,
-            dial_model,
             dial_path,
             cached_target,
             placed: None,
@@ -276,12 +288,25 @@ impl Live {
             short_far: None,
             short_head: None,
             tickets: Vec::new(),
-        })
+        };
+        if door == Door::Realtime {
+            if let Some(lock) = each!(&mut live.unit, |u| u.initial_lock()) {
+                live.far_queue.push_back((live.queued, lock));
+                live.queued += 1;
+            }
+        }
+        Some(live)
     }
 
     /// The provider's call this session attaches to (the sideband door's `{call_id}`).
     pub fn attach(&mut self, call_id: String) {
-        self.cached_target = format!("{}?call_id={}", self.dial_path, call_id);
+        let mut target = match std::mem::take(&mut self.cached_target) {
+            Cow::Owned(target) => target,
+            Cow::Borrowed(_) => String::new(),
+        };
+        target.clear();
+        let _ = write!(target, "{}?call_id={call_id}", self.dial_path);
+        self.cached_target = Cow::Owned(target);
         self.call_id = Some(call_id);
     }
 
@@ -313,20 +338,15 @@ impl Live {
     /// The target the session dials under the member's base URL: the dialect's socket `path`;
     /// for a session attached to a provider's call, that call only (`?call_id=`, the provider's
     /// sideband connection to the call's own session); for a plain or telephony session, the
-    /// session's model (`?model=`, form-escaped, as OpenAI's own WS surface takes it).
+    /// session's model (`?model=`, form-escaped, as OpenAI's own WS surface takes it). `path` is
+    /// the session's own door's socket (the one target its far requests name).
     #[must_use]
-    pub fn dial_target<'a>(&'a self, path: &'a str) -> Cow<'a, str> {
+    pub fn dial_target<'a>(&'a self, path: &'a str) -> &'a str {
         if path == self.dial_path {
-            return Cow::Borrowed(&self.cached_target);
+            &self.cached_target
+        } else {
+            path
         }
-        Cow::Owned(match (&self.call_id, &self.dial_model) {
-            (Some(id), _) => format!("{path}?call_id={id}"),
-            (None, Some(model)) => format!(
-                "{path}?model={}",
-                url::form_urlencoded::byte_serialize(model.as_bytes()).collect::<String>()
-            ),
-            (None, None) => path.to_string(),
-        })
     }
 
     /// Whether the far end sent a usage report the reader could not read and the kernel has not
@@ -344,8 +364,11 @@ impl Live {
     /// THE SESSION'S OPENING CALL: `frame`, owed the far end before anything else (the SDP
     /// door's request, which places busbar's own call and so dials the session's far end at its
     /// open).
-    pub fn open_far(&mut self, frame: Vec<u8>) {
-        self.queued.push_front((Side::FarEnd, frame));
+    /// THE SESSION'S OPENING CALL: `frame`, owed the far end before anything else (the SDP
+    /// door's request, which places busbar's own call and so dials the session's far end at its
+    /// open).
+    pub fn open_far(&mut self, frame: Bytes) {
+        self.far_queue.push_front((0, frame));
         self.opening = true;
     }
 
@@ -403,42 +426,48 @@ impl Live {
         self.answered = true;
     }
 
-    /// Queue what `plan` owes either side, the far end's frames first.
-    fn take(&mut self, plan: Plan) {
-        self.queued
-            .extend(plan.to_far_end.into_iter().map(|f| (Side::FarEnd, f)));
-        self.queued
-            .extend(plan.to_caller.into_iter().map(|f| (Side::Caller, f)));
-        self.ending |= plan.end;
+    /// Queue what the session's plan owes either side, the far end's frames first.
+    fn take(&mut self) {
+        for frame in self.plan.to_far_end.drain(..) {
+            self.far_queue.push_back((self.queued, frame));
+            self.queued += 1;
+        }
+        for frame in self.plan.to_caller.drain(..) {
+            self.caller_queue.push_back((self.queued, frame));
+            self.queued += 1;
+        }
+        self.ending |= self.plan.end;
+        self.plan.end = false;
     }
 
     /// A caller piece; `last` = the caller's side ended.
     #[allow(clippy::wrong_self_convention)]
     pub fn from_caller(&mut self, bytes: &[u8], last: bool) {
         if std::mem::take(&mut self.attach_opening) && bytes.is_empty() && !last {
-            self.open_far(Vec::new());
+            self.open_far(Bytes::new());
         }
-        let plan = each!(&mut self.unit, |u| {
-            let mut plan = if bytes.is_empty() {
-                Plan::default()
-            } else {
-                u.from_caller(bytes)
-            };
-            if last {
-                let ended = u.end();
-                plan.end = ended.end;
+        let plan = &mut self.plan;
+        plan.clear();
+        each!(&mut self.unit, |u| {
+            if !bytes.is_empty() {
+                u.caller_piece_into(bytes, plan);
             }
-            plan
+            if last {
+                u.end_session();
+                plan.end = true;
+            }
         });
-        self.take(plan);
+        self.take();
     }
 
     /// A far-end piece.
     #[cfg(test)]
     #[allow(clippy::wrong_self_convention)]
     pub fn from_far_end(&mut self, bytes: &[u8]) {
-        let plan = each!(&mut self.unit, |u| u.from_far_end(bytes));
-        self.take(plan);
+        let plan = &mut self.plan;
+        plan.clear();
+        each!(&mut self.unit, |u| u.far_end_piece_into(bytes, plan));
+        self.take();
     }
 
     /// A caller piece that is not the caller's last, and the answer to it: what
@@ -508,21 +537,31 @@ impl Live {
         if self.ending || now_ns.saturating_sub(started) < ceiling.saturating_mul(NS_PER_SEC) {
             return false;
         }
-        let plan = each!(&mut self.unit, |u| u.close_at_ceiling(ceiling));
-        self.take(plan);
+        let plan = &mut self.plan;
+        plan.clear();
+        each!(&mut self.unit, |u| u.close_at_ceiling_into(ceiling, plan));
+        self.take();
         true
     }
 
     /// The next answer: one queued frame, or, with none queued, the session's end when it ended.
     pub fn next(&mut self, near: bool) -> Emit {
-        let at = if near {
-            (!self.queued.is_empty()).then_some(0)
+        let far_first = near
+            && match (self.far_queue.front(), self.caller_queue.front()) {
+                (Some((far, _)), Some((caller, _))) => far < caller,
+                (Some(_), None) => true,
+                _ => false,
+            };
+        let frame = if far_first {
+            self.far_queue
+                .pop_front()
+                .map(|(_, frame)| (Side::FarEnd, frame))
         } else {
-            self.queued
-                .iter()
-                .position(|(side, _)| *side == Side::Caller)
+            self.caller_queue
+                .pop_front()
+                .map(|(_, frame)| (Side::Caller, frame))
         };
-        match at.and_then(|i| self.queued.remove(i)) {
+        match frame {
             Some(frame) => Emit {
                 frame: Some(frame),
                 done: false,
@@ -537,29 +576,33 @@ impl Live {
     /// Whether the session owes an answer of its own: a queued frame, or its end.
     #[must_use]
     pub fn ready(&self) -> bool {
-        !self.queued.is_empty() || self.ending
+        !self.far_queue.is_empty() || !self.caller_queue.is_empty() || self.ending
     }
 
     /// The session's cumulative units, as the door reports them: (class index, amount), the
     /// zero classes left out; the fee unit is `1` once the far end has answered, unless the
     /// session is attached to a call whose SDP offer already reported the call's fee.
+    pub fn unit_counts(&self) -> impl Iterator<Item = (u32, u64)> {
+        let units: CumulativeUnits = each!(&self.unit, |u| u.units());
+        // Provider events mirror the SDP data channel, but caller audio injected on an attached
+        // sideband was admitted only there and still contributes its own ingress seconds.
+        let attached = self.call_id.is_some();
+        let fee = (self.answered && !attached).then_some((PER_SESSION_CLASS, 1));
+        units
+            .reported_counts()
+            .filter(move |(class, _)| {
+                !attached
+                    || crate::session_unit::CLASSES[*class as usize]
+                        == crate::meta::CLASS_AUDIO_SECONDS_IN
+            })
+            .chain(fee)
+    }
+
+    /// The session's cumulative units, as a list of their own: the tests' reading.
     #[cfg(test)]
     #[must_use]
     pub fn units(&self) -> Vec<(u32, u64)> {
-        let units: CumulativeUnits = each!(&self.unit, |u| u.units());
-        let mut out = units.reported();
-        if self.call_id.is_some() {
-            // Provider events mirror the SDP data channel, but caller audio injected on this
-            // sideband was admitted only here and still contributes its own ingress seconds.
-            out.retain(|(class, _)| {
-                crate::session_unit::CLASSES[*class as usize] == crate::meta::CLASS_AUDIO_SECONDS_IN
-            });
-            return out;
-        }
-        if self.answered && self.call_id.is_none() {
-            out.push((PER_SESSION_CLASS, 1));
-        }
-        out
+        self.unit_counts().collect()
     }
 
     /// `units` (the tests'), one unit at a time in the same order, nothing collected: what each
@@ -596,42 +639,6 @@ pub fn with_ceilings(mut locked: SessionConfig, cfg: &StreamsCfg) -> SessionConf
     locked
 }
 
-/// The session-open params a committed hook rewrite produced, or why they cannot be used.
-pub fn committed_session_config(
-    locked: &SessionConfig,
-    rewrite: &[u8],
-) -> Result<SessionConfig, String> {
-    let patch: serde_json::Value =
-        serde_json::from_slice(rewrite).map_err(|e| format!("the output is not JSON: {e}"))?;
-    let serde_json::Value::Object(patch) = patch else {
-        return Err("the output is JSON but not a session-params object".to_string());
-    };
-    let Ok(serde_json::Value::Object(mut merged)) = serde_json::to_value(locked) else {
-        return Err(
-            "the plane's own locked session params did not project to an object".to_string(),
-        );
-    };
-    merged.extend(patch);
-    serde_json::from_value::<SessionConfig>(serde_json::Value::Object(merged))
-        .map_err(|e| format!("the output is not a session config: {e}"))
-}
-
-/// Whether `rewrite` is the kernel's rewrite crossing (`{"messages":[..],"tools":[..]}`, the one
-/// shape core's request-stage hooks hand a plane), and if so whether it names any message. A live
-/// session frames no conversation a rewrite's messages could replace, so such a rewrite is never
-/// merged into the session's params: one naming no message is no rewrite, and one naming messages
-/// does not apply to the session (`PROJECT_REWRITE_NOT_APPLICABLE`). `None`: any other shape, read
-/// as a session-params patch ([`committed_session_config`]).
-#[must_use]
-pub fn hook_crossing(rewrite: &[u8]) -> Option<bool> {
-    match serde_json::from_slice::<serde_json::Value>(rewrite).ok()? {
-        serde_json::Value::Object(crossing) => crossing
-            .get("messages")
-            .map(|m| m.as_array().is_none_or(|m| !m.is_empty())),
-        _ => None,
-    }
-}
-
 /// Name a rejected session-open rewrite after its projection has completed.
 pub fn report_unapplied_rewrite(why: &str) {
     tracing::warn!(
@@ -648,15 +655,23 @@ pub struct Sessions {
     /// until its first piece opens it.
     rewritten: BTreeMap<u64, SessionConfig>,
     /// The tickets each session's pieces crossed on (one per side), so a cancel on either ends it.
-    tickets: HashMap<Ticket, u64>,
+    tickets: foldhash::HashMap<Ticket, u64>,
     /// The streams whose sessions ended most recently, oldest first (at most [`MAX_SESSIONS`]): a
     /// cut ends a session before the kernel asks for the cut's frame.
+    ended: VecDeque<u64>,
     // Only a completed reply permits a later payload-free far terminal. Cancellation and
     // refusal retain the stream identity but never grant that permission.
-    ended: VecDeque<(u64, Option<Door>)>,
+    /// Each recently ended stream's door, where its reply completed, by stream.
+    ended_doors: foldhash::HashMap<u64, Option<Door>>,
     /// Busbar's calls placed by sessions that ended, until the door frees them
     /// ([`Sessions::take_ended_calls`]).
     ended_calls: Vec<String>,
+    /// How many live sessions keep a wall-clock ceiling of their own.
+    ceilings: usize,
+    /// The live sessions that owe an answer of their own, as last judged.
+    ready: BTreeSet<u64>,
+    /// The live sessions handed out for a piece since they were last judged ready or not.
+    touched: BTreeSet<u64>,
 }
 
 impl Sessions {
@@ -681,9 +696,11 @@ impl Sessions {
                 return None;
             }
             let rewritten = self.rewritten.remove(&stream);
-            self.live
-                .insert(stream, Live::open_locked(door, cfg, rewritten)?);
+            let live = Live::open_locked(door, cfg, rewritten)?;
+            self.ceilings += usize::from(live.has_ceiling());
+            self.live.insert(stream, live);
         }
+        self.touched.insert(stream);
         self.live.get_mut(&stream)
     }
 
@@ -714,7 +731,9 @@ impl Sessions {
 
     /// Stream `stream`'s session, when one is open.
     pub fn get(&mut self, stream: u64) -> Option<&mut Live> {
-        self.live.get_mut(&stream)
+        let live = self.live.get_mut(&stream)?;
+        self.touched.insert(stream);
+        Some(live)
     }
 
     /// A piece of stream `stream` crossed on `ticket`.
@@ -742,10 +761,16 @@ impl Sessions {
 
     fn end(&mut self, stream: u64, completed: Option<Door>) {
         if let Some(live) = self.live.remove(&stream) {
+            self.ceilings -= usize::from(live.has_ceiling());
+            self.ready.remove(&stream);
+            self.touched.remove(&stream);
             while self.ended.len() >= MAX_SESSIONS {
-                self.ended.pop_front();
+                if let Some(evicted) = self.ended.pop_front() {
+                    self.ended_doors.remove(&evicted);
+                }
             }
-            self.ended.push_back((stream, completed));
+            self.ended.push_back(stream);
+            self.ended_doors.insert(stream, completed);
             for ticket in &live.tickets {
                 if self.tickets.get(ticket) == Some(&stream) {
                     self.tickets.remove(ticket);
@@ -754,7 +779,7 @@ impl Sessions {
             self.ended_calls.extend(live.placed);
         } else if completed.is_none() {
             // Cancellation/refusal ends even the completed reply's cleanup custody.
-            if let Some((_, door)) = self.ended.iter_mut().find(|(id, _)| *id == stream) {
+            if let Some(door) = self.ended_doors.get_mut(&stream) {
                 *door = None;
             }
         }
@@ -764,20 +789,20 @@ impl Sessions {
     /// Whether `stream`'s session already ended: a late piece of it opens nothing.
     #[must_use]
     pub fn ended(&self, stream: u64) -> bool {
-        self.ended.iter().any(|(id, _)| *id == stream)
+        self.ended_doors.contains_key(&stream)
     }
 
     /// Whether this exact stream and door completed their reply. The existing bounded
     /// recently-ended table retains no live session, tickets or metering state.
     #[must_use]
     pub fn completed(&self, stream: u64, door: Door) -> bool {
-        self.ended.contains(&(stream, Some(door)))
+        self.ended_doors.get(&stream) == Some(&Some(door))
     }
 
     /// Whether any live session keeps a wall-clock ceiling: the door's tick must keep running.
     #[must_use]
     pub fn any_ceiling(&self) -> bool {
-        self.live.values().any(Live::has_ceiling)
+        self.ceilings > 0
     }
 
     /// Whether the session on `ticket`, or stream `stream` (`0` = none named), had its far end
@@ -811,13 +836,31 @@ impl Sessions {
     /// The tick clock reads `now_ns`: every session's clock and ceiling.
     pub fn tick(&mut self, now_ns: u64) -> bool {
         let mut owed = false;
-        for live in self.live.values_mut() {
+        for (stream, live) in &mut self.live {
             owed |= live.tick(now_ns);
+            if live.ready() {
+                self.ready.insert(*stream);
+            } else {
+                self.ready.remove(stream);
+            }
         }
         owed
     }
 
-    /// The streams whose sessions owe an answer of their own, up to `cap`.
+    /// The streams whose sessions owe an answer of their own, in stream order: each session
+    /// handed out for a piece since the last asking is judged again first.
+    pub fn ready_streams(&mut self) -> impl Iterator<Item = u64> + '_ {
+        while let Some(stream) = self.touched.pop_first() {
+            match self.live.get(&stream) {
+                Some(live) if live.ready() => self.ready.insert(stream),
+                _ => self.ready.remove(&stream),
+            };
+        }
+        self.ready.iter().copied()
+    }
+
+    /// The streams whose sessions owe an answer of their own, up to `cap`: the tests' reading.
+    #[cfg(test)]
     #[must_use]
     pub fn ready(&self, cap: usize) -> Vec<u64> {
         self.live

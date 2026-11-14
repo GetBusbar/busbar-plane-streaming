@@ -3,17 +3,21 @@
 
 //! The second dialect, Google **Gemini Live** (`BidiGenerateContent`): what a session meters off each frame.
 
-use super::peek::{base64_len_any_alphabet, head_of, HeadKeys, Lite};
-use super::{billed_count, usage_floor, usage_object, DuplexReader, Metered};
-use crate::codec::ir::config::{IrVad, MaxOutputTokens, SessionConfig};
+use super::peek::{base64_len_any_alphabet, Head, Lite};
+use super::{usage_floor, usage_object, DuplexReader, Metered, Unreadable};
 use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
+
+#[cfg(test)]
+use super::MeterDown;
+#[cfg(test)]
+use crate::codec::ir::config::{setup_from_session_config, IrVad, MaxOutputTokens, SessionConfig};
+#[cfg(test)]
 use serde_json::{json, Value};
 
-/// The canonical message keys the setup and usage conversion write.
+/// The canonical message keys the usage conversion reads.
 mod wire {
-    pub const SETUP: &str = "setup";
-    pub(crate) const USAGE_METADATA: &str = "usageMetadata";
+    pub const USAGE_METADATA: &str = "usageMetadata";
 }
 
 /// THE Gemini Live DIALECT CODEC — the plane's SECOND dialect. A unit struct: stateless and
@@ -65,114 +69,9 @@ pub fn audio_format_from_mime(mime: &str) -> Option<AudioFormat> {
     }
 }
 
-/// The `setup` members a session locked to `cfg` states, as the governed splice puts them over a caller setup.
-#[must_use]
-pub(crate) fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, Value> {
-    match setup_from_session_config(cfg) {
-        Value::Object(mut m) => match m.remove(wire::SETUP) {
-            Some(Value::Object(setup)) => setup,
-            _ => serde_json::Map::new(),
-        },
-        _ => serde_json::Map::new(),
-    }
-}
-
-/// THE `setup` FRAME a session locked to `cfg` is told, with the locked session's members in Gemini's wire shape.
-pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> Value {
-    let mut setup = serde_json::Map::new();
-    if let Some(model) = &cfg.model {
-        let model = if model.contains('/') {
-            model.clone()
-        } else {
-            format!("models/{model}")
-        };
-        setup.insert("model".into(), json!(model));
-    }
-    let mut gc = serde_json::Map::new();
-    if !cfg.modalities.is_empty() {
-        let mods: Vec<Value> = cfg
-            .modalities
-            .iter()
-            .map(|m| json!(m.to_ascii_uppercase()))
-            .collect();
-        gc.insert("responseModalities".into(), Value::Array(mods));
-    }
-    if let Some(voice) = &cfg.voice {
-        gc.insert(
-            "speechConfig".into(),
-            json!({ "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice } } }),
-        );
-    }
-    if let Some(MaxOutputTokens::Limit(n)) = cfg.max_output_tokens {
-        gc.insert("maxOutputTokens".into(), json!(n));
-    }
-    if !gc.is_empty() {
-        setup.insert("generationConfig".into(), Value::Object(gc));
-    }
-    if let Some(instr) = &cfg.instructions {
-        setup.insert(
-            "systemInstruction".into(),
-            json!({ "parts": [{ "text": instr }] }),
-        );
-    }
-    if !cfg.tools.is_empty() {
-        setup.insert("tools".into(), Value::Array(cfg.tools.clone()));
-    }
-    if let Some(window) = cfg.context_window_tokens {
-        // The context left once the response's own output is room, as the OpenAI dialect's
-        // truncation limit reserves it: a full answer on a context at the trigger stays within
-        // the window.
-        let trigger = match cfg.max_output_tokens {
-            Some(MaxOutputTokens::Limit(n)) => window.saturating_sub(n),
-            _ => window,
-        };
-        setup.insert(
-            "contextWindowCompression".into(),
-            json!({ "triggerTokens": trigger, "slidingWindow": {} }),
-        );
-    }
-
-    match &cfg.turn_detection {
-        None => {}
-        Some(None) => {
-            setup.insert(
-                "realtimeInputConfig".into(),
-                json!({ "automaticActivityDetection": { "disabled": true } }),
-            );
-        }
-        Some(Some(IrVad::ServerVad {
-            prefix_padding_ms,
-            silence_duration_ms,
-            interrupt_response,
-            ..
-        })) => {
-            let mut config = json!({ "automaticActivityDetection": {
-                "disabled": false,
-                "prefixPaddingMs": prefix_padding_ms,
-                "silenceDurationMs": silence_duration_ms,
-            }});
-            // These defaults must be explicit: setup is merged over the caller's object,
-            // so omission would preserve a conflicting caller policy.
-            config["activityHandling"] = json!(if *interrupt_response {
-                "START_OF_ACTIVITY_INTERRUPTS"
-            } else {
-                "NO_INTERRUPTION"
-            });
-            setup.insert("realtimeInputConfig".into(), config);
-        }
-        Some(Some(IrVad::SemanticVad { .. })) => {
-            setup.insert(
-                "realtimeInputConfig".into(),
-                json!({ "automaticActivityDetection": { "disabled": false } }),
-            );
-        }
-    }
-    json!({ wire::SETUP: Value::Object(setup) })
-}
-
 /// The modality split of a Gemini `*TokensDetails` array (`[{modality, tokenCount}]`): its AUDIO,
 /// IMAGE and VIDEO entries, and the sum of every entry. BILLED COUNTS, read through
-/// [`billed_count`]: an absent array, modality or count is zero, a present but unreadable count is
+/// [`billed_count_at`]: an absent array, modality or count is zero, a present but unreadable count is
 /// an `Err` the caller turns into a refusal.
 #[derive(Default)]
 struct Split {
@@ -182,15 +81,17 @@ struct Split {
     all: u64,
 }
 
-fn modality_split(details: Option<&Value>) -> Result<Split, String> {
+/// The `*TokensDetails` entries of a usage report, each its `modality` and `tokenCount` (in
+/// either spelling), read as a usage report's canonical form names them.
+fn modality_split<'l, 'a>(details: &'l [Lite<'a>]) -> Result<Split, Unreadable<'l, 'a>> {
     let mut split = Split::default();
-    for d in details.and_then(Value::as_array).into_iter().flatten() {
-        let n = billed_count(Some(d), "tokenCount")?;
+    for d in details {
+        let n = billed_count_at(proto_field(d, &["tokenCount", "token_count"]), "tokenCount")?;
         split.all = split.all.saturating_add(n);
-        let modality = d
-            .get("modality")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let modality = match proto_field(d, &["modality", "modality"]) {
+            Some(Lite::Str(m)) => m.as_ref(),
+            _ => "",
+        };
         let class = if modality.eq_ignore_ascii_case("AUDIO") {
             &mut split.audio
         } else if modality.eq_ignore_ascii_case("IMAGE") {
@@ -205,22 +106,112 @@ fn modality_split(details: Option<&Value>) -> Result<Split, String> {
     Ok(split)
 }
 
+/// A billed count read off the value a usage report's canonical form names `key` (`None`: absent).
+fn billed_count_at<'l, 'a>(
+    value: Option<&'l Lite<'a>>,
+    key: &'static str,
+) -> Result<u64, Unreadable<'l, 'a>> {
+    match value {
+        None | Some(Lite::Null) => Ok(0),
+        Some(v) => crate::codec::ir::usage::read_count_u64(v).ok_or(Unreadable::NotCount(key, v)),
+    }
+}
+
+/// The usage report's members the meter reads, each in its lowerCamelCase and its snake_case
+/// spelling: the counts, then the three `*TokensDetails` arrays.
+const USAGE_FIELDS: [(&str, &str); 9] = [
+    ("promptTokenCount", "prompt_token_count"),
+    ("responseTokenCount", "response_token_count"),
+    ("totalTokenCount", "total_token_count"),
+    ("cachedContentTokenCount", "cached_content_token_count"),
+    ("toolUsePromptTokenCount", "tool_use_prompt_token_count"),
+    ("thoughtsTokenCount", "thoughts_token_count"),
+    ("promptTokensDetails", "prompt_tokens_details"),
+    ("responseTokensDetails", "response_tokens_details"),
+    (
+        "toolUsePromptTokensDetails",
+        "tool_use_prompt_tokens_details",
+    ),
+];
+
+/// Only schema fields the usage meter consumes are judged here: each named once (in either
+/// spelling, never set both to null and to a value), each `*TokensDetails` an array of objects.
+/// Arbitrary caller/tool payloads remain opaque.
+fn check_usage<'l, 'a>(um: &'l Lite<'a>) -> Result<(), Unreadable<'l, 'a>> {
+    if !matches!(um, Lite::Obj(_)) || um.as_number().is_some() {
+        return Err(Unreadable::Said("Gemini usageMetadata is not an object"));
+    }
+    for (camel, snake) in USAGE_FIELDS {
+        let Some(value) = proto_value(um, &[camel, snake])? else {
+            continue;
+        };
+        if !camel.ends_with("Details") {
+            continue;
+        }
+        let Lite::Arr(items) = value else {
+            return Err(Unreadable::Said("Gemini token details is not an array"));
+        };
+        for item in items {
+            if !matches!(item, Lite::Obj(_)) || item.as_number().is_some() {
+                return Err(Unreadable::Said("Gemini token detail is not an object"));
+            }
+            for (name, alias) in [("modality", "modality"), ("tokenCount", "token_count")] {
+                proto_value(item, &[name, alias])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The member `camel` (or its snake_case `snake`) of a usage report [`check_usage`] judged.
+fn proto_field<'l, 'a>(top: &'l Lite<'a>, names: &[&str]) -> Option<&'l Lite<'a>> {
+    proto_member(top, names)
+        .ok()
+        .flatten()
+        .map(|(_, value)| value)
+}
+
+/// The `*TokensDetails` array `names` names in a usage report [`check_usage`] judged.
+fn details<'l, 'a>(um: &'l Lite<'a>, names: &[&str]) -> &'l [Lite<'a>] {
+    match proto_field(um, names) {
+        Some(Lite::Arr(items)) => items,
+        _ => &[],
+    }
+}
+
 /// Extract the split token classes from a Gemini `usageMetadata` object (audio vs text are attributed separately).
-fn usage_from_metadata(u: &Value) -> Result<IrDuplexUsage, String> {
-    usage_object(u, wire::USAGE_METADATA)?;
-    let prompt = modality_split(u.get("promptTokensDetails"))?;
-    let tool = modality_split(u.get("toolUsePromptTokensDetails"))?;
-    let response = modality_split(u.get("responseTokensDetails"))?;
+fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l, 'a>> {
+    check_usage(um)?;
+    usage_object(um, wire::USAGE_METADATA)?;
+    let count =
+        |camel: &'static str, snake: &str| billed_count_at(proto_field(um, &[camel, snake]), camel);
+    let prompt = modality_split(details(
+        um,
+        &["promptTokensDetails", "prompt_tokens_details"],
+    ))?;
+    let tool = modality_split(details(
+        um,
+        &[
+            "toolUsePromptTokensDetails",
+            "tool_use_prompt_tokens_details",
+        ],
+    ))?;
+    let response = modality_split(details(
+        um,
+        &["responseTokensDetails", "response_tokens_details"],
+    ))?;
     let audio_in = prompt.audio.saturating_add(tool.audio);
     let image_in = prompt.image.saturating_add(tool.image);
     let video_in = prompt.video.saturating_add(tool.video);
-    let input = billed_count(Some(u), "promptTokenCount")?
+    let input = count("promptTokenCount", "prompt_token_count")?
         .max(prompt.all)
-        .saturating_add(billed_count(Some(u), "toolUsePromptTokenCount")?.max(tool.all));
-    let output = billed_count(Some(u), "responseTokenCount")?
+        .saturating_add(
+            count("toolUsePromptTokenCount", "tool_use_prompt_token_count")?.max(tool.all),
+        );
+    let output = count("responseTokenCount", "response_token_count")?
         .max(response.all)
-        .saturating_add(billed_count(Some(u), "thoughtsTokenCount")?);
-    let input = input.max(billed_count(Some(u), "totalTokenCount")?.saturating_sub(output));
+        .saturating_add(count("thoughtsTokenCount", "thoughts_token_count")?);
+    let input = input.max(count("totalTokenCount", "total_token_count")?.saturating_sub(output));
     Ok(IrDuplexUsage {
         audio_in,
         text_in: input
@@ -231,38 +222,41 @@ fn usage_from_metadata(u: &Value) -> Result<IrDuplexUsage, String> {
         text_out: output.saturating_sub(response.audio),
         image_in,
         video_in,
-        cached: billed_count(Some(u), "cachedContentTokenCount")?,
+        cached: count("cachedContentTokenCount", "cached_content_token_count")?,
         floor: false,
     })
 }
 
-/// Read only fields used by billing; large audio payloads remain borrowed in the Lite tree.
-fn meter_value(frame: &[u8]) -> Result<Value, serde_json::Error> {
-    struct Billing;
-    impl<'de> serde::de::Visitor<'de> for Billing {
-        type Value = Value;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a Gemini server message")
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-            let mut out = serde_json::Map::new();
-            while let Some(key) = map.next_key::<String>()? {
-                if matches!(
-                    key.as_str(),
-                    "usageMetadata" | "usage_metadata" | "toolCall" | "tool_call"
-                ) {
-                    out.insert(key, map.next_value()?);
-                } else {
-                    map.next_value::<serde::de::IgnoredAny>()?;
-                }
-            }
-            Ok(Value::Object(out))
+/// What a Gemini server message `top` says that a session meters, pushed onto `out`.
+fn read_server<'l, 'a>(
+    top: &'l Lite<'a>,
+    len: usize,
+    out: &mut Vec<Metered>,
+) -> Result<(), Unreadable<'l, 'a>> {
+    let kind = oneof(top, SERVER_KINDS).map_err(|_| {
+        Unreadable::Said("a Gemini message that is not an object, or names more than one kind")
+    })?;
+    if kind.is_some_and(|(k, _)| matches!(k, "setupComplete" | "setup_complete")) {
+        return Ok(());
+    }
+    if let Some((_, tc)) = kind.filter(|(k, _)| matches!(*k, "toolCall" | "tool_call")) {
+        if let Some(calls) = proto_value(tc, &["functionCalls", "function_calls"])? {
+            let Lite::Arr(calls) = calls else {
+                return Err(Unreadable::Said("Gemini functionCalls is not an array"));
+            };
+            out.resize(out.len() + calls.len(), Metered::ToolOpen);
         }
     }
-    let mut de = serde_json::Deserializer::from_slice(frame);
-    let value = serde::Deserializer::deserialize_map(&mut de, Billing)?;
-    de.end()?;
-    Ok(value)
+    // Usage metadata is read separately so a malformed report does not discard tool-open
+    // entries already accumulated above: the floor covers only the usage, not the tools.
+    let usage = proto_value(top, &["usageMetadata", "usage_metadata"])
+        .and_then(|um| um.map(usage_from_metadata).transpose());
+    match usage {
+        Ok(Some(u)) => out.push(Metered::Usage(u)),
+        Ok(None) => {}
+        Err(message) => out.push(Metered::Usage(usage_floor(len, message))),
+    }
+    Ok(())
 }
 
 impl DuplexReader for GeminiLiveCodec {
@@ -271,63 +265,43 @@ impl DuplexReader for GeminiLiveCodec {
         &["usageMetadata", "usage_metadata", "toolCall", "tool_call"];
 
     /// Each call a `toolCall` opens (a frame that is a `setupComplete` or a `serverContent` opens no calls).
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8]) -> Vec<Metered> {
-        let metered = head.is_none_or(|h| h.named);
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
+        let metered = head.is_none_or(|h| {
+            h.keys.iter().any(|k| {
+                matches!(
+                    k.as_ref(),
+                    "usageMetadata" | "usage_metadata" | "toolCall" | "tool_call"
+                )
+            })
+        });
         if !metered {
-            return Vec::new();
+            return;
         }
         let Some(top) = Lite::read(frame) else {
             // Valid JSON the meter will not read whole (more values than it reads) may carry a
             // usage report: it bills the floor. Bytes that are not JSON at all are said, once each.
             if serde_json::from_slice::<serde::de::IgnoredAny>(frame).is_ok() {
-                return vec![Metered::Usage(usage_floor(
+                out.push(Metered::Usage(usage_floor(
                     frame.len(),
                     "a Gemini frame holds more values than the meter reads",
-                ))];
+                )));
+                return;
             }
             tracing::warn!(
                 delivered = frame.len(),
                 "a Gemini frame is not JSON: nothing in it is metered"
             );
-            return Vec::new();
+            return;
         };
-        let Ok(v) = meter_value(frame) else {
-            return Vec::new();
-        };
-        let read = || -> Result<Vec<Metered>, String> {
-            let kind = oneof(&top, SERVER_KINDS).map_err(|_| {
-                "a Gemini message that is not an object, or names more than one kind".to_owned()
-            })?;
-            if kind.is_some_and(|(k, _)| matches!(k, "setupComplete" | "setup_complete")) {
-                return Ok(Vec::new());
-            }
-            let mut out = Vec::new();
-            if let Some((key, tc)) = kind.filter(|(k, _)| matches!(*k, "toolCall" | "tool_call")) {
-                let calls = proto_value(tc, &v[key], &["functionCalls", "function_calls"])?;
-                if let Some((_, calls)) = calls {
-                    let calls = calls
-                        .as_array()
-                        .ok_or("Gemini functionCalls is not an array")?;
-                    out.resize(calls.len(), Metered::ToolOpen);
-                }
-            }
-            // Usage metadata is read separately so a malformed report does not discard tool-open
-            // entries already accumulated above: the floor covers only the usage, not the tools.
-            let usage = proto_value(&top, &v, &["usageMetadata", "usage_metadata"]).and_then(
-                |um| match um {
-                    Some((um_lite, um)) => canonical_usage(um_lite, um)
-                        .and_then(|um| usage_from_metadata(&um).map(Some)),
-                    None => Ok(None),
-                },
-            );
-            match usage {
-                Ok(Some(u)) => out.push(Metered::Usage(u)),
-                Ok(None) => {}
-                Err(message) => out.push(Metered::Usage(usage_floor(frame.len(), &message))),
-            }
-            Ok(out)
-        };
-        read().unwrap_or_else(|message| vec![Metered::Usage(usage_floor(frame.len(), &message))])
+        // A server message is an object: anything else carries nothing the meter reads.
+        if !matches!(top, Lite::Obj(_)) || top.as_number().is_some() {
+            return;
+        }
+        let start = out.len();
+        if let Err(message) = read_server(&top, frame.len(), out) {
+            out.truncate(start);
+            out.push(Metered::Usage(usage_floor(frame.len(), message)));
+        }
     }
 
     /// `realtimeInput`'s GA `audio` blob, else each legacy `mediaChunks[]` blob, at the format its MIME type states.
@@ -516,71 +490,16 @@ fn validate_blob(blob: &Lite<'_>) -> Result<(), crate::splice::Unmeterable> {
     Ok(())
 }
 
-/// Select the same ordered field in the borrowed shape and the numeric JSON value. Value keeps the final duplicate key.
-fn proto_value<'a, 'frame>(
-    top: &'a Lite<'frame>,
-    value: &'a Value,
+/// A known field's value, resolved as [`proto_member`] resolves it; `Err` in the meter's words.
+fn proto_value<'l, 'a>(
+    top: &'l Lite<'a>,
     names: &[&str],
-) -> Result<Option<(&'a Lite<'frame>, &'a Value)>, String> {
+) -> Result<Option<&'l Lite<'a>>, Unreadable<'l, 'a>> {
     proto_member(top, names)
+        .map(|found| found.map(|(_, value)| value))
         .map_err(|_| {
-            "a Gemini field set to null and to a value, or read off a non-object".to_owned()
-        })?
-        .map(|(key, lite)| {
-            value
-                .get(key)
-                .map(|value| (lite, value))
-                .ok_or_else(|| "unreadable Gemini field".to_owned())
+            Unreadable::Said("a Gemini field set to null and to a value, or read off a non-object")
         })
-        .transpose()
-}
-
-/// Only schema fields the usage meter consumes are named here. Arbitrary caller/tool payloads remain opaque.
-fn canonical_usage(top: &Lite<'_>, value: &Value) -> Result<Value, String> {
-    if !value.is_object() {
-        return Err("Gemini usageMetadata is not an object".into());
-    }
-    let mut out = serde_json::Map::new();
-    for (camel, snake) in [
-        ("promptTokenCount", "prompt_token_count"),
-        ("responseTokenCount", "response_token_count"),
-        ("totalTokenCount", "total_token_count"),
-        ("cachedContentTokenCount", "cached_content_token_count"),
-        ("toolUsePromptTokenCount", "tool_use_prompt_token_count"),
-        ("thoughtsTokenCount", "thoughts_token_count"),
-        ("promptTokensDetails", "prompt_tokens_details"),
-        ("responseTokensDetails", "response_tokens_details"),
-        (
-            "toolUsePromptTokensDetails",
-            "tool_use_prompt_tokens_details",
-        ),
-    ] {
-        if let Some((lite, value)) = proto_value(top, value, &[camel, snake])? {
-            let value = if camel.ends_with("Details") {
-                let (Lite::Arr(items), Some(values)) = (lite, value.as_array()) else {
-                    return Err("Gemini token details is not an array".into());
-                };
-                let mut details = Vec::new();
-                for (item, value) in items.iter().zip(values) {
-                    if !value.is_object() {
-                        return Err("Gemini token detail is not an object".into());
-                    }
-                    let mut detail = serde_json::Map::new();
-                    for (name, alias) in [("modality", "modality"), ("tokenCount", "token_count")] {
-                        if let Some((_, value)) = proto_value(item, value, &[name, alias])? {
-                            detail.insert(name.into(), value.clone());
-                        }
-                    }
-                    details.push(Value::Object(detail));
-                }
-                Value::Array(details)
-            } else {
-                value.clone()
-            };
-            out.insert(camel.into(), value);
-        }
-    }
-    Ok(Value::Object(out))
 }
 
 /// A known ProtoJSON field (or oneof), resolved in original wire order across its known camelCase and snake_case aliases.

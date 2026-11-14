@@ -325,6 +325,535 @@ pub enum IrVad {
     },
 }
 
+/// The session config a ticket's record locks.
+pub fn locked_by(record: &[u8]) -> Result<SessionConfig, &'static str> {
+    // Decode through Value, as the lifecycle reader does. With the host's arbitrary_precision
+    // feature, direct decoding buffers an internally tagged VAD's floating threshold as a
+    // private number map, which serde cannot deserialize as f32.
+    serde_json::from_slice::<serde_json::Value>(record)
+        .and_then(serde_json::from_value)
+        .map_err(|_| "the ticket's record is not a session config")
+}
+
+/// The session-open params a committed hook rewrite produced, or why they cannot be used.
+pub fn committed_session_config(
+    locked: &SessionConfig,
+    rewrite: &[u8],
+) -> Result<SessionConfig, String> {
+    let patch: serde_json::Value =
+        serde_json::from_slice(rewrite).map_err(|e| format!("the output is not JSON: {e}"))?;
+    let serde_json::Value::Object(patch) = patch else {
+        return Err("the output is JSON but not a session-params object".to_string());
+    };
+    let Ok(serde_json::Value::Object(mut merged)) = serde_json::to_value(locked) else {
+        return Err(
+            "the plane's own locked session params did not project to an object".to_string(),
+        );
+    };
+    merged.extend(patch);
+    serde_json::from_value::<SessionConfig>(serde_json::Value::Object(merged))
+        .map_err(|e| format!("the output is not a session config: {e}"))
+}
+
+/// Whether `rewrite` is the kernel's rewrite crossing (`{"messages":[..],"tools":[..]}`, the one
+/// shape core's request-stage hooks hand a plane), and if so whether it names any message. A live
+/// session frames no conversation a rewrite's messages could replace, so such a rewrite is never
+/// merged into the session's params: one naming no message is no rewrite, and one naming messages
+/// does not apply to the session (`PROJECT_REWRITE_NOT_APPLICABLE`). `None`: any other shape, read
+/// as a session-params patch ([`committed_session_config`]).
+#[must_use]
+pub fn hook_crossing(rewrite: &[u8]) -> Option<bool> {
+    match serde_json::from_slice::<serde_json::Value>(rewrite).ok()? {
+        serde_json::Value::Object(crossing) => crossing
+            .get("messages")
+            .map(|m| m.as_array().is_none_or(|m| !m.is_empty())),
+        _ => None,
+    }
+}
+
+/// The `setup` members a session locked to `cfg` states, as the governed splice puts them over a caller setup.
+#[must_use]
+pub(crate) fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::Value;
+    match setup_from_session_config(cfg) {
+        Value::Object(mut m) => match m.remove(GEMINI_SETUP) {
+            Some(Value::Object(setup)) => setup,
+            _ => serde_json::Map::new(),
+        },
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// The Gemini Live message member the locked setup is told in.
+const GEMINI_SETUP: &str = "setup";
+
+/// THE `setup` FRAME a session locked to `cfg` is told, with the locked session's members in Gemini's wire shape.
+pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let mut setup = serde_json::Map::new();
+    if let Some(model) = &cfg.model {
+        let model = if model.contains('/') {
+            model.clone()
+        } else {
+            format!("models/{model}")
+        };
+        setup.insert("model".into(), json!(model));
+    }
+    let mut gc = serde_json::Map::new();
+    if !cfg.modalities.is_empty() {
+        let mods: Vec<Value> = cfg
+            .modalities
+            .iter()
+            .map(|m| json!(m.to_ascii_uppercase()))
+            .collect();
+        gc.insert("responseModalities".into(), Value::Array(mods));
+    }
+    if let Some(voice) = &cfg.voice {
+        gc.insert(
+            "speechConfig".into(),
+            json!({ "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice } } }),
+        );
+    }
+    if let Some(MaxOutputTokens::Limit(n)) = cfg.max_output_tokens {
+        gc.insert("maxOutputTokens".into(), json!(n));
+    }
+    if !gc.is_empty() {
+        setup.insert("generationConfig".into(), Value::Object(gc));
+    }
+    if let Some(instr) = &cfg.instructions {
+        setup.insert(
+            "systemInstruction".into(),
+            json!({ "parts": [{ "text": instr }] }),
+        );
+    }
+    if !cfg.tools.is_empty() {
+        setup.insert("tools".into(), Value::Array(cfg.tools.clone()));
+    }
+    if let Some(window) = cfg.context_window_tokens {
+        // The context left once the response's own output is room, as the OpenAI dialect's
+        // truncation limit reserves it: a full answer on a context at the trigger stays within
+        // the window.
+        let trigger = match cfg.max_output_tokens {
+            Some(MaxOutputTokens::Limit(n)) => window.saturating_sub(n),
+            _ => window,
+        };
+        setup.insert(
+            "contextWindowCompression".into(),
+            json!({ "triggerTokens": trigger, "slidingWindow": {} }),
+        );
+    }
+
+    match &cfg.turn_detection {
+        None => {}
+        Some(None) => {
+            setup.insert(
+                "realtimeInputConfig".into(),
+                json!({ "automaticActivityDetection": { "disabled": true } }),
+            );
+        }
+        Some(Some(IrVad::ServerVad {
+            prefix_padding_ms,
+            silence_duration_ms,
+            interrupt_response,
+            ..
+        })) => {
+            let mut config = json!({ "automaticActivityDetection": {
+                "disabled": false,
+                "prefixPaddingMs": prefix_padding_ms,
+                "silenceDurationMs": silence_duration_ms,
+            }});
+            // These defaults must be explicit: setup is merged over the caller's object,
+            // so omission would preserve a conflicting caller policy.
+            config["activityHandling"] = json!(if *interrupt_response {
+                "START_OF_ACTIVITY_INTERRUPTS"
+            } else {
+                "NO_INTERRUPTION"
+            });
+            setup.insert("realtimeInputConfig".into(), config);
+        }
+        Some(Some(IrVad::SemanticVad { .. })) => {
+            setup.insert(
+                "realtimeInputConfig".into(),
+                json!({ "automaticActivityDetection": { "disabled": false } }),
+            );
+        }
+    }
+    json!({ GEMINI_SETUP: Value::Object(setup) })
+}
+
+impl AudioFormat {
+    /// The GA format object used by `audio.input.format` and `audio.output.format`.
+    #[must_use]
+    pub fn ga_format(self) -> serde_json::Value {
+        match self {
+            AudioFormat::Pcm16 => serde_json::json!({ "type": "audio/pcm", "rate": 24_000 }),
+            AudioFormat::G711Ulaw => serde_json::json!({ "type": "audio/pcmu" }),
+            AudioFormat::Pcm16At16k => serde_json::json!({ "type": "audio/pcm", "rate": 16_000 }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// THE LOCK, COMPILED. A session's governed splices ([`crate::splice::Rule`]) and the frame that
+// tells its far end the lock are built here once, at the session's open, from its locked config:
+// every byte the per-frame splice writes that is not the caller's own is written now.
+
+use crate::splice::{Cap, CapMember, Node, Rule, SetMember, UnderMember};
+
+/// The OpenAI Realtime member a response's output ceiling is written in.
+const MAX_OUTPUT_TOKENS: &str = "max_output_tokens";
+/// The pre-GA spelling of a session's per-response output ceiling, which a far end may still read.
+const MAX_RESPONSE_OUTPUT_TOKENS: &str = "max_response_output_tokens";
+
+/// Gemini Live's `setup` member holding the output ceiling.
+const GENERATION_CONFIG: &str = "generationConfig";
+/// The path to Gemini Live's output ceiling under `setup`.
+const GENERATION_CONFIG_PATH: &[&str] = &[GENERATION_CONFIG];
+/// Gemini Live's output ceiling, under `setup.generationConfig`.
+const MAX_OUTPUT_TOKENS_LIVE: &str = "maxOutputTokens";
+
+/// OpenAI Realtime: `session.update`'s `session`, and `response.create`'s `response`. A stored
+/// prompt (`prompt`) carries its own instructions and tools, so it is cut with them.
+const REALTIME_CUT: &[&str] = &["instructions", "tools", "prompt"];
+/// The input transcription a caller may not switch on: the locked session models none, and the
+/// provider bills a transcription model the plane does not meter (the GA spelling, by its path).
+const TRANSCRIPTION_PATH: &[&str] = &["audio", "input", "transcription"];
+/// The pre-GA spelling of the input transcription.
+const LEGACY_TRANSCRIPTION: &str = "input_audio_transcription";
+/// The members the lock writes whole: a tagged union (`turn_detection`) merged member by member
+/// would mix two variants' members.
+const WHOLE: &[&str] = &["turn_detection"];
+/// Gemini Live: `setup`'s system instruction and tools.
+const LIVE_CUT: &[&str] = &["systemInstruction", "tools"];
+
+/// The output ceiling `locked` states, as a whole number; `None` for none (or `"inf"`).
+fn output_ceiling(locked: &SessionConfig) -> Option<u64> {
+    match locked.max_output_tokens {
+        Some(MaxOutputTokens::Limit(n)) => Some(u64::from(n)),
+        _ => None,
+    }
+}
+
+/// [`output_ceiling`] as OpenAI Realtime takes it: within the range its GA socket accepts.
+fn realtime_ceiling(locked: &SessionConfig) -> Option<u64> {
+    match locked.max_output_tokens.map(MaxOutputTokens::realtime) {
+        Some(MaxOutputTokens::Limit(n)) => Some(u64::from(n)),
+        _ => None,
+    }
+}
+
+/// A governed splice as it is stated: where the governed object sits, the keys a caller never
+/// authors there (`cut`) or deeper down (`cut_under`, each by its path from the governed object:
+/// `["audio", "input", "transcription"]` is two objects down, then the key), the locked members
+/// put in (`set`), whether keys are read as protobuf JSON names, and the numeric members capped.
+#[derive(Debug)]
+pub struct RuleSpec {
+    /// The top-level member holding the governed object.
+    pub at: &'static str,
+    /// The keys a caller never authors there.
+    pub cut: Vec<&'static str>,
+    /// The keys a caller never authors deeper down, each by its path from the governed object.
+    pub cut_under: Vec<&'static [&'static str]>,
+    /// The locked members put in, each over the caller's own (an object over an object is merged
+    /// member by member).
+    pub set: serde_json::Map<String, serde_json::Value>,
+    /// Keys are read under their lowerCamelCase protobuf JSON name.
+    pub proto_names: bool,
+    /// The numeric members capped at the session's ceiling ([`Cap`]).
+    pub caps: Vec<Cap>,
+}
+
+impl RuleSpec {
+    /// The rule compiled: every level it reaches, with the bytes it writes there.
+    #[must_use]
+    pub fn compile(&self) -> Rule {
+        Rule {
+            at: self.at,
+            proto_names: self.proto_names,
+            node: level(&self.cut, &self.cut_under, &self.set, &self.caps),
+        }
+    }
+}
+
+/// `key` as JSON, then its colon.
+fn head(key: &str) -> Vec<u8> {
+    let mut out = serde_json::to_vec(key).unwrap_or_default();
+    out.push(b':');
+    out
+}
+
+/// One compiled level: its own cuts, the cuts below it (by path), the locked members put in it,
+/// and the caps from it down.
+fn level(
+    cut: &[&'static str],
+    cut_under: &[&'static [&'static str]],
+    set: &serde_json::Map<String, serde_json::Value>,
+    caps: &[Cap],
+) -> Node {
+    let empty = serde_json::Map::new();
+    let below_caps = |parent: &str| -> Vec<Cap> {
+        caps.iter()
+            .filter(|c| c.path.first() == Some(&parent))
+            .map(|c| {
+                let path: &'static [&'static str] = c.path;
+                Cap {
+                    path: &path[1..],
+                    ..*c
+                }
+            })
+            .collect()
+    };
+    let below_cuts = |name: &str| -> (Vec<&'static str>, Vec<&'static [&'static str]>) {
+        let mut here = Vec::new();
+        let mut under = Vec::new();
+        for &path in cut_under.iter().filter(|p| p.first() == Some(&name)) {
+            match &path[1..] {
+                [key] => here.push(*key),
+                [] => {}
+                deeper => under.push(deeper),
+            }
+        }
+        (here, under)
+    };
+    let mut node = Node {
+        cut: cut.to_vec(),
+        ..Node::default()
+    };
+    let child = |node: &mut Node, name: &str| -> usize {
+        let (sub_cut, sub_under) = below_cuts(name);
+        let sub_set = match set.get(name) {
+            Some(serde_json::Value::Object(locked)) if !WHOLE.contains(&name) => locked,
+            _ => &empty,
+        };
+        node.children
+            .push(level(&sub_cut, &sub_under, sub_set, &below_caps(name)));
+        node.children.len() - 1
+    };
+    for path in cut_under {
+        if let Some(&name) = path.first() {
+            if !node.reach.iter().any(|(n, _)| *n == name) {
+                let at = child(&mut node, name);
+                node.reach.push((name, at));
+            }
+        }
+    }
+    for (key, value) in set {
+        let sub = below_caps(key.as_str());
+        let (merge, whole) = match value {
+            serde_json::Value::Object(locked) => (
+                (!WHOLE.contains(&key.as_str())).then(|| child(&mut node, key.as_str())),
+                serde_json::to_vec(&fresh(locked, &sub)).unwrap_or_default(),
+            ),
+            _ => (None, serde_json::to_vec(value).unwrap_or_default()),
+        };
+        node.set.push(SetMember {
+            key: key.clone(),
+            head: head(key),
+            merge,
+            whole,
+        });
+    }
+    let mut under: Vec<&'static str> = caps
+        .iter()
+        .filter_map(|c| c.path.first().copied())
+        .collect();
+    under.sort_unstable();
+    under.dedup();
+    for parent in under.into_iter().filter(|p| !set.contains_key(*p)) {
+        let sub = below_caps(parent);
+        let at = child(&mut node, parent);
+        node.under.push(UnderMember {
+            key: parent,
+            head: head(parent),
+            child: at,
+            when_absent: sub.iter().any(|c| c.when_absent),
+            fresh: serde_json::to_vec(&fresh(&empty, &sub)).unwrap_or_default(),
+        });
+    }
+    for c in caps.iter().filter(|c| c.path.is_empty()) {
+        node.caps.push(CapMember {
+            key: c.key,
+            head: head(c.key),
+            ceiling: c.ceiling,
+            when_absent: c.when_absent,
+        });
+    }
+    node
+}
+
+/// `locked` as a new object where the caller wrote none, with each cap that is written in the
+/// caller's absence ([`Cap::when_absent`]) at its ceiling.
+fn fresh(locked: &serde_json::Map<String, serde_json::Value>, caps: &[Cap]) -> serde_json::Value {
+    use serde_json::{Map, Value};
+    let mut m = locked.clone();
+    'caps: for c in caps.iter().filter(|c| c.when_absent) {
+        let mut at = &mut m;
+        for p in c.path {
+            let next = at
+                .entry((*p).to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let Value::Object(o) = next else {
+                continue 'caps;
+            };
+            at = o;
+        }
+        at.insert(c.key.to_string(), Value::from(c.ceiling));
+    }
+    Value::Object(m)
+}
+
+/// OpenAI Realtime's `session.update` rule: the locked keys in the GA `session` shape the GA
+/// socket reads; each locked key's pre-GA spelling is cut, so neither spelling of it is the
+/// caller's, and so is input transcription.
+pub(crate) fn realtime_configure_rule(locked: &SessionConfig) -> Rule {
+    let mut set = locked.ga_session();
+    set.remove(MAX_OUTPUT_TOKENS);
+    // Model is set on the connection, not on session.update — including it would make every
+    // caller session.update carry a model the provider rejects (same strip as locked_frame).
+    set.remove("model");
+    let mut cut = REALTIME_CUT.to_vec();
+    cut.push("model");
+    cut.push(LEGACY_TRANSCRIPTION);
+    for (key, is_locked) in [
+        ("voice", locked.voice.is_some()),
+        ("modalities", !locked.modalities.is_empty()),
+        ("turn_detection", locked.turn_detection.is_some()),
+        ("input_audio_format", locked.input_audio_format.is_some()),
+        ("output_audio_format", locked.output_audio_format.is_some()),
+    ] {
+        if is_locked {
+            cut.push(key);
+        }
+    }
+    let caps = realtime_ceiling(locked)
+        .map(|ceiling| {
+            vec![
+                Cap {
+                    path: &[],
+                    key: MAX_OUTPUT_TOKENS,
+                    ceiling,
+                    when_absent: true,
+                },
+                Cap {
+                    path: &[],
+                    key: MAX_RESPONSE_OUTPUT_TOKENS,
+                    ceiling,
+                    when_absent: false,
+                },
+            ]
+        })
+        .unwrap_or_default();
+    RuleSpec {
+        at: "session",
+        cut,
+        cut_under: vec![TRANSCRIPTION_PATH],
+        set,
+        proto_names: false,
+        caps,
+    }
+    .compile()
+}
+
+/// OpenAI Realtime's `response.create` rule: a caller's own `max_output_tokens` never lifts the
+/// ceiling, and a response is spoken in the locked voice and output format (each spelling).
+pub(crate) fn realtime_response_rule(locked: &SessionConfig) -> Rule {
+    use serde_json::{Map, Value};
+    let mut cut = REALTIME_CUT.to_vec();
+    let mut output = Map::new();
+    if let Some(voice) = &locked.voice {
+        cut.push("voice");
+        output.insert("voice".into(), Value::from(voice.as_str()));
+    }
+    if let Some(format) = locked.output_audio_format {
+        cut.push("output_audio_format");
+        output.insert("format".into(), format.ga_format());
+    }
+    let mut set = Map::new();
+    if !locked.modalities.is_empty() {
+        cut.push("modalities");
+        set.insert(
+            "output_modalities".into(),
+            serde_json::json!(locked.modalities),
+        );
+    }
+    if let Some(choice) = &locked.tool_choice {
+        set.insert("tool_choice".into(), choice.clone());
+    }
+    if !output.is_empty() {
+        let mut audio = Map::new();
+        audio.insert("output".into(), Value::Object(output));
+        set.insert("audio".into(), Value::Object(audio));
+    }
+    RuleSpec {
+        at: "response",
+        cut,
+        cut_under: Vec::new(),
+        set,
+        proto_names: false,
+        caps: realtime_ceiling(locked)
+            .map(|ceiling| Cap {
+                path: &[],
+                key: MAX_OUTPUT_TOKENS,
+                ceiling,
+                when_absent: true,
+            })
+            .into_iter()
+            .collect(),
+    }
+    .compile()
+}
+
+/// A GA `session.update` carrying the locked session ([`SessionConfig::ga_session`]).
+pub(crate) fn realtime_locked_frame(locked: &SessionConfig) -> Option<bytes::Bytes> {
+    let mut session = locked.ga_session();
+    session.remove("model");
+    serde_json::to_vec(&serde_json::json!({
+        "type": "session.update",
+        "session": serde_json::Value::Object(session),
+    }))
+    .ok()
+    .map(bytes::Bytes::from)
+}
+
+/// Gemini Live's `setup` rule, locked to `locked`.
+pub(crate) fn gemini_configure_rule(locked: &SessionConfig) -> Rule {
+    let mut set = setup_locked(locked);
+    let emptied = match set.get_mut(GENERATION_CONFIG) {
+        Some(serde_json::Value::Object(config)) => {
+            config.remove(MAX_OUTPUT_TOKENS_LIVE);
+            config.is_empty()
+        }
+        _ => false,
+    };
+    if emptied {
+        set.remove(GENERATION_CONFIG);
+    }
+    RuleSpec {
+        at: "setup",
+        cut: LIVE_CUT.to_vec(),
+        cut_under: Vec::new(),
+        set,
+        proto_names: true,
+        caps: output_ceiling(locked)
+            .map(|ceiling| Cap {
+                path: GENERATION_CONFIG_PATH,
+                key: MAX_OUTPUT_TOKENS_LIVE,
+                ceiling,
+                when_absent: true,
+            })
+            .into_iter()
+            .collect(),
+    }
+    .compile()
+}
+
+/// A Gemini Live `setup` carrying the locked session.
+pub(crate) fn gemini_locked_frame(locked: &SessionConfig) -> Option<bytes::Bytes> {
+    serde_json::to_vec(&setup_from_session_config(locked))
+        .ok()
+        .map(bytes::Bytes::from)
+}
+
 #[cfg(test)]
 #[path = "config_tests.rs"]
 mod tests;

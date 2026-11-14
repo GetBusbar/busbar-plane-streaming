@@ -25,7 +25,7 @@ pub fn is_recall(input: Lent<'_, OnPieceIn>) -> bool {
 /// reply buffer itself; its `Debug` gives lengths only.
 #[derive(Default)]
 pub struct Owed {
-    bytes: Vec<u8>,
+    bytes: bytes::Bytes,
     at: usize,
     sealed: Option<SealedWrite>,
     flags: u32,
@@ -59,7 +59,7 @@ impl Owed {
         out: &mut Out<'_, OnPieceOut>,
     ) -> Result<bool, &'static str> {
         match body {
-            Body::Public(bytes) => self.owe(bytes, flags, input, out),
+            Body::Public(bytes) => self.owe(bytes::Bytes::from(bytes), flags, input, out),
             Body::Sealed(write) => {
                 *self = Owed {
                     sealed: Some(write),
@@ -74,7 +74,7 @@ impl Owed {
     /// Owe `bytes` under the `EMIT_*` `flags`, and pay what fits now.
     pub fn owe(
         &mut self,
-        bytes: Vec<u8>,
+        bytes: bytes::Bytes,
         flags: u32,
         input: Lent<'_, OnPieceIn>,
         out: &mut Out<'_, OnPieceOut>,
