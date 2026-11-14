@@ -5,6 +5,12 @@
 
 use super::peek::{base64_len, Head, Lite};
 use super::*;
+use serde_json::Value;
+
+/// The string member `key` of `v`, as a whole-frame read answers it; empty where there is none.
+fn str_at<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or_default()
+}
 
 #[test]
 fn the_counted_length_is_the_decoded_length_and_refuses_what_the_decode_refuses() {

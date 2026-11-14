@@ -3,10 +3,14 @@
 
 //! The Twilio Media Streams envelope for the telephony topology.
 
+use std::fmt;
+
 #[cfg(test)]
 use serde::Serialize;
 
-use busbar_contract::media::{base64_decode, base64_encode};
+use busbar_contract::media::base64_decode;
+use busbar_contract::media::base64_encode;
+use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::codec::ir::codec::peek::{base64_len, Head, Lite};
 use crate::codec::ir::codec::{wire, WireEvent};
@@ -16,16 +20,23 @@ const LOGGED_CHARS: usize = 64;
 
 /// `text` as a log line may carry it: escaped (no line break or control character the carrier
 /// wrote reaches the log as itself) and cut at [`LOGGED_CHARS`] characters.
-fn loggable(text: &str) -> String {
-    let mut out: String = text
-        .chars()
-        .take(LOGGED_CHARS)
-        .flat_map(char::escape_debug)
-        .collect();
-    if text.chars().nth(LOGGED_CHARS).is_some() {
-        out.push_str("...");
+struct Loggable<'a>(&'a str);
+
+impl fmt::Display for Loggable<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for c in self
+            .0
+            .chars()
+            .take(LOGGED_CHARS)
+            .flat_map(char::escape_debug)
+        {
+            fmt::Write::write_char(f, c)?;
+        }
+        if self.0.chars().nth(LOGGED_CHARS).is_some() {
+            f.write_str("...")?;
+        }
+        Ok(())
     }
-    out
 }
 
 /// Twilio's negotiated µ-law encoding string on the `start` event's media format.
@@ -42,6 +53,7 @@ pub enum TwilioError {
     /// The WS frame was not the expected Twilio JSON shape (unparseable, or a required field missing).
     Malformed,
     /// A well-formed frame carried an `event` the envelope does not model.
+    #[cfg(test)]
     UnknownEvent(String),
     /// A `media` payload was not valid base64.
     BadPayload,
@@ -61,7 +73,8 @@ impl std::fmt::Display for TwilioError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TwilioError::Malformed => write!(f, "malformed Twilio Media Streams frame"),
-            TwilioError::UnknownEvent(e) => write!(f, "unknown Twilio event: {}", loggable(e)),
+            #[cfg(test)]
+            TwilioError::UnknownEvent(e) => write!(f, "unknown Twilio event: {}", Loggable(e)),
             TwilioError::BadPayload => write!(f, "Twilio media payload is not valid base64"),
             TwilioError::FormatMismatch {
                 encoding,
@@ -70,7 +83,7 @@ impl std::fmt::Display for TwilioError {
             } => write!(
                 f,
                 "Twilio media format refused: {} {sample_rate}Hz {channels}ch is not g711_ulaw/8000Hz/mono",
-                loggable(encoding)
+                Loggable(encoding)
             ),
         }
     }
@@ -79,6 +92,7 @@ impl std::fmt::Display for TwilioError {
 impl std::error::Error for TwilioError {}
 
 /// The negotiated media format Twilio declares on its `start` event.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaFormat {
     /// The wire encoding (`audio/x-mulaw` for the passthrough carrier).
@@ -91,6 +105,7 @@ pub struct MediaFormat {
 
 /// The `start` event's carried identity + format — the one place the call's `streamSid`, Twilio's
 /// `callSid`, and the negotiated format arrive together.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TwilioStart {
     /// The `streamSid` Twilio minted for this Media Streams connection, repeated on every later frame.
@@ -103,6 +118,7 @@ pub struct TwilioStart {
 
 /// One decoded Twilio Media Streams event. Only [`TwilioEvent::Media`] carries session audio; the
 /// lifecycle variants drive the adapter, not the session pump.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TwilioEvent {
     /// The one-time handshake event, first on the socket.
@@ -137,111 +153,155 @@ pub enum TwilioEvent {
     Stop,
 }
 
+/// One inbound Twilio WS frame's event, read off the frame it borrows: what the bridge reads of
+/// it ([`TwilioEnvelope::decode`] reads the same fields, owned).
+enum Event<'l> {
+    Connected,
+    Start {
+        stream_sid: &'l str,
+        #[cfg(test)]
+        call_sid: &'l str,
+        encoding: &'l str,
+        sample_rate: u64,
+        channels: u64,
+    },
+    Media {
+        stream_sid: &'l str,
+        payload: &'l str,
+    },
+    Mark {
+        #[cfg(test)]
+        stream_sid: &'l str,
+        #[cfg(test)]
+        name: &'l str,
+    },
+    Dtmf {
+        #[cfg(test)]
+        stream_sid: &'l str,
+        #[cfg(test)]
+        digit: &'l str,
+    },
+    Stop,
+}
+
+/// The string member `key` of `v`; `None` where it is absent or no string.
+fn text<'l>(v: &'l Lite<'_>, key: &str) -> Option<&'l str> {
+    match v.get(key) {
+        Some(Lite::Str(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// The whole-number member `key` of `v`, as a whole-frame read takes it; `0` where there is none.
+fn count(v: &Lite<'_>, key: &str) -> u64 {
+    v.get(key)
+        .and_then(Lite::as_number)
+        .and_then(|(n, _)| n)
+        .unwrap_or_default()
+}
+
+/// The event `v` (a frame read whole) is; `Err` for a frame not in Twilio's shape, or an event
+/// the envelope does not model (`unknown` its name).
+fn read_event<'l>(v: &'l Lite<'_>) -> Result<Event<'l>, Option<&'l str>> {
+    let event = text(v, "event").ok_or(None)?;
+    match event {
+        "connected" => Ok(Event::Connected),
+        "start" => {
+            let start = v.get("start").ok_or(None)?;
+            let stream_sid = text(start, "streamSid")
+                .or_else(|| text(v, "streamSid"))
+                .ok_or(None)?;
+            let mf = start.get("mediaFormat").ok_or(None)?;
+            Ok(Event::Start {
+                stream_sid,
+                #[cfg(test)]
+                call_sid: text(start, "callSid").unwrap_or_default(),
+                encoding: text(mf, "encoding").unwrap_or_default(),
+                sample_rate: count(mf, "sampleRate"),
+                channels: count(mf, "channels"),
+            })
+        }
+        "media" => Ok(Event::Media {
+            stream_sid: text(v, "streamSid").unwrap_or_default(),
+            payload: v
+                .get("media")
+                .and_then(|m| text(m, "payload"))
+                .ok_or(None)?,
+        }),
+        "mark" => Ok(Event::Mark {
+            #[cfg(test)]
+            stream_sid: text(v, "streamSid").unwrap_or_default(),
+            #[cfg(test)]
+            name: v
+                .get("mark")
+                .and_then(|m| text(m, "name"))
+                .unwrap_or_default(),
+        }),
+        "dtmf" => Ok(Event::Dtmf {
+            #[cfg(test)]
+            stream_sid: text(v, "streamSid").unwrap_or_default(),
+            #[cfg(test)]
+            digit: v
+                .get("dtmf")
+                .and_then(|d| text(d, "digit"))
+                .unwrap_or_default(),
+        }),
+        "stop" => Ok(Event::Stop),
+        other => Err(Some(other)),
+    }
+}
+
 /// The Twilio envelope codec: stateless decode/encode between Twilio's JSON Media Streams frames and the realtime audio envelope.
+#[cfg(test)]
 pub struct TwilioEnvelope;
 
+#[cfg(test)]
 impl TwilioEnvelope {
     /// DECODE one inbound Twilio WS frame into a [`TwilioEvent`]. A `media` event's base64 payload is decoded into raw audio bytes.
     pub fn decode(frame: &[u8]) -> Result<TwilioEvent, TwilioError> {
-        Lite::read(frame).ok_or(TwilioError::Malformed)?;
-        let v: serde_json::Value =
-            serde_json::from_slice(frame).map_err(|_| TwilioError::Malformed)?;
-        let event = v
-            .get("event")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(TwilioError::Malformed)?;
-        match event {
-            "connected" => Ok(TwilioEvent::Connected),
-            "start" => {
-                let start = v.get("start").ok_or(TwilioError::Malformed)?;
-                let stream_sid = start
-                    .get("streamSid")
-                    .and_then(serde_json::Value::as_str)
-                    .or_else(|| v.get("streamSid").and_then(serde_json::Value::as_str))
-                    .ok_or(TwilioError::Malformed)?
-                    .to_string();
-                let call_sid = start
-                    .get("callSid")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let mf = start.get("mediaFormat").ok_or(TwilioError::Malformed)?;
-                let media_format = MediaFormat {
-                    encoding: mf
-                        .get("encoding")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    sample_rate: mf
-                        .get("sampleRate")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or_default(),
-                    channels: mf
-                        .get("channels")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or_default(),
-                };
-                Ok(TwilioEvent::Start(TwilioStart {
-                    stream_sid,
-                    call_sid,
-                    media_format,
-                }))
-            }
-            "media" => {
-                let stream_sid = v
-                    .get("streamSid")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let payload_b64 = v
-                    .get("media")
-                    .and_then(|m| m.get("payload"))
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or(TwilioError::Malformed)?;
-                let payload = base64_decode(payload_b64)
+        let v = Lite::read(frame).ok_or(TwilioError::Malformed)?;
+        match read_event(&v) {
+            Ok(Event::Connected) => Ok(TwilioEvent::Connected),
+            Ok(Event::Start {
+                stream_sid,
+                call_sid,
+                encoding,
+                sample_rate,
+                channels,
+            }) => Ok(TwilioEvent::Start(TwilioStart {
+                stream_sid: stream_sid.to_string(),
+                call_sid: call_sid.to_string(),
+                media_format: MediaFormat {
+                    encoding: encoding.to_string(),
+                    sample_rate,
+                    channels,
+                },
+            })),
+            Ok(Event::Media {
+                stream_sid,
+                payload,
+            }) => Ok(TwilioEvent::Media {
+                stream_sid: stream_sid.to_string(),
+                payload: base64_decode(payload)
                     .ok_or(TwilioError::BadPayload)?
-                    .to_vec();
-                Ok(TwilioEvent::Media {
-                    stream_sid,
-                    payload,
-                })
-            }
-            "mark" => {
-                let stream_sid = v
-                    .get("streamSid")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let name = v
-                    .get("mark")
-                    .and_then(|m| m.get("name"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                Ok(TwilioEvent::Mark { stream_sid, name })
-            }
-            "dtmf" => {
-                let stream_sid = v
-                    .get("streamSid")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let digit = v
-                    .get("dtmf")
-                    .and_then(|d| d.get("digit"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                Ok(TwilioEvent::Dtmf { stream_sid, digit })
-            }
-            "stop" => Ok(TwilioEvent::Stop),
-            other => Err(TwilioError::UnknownEvent(other.to_string())),
+                    .to_vec(),
+            }),
+            Ok(Event::Mark { stream_sid, name }) => Ok(TwilioEvent::Mark {
+                stream_sid: stream_sid.to_string(),
+                name: name.to_string(),
+            }),
+            Ok(Event::Dtmf { stream_sid, digit }) => Ok(TwilioEvent::Dtmf {
+                stream_sid: stream_sid.to_string(),
+                digit: digit.to_string(),
+            }),
+            Ok(Event::Stop) => Ok(TwilioEvent::Stop),
+            Err(Some(other)) => Err(TwilioError::UnknownEvent(other.to_string())),
+            Err(None) => Err(TwilioError::Malformed),
         }
     }
 
     /// ENCODE raw µ-law bytes into a Twilio outbound `media` envelope for a given `stream_sid`. The audio payload is standard base64.
     #[must_use]
-    #[cfg(test)]
     pub fn encode_media(stream_sid: &str, mulaw: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         Self::encode_media_into(&mut out, stream_sid, mulaw);
@@ -326,18 +386,37 @@ struct OutboundPayload {
 }
 
 /// ASSERT the negotiated media format is the locked `g711_ulaw` / 8000 Hz / mono carrier, refusing every other format.
+#[cfg(test)]
 pub fn assert_g711_ulaw(fmt: &MediaFormat) -> Result<(), TwilioError> {
-    if fmt.encoding == TWILIO_MULAW_ENCODING
-        && fmt.sample_rate == TWILIO_SAMPLE_RATE
-        && fmt.channels == TWILIO_CHANNELS
-    {
+    if is_g711_ulaw(&fmt.encoding, fmt.sample_rate, fmt.channels) {
         Ok(())
     } else {
-        Err(TwilioError::FormatMismatch {
-            encoding: fmt.encoding.clone(),
-            sample_rate: fmt.sample_rate,
-            channels: fmt.channels,
-        })
+        Err(format_mismatch(
+            &fmt.encoding,
+            fmt.sample_rate,
+            fmt.channels,
+        ))
+    }
+}
+
+/// Whether a negotiated media format is the locked `g711_ulaw` / 8000 Hz / mono carrier.
+fn is_g711_ulaw(encoding: &str, sample_rate: u64, channels: u64) -> bool {
+    encoding == TWILIO_MULAW_ENCODING
+        && sample_rate == TWILIO_SAMPLE_RATE
+        && channels == TWILIO_CHANNELS
+}
+
+/// The refusal of a negotiated media format that is not the locked carrier's.
+fn format_mismatch(encoding: &str, sample_rate: u64, channels: u64) -> TwilioError {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the refusal that ends the call names the format the carrier asked for"
+    )]
+    let encoding = encoding.to_owned();
+    TwilioError::FormatMismatch {
+        encoding,
+        sample_rate,
+        channels,
     }
 }
 
@@ -349,6 +428,9 @@ pub struct TwilioBridge {
     stream_sid: Option<String>,
     /// Whether the bridge already said, once, that it dropped model audio it could not read.
     told_unreadable: std::cell::Cell<bool>,
+    /// The frames the bridge writes, each split off as its own: one allocation the bridge reuses
+    /// once the frames written from it are dropped.
+    out: BytesMut,
 }
 
 /// What one caller frame on the telephony leg is.
@@ -380,75 +462,99 @@ impl TwilioBridge {
     }
 
     /// Read one caller frame. A start with no stream id, or in another media format, is refused; so is malformed media.
-    #[allow(clippy::wrong_self_convention)]
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "the bridge reads a frame from the caller; it converts nothing into itself"
+    )]
     pub fn from_caller(&mut self, frame: &[u8]) -> CallerStep {
         let Some(top) = Lite::read(frame) else {
             return refused(&TwilioError::Malformed);
         };
-        {
-            if top.str_at("event") == "media" {
-                let sid = top.str_at("streamSid");
-                let payload = top.get("media").and_then(|m| m.get("payload"));
-                let Some(Lite::Str(payload)) = payload else {
-                    return refused(&TwilioError::Malformed);
-                };
-                if base64_len(payload).is_none() {
-                    return refused(&TwilioError::BadPayload);
-                }
-                // A JSON-decoded payload may contain literal control characters (a
-                // source \n that base64_len skips as whitespace). Embedding them in
-                // the format! template below produces invalid JSON, so reject them.
-                if payload.bytes().any(|b| b < 0x20) {
-                    return refused(&TwilioError::BadPayload);
-                }
-                if sid.is_empty() || self.stream_sid.as_deref() != Some(sid) {
-                    return CallerStep::Nothing;
-                }
-                let append = format!(
-                    r#"{{"type":"{}","audio":"{}"}}"#,
-                    wire::INPUT_AUDIO_APPEND,
-                    payload
-                );
-                return CallerStep::Audio(WireEvent(bytes::Bytes::from(append)));
+        if top.str_at("event") == "media" {
+            let sid = top.str_at("streamSid");
+            let payload = top.get("media").and_then(|m| m.get("payload"));
+            let Some(Lite::Str(payload)) = payload else {
+                return refused(&TwilioError::Malformed);
+            };
+            if base64_len(payload).is_none() {
+                return refused(&TwilioError::BadPayload);
             }
+            // A JSON-decoded payload may contain literal control characters (a
+            // source \n that base64_len skips as whitespace). Embedding them in
+            // the append frame below produces invalid JSON, so reject them.
+            if payload.bytes().any(|b| b < 0x20) {
+                return refused(&TwilioError::BadPayload);
+            }
+            if sid.is_empty() || self.stream_sid.as_deref() != Some(sid) {
+                return CallerStep::Nothing;
+            }
+            return CallerStep::Audio(WireEvent(self.append(payload)));
         }
-        match TwilioEnvelope::decode(frame) {
-            Ok(TwilioEvent::Start(_)) if self.stream_sid.is_some() => CallerStep::Nothing,
-            Ok(TwilioEvent::Start(start)) => {
-                if start.stream_sid.is_empty() {
+        match read_event(&top) {
+            Ok(Event::Start { .. }) if self.stream_sid.is_some() => CallerStep::Nothing,
+            Ok(Event::Start {
+                stream_sid,
+                encoding,
+                sample_rate,
+                channels,
+                ..
+            }) => {
+                if stream_sid.is_empty() {
                     return refused(&TwilioError::Malformed);
                 }
-                if let Err(why) = assert_g711_ulaw(&start.media_format) {
-                    return refused(&why);
+                if !is_g711_ulaw(encoding, sample_rate, channels) {
+                    return refused(&format_mismatch(encoding, sample_rate, channels));
                 }
-                self.stream_sid = Some(start.stream_sid);
+                self.stream_sid = Some(stream_sid.to_owned());
                 CallerStep::Nothing
             }
-            Ok(TwilioEvent::Media {
+            Ok(Event::Media {
                 stream_sid,
                 payload,
             }) => {
-                if stream_sid.is_empty() || self.stream_sid.as_deref() != Some(stream_sid.as_str())
-                {
+                let Some(payload) = base64_decode(payload) else {
+                    return refused(&TwilioError::BadPayload);
+                };
+                if stream_sid.is_empty() || self.stream_sid.as_deref() != Some(stream_sid) {
                     return CallerStep::Nothing;
                 }
                 // Base64 holds no character a JSON string escapes, so the frame is written whole.
-                let append = format!(
-                    r#"{{"type":"{}","audio":"{}"}}"#,
-                    wire::INPUT_AUDIO_APPEND,
-                    base64_encode(&payload)
-                );
-                CallerStep::Audio(WireEvent(bytes::Bytes::from(append.into_bytes())))
+                let audio = base64_encode(&payload);
+                CallerStep::Audio(WireEvent(self.append(&audio)))
             }
-            Ok(TwilioEvent::Stop) => CallerStep::Stop,
-            Ok(_) | Err(TwilioError::UnknownEvent(_)) => CallerStep::Nothing,
-            Err(why) => refused(&why),
+            Ok(Event::Stop) => CallerStep::Stop,
+            Ok(Event::Connected | Event::Mark { .. } | Event::Dtmf { .. }) | Err(Some(_)) => {
+                CallerStep::Nothing
+            }
+            Err(None) => refused(&TwilioError::Malformed),
         }
+    }
+
+    /// The realtime dialect's uplink append of the base64 `audio`, written into the bridge's own
+    /// buffer.
+    fn append(&mut self, audio: &str) -> Bytes {
+        const HEAD: &[u8] = br#"{"type":""#;
+        const MIDDLE: &[u8] = br#"","audio":""#;
+        const TAIL: &[u8] = br#""}"#;
+        let kind = wire::INPUT_AUDIO_APPEND.as_bytes();
+        self.out
+            .reserve(HEAD.len() + kind.len() + MIDDLE.len() + audio.len() + TAIL.len());
+        self.out.put_slice(HEAD);
+        self.out.put_slice(kind);
+        self.out.put_slice(MIDDLE);
+        self.out.put_slice(audio.as_bytes());
+        self.out.put_slice(TAIL);
+        self.out.split().freeze()
+    }
+
+    /// Write `sid` as a JSON string into the bridge's own buffer.
+    fn put_sid(&mut self, sid: &str) -> Option<()> {
+        serde_json::to_writer((&mut self.out).writer(), sid).ok()
     }
 
     /// Rewrite one frame bound for the caller into the carrier's envelope: model audio becomes a Twilio media event.
     #[must_use]
-    pub fn to_caller(&self, frame: &[u8]) -> Option<Vec<u8>> {
+    pub fn to_caller(&mut self, frame: &[u8]) -> Option<Bytes> {
         // The frame's type is read first, borrowing it: only a frame the carrier is told of is
         // read whole.
         let head = Head::read(frame)?;
@@ -461,7 +567,14 @@ impl TwilioBridge {
         if ITEM_EVENTS.contains(&kind) {
             return None;
         }
-        let sid = self.stream_sid.as_deref()?;
+        let sid = self.stream_sid.take()?;
+        let written = self.carrier_frame(kind, frame, &sid);
+        self.stream_sid = Some(sid);
+        written
+    }
+
+    /// The carrier's frame for the far end's frame of type `kind` on the stream `sid`.
+    fn carrier_frame(&mut self, kind: &str, frame: &[u8], sid: &str) -> Option<Bytes> {
         match kind {
             "response.output_audio.delta" | "response.audio.delta" => {
                 let top = Lite::read(frame)?;
@@ -475,20 +588,20 @@ impl TwilioBridge {
                          gap, and no later such frame on this call is said"
                     );
                 }
-                let sid = serde_json::to_string(sid).expect("a string serializes");
-                Some(
-                    format!(
-                        r#"{{"event":"media","streamSid":{sid},"media":{{"payload":"{}"}}}}"#,
-                        audio?
-                    )
-                    .into_bytes(),
-                )
+                let audio = audio?;
+                self.out.put_slice(br#"{"event":"media","streamSid":"#);
+                self.put_sid(sid)?;
+                self.out.put_slice(br#","media":{"payload":""#);
+                self.out.put_slice(audio.as_bytes());
+                self.out.put_slice(br#""}}"#);
+                Some(self.out.split().freeze())
             }
-            "input_audio_buffer.speech_started" => serde_json::to_vec(&serde_json::json!({
-                "event": "clear",
-                "streamSid": sid,
-            }))
-            .ok(),
+            "input_audio_buffer.speech_started" => {
+                self.out.put_slice(br#"{"event":"clear","streamSid":"#);
+                self.put_sid(sid)?;
+                self.out.put_slice(b"}");
+                Some(self.out.split().freeze())
+            }
             _ => None,
         }
     }

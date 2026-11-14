@@ -4,7 +4,11 @@
 //! The plane's answers to the kernel plane driver: which door a claim is, and the request each
 //! session door sends its far end.
 
+use std::borrow::Cow;
+use std::fmt;
+
 use busbar_contract::abi::sdk::cred::{Cred, SealedWrite};
+use serde::Serialize;
 
 use crate::ticket::{minted_answer, CALLS_PATH, CALL_FORM_TYPE, SAFETY_IDENTIFIER_HEADER};
 
@@ -118,7 +122,7 @@ impl Door {
     /// door places busbar's own call ([`call_attempt`]), its caller named by `caller_ref` for
     /// attribution; the mint door dials nothing (`None`).
     #[must_use]
-    pub fn route(self, caller_ref: Option<&str>) -> Option<Attempt> {
+    pub fn route(self, caller_ref: Option<&str>) -> Option<Attempt<'_>> {
         let socket = |target| Attempt {
             verb: "GET",
             target,
@@ -159,13 +163,13 @@ pub const GEMINI_SOCKET_PATH: &str =
 /// A request head bound for the far end: verb and target explicit, then its head fields. The
 /// kernel adds the credential and sends it; the target is under the member's base URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Attempt {
+pub struct Attempt<'a> {
     /// The verb.
     pub verb: &'static str,
     /// The target, under the member's base URL.
     pub target: &'static str,
-    /// The head fields, in order.
-    pub fields: Vec<(&'static str, String)>,
+    /// The head fields, in order, their values the plane's own words or the caller's lent ones.
+    pub fields: Vec<(&'static str, &'a str)>,
 }
 
 /// The SDP door's far-end request head: busbar's own call to the provider, one form
@@ -173,10 +177,10 @@ pub struct Attempt {
 /// caller named for the provider's attribution of the session (`OpenAI-Safety-Identifier`, the
 /// kernel's caller reference, never the principal).
 #[must_use]
-pub fn call_attempt(caller: Option<&str>) -> Attempt {
-    let mut fields = vec![(FIELD_CONTENT_TYPE, CALL_FORM_TYPE.to_string())];
+pub fn call_attempt(caller: Option<&str>) -> Attempt<'_> {
+    let mut fields = vec![(FIELD_CONTENT_TYPE, CALL_FORM_TYPE)];
     if let Some(r) = caller.filter(|r| !r.is_empty()) {
-        fields.push((SAFETY_IDENTIFIER_HEADER, r.to_string()));
+        fields.push((SAFETY_IDENTIFIER_HEADER, r));
     }
     Attempt {
         verb: "POST",
@@ -187,7 +191,6 @@ pub fn call_attempt(caller: Option<&str>) -> Attempt {
 
 /// A caller's answer body: public bytes, or a mint's answer sealed by the SDK (it carries
 /// busbar's bearer ticket, which this plane never holds as text and cannot read back: R7).
-#[allow(missing_debug_implementations)]
 pub enum Body {
     /// Public bytes (a refusal's text).
     Public(Vec<u8>),
@@ -212,7 +215,7 @@ pub struct Reply {
     /// The status.
     pub status: u16,
     /// The head fields, in order.
-    pub fields: Vec<(&'static str, String)>,
+    pub fields: Vec<(&'static str, Cow<'static, str>)>,
     /// The body.
     pub body: Body,
 }
@@ -232,6 +235,49 @@ impl std::fmt::Debug for Reply {
     }
 }
 
+/// The OpenAI REST error envelope the realtime SDKs read, its members in name order.
+#[derive(Serialize)]
+struct ErrorEnvelope<'a> {
+    error: ErrorBody<'a>,
+}
+
+/// The envelope's `error`, its members in name order (`param` is always `null`).
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    code: &'static str,
+    message: fmt::Arguments<'a>,
+    param: (),
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+/// A refusal the door answers itself: `status`, and the OpenAI REST error envelope naming the
+/// error's `kind`, `code` and `message`.
+fn refusal(
+    status: u16,
+    kind: &'static str,
+    code: &'static str,
+    message: fmt::Arguments<'_>,
+) -> Reply {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: a refusal's body, written once for the one request it refuses"
+    )]
+    let body = serde_json::to_vec(&ErrorEnvelope {
+        error: ErrorBody {
+            code,
+            message,
+            param: (),
+            kind,
+        },
+    });
+    Reply {
+        status,
+        fields: vec![(FIELD_CONTENT_TYPE, Cow::Borrowed(JSON_CONTENT_TYPE))],
+        body: Body::Public(body.unwrap_or_default()),
+    }
+}
+
 /// The status the served plane answers a failed mint with.
 pub const MINT_FAILED_STATUS: u16 = 502;
 
@@ -239,19 +285,13 @@ pub const MINT_FAILED_STATUS: u16 = 502;
 /// the realtime SDKs read.
 #[must_use]
 pub fn mint_failed(reason: &str) -> Reply {
-    let body = serde_json::json!({"error": {
-        "message": format!("streaming ephemeral-secret mint failed: {reason}"),
-        "type": "server_error",
-        "param": null,
-        "code": "mint_failed"
-    }});
-    Reply {
-        status: MINT_FAILED_STATUS,
-        fields: vec![(FIELD_CONTENT_TYPE, JSON_CONTENT_TYPE.to_string())],
-        body: Body::Public(serde_json::to_vec(&body).unwrap_or_default()),
-    }
+    refusal(
+        MINT_FAILED_STATUS,
+        "server_error",
+        "mint_failed",
+        format_args!("streaming ephemeral-secret mint failed: {reason}"),
+    )
 }
-
 /// THE UNIT'S AUDIT ROW OF A REFUSAL the door answers itself (the plane's words for the kernel's
 /// audit chain, written under the unit's principal, which the plane never sees): an action and the
 /// resource it names. The row's outcome is `rejected`.
@@ -272,7 +312,12 @@ pub const OFFER_AUDIT_ACTION: &str = "realtime_call.offer";
 /// The audit resource naming the pool of `entry` (the scope the grant is judged under).
 #[must_use]
 pub fn pool_resource(entry: &str) -> String {
-    format!("pool:{entry}")
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the audit row of a refused request names its pool, once per refusal"
+    )]
+    let resource = format!("pool:{entry}");
+    resource
 }
 
 /// The status an SDP offer arriving as a plain request is refused with: 501 Not Implemented
@@ -283,18 +328,15 @@ pub const SDP_PLAIN_REQUEST_STATUS: u16 = 501;
 /// The refusal for an SDP offer that reached the SDP door as a plain request.
 #[must_use]
 pub fn sdp_plain_request() -> Reply {
-    let body = serde_json::json!({"error": {
-        "message": "an SDP offer opens a realtime call over the WebRTC carrier, which this \
-                    listener does not carry; send the offer to a listener serving WebRTC",
-        "type": "server_error",
-        "param": null,
-        "code": "session_carrier_required"
-    }});
-    Reply {
-        status: SDP_PLAIN_REQUEST_STATUS,
-        fields: vec![(FIELD_CONTENT_TYPE, JSON_CONTENT_TYPE.to_string())],
-        body: Body::Public(serde_json::to_vec(&body).unwrap_or_default()),
-    }
+    refusal(
+        SDP_PLAIN_REQUEST_STATUS,
+        "server_error",
+        "session_carrier_required",
+        format_args!(
+            "an SDP offer opens a realtime call over the WebRTC carrier, which this \
+             listener does not carry; send the offer to a listener serving WebRTC"
+        ),
+    )
 }
 
 /// The status a mint for a key outside the session model's grant is refused with.
@@ -305,20 +347,15 @@ pub const MINT_NOT_GRANTED_STATUS: u16 = 403;
 /// (`permission_error`, code `not_granted`), naming the entry and never the key.
 #[must_use]
 pub fn mint_not_granted(entry: &str) -> Reply {
-    let body = serde_json::json!({"error": {
-        "message": format!(
+    refusal(
+        MINT_NOT_GRANTED_STATUS,
+        "permission_error",
+        "not_granted",
+        format_args!(
             "this key is not granted the session's model `{entry}`, so no ephemeral secret is \
              minted for it"
         ),
-        "type": "permission_error",
-        "param": null,
-        "code": "not_granted"
-    }});
-    Reply {
-        status: MINT_NOT_GRANTED_STATUS,
-        fields: vec![(FIELD_CONTENT_TYPE, JSON_CONTENT_TYPE.to_string())],
-        body: Body::Public(serde_json::to_vec(&body).unwrap_or_default()),
-    }
+    )
 }
 
 /// Why a minted ticket was not answered: it is not text.
@@ -330,7 +367,7 @@ pub fn minted(ticket: &Cred, expires_at_unix: u64) -> Reply {
     match minted_answer(ticket, expires_at_unix) {
         Ok(answer) => Reply {
             status: 200,
-            fields: vec![(FIELD_CONTENT_TYPE, JSON_CONTENT_TYPE.to_string())],
+            fields: vec![(FIELD_CONTENT_TYPE, Cow::Borrowed(JSON_CONTENT_TYPE))],
             body: Body::Sealed(answer),
         },
         Err(_) => mint_failed(MINTED_NOT_TEXT),

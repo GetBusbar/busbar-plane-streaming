@@ -80,8 +80,7 @@ fn the_locked_setup_is_told_in_gemini_shape() {
 /// Gemini Live has no in-band session ceiling error frame.
 #[test]
 fn a_gemini_session_is_told_no_in_band_error() {
-    let framed =
-        GeminiLiveCodec.ceiling_frame("session_expired", "the session reached its ceiling");
+    let framed = GeminiLiveCodec.ceiling_frame("session_expired", 1800);
     assert!(framed.is_none(), "{framed:?}");
 }
 
@@ -472,7 +471,7 @@ fn proto_audio_names_are_accepted_at_every_consumed_level() {
             for mime in ["mimeType", "mime_type"] {
                 let mut blob = serde_json::Map::new();
                 blob.insert(mime.into(), json!("audio/pcm;rate=16000"));
-                blob.insert("data".into(), json!(b64(&[0; 32_000])));
+                blob.insert("data".into(), json!(b64(&vec![0; 32_000])));
                 let mut input = serde_json::Map::new();
                 input.insert(chunks.into(), json!([blob]));
                 let mut top = serde_json::Map::new();
@@ -686,9 +685,10 @@ fn audit_mime_and_client_content() {
 #[test]
 fn audit_billing_parse_skips_payloads_and_bounds_nodes() {
     let frame = br#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"secret audio"}}]}},"usageMetadata":{"promptTokenCount":3}}"#;
-    let value = meter_value(frame).unwrap();
-    assert!(value.get("serverContent").is_none());
-    assert_eq!(value["usageMetadata"]["promptTokenCount"], 3);
+    assert!(
+        matches!(GeminiLiveCodec.meter_down(frame).as_slice(), [Metered::Usage(u)] if u.text_in == 3 && !u.floor),
+        "the report is read past the payload it skips"
+    );
     let frame = format!(
         "{{\"toolCall\":{{\"functionCalls\":[{}]}}}}",
         vec!["0"; super::super::peek::MAX_LITE_NODES].join(",")

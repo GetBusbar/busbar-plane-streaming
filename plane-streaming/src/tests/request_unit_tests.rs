@@ -63,7 +63,7 @@ fn a_minted_ticket_is_answered_in_the_shape_sdks_read() {
     assert_eq!(reply.status, 200);
     assert_eq!(
         reply.fields,
-        vec![("content-type", "application/json".to_string())]
+        vec![("content-type", "application/json".into())]
     );
     assert!(
         matches!(reply.body, crate::driven::Body::Sealed(_)),
@@ -148,7 +148,7 @@ fn a_key_outside_the_session_models_grant_gets_no_ticket() {
     assert_eq!(reply.status, 403);
     assert_eq!(
         reply.fields,
-        vec![("content-type", "application/json".to_string())]
+        vec![("content-type", "application/json".into())]
     );
     let v: serde_json::Value =
         serde_json::from_slice(&crate::tests::body_bytes(reply.body)).expect("json");

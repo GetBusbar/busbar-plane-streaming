@@ -32,16 +32,6 @@ impl AudioFormat {
         }
     }
 
-    /// The GA format object used by `audio.input.format` and `audio.output.format`.
-    #[must_use]
-    pub fn ga_format(self) -> serde_json::Value {
-        match self {
-            AudioFormat::Pcm16 => serde_json::json!({ "type": "audio/pcm", "rate": 24_000 }),
-            AudioFormat::G711Ulaw => serde_json::json!({ "type": "audio/pcmu" }),
-            AudioFormat::Pcm16At16k => serde_json::json!({ "type": "audio/pcm", "rate": 16_000 }),
-        }
-    }
-
     /// Parse a dialect wire token into a format, or `None` for an unrecognized one. `g711_alaw` is not supported.
     #[must_use]
     pub fn from_wire(s: &str) -> Option<Self> {

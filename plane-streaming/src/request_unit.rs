@@ -155,10 +155,10 @@ impl RequestUnit {
     }
 
     /// Answer a completed mint with its sealed ticket and expiry, or explain the mint failure.
-    pub fn minted(&mut self, result: Result<Minted, String>) -> Answer {
+    pub fn minted(&mut self, result: Result<Minted, &str>) -> Answer {
         let reply = match result {
             Ok(m) => minted(&m.ticket, m.expires_at_unix),
-            Err(reason) => mint_failed(&reason),
+            Err(reason) => mint_failed(reason),
         };
         self.answer(reply)
     }

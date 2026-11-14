@@ -75,6 +75,7 @@ mod config;
     )
 )]
 mod driven;
+mod lifecycle;
 mod meta;
 /// What an `on_piece` answer owes the reply buffer across re-calls, and the one settle of its buffers.
 // busbar:request-path

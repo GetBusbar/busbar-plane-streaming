@@ -244,7 +244,7 @@ fn plane() -> Plane {
         sessions: Mutex::new(Sessions::default()),
         wake: None,
         driver: Mutex::new((Ticket::NONE, 0)),
-        arrived: Mutex::new(HashMap::new()),
+        arrived: Mutex::new(foldhash::HashMap::default()),
     }
 }
 

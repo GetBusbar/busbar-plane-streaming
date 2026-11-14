@@ -13,7 +13,7 @@ use crate::codec::ir::usage::IrDuplexUsage;
 use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
 use crate::meta;
 use crate::session::{class_amounts, TurnCounters};
-use crate::session_pump::{SessionPump, TurnSink};
+use crate::session_pump::{Outbound, SessionPump, TurnSink};
 use crate::splice::LockedKeys;
 
 /// The billable classes a session reports, in the tail's order (their index is the class a unit
@@ -40,14 +40,19 @@ pub struct CumulativeUnits(pub [u64; CLASSES.len()]);
 
 impl CumulativeUnits {
     /// The units as the door reports them: (class index, amount), the zero classes left out.
+    pub fn reported_counts(self) -> impl Iterator<Item = (u32, u64)> {
+        self.0
+            .into_iter()
+            .enumerate()
+            .filter(|(_, n)| *n != 0)
+            .map(|(i, n)| (i as u32, n))
+    }
+
+    /// The units as the door reports them, as a list of their own: the tests' reading.
+    #[cfg(test)]
     #[must_use]
     pub fn reported(&self) -> Vec<(u32, u64)> {
-        self.0
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| **n != 0)
-            .map(|(i, n)| (i as u32, *n))
-            .collect()
+        self.reported_counts().collect()
     }
 }
 
@@ -67,11 +72,20 @@ impl TurnSink for CumulativeUnits {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     /// Frames bound for the far end, in order.
-    pub to_far_end: Vec<Vec<u8>>,
+    pub to_far_end: Vec<Bytes>,
     /// Frames bound for the caller, in order.
-    pub to_caller: Vec<Vec<u8>>,
+    pub to_caller: Vec<Bytes>,
     /// The session ends after these frames.
     pub end: bool,
+}
+
+impl Plan {
+    /// Empty again, keeping the room its frame lists hold.
+    pub fn clear(&mut self) {
+        self.to_far_end.clear();
+        self.to_caller.clear();
+        self.end = false;
+    }
 }
 
 /// ONE LIVE SESSION over the far end's codec `C`.
@@ -80,6 +94,8 @@ pub struct SessionUnit<C> {
     pump: SessionPump<C>,
     units: CumulativeUnits,
     twilio: Option<TwilioBridge>,
+    /// What the pump's frame plans, reused frame to frame.
+    outbound: Outbound,
     /// The far end has been sent the locked session the telephony carrier's start called for.
     locked_told: bool,
     /// The far end reported usage the reader could not read; not yet reported to the kernel.
@@ -88,6 +104,18 @@ pub struct SessionUnit<C> {
     /// report could not be read.
     floored: bool,
     ended: bool,
+}
+
+/// The frames the pump bound for the caller, `frames`, as the caller's side carries them (the
+/// telephony carrier's envelope, where the session has one), pushed onto `to`.
+fn relay(twilio: &mut Option<TwilioBridge>, frames: &mut Vec<WireEvent>, to: &mut Vec<Bytes>) {
+    for w in frames.drain(..) {
+        let frame = match twilio.as_mut() {
+            Some(bridge) => bridge.to_caller(&w.0),
+            None => Some(w.0),
+        };
+        to.extend(frame);
+    }
 }
 
 impl<C> SessionUnit<C>
@@ -101,13 +129,13 @@ where
             pump: SessionPump::new(codec, Some(locked)),
             units: CumulativeUnits::default(),
             twilio: telephony.then(TwilioBridge::default),
+            outbound: Outbound::default(),
             locked_told: false,
             unreadable: false,
             floored: false,
             ended: false,
         }
     }
-
     /// The session's cumulative units, per class in [`CLASSES`] order: every closed turn's, and
     /// the open turn's running counts (its uplink audio and the tool calls it opened so far).
     #[must_use]
@@ -121,78 +149,82 @@ where
     }
 
     /// The locked session, once, for a native socket's initial upstream request.
-    pub fn initial_lock(&mut self) -> Option<Vec<u8>> {
+    pub fn initial_lock(&mut self) -> Option<Bytes> {
         if std::mem::replace(&mut self.locked_told, true) {
             return None;
         }
-        self.pump.locked_update().map(|w| Vec::from(w.0))
+        self.pump.locked_update().map(|w| w.0)
     }
 
-    fn caller_frames(&self, frames: Vec<WireEvent>) -> Vec<Vec<u8>> {
-        frames
-            .into_iter()
-            .filter_map(|w| match &self.twilio {
-                Some(bridge) => bridge.to_caller(&w.0),
-                None => Some(Vec::from(w.0)),
-            })
-            .collect()
-    }
-
-    /// A piece from the caller.
-    #[allow(clippy::wrong_self_convention)]
-    pub fn from_caller(&mut self, bytes: &[u8]) -> Plan {
+    /// A piece from the caller: its frames pushed onto `plan`.
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "the session reads a piece from the caller; it converts nothing into itself"
+    )]
+    pub fn from_caller_into(&mut self, bytes: &[u8], plan: &mut Plan) {
         if self.ended {
-            return Plan::default();
+            return;
         }
-        let (frame, mut to_far_end) = match self.twilio.as_mut() {
-            None => (Some(WireEvent(Bytes::copy_from_slice(bytes))), Vec::new()),
+        let frame = match self.twilio.as_mut() {
+            None => Some(WireEvent(Bytes::copy_from_slice(bytes))),
             Some(bridge) => {
                 let step = bridge.from_caller(bytes);
                 let started = bridge.started();
                 let frame = match step {
                     CallerStep::Audio(w) => Some(w),
-                    CallerStep::Stop | CallerStep::Refused => return self.end(),
+                    CallerStep::Stop | CallerStep::Refused => {
+                        self.end_session();
+                        plan.end = true;
+                        return;
+                    }
                     CallerStep::Nothing => None,
                 };
-                let mut told = Vec::new();
                 if started && !self.locked_told {
                     self.locked_told = true;
-                    told.extend(self.pump.locked_update().map(|w| Vec::from(w.0)));
+                    plan.to_far_end
+                        .extend(self.pump.locked_update().map(|w| w.0));
                 }
-                (frame, told)
+                frame
             }
         };
         if let Some(frame) = frame {
-            let out = self.pump.on_client_frame(frame);
-            to_far_end.extend(out.upstream.into_iter().map(|w| Vec::from(w.0)));
-        }
-        Plan {
-            to_far_end,
-            to_caller: Vec::new(),
-            end: false,
+            self.outbound.clear();
+            self.pump.client_frame(frame, &mut self.outbound);
+            plan.to_far_end
+                .extend(self.outbound.upstream.drain(..).map(|w| w.0));
         }
     }
 
-    /// A piece from the far end.
-    #[allow(clippy::wrong_self_convention)]
-    pub fn from_far_end(&mut self, bytes: &[u8]) -> Plan {
+    /// A piece from the far end: its frames pushed onto `plan`.
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "the session reads a piece from the far end; it converts nothing into itself"
+    )]
+    pub fn from_far_end_into(&mut self, bytes: &[u8], plan: &mut Plan) {
         if self.ended {
-            return Plan::default();
+            return;
         }
-        let out = self
-            .pump
-            .on_server_frame(WireEvent(Bytes::copy_from_slice(bytes)), &mut self.units);
-        let to_caller = self.caller_frames(out.downlink);
-        if out.usage_unreadable {
+        self.outbound.clear();
+        self.pump.server_frame(
+            WireEvent(Bytes::copy_from_slice(bytes)),
+            &mut self.units,
+            &mut self.outbound,
+        );
+        relay(
+            &mut self.twilio,
+            &mut self.outbound.downlink,
+            &mut plan.to_caller,
+        );
+        if self.outbound.usage_unreadable {
             self.unreadable = true;
             self.floored = true;
         }
+        plan.to_far_end
+            .extend(self.outbound.upstream.drain(..).map(|w| w.0));
         // A turn sink that refuses to continue ends the session once the frame is relayed.
-        let end = out.close && self.end().end;
-        Plan {
-            to_far_end: out.upstream.into_iter().map(|w| Vec::from(w.0)).collect(),
-            to_caller,
-            end,
+        if self.outbound.close {
+            self.end_session();
+            plan.end = true;
         }
     }
 
@@ -209,23 +241,70 @@ where
     }
 
     /// The session reached the wall-clock ceiling of `ceiling_secs` its host measured: it is
-    /// told why, in its dialect, and ends.
-    pub fn close_at_ceiling(&mut self, ceiling_secs: u64) -> Plan {
+    /// told why, in its dialect, and ends; its frames pushed onto `plan`.
+    pub fn close_at_ceiling_into(&mut self, ceiling_secs: u64, plan: &mut Plan) {
         if self.ended {
-            return Plan::default();
+            return;
         }
         let told = self.pump.ceiling_error(ceiling_secs);
-        let mut plan = self.end();
-        plan.to_caller = self.caller_frames(told.into_iter().collect());
-        plan
+        self.end_session();
+        plan.end = true;
+        self.outbound.clear();
+        self.outbound.downlink.extend(told);
+        relay(
+            &mut self.twilio,
+            &mut self.outbound.downlink,
+            &mut plan.to_caller,
+        );
     }
 
     /// The session ends: its open turn settles once.
-    pub fn end(&mut self) -> Plan {
+    pub fn end_session(&mut self) {
         if !self.ended {
             self.ended = true;
             self.pump.settle_open_turn(&mut self.units);
         }
+    }
+}
+
+/// The by-value readings the tests drive a session with.
+#[cfg(test)]
+impl<C> SessionUnit<C>
+where
+    C: DuplexReader + LockedKeys,
+{
+    /// A piece from the caller.
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "the session reads a piece from the caller; it converts nothing into itself"
+    )]
+    pub fn from_caller(&mut self, bytes: &[u8]) -> Plan {
+        let mut plan = Plan::default();
+        self.from_caller_into(bytes, &mut plan);
+        plan
+    }
+
+    /// A piece from the far end.
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "the session reads a piece from the far end; it converts nothing into itself"
+    )]
+    pub fn from_far_end(&mut self, bytes: &[u8]) -> Plan {
+        let mut plan = Plan::default();
+        self.from_far_end_into(bytes, &mut plan);
+        plan
+    }
+
+    /// The session reached its wall-clock ceiling.
+    pub fn close_at_ceiling(&mut self, ceiling_secs: u64) -> Plan {
+        let mut plan = Plan::default();
+        self.close_at_ceiling_into(ceiling_secs, &mut plan);
+        plan
+    }
+
+    /// The session ends.
+    pub fn end(&mut self) -> Plan {
+        self.end_session();
         Plan {
             end: true,
             ..Plan::default()
