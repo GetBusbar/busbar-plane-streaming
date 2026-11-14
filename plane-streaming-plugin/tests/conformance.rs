@@ -81,7 +81,7 @@ fn declared_network_schemes_match_the_actual_streaming_statement() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    expected.sort();
+    expected.sort_unstable();
     expected.dedup();
     let mut actual: Vec<_> = statement
         .needs
@@ -89,7 +89,7 @@ fn declared_network_schemes_match_the_actual_streaming_statement() {
         .filter(|n| !n.transport.is_empty())
         .map(|n| n.transport.as_str())
         .collect();
-    actual.sort();
+    actual.sort_unstable();
     actual.dedup();
     assert_eq!(actual, expected);
 }

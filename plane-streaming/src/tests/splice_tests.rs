@@ -58,7 +58,7 @@ fn gemini_vad_disabled_and_barge_in_disabled_remain_locked() {
 }
 
 fn rule(set: serde_json::Value) -> Rule {
-    Rule {
+    RuleSpec {
         at: "session",
         cut: vec!["instructions", "tools"],
         cut_under: Vec::new(),
@@ -69,6 +69,7 @@ fn rule(set: serde_json::Value) -> Rule {
         proto_names: false,
         caps: Vec::new(),
     }
+    .compile()
 }
 
 fn text(b: &[u8]) -> String {
@@ -324,7 +325,7 @@ fn a_frame_repeating_the_governed_member_is_refused_never_amplified() {
 #[test]
 fn the_ceiling_error_event_states_its_error_type() {
     let frame = OpenAiRealtimeCodec
-        .ceiling_frame("session_expired", "the session reached its ceiling")
+        .ceiling_frame("session_expired", 1800)
         .expect("OpenAI Realtime has an in-band error");
     let v: Value = serde_json::from_slice(&frame).expect("json");
     assert_eq!(v["type"], "error");

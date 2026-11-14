@@ -64,7 +64,7 @@ fn call_frames(id: &str, name: &str, args: &str) -> [WireEvent; 3] {
 fn a_usage_report_closes_the_turn_with_its_counters_and_the_session_continues() {
     let mut p = pump();
     let mut sink = Turns::default();
-    let b64 = busbar_contract::media::base64_encode(&[0u8; 48_000]);
+    let b64 = busbar_contract::media::base64_encode(&vec![0u8; 48_000]);
     let up = p.on_client_frame(wire(serde_json::json!({
         "type":"input_audio_buffer.append","audio": b64
     })));
@@ -359,7 +359,7 @@ fn twenty_turns_of_1050_ms_bill_21_audio_seconds_not_40() {
     let mut p = pump();
     let mut sink = Turns::default();
 
-    let b64 = busbar_contract::media::base64_encode(&[0u8; 1050 * 48]);
+    let b64 = busbar_contract::media::base64_encode(&vec![0u8; 1050 * 48]);
     for _ in 0..20 {
         let _ = p.on_client_frame(wire(serde_json::json!({
             "type":"input_audio_buffer.append","audio": b64
@@ -783,7 +783,7 @@ fn a_user_items_input_audio_part_is_counted_as_uplink_audio() {
             serde_json::json!({"type":"conversation.item.create","item":{
             "type":"message","role":"user","content":[
                 {"type":"input_text","text":"hello"},
-                {"type":"input_audio","audio": busbar_contract::media::base64_encode(&[0u8; 48_000])}
+                {"type":"input_audio","audio": busbar_contract::media::base64_encode(&vec![0u8; 48_000])}
             ]}}),
         );
         assert_eq!(

@@ -19,7 +19,7 @@ fn json(v: serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(&v).expect("json")
 }
 
-fn text(frames: &[Vec<u8>]) -> String {
+fn text(frames: &[Bytes]) -> String {
     frames
         .iter()
         .map(|f| String::from_utf8_lossy(f).into_owned())

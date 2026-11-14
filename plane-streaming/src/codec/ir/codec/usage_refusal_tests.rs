@@ -2,7 +2,7 @@
 
 use super::gemini::GeminiLiveCodec;
 use super::*;
-use serde_json::json;
+use serde_json::{json, Value};
 
 fn wire(v: &Value) -> Vec<u8> {
     v.to_string().into_bytes()

@@ -3,8 +3,13 @@
 
 //! The meter's frame reads answer as the whole-frame reads they stand in for: the base64 length is
 
-use super::peek::{base64_len, head_of, member, Head, Lite, MAX_LITE_NODES};
-use super::*;
+use super::peek::{base64_len, Head, Lite};
+use serde_json::Value;
+
+/// The string member `key` of `v`, as a whole-frame read answers it; empty where there is none.
+fn str_at<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or_default()
+}
 
 #[test]
 fn the_counted_length_is_the_decoded_length_and_refuses_what_the_decode_refuses() {

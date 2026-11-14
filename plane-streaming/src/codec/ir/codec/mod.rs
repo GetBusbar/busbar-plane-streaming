@@ -3,12 +3,13 @@
 
 //! The meter's reads: what a live session reads off each frame, in each dialect.
 
+use std::fmt;
+
 use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
-use serde_json::Value;
 
 pub mod peek;
-use peek::{base64_len, head_type, Lite};
+use peek::{base64_len, Head, Lite, Spelled};
 
 /// The dialect wire `type` tokens the meter reads — named once here.
 pub(crate) mod wire {
@@ -38,38 +39,66 @@ pub enum Metered {
     ToolOpen,
 }
 
-fn str_at<'a>(v: &'a Value, key: &str) -> &'a str {
-    v.get(key).and_then(Value::as_str).unwrap_or_default()
-}
+/// The most characters of an unreadable value a log line repeats.
+const SPELLED_CHARS: usize = 64;
 
 /// One output token per this many bytes of an unreadable usage report: the llm plane's floor conversion.
 const FLOOR_BYTES_PER_TOKEN: u64 = 4;
 
+/// Why a usage report is unreadable, in the words the floor's log line says, the unreadable
+/// value named by its spelling (its first [`SPELLED_CHARS`] characters).
+#[derive(Clone, Copy)]
+pub(crate) enum Unreadable<'l, 'a> {
+    /// Words of the reader's own.
+    Said(&'static str),
+    /// A billed count that is present but is no count.
+    NotCount(&'static str, &'l Lite<'a>),
+    /// A usage member that is present but is no object.
+    NotObject(&'static str, &'l Lite<'a>),
+}
+
+impl fmt::Display for Unreadable<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Unreadable::Said(words) => f.write_str(words),
+            Unreadable::NotCount(key, v) => write!(
+                f,
+                "usage field `{key}` is present but is not a count: {}",
+                Spelled(v, SPELLED_CHARS)
+            ),
+            Unreadable::NotObject(member, v) => write!(
+                f,
+                "usage `{member}` is present but is not an object: {}",
+                Spelled(v, SPELLED_CHARS)
+            ),
+        }
+    }
+}
+
 /// Read one BILLED count: an absent object, an absent field or a JSON `null` is 0 (no such quantity was reported).
-fn billed_count(o: Option<&Value>, key: &str) -> Result<u64, String> {
+fn billed_count<'l, 'a>(
+    o: Option<&'l Lite<'a>>,
+    key: &'static str,
+) -> Result<u64, Unreadable<'l, 'a>> {
     match o.and_then(|x| x.get(key)) {
-        None => Ok(0),
-        Some(v) if v.is_null() => Ok(0),
-        Some(v) => crate::codec::ir::usage::read_count_u64(v).ok_or_else(|| {
-            let spelling: String = v.to_string().chars().take(64).collect();
-            format!("usage field `{key}` is present but is not a count: {spelling}")
-        }),
+        None | Some(Lite::Null) => Ok(0),
+        Some(v) => crate::codec::ir::usage::read_count_u64(v).ok_or(Unreadable::NotCount(key, v)),
     }
 }
 
 /// A present usage report `u` that is not an object: unreadable, never an all-zero report. The error is handled by the caller through the billing floor.
-pub(crate) fn usage_object(u: &Value, member: &str) -> Result<(), String> {
-    if u.is_object() {
+pub(crate) fn usage_object<'l, 'a>(
+    u: &'l Lite<'a>,
+    member: &'static str,
+) -> Result<(), Unreadable<'l, 'a>> {
+    if matches!(u, Lite::Obj(_)) && u.as_number().is_none() {
         return Ok(());
     }
-    let spelling: String = u.to_string().chars().take(64).collect();
-    Err(format!(
-        "usage `{member}` is present but is not an object: {spelling}"
-    ))
+    Err(Unreadable::NotObject(member, u))
 }
 
 /// What an unreadable usage report bills (spend is always attributed and nothing is silent): the byte-derived floor is attributed to output text.
-pub(crate) fn usage_floor(report_len: usize, message: &str) -> IrDuplexUsage {
+pub(crate) fn usage_floor(report_len: usize, message: impl fmt::Display) -> IrDuplexUsage {
     busbar_contract::diag_warn!(
         busbar_contract::diagnostic::USAGE_TAP_DECODE_FAILED,
         delivered = report_len,
@@ -89,22 +118,10 @@ pub trait DuplexReader {
     /// uplink append, so the carrier's own count of its audio is the count a re-read would make.
     const KNOWN_APPEND: bool = false;
 
-    /// The top-level member names a far-end frame's head is read for ([`Head::read_naming`]):
-    /// a frame that names one is one [`Self::meter_head`] may meter.
-    const METERED_MEMBERS: &'static [&'static str] = &[];
-
-    /// What a far-end frame says that a session meters; empty for a frame that says none of it.
-    #[cfg(test)]
-    fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
-        self.meter_head(
-            Head::read_naming(frame, Self::METERED_MEMBERS).as_ref(),
-            frame,
-        )
-    }
-
-    /// [`Self::meter_down`] of `frame` whose head the caller already read as `head` (`None`: it
-    /// is not a JSON object).
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8]) -> Vec<Metered>;
+    /// What a far-end frame whose head the caller already read as `head` (`None`: it is not a
+    /// JSON object) says that a session meters, pushed onto `out` in the order the frame says
+    /// it; nothing for a frame that says none of it.
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>);
 
     /// The uplink audio of a caller frame read whole as `top`: each blob's stated format (`None`:
     fn uplink_audio(
@@ -112,6 +129,22 @@ pub trait DuplexReader {
         top: &Lite<'_>,
         admit: &mut dyn FnMut(Option<AudioFormat>, usize),
     ) -> Result<(), crate::splice::Unmeterable>;
+}
+
+/// What a far-end frame says that a session meters, as a list of its own: the tests' reading.
+#[cfg(test)]
+pub(crate) trait MeterDown {
+    /// [`DuplexReader::meter_head`] of a frame read here, into a list of its own.
+    fn meter_down(&self, frame: &[u8]) -> Vec<Metered>;
+}
+
+#[cfg(test)]
+impl<R: DuplexReader + ?Sized> MeterDown for R {
+    fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
+        let mut out = Vec::new();
+        self.meter_head(Head::read(frame).as_ref(), frame, &mut out);
+        out
+    }
 }
 
 /// THE OpenAI Realtime GA DIALECT CODEC. A unit struct: stateless and shareable.
@@ -122,51 +155,46 @@ impl DuplexReader for OpenAiRealtimeCodec {
     const KNOWN_APPEND: bool = true;
 
     /// A `response.done` (its usage), an `error`, and a `response.output_item.added` that adds a function call are the billable events.
-    fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
-        let metered = head_type(frame).is_none_or(|ty| {
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
+        let metered = head.is_none_or(|h| {
             matches!(
                 ty.as_deref(),
                 Some(wire::RESPONSE_DONE | wire::ERROR | wire::OUTPUT_ITEM_ADDED)
             )
         });
         if !metered {
-            return Vec::new();
+            return;
         }
-        if Lite::read(frame).is_none() {
-            return if head_type(frame).is_some_and(|ty| ty.as_deref() == Some(wire::RESPONSE_DONE))
-            {
-                vec![Metered::Usage(usage_floor(
+        let Some(v) = Lite::read(frame) else {
+            if head.is_some_and(|h| h.ty.as_deref() == Some(wire::RESPONSE_DONE)) {
+                out.push(Metered::Usage(usage_floor(
                     frame.len(),
                     "the response exceeds the bounded JSON reader",
-                ))]
-            } else {
-                Vec::new()
-            };
-        }
-        let Ok(v) = serde_json::from_slice::<Value>(frame) else {
-            return Vec::new();
+                )));
+            }
+            return;
         };
-        match str_at(&v, "type") {
+        match v.str_at("type") {
             wire::OUTPUT_ITEM_ADDED
-                if v.get("item").map_or("", |item| str_at(item, "type")) == wire::ITEM_FN_CALL =>
+                if v.get("item").map_or("", |item| item.str_at("type")) == wire::ITEM_FN_CALL =>
             {
-                vec![Metered::ToolOpen]
+                out.push(Metered::ToolOpen);
             }
 
-            wire::RESPONSE_DONE => vec![Metered::Usage(
+            wire::RESPONSE_DONE => out.push(Metered::Usage(
                 match v
                     .get("response")
                     .and_then(|r| r.get("usage"))
-                    .filter(|u| !u.is_null())
+                    .filter(|u| !matches!(u, Lite::Null))
                     .map(extract_usage)
                     .transpose()
                 {
                     Ok(usage) => usage.unwrap_or_default(),
-                    Err(message) => usage_floor(frame.len(), &message),
+                    Err(message) => usage_floor(frame.len(), message),
                 },
-            )],
-            wire::ERROR => vec![Metered::Error],
-            _ => Vec::new(),
+            )),
+            wire::ERROR => out.push(Metered::Error),
+            _ => {}
         }
     }
 
@@ -250,7 +278,7 @@ fn item_audio(
 }
 
 /// Extract the split token classes from a `response.done.usage` object (audio vs text are attributed separately).
-fn extract_usage(u: &Value) -> Result<IrDuplexUsage, String> {
+fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l, 'a>> {
     usage_object(u, "usage")?;
     let ind = u.get("input_token_details");
     let outd = u.get("output_token_details");

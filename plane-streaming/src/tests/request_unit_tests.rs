@@ -63,7 +63,7 @@ fn a_minted_ticket_is_answered_in_the_shape_sdks_read() {
     assert_eq!(reply.status, 200);
     assert_eq!(
         reply.fields,
-        vec![("content-type", "application/json".to_string())]
+        vec![("content-type", "application/json".into())]
     );
     assert!(
         matches!(reply.body, crate::driven::Body::Sealed(_)),
@@ -92,7 +92,7 @@ fn a_minted_ticket_is_answered_in_the_shape_sdks_read() {
 fn a_refused_mint_keeps_the_served_text() {
     let mut unit = RequestUnit::open(Door::Mint, locked()).expect("a request door");
     let _ = unit.on_piece(piece(From::Caller, b"", true));
-    let Answer::ToCaller(reply) = unit.minted(Err("no principal".into())) else {
+    let Answer::ToCaller(reply) = unit.minted(Err("no principal")) else {
         panic!("answered");
     };
     assert_eq!(reply.status, 502);
@@ -148,7 +148,7 @@ fn a_key_outside_the_session_models_grant_gets_no_ticket() {
     assert_eq!(reply.status, 403);
     assert_eq!(
         reply.fields,
-        vec![("content-type", "application/json".to_string())]
+        vec![("content-type", "application/json".into())]
     );
     let v: serde_json::Value =
         serde_json::from_slice(&crate::tests::body_bytes(reply.body)).expect("json");
