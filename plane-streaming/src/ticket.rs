@@ -51,11 +51,11 @@ pub fn minted_answer(ticket: &Cred, expires_at_unix: u64) -> Result<SealedWrite,
 
 /// The record stored with a ticket: the session config its session is locked to.
 pub fn ticket_record(locked: &SessionConfig) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(locked).map_err(unserialized)
+    serde_json::to_vec(locked).map_err(|e| unserialized(&e))
 }
 
 /// Why the locked session could not be written: the words a failed mint or call is told in.
-fn unserialized(e: serde_json::Error) -> String {
+fn unserialized(e: &serde_json::Error) -> String {
     #[expect(
         clippy::disallowed_methods,
         reason = "error: the words of a mint or call that fails because its session does not serialize"
@@ -71,13 +71,17 @@ pub use crate::codec::ir::config::locked_by;
 /// description fills.
 pub fn call_form(locked: &SessionConfig) -> Result<Vec<u8>, String> {
     let session = serde_json::to_vec(&serde_json::Value::Object(locked.ga_session()))
-        .map_err(unserialized)?;
+        .map_err(|e| unserialized(&e))?;
     let mut lead = Vec::with_capacity(session.len() + 256);
-    lead.extend_from_slice(concat!("--", form_boundary!(), "\r\n").as_bytes());
+    lead.extend_from_slice(b"--");
+    lead.extend_from_slice(FORM_BOUNDARY.as_bytes());
+    lead.extend_from_slice(b"\r\n");
     lead.extend_from_slice(b"Content-Disposition: form-data; name=\"session\"\r\n");
     lead.extend_from_slice(b"Content-Type: application/json\r\n\r\n");
     lead.extend_from_slice(&session);
-    lead.extend_from_slice(concat!("\r\n--", form_boundary!(), "\r\n").as_bytes());
+    lead.extend_from_slice(b"\r\n--");
+    lead.extend_from_slice(FORM_BOUNDARY.as_bytes());
+    lead.extend_from_slice(b"\r\n");
     lead.extend_from_slice(b"Content-Disposition: form-data; name=\"sdp\"\r\n");
     lead.extend_from_slice(b"Content-Type: ");
     lead.extend_from_slice(SDP_CONTENT_TYPE.as_bytes());
