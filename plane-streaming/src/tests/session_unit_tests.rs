@@ -334,3 +334,122 @@ fn an_unreadable_usage_report_bills_the_floor_and_is_reported_once() {
     assert!(s.take_unreadable(), "the door is told");
     assert!(!s.take_unreadable(), "once");
 }
+
+/// The call-constant `streamSid` is JSON-escaped once per call, not once per model audio frame,
+/// and each downlink frame's head is read once (the meter and the envelope share it). The frames
+/// the caller receives are byte-identical either way, also for a sid that needs escaping.
+#[test]
+fn twilio_down_escapes_sid_once_per_call() {
+    use crate::counts::{get, HEAD_READS, SID_ESCAPES};
+    for (sid, sid_json) in [("MZ1", r#""MZ1""#), ("MZ\"q\\1", r#""MZ\"q\\1""#)] {
+        let mut s = telephony();
+        let escapes = get(&SID_ESCAPES);
+        let _ = s.from_caller(&json(serde_json::json!({"event":"start","start":{
+            "streamSid":sid,"callSid":"CA1",
+            "mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}})));
+        let delta = json(serde_json::json!({"type":"response.output_audio.delta","delta":"AQID"}));
+        let heads = get(&HEAD_READS);
+        let mut down = Vec::new();
+        for _ in 0..500 {
+            down.extend(s.from_far_end(&delta).to_caller);
+        }
+        assert_eq!(
+            get(&HEAD_READS) - heads,
+            500,
+            "one head read per downlink frame"
+        );
+        let barge = json(
+            serde_json::json!({"type":"input_audio_buffer.speech_started",
+            "audio_start_ms":0,"item_id":"it1"}),
+        );
+        let clear = s.from_far_end(&barge).to_caller;
+        assert_eq!(
+            get(&SID_ESCAPES) - escapes,
+            1,
+            "the streamSid is escaped once per call"
+        );
+        let media =
+            format!(r#"{{"event":"media","streamSid":{sid_json},"media":{{"payload":"AQID"}}}}"#);
+        assert_eq!(down.len(), 500);
+        assert!(
+            down.iter().all(|f| f == media.as_bytes()),
+            "{:?}",
+            text(&down[..1])
+        );
+        assert_eq!(
+            text(&clear),
+            format!(r#"{{"event":"clear","streamSid":{sid_json}}}"#)
+        );
+    }
+}
+
+/// Each 20 ms uplink frame is read once and base64-scanned once: the bridge hands the count it
+/// already made to the pump rather than the pump re-reading the append the bridge just wrote.
+#[test]
+fn twilio_up_reads_each_frame_once() {
+    use crate::counts::{get, BASE64_LENS, LITE_READS};
+    let mut s = telephony();
+    let _ = s.from_caller(&start("audio/x-mulaw"));
+    let frame = media("MZ1", &[0x7f; 160]);
+    let (reads, scans) = (get(&LITE_READS), get(&BASE64_LENS));
+    for _ in 0..500 {
+        assert_eq!(s.from_caller(&frame).to_far_end.len(), 1);
+    }
+    assert_eq!(
+        get(&LITE_READS) - reads,
+        500,
+        "one JSON read per uplink frame"
+    );
+    assert_eq!(
+        get(&BASE64_LENS) - scans,
+        500,
+        "one base64 scan per uplink frame"
+    );
+    // 500 frames × 160 µ-law bytes at 8 bytes per ms.
+    assert_eq!(s.pump.open_turn().audio_ms_in, 10_000);
+}
+
+/// The bridge's count of an uplink append equals what the pump counts re-reading the frame the
+/// bridge wrote, including payloads Twilio wrote with JSON escapes (`\/`) and whitespace.
+#[test]
+fn known_append_counts_match_reread() {
+    let g711 = SessionConfig {
+        input_audio_format: Some(AudioFormat::G711Ulaw),
+        output_audio_format: Some(AudioFormat::G711Ulaw),
+        ..SessionConfig::default()
+    };
+    let payloads: [&[u8]; 5] = [
+        br#""\/\/\/\/""#,
+        br#""AAAA\/\/""#,
+        br#""AA AA""#,
+        br#""AQ==""#,
+        br#""AQIDAAAA""#,
+    ];
+    for payload in payloads {
+        let mut s = telephony();
+        let _ = s.from_caller(&start("audio/x-mulaw"));
+        let mut frame = br#"{"event":"media","streamSid":"MZ1","media":{"payload":"#.to_vec();
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(b"}}");
+        let mut reread = SessionPump::new(OpenAiRealtimeCodec, Some(g711.clone()));
+        for _ in 0..7 {
+            let plan = s.from_caller(&frame);
+            assert_eq!(
+                plan.to_far_end.len(),
+                1,
+                "{}",
+                String::from_utf8_lossy(&frame)
+            );
+            for up in plan.to_far_end {
+                let out = reread.on_client_frame(WireEvent(Bytes::from(up)));
+                assert_eq!(out.upstream.len(), 1);
+            }
+        }
+        assert_eq!(
+            s.pump.open_turn(),
+            reread.open_turn(),
+            "{}",
+            String::from_utf8_lossy(payload)
+        );
+    }
+}
