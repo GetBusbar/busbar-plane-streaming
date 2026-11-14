@@ -856,40 +856,122 @@ fn completed_terminal_custody_is_bounded_and_revoked_by_close() {
     assert!(sessions.get_or_open(2, Door::Realtime, &cfg).is_none());
 }
 
-/// SP-R4: a session states its dial route once, on the far-bound frame that dials it; the
-/// kernel keeps that first turn's route for the session, so the 99 frames after it carry none.
+/// One step of a session script, played on two sessions alike.
+enum Step {
+    /// A caller piece (not its last).
+    Caller(Vec<u8>),
+    /// A far-end piece.
+    Far(Vec<u8>),
+    /// A collection with no piece of its own (`near`).
+    Collect(bool),
+}
+
+/// The answer to a caller's or far end's piece, written from the piece where the session relays
+/// it unchanged, is the answer the plan-and-queue path gives: the same frame (byte for byte), the
+/// same end, and the same queue, units and readiness after it, on every door, whether or not
+/// frames were queued before the piece.
 #[test]
-fn session_route_stated_once() {
-    use crate::counts::{get, SESSION_ROUTES};
-    for door in [Door::Realtime, Door::Sideband, Door::Twilio, Door::Gemini] {
-        let mut s = Live::open(door, &StreamsCfg::default()).expect("a session door");
-        let routes = get(&SESSION_ROUTES);
-        let first = s
-            .far_route(door, Some("c0ffee"))
-            .expect("the first frame dials");
-        assert_eq!(first.0, "GET");
-        assert_eq!(first.1, s.dial_target(door.route(None).unwrap().target));
-        drop(first);
-        s.dial();
-        for _ in 1..100 {
-            assert!(
-                s.far_route(door, Some("c0ffee")).is_none(),
-                "{door:?}: a dialed session's frame states no route"
-            );
-            s.dial();
+fn a_borrowed_answer_is_the_queued_answer() {
+    use Step::{Caller, Collect, Far};
+    let twilio_start = br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}},"streamSid":"MZ1"}"#.to_vec();
+    let twilio_media =
+        br#"{"event":"media","streamSid":"MZ1","media":{"payload":"AQIDBAUG"}}"#.to_vec();
+    let speech = br#"{"type":"input_audio_buffer.speech_started"}"#.to_vec();
+    let update = json(serde_json::json!({"type":"session.update","session":{"instructions":"x"}}));
+    let tool = json(serde_json::json!({"type":"response.output_item.added",
+        "item":{"type":"function_call","name":"f","call_id":"c1"}}));
+    let error = json(serde_json::json!({"type":"error","error":{"message":"m"}}));
+    let gemini_up = json(serde_json::json!({"realtimeInput":{"audio":{
+        "mimeType":"audio/pcm;rate=16000","data":"AAAAAAAA"}}}));
+    let gemini_usage = json(serde_json::json!({"usageMetadata":{"promptTokenCount":3,
+        "responseTokenCount":4}}));
+    let script = |door: Door| -> Vec<Step> {
+        let mut steps = vec![Collect(false), Caller(Vec::new()), Collect(true)];
+        match door {
+            Door::Twilio => steps.extend([
+                Caller(twilio_start.clone()),
+                Caller(twilio_media.clone()),
+                Far(audio_delta("i1")),
+                Caller(twilio_media.clone()),
+                Collect(true),
+                Far(speech.clone()),
+                Far(usage_done()),
+                Caller(b"{\"event\":\"stop\"}".to_vec()),
+                Far(audio_delta("i2")),
+                Collect(true),
+            ]),
+            Door::Gemini => steps.extend([
+                Caller(gemini_up.clone()),
+                Far(gemini_usage.clone()),
+                Far(b"not json".to_vec()),
+                Caller(b"[1]".to_vec()),
+                Far(Vec::new()),
+            ]),
+            _ => steps.extend([
+                Caller(uplink(20)),
+                Caller(uplink(40)),
+                Far(audio_delta("i1")),
+                Far(audio_delta("i2")),
+                Collect(false),
+                Caller(update.clone()),
+                Collect(true),
+                Far(tool.clone()),
+                Far(usage_done()),
+                Far(error.clone()),
+                Caller(b"not json".to_vec()),
+                Far(Vec::new()),
+                Collect(true),
+                Collect(true),
+            ]),
         }
-        assert_eq!(get(&SESSION_ROUTES) - routes, 1, "{door:?}");
+        steps
+    };
+    for door in [Door::Realtime, Door::Sideband, Door::Twilio, Door::Gemini] {
+        let cfg = StreamsCfg::default();
+        let mut queued = Live::open(door, &cfg).expect("a session door");
+        let mut borrowed = Live::open(door, &cfg).expect("a session door");
+        for (i, step) in script(door).into_iter().enumerate() {
+            let (want, got) = match &step {
+                Caller(bytes) => {
+                    queued.from_caller(bytes, false);
+                    (
+                        queued.next(true),
+                        borrowed.answer_caller(bytes).into_owned(),
+                    )
+                }
+                Far(bytes) => {
+                    queued.from_far_end(bytes);
+                    (
+                        queued.next(false),
+                        borrowed.answer_far_end(bytes).into_owned(),
+                    )
+                }
+                Collect(near) => (queued.next(*near), borrowed.next(*near)),
+            };
+            assert_eq!(got, want, "{door:?} step {i}");
+            assert_eq!(borrowed.queued, queued.queued, "{door:?} step {i}");
+            assert_eq!(borrowed.units(), queued.units(), "{door:?} step {i}");
+            assert_eq!(borrowed.ready(), queued.ready(), "{door:?} step {i}");
+            assert_eq!(borrowed.ending, queued.ending, "{door:?} step {i}");
+        }
     }
 }
 
-/// SP-R4: a far-bound frame that was not written whole (its buffers short) dialed nothing, so
-/// the re-call that writes it states the route again.
+/// A piece relayed unchanged with nothing queued before it is answered from the piece itself:
+/// borrowed, never copied.
 #[test]
-fn an_unwritten_first_frame_states_the_route_again() {
-    let s = Live::open(Door::Realtime, &StreamsCfg::default()).expect("a session door");
-    assert!(s.far_route(Door::Realtime, None).is_some());
+fn a_relayed_piece_is_answered_from_where_it_lies() {
+    let mut s = sideband();
+    let up = uplink(20);
+    let answer = s.answer_caller(&up);
     assert!(
-        s.far_route(Door::Realtime, None).is_some(),
-        "nothing was written: the session has not dialed"
+        matches!(&answer.frame, Some((Side::FarEnd, std::borrow::Cow::Borrowed(f))) if f.as_ptr() == up.as_ptr()),
+        "the caller's frame is answered from where it lies"
+    );
+    let down = audio_delta("i1");
+    let answer = s.answer_far_end(&down);
+    assert!(
+        matches!(&answer.frame, Some((Side::Caller, std::borrow::Cow::Borrowed(f))) if f.as_ptr() == down.as_ptr()),
+        "the far end's frame is answered from where it lies"
     );
 }

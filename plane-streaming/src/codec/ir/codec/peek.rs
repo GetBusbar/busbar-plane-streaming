@@ -194,42 +194,56 @@ impl<'de> Visitor<'de> for LiteVisitor<'_> {
     }
 }
 
-/// A frame's top-level member names and its `type` (the last one written, where that is a
-/// string), read leniently: what a far-end frame says it is before anything reads what it carries.
-/// The tests' reading: the door reads a head through [`head_type`] or [`head_of`], keeping no name.
-#[cfg(test)]
+/// A frame's head, read leniently: its `type` (the last one written, where that is a string) and
+/// whether any top-level member is one of the names the read was asked after. What a far-end frame
+/// says it is before anything reads what it carries; the member names are matched as they are
+/// read, never kept, so a head is read without allocating.
 #[derive(Debug, Default)]
 pub struct Head<'a> {
-    /// The top-level member names, in the order written.
-    pub keys: Vec<Cow<'a, str>>,
+    /// Whether a top-level member names one of the names the head was read for.
+    pub named: bool,
     /// The `type` member, where the last one written is a string.
     pub ty: Option<Cow<'a, str>>,
 }
 
 #[cfg(test)]
 impl<'a> Head<'a> {
-    /// `frame`'s head; `None` when it is not a JSON object.
+    /// `frame`'s head, asked after no member name; `None` when it is not a JSON object.
     #[must_use]
     pub fn read(frame: &'a [u8]) -> Option<Self> {
-        head_of::<Vec<Cow<'a, str>>>(frame).map(|(keys, ty)| Head { keys, ty })
+        Self::read_naming(frame, &[])
+    }
+
+    /// `frame`'s head, [`Head::named`] answering whether a top-level member is one of `names`;
+    /// `None` when it is not a JSON object.
+    #[must_use]
+    pub fn read_naming(frame: &'a [u8], names: &[&str]) -> Option<Self> {
+        #[cfg(test)]
+        crate::counts::bump(&crate::counts::HEAD_READS);
+        head_of(
+            frame,
+            Named {
+                names,
+                count: 0,
+                any: false,
+            },
+        )
+        .map(|(keys, ty)| Head {
+            named: keys.any,
+            ty,
+        })
     }
 }
 
-/// A frame head's `type` alone: the same read as the tests' `Head::read` (the same refusals, the same `type`), with the
-/// member names counted rather than kept, so a frame's head is read without allocating.
-#[must_use]
-pub fn head_type(frame: &[u8]) -> Option<Option<Cow<'_, str>>> {
-    head_of::<Counted>(frame).map(|(_, ty)| ty)
-}
-
 /// What a head read does with each top-level member name, in the order written.
-pub(crate) trait HeadKeys<'a>: Default {
+pub(crate) trait HeadKeys<'a> {
     /// One more member name.
     fn push(&mut self, key: Cow<'a, str>);
     /// How many member names were pushed.
     fn count(&self) -> usize;
 }
 
+/// The tests' reading of a head: every member name kept.
 #[cfg(test)]
 impl<'a> HeadKeys<'a> for Vec<Cow<'a, str>> {
     fn push(&mut self, key: Cow<'a, str>) {
@@ -240,24 +254,32 @@ impl<'a> HeadKeys<'a> for Vec<Cow<'a, str>> {
     }
 }
 
-/// Member names counted, not kept.
-#[derive(Default)]
-pub(crate) struct Counted(usize);
+/// Member names counted, and matched against `names`, not kept.
+struct Named<'n> {
+    names: &'n [&'n str],
+    count: usize,
+    any: bool,
+}
 
-impl<'a> HeadKeys<'a> for Counted {
-    fn push(&mut self, _: Cow<'a, str>) {
-        self.0 += 1;
+impl<'a> HeadKeys<'a> for Named<'_> {
+    fn push(&mut self, key: Cow<'a, str>) {
+        self.count += 1;
+        self.any |= self.names.contains(&key.as_ref());
     }
     fn count(&self) -> usize {
-        self.0
+        self.count
     }
 }
 
-/// `frame`'s head, its member names handed to `K`; `None` when it is not a JSON object.
-pub(crate) fn head_of<'a, K: HeadKeys<'a>>(frame: &'a [u8]) -> Option<(K, Option<Cow<'a, str>>)> {
-    serde_json::from_slice::<HeadOf<'a, K>>(frame)
-        .ok()
-        .map(|h| (h.keys, h.ty))
+/// `frame`'s head, its member names handed to `keys`; `None` when it is not a JSON object.
+pub(crate) fn head_of<'a, K: HeadKeys<'a>>(
+    frame: &'a [u8],
+    keys: K,
+) -> Option<(K, Option<Cow<'a, str>>)> {
+    let mut de = serde_json::Deserializer::from_slice(frame);
+    let head = HeadVisitor(keys).deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    Some((head.keys, head.ty))
 }
 
 /// A head read whose member names go to `K`.
@@ -266,13 +288,15 @@ struct HeadOf<'a, K> {
     ty: Option<Cow<'a, str>>,
 }
 
-impl<'de, K: HeadKeys<'de>> Deserialize<'de> for HeadOf<'de, K> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_map(HeadVisitor(std::marker::PhantomData))
+impl<'de, K: HeadKeys<'de>> DeserializeSeed<'de> for HeadVisitor<K> {
+    type Value = HeadOf<'de, K>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
     }
 }
 
-struct HeadVisitor<K>(std::marker::PhantomData<K>);
+struct HeadVisitor<K>(K);
 
 impl<'de, K: HeadKeys<'de>> Visitor<'de> for HeadVisitor<K> {
     type Value = HeadOf<'de, K>;
@@ -283,7 +307,7 @@ impl<'de, K: HeadKeys<'de>> Visitor<'de> for HeadVisitor<K> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut head = HeadOf {
-            keys: K::default(),
+            keys: self.0,
             ty: None,
         };
         while let Some(k) = map.next_key::<Lite<'de>>()? {

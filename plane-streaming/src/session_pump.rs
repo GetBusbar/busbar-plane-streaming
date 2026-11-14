@@ -113,14 +113,21 @@ where
         Some(WireEvent(frame.into()))
     }
 
-    /// A frame from the far end: what it meters is settled. The frame itself, when it is not
-    /// empty, is relayed to the caller unchanged (the caller of this writes it, borrowed or owned).
-    pub fn server_frame(&mut self, frame: &[u8], sink: &mut dyn TurnSink) -> Down {
+    /// A frame from the far end whose head the caller already read as `head` (`None`: it is not
+    /// a JSON object, or it is empty): what it meters is settled. The frame itself, when it is not
+    /// empty, is relayed to the caller unchanged (the caller of this writes it, borrowed or owned,
+    /// in whatever envelope reads the same head).
+    pub fn server_frame(
+        &mut self,
+        head: Option<&Head<'_>>,
+        frame: &[u8],
+        sink: &mut dyn TurnSink,
+    ) -> Down {
         let mut down = Down::default();
         if frame.is_empty() {
             return down;
         }
-        for metered in self.codec.meter_down(frame) {
+        for metered in self.codec.meter_head(head, frame) {
             match metered {
                 Metered::Usage(u) => {
                     down.usage_unreadable |= u.floor;
@@ -137,7 +144,8 @@ where
     /// relayed to the caller.
     #[cfg(test)]
     pub fn on_server_frame(&mut self, frame: WireEvent, sink: &mut dyn TurnSink) -> Outbound {
-        let down = self.server_frame(&frame.0, sink);
+        let head = Head::read_naming(&frame.0, C::METERED_MEMBERS);
+        let down = self.server_frame(head.as_ref(), &frame.0, sink);
         Outbound {
             upstream: Vec::new(),
             downlink: if frame.0.is_empty() {
@@ -202,8 +210,7 @@ where
 
         let mut spliced = None;
         if !plain && !self.rules.is_empty() {
-            // A rule with nothing to edit hands the frame back borrowed: only an edit copies it.
-            let mut bytes = Cow::Borrowed(&frame.0[..]);
+            let mut bytes = Cow::Borrowed(&frame[..]);
             for rule in &self.rules {
                 let edited = match splice(&bytes, rule) {
                     Some(Cow::Borrowed(_)) => None,
@@ -218,10 +225,9 @@ where
                 }
             }
 
-            if let Cow::Owned(bytes) = bytes {
-                if bytes[..] != frame.0[..] {
-                    spliced = Some(bytes);
-                }
+            let bytes = bytes.into_owned();
+            if bytes[..] != frame[..] {
+                spliced = Some(bytes);
             }
         }
 
@@ -259,18 +265,19 @@ where
     /// A caller frame known to be the dialect's plain uplink append
     /// (`{"type":"input_audio_buffer.append","audio":"…"}`, no governed member) whose audio its
     /// writer already counted as `audio_len` decoded bytes ([`DuplexReader::KNOWN_APPEND`]): the
-    /// tail [`Self::on_client_frame`] runs for such a frame (nothing to splice, nothing to refuse,
+    /// tail [`Self::client_frame`] runs for such a frame (nothing to splice, nothing to refuse,
     /// the audio counted in the session's format), without reading the frame again.
-    pub fn on_client_append(&mut self, frame: WireEvent, audio_len: usize) -> Outbound {
+    pub fn client_append<'a>(
+        &mut self,
+        frame: Cow<'a, [u8]>,
+        audio_len: usize,
+    ) -> Option<Cow<'a, [u8]>> {
         debug_assert!(
             C::KNOWN_APPEND,
             "only a dialect whose append the writer knows"
         );
         self.turn.admit_audio(self.audio_in, audio_len);
-        Outbound {
-            upstream: vec![frame],
-            ..Outbound::default()
-        }
+        Some(frame)
     }
 
     /// A caller frame is not relayed because `why`: said once per session (a caller cannot fill
