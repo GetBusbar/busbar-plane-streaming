@@ -693,7 +693,7 @@ pub(crate) mod session_door {
         ));
         let one = Arc::clone(&money);
 
-        let provider: busbar_kernel::config::ProviderCfg = serde_yaml::from_str(&format!(
+        let provider: busbar_kernel::config::ProviderCfg = busbar_contract::yaml::from_str(&format!(
             "{{protocol: {protocol}, base_url: 'http://127.0.0.1:{port}', api_key: {api_key}, error_map: {{}}}}",
         ))
         .expect("a provider entry");
@@ -709,7 +709,7 @@ pub(crate) mod session_door {
             None => "{m-cap: {provider: p}}".to_string(),
         };
         let catalog: std::collections::HashMap<String, busbar_contract::config::ModelCfg> =
-            serde_yaml::from_str(&models_yaml).expect("the models catalog");
+            busbar_contract::yaml::from_str(&models_yaml).expect("the models catalog");
         #[cfg(distribution_root)]
         crate::dist_root_install::install();
         let secrets: Arc<dyn busbar_contract::secret::SecretResolve> =
@@ -737,7 +737,7 @@ pub(crate) mod session_door {
         let mut sections = BTreeMap::new();
         sections.insert(
             section_key,
-            serde_yaml::from_str(if opts.no_media {
+            busbar_contract::yaml::from_str(if opts.no_media {
                 "{session: {model: m-cap}}"
             } else {
                 "{session: {model: m-cap}, media: {listen: '127.0.0.1:0'}}"
@@ -747,7 +747,7 @@ pub(crate) mod session_door {
 
         sections.insert(
             busbar_contract::section::RESERVED_MODELS_KEY,
-            serde_yaml::from_str(&models_yaml).expect("the models section"),
+            busbar_contract::yaml::from_str(&models_yaml).expect("the models section"),
         );
 
         let live_app: Arc<std::sync::OnceLock<std::sync::Weak<busbar_kernel::state::AppHandle>>> =
