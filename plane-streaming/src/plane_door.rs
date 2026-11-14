@@ -847,17 +847,29 @@ impl Brokered {
         self.owners.len() < MAX_BROKERED_CALLS
     }
 
-    /// The far end created `call` for `caller` at `now_ms`.
+    /// Whether `caller` holds [`MAX_CALLS_PER_CALLER`] rows.
+    fn caller_at_cap(&self, caller: &str) -> bool {
+        #[cfg(test)]
+        crate::counts::bump(&crate::counts::CALLER_CAP_CHECKS);
+        self.per_caller
+            .get(caller)
+            .is_some_and(|rows| rows.len() >= MAX_CALLS_PER_CALLER)
+    }
+
+    /// Whether a new call may be brokered for `caller` (`None`: no caller reference) at
+    /// `now_ms`: the instance [`Self::admits`] one, and the caller holds fewer than
+    /// [`MAX_CALLS_PER_CALLER`] rows.
+    fn admits_for(&mut self, now_ms: u64, caller: Option<&str>) -> bool {
+        self.admits(now_ms) && caller.is_none_or(|caller| !self.caller_at_cap(caller))
+    }
+
+    /// The far end created `call` for `caller` at `now_ms`. The caller's cap is judged once, by
+    /// [`Self::admits_for`] before the offer takes anything, under the same sessions guard this
+    /// record runs under (no other offer records a call in between); the instance bound is
+    /// still held at insert.
     fn record(&mut self, call: String, caller: String, now_ms: u64) -> bool {
         self.expire(now_ms);
-        if self.owners.contains_key(&call)
-            || self.owners.len() >= MAX_BROKERED_CALLS
-            || (!caller.is_empty()
-                && self
-                    .per_caller
-                    .get(&caller)
-                    .is_some_and(|rows| rows.len() >= MAX_CALLS_PER_CALLER))
-        {
+        if self.owners.contains_key(&call) || self.owners.len() >= MAX_BROKERED_CALLS {
             return false;
         }
         let row = BrokeredRow {
@@ -1835,16 +1847,7 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
     if opening && door == Door::Sdp {
         // The bound arrive judged is held here too: every call is recorded under this lock, so no
         // two offers admitted at once both take the last row.
-        let admits = {
-            let mut brokered = lock(&p.brokered);
-            brokered.admits(now_ms)
-                && caller.is_none_or(|caller| {
-                    brokered
-                        .per_caller
-                        .get(caller)
-                        .is_none_or(|rows| rows.len() < MAX_CALLS_PER_CALLER)
-                })
-        };
+        let admits = lock(&p.brokered).admits_for(now_ms, caller);
         if !admits {
             out.error(CALLS_FULL_TEXT);
             return Outcome::Refused;
