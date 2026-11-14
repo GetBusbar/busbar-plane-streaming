@@ -64,8 +64,3 @@ tracing-subscriber = { workspace = true }
 # loader is that crate's dev-dependency, never this one's, so the logic crate's one busbar edge is
 # the contract (the fleet's twin rule, as mcp, a2a and decisions hold it). The voice fixtures are exercised by ordinary tests
 # in the cdylib twin; no separate testkit crate is required.
-
-# The per-frame cost of a live session (allocations, bytes, time per relayed piece): see the file.
-[[bench]]
-name = "frames"
-harness = false

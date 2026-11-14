@@ -445,49 +445,12 @@ impl LockedKeys for GeminiLiveCodec {
     }
 }
 
-/// `frame` with `rule` applied to every top-level `rule.at` object; the frame unchanged, borrowed
-/// and not copied, when it holds none.
+/// `frame` with `rule` applied to its top-level `rule.at` object, written into `out` (which the
+/// caller has emptied); the frame unchanged when it holds none. `false` when the frame is not
+/// one JSON object, or names the governed object more than once, or the object cannot be read.
 #[must_use]
-pub fn splice<'f>(frame: &'f [u8], rule: &Rule) -> Option<std::borrow::Cow<'f, [u8]>> {
-    let open = ws(frame, 0);
-    let (members, close) = members(frame, open)?;
-    if ws(frame, close) != frame.len() {
-        return None;
-    }
-    if members.iter().filter(|m| m.key == rule.at).nth(1).is_some() {
-        return None;
-    }
-    if !members
-        .iter()
-        .any(|m| m.key == rule.at && frame.get(m.value.0) == Some(&b'{'))
-    {
-        return Some(std::borrow::Cow::Borrowed(frame));
-    }
-    #[cfg(test)]
-    crate::counts::bump(&crate::counts::SPLICE_COPIES);
-    let mut out = Vec::with_capacity(frame.len() + 64);
-    let mut at = 0;
-    for m in members.iter().filter(|m| m.key == rule.at) {
-        if frame.get(m.value.0) != Some(&b'{') {
-            continue;
-        }
-        let edited = object(
-            frame,
-            m.value.0,
-            Cuts {
-                here: &rule.cut,
-                under: &rule.cut_under,
-            },
-            &rule.set,
-            rule.proto_names,
-            &rule.caps,
-        )?;
-        out.extend_from_slice(&frame[at..m.value.0]);
-        out.extend_from_slice(&edited);
-        at = m.value.1;
-    }
-    out.extend_from_slice(&frame[at..]);
-    Some(std::borrow::Cow::Owned(out))
+pub fn splice_into(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> bool {
+    spliced(frame, rule, out).is_some()
 }
 
 fn spliced(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Option<()> {
@@ -574,38 +537,8 @@ fn sep(out: &mut Vec<u8>, first: &mut bool) {
 /// object, rebuilt under its caps, or a new one in place of whatever else the caller wrote
 /// there, `null` included, or where a cap is written in the caller's absence); then each cap on
 /// this object's own members ([`Cap`]).
-fn object(
-    b: &[u8],
-    open: usize,
-    cut: Cuts<'_>,
-    set: &Map<String, Value>,
-    proto: bool,
-    caps: &[Cap],
-) -> Option<Vec<u8>> {
-    let (members, _) = members(b, open)?;
-    let here: Vec<Cap> = caps.iter().filter(|c| c.path.is_empty()).copied().collect();
-    let mut under: Vec<&str> = caps
-        .iter()
-        .filter_map(|c| c.path.first().copied())
-        .collect();
-    under.sort();
-    under.dedup();
-    let below = |parent: &str| -> Vec<Cap> {
-        caps.iter()
-            .filter(|c| c.path.first() == Some(&parent))
-            .map(|c| {
-                let path: &'static [&'static str] = c.path;
-                Cap {
-                    path: &path[1..],
-                    ..*c
-                }
-            })
-            .collect()
-    };
-    let capped = |name: &str| here.iter().any(|c| c.key == name);
-    let reaches = |name: &str| under.contains(&name);
-    let is_object = |m: &JsonMember| b.get(m.value.0) == Some(&b'{');
-    let mut out = vec![b'{'];
+fn object(b: &[u8], open: usize, node: &Node, proto: bool, out: &mut Vec<u8>) -> Option<()> {
+    out.push(b'{');
     let mut first = true;
     each_member(b, open, |key, m| {
         let skip = node.cut.iter().any(|c| named(key, proto, c))

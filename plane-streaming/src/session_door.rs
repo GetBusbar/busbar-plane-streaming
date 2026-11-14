@@ -74,71 +74,6 @@ pub struct Emit {
     pub done: bool,
 }
 
-/// An answer as `on_piece` writes it: an [`Emit`] whose frame is borrowed from the piece it
-/// answers where the session relays that piece unchanged.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Answer<'a> {
-    /// The frame this answer writes, and the side it is bound for; `None` = nothing.
-    pub frame: Option<(Side, Cow<'a, [u8]>)>,
-    /// The session is over: this answer is its last.
-    pub done: bool,
-}
-
-impl From<Emit> for Answer<'_> {
-    fn from(emit: Emit) -> Self {
-        Answer {
-            frame: emit.frame.map(|(side, frame)| (side, Cow::Owned(frame))),
-            done: emit.done,
-        }
-    }
-}
-
-impl Answer<'_> {
-    /// The answer, owning its frame: what a re-call answers it from.
-    #[must_use]
-    pub fn into_owned(self) -> Emit {
-        Emit {
-            frame: self.frame.map(|(side, frame)| (side, frame.into_owned())),
-            done: self.done,
-        }
-    }
-}
-
-/// The frames one piece owes, into a session's queue: every frame is queued (owned) in the order
-/// owed, but the one the answer takes, which is kept aside as it came (borrowed where the piece is
-/// relayed unchanged). `pick` names that frame: `Some(None)` the piece's first frame (the answer
-/// takes the queue's head, and the queue was empty), `Some(Some(side))` its first frame bound for
-/// `side` (the answer takes the first such frame, and none was queued), `None` none (the answer
-/// takes a frame queued before the piece).
-struct Owing<'q, 'a> {
-    queued: &'q mut VecDeque<(Side, Vec<u8>)>,
-    pick: Option<Option<Side>>,
-    answer: Option<(Side, Cow<'a, [u8]>)>,
-}
-
-impl<'a> Owing<'_, 'a> {
-    fn owe(&mut self, side: Side, frame: Cow<'a, [u8]>) {
-        let picked = self.answer.is_none()
-            && self
-                .pick
-                .is_some_and(|pick| pick.is_none_or(|wanted| wanted == side));
-        if picked {
-            self.answer = Some((side, frame));
-        } else {
-            self.queued.push_back((side, frame.into_owned()));
-        }
-    }
-}
-
-impl<'a> crate::session_unit::Carry<'a> for Owing<'_, 'a> {
-    fn far_end(&mut self, frame: Cow<'a, [u8]>) {
-        self.owe(Side::FarEnd, frame);
-    }
-    fn caller(&mut self, frame: Cow<'a, [u8]>) {
-        self.owe(Side::Caller, frame);
-    }
-}
-
 /// ONE LIVE SESSION on the door.
 #[derive(Debug)]
 pub struct Live {
@@ -376,11 +311,11 @@ impl Live {
     /// the member's base URL, and its head fields), `caller` the caller's reference: stated only
     /// until the session has dialed ([`Self::dial`]); `None` after.
     #[must_use]
-    pub fn far_route(
-        &self,
+    pub fn far_route<'a>(
+        &'a self,
         door: Door,
-        caller: Option<&str>,
-    ) -> Option<(&'static str, Cow<'_, str>, Vec<(&'static str, String)>)> {
+        caller: Option<&'a str>,
+    ) -> Option<(&'static str, &'a str, Vec<(&'static str, &'a str)>)> {
         if self.dialed {
             return None;
         }
@@ -461,70 +396,12 @@ impl Live {
     }
 
     /// A far-end piece.
-    #[cfg(test)]
     #[allow(clippy::wrong_self_convention)]
     pub fn from_far_end(&mut self, bytes: &[u8]) {
         let plan = &mut self.plan;
         plan.clear();
         each!(&mut self.unit, |u| u.far_end_piece_into(bytes, plan));
         self.take();
-    }
-
-    /// A caller piece that is not the caller's last, and the answer to it: what
-    /// [`Self::from_caller`] (not `last`) and then [`Self::next`] (`near`) answer, the frame
-    /// borrowed from `bytes` where the session relays it unchanged and owes nothing before it.
-    pub fn answer_caller<'a>(&mut self, bytes: &'a [u8]) -> Answer<'a> {
-        if std::mem::take(&mut self.attach_opening) && bytes.is_empty() {
-            self.open_far(Vec::new());
-        }
-        if bytes.is_empty() {
-            return self.next(true).into();
-        }
-        // `next(near)` answers the queue's first frame, either side: this piece's first, when
-        // nothing is queued before it.
-        let pick = self.queued.is_empty().then_some(None);
-        self.answer_with(pick, true, |unit, into| {
-            each!(unit, |u| u.carry_caller(bytes, into))
-        })
-    }
-
-    /// A far-end piece, and the answer to it: what `from_far_end` (the tests') and then
-    /// [`Self::next`] (not `near`) answer, the frame borrowed from `bytes` where the session
-    /// relays it unchanged and owes the caller nothing before it.
-    pub fn answer_far_end<'a>(&mut self, bytes: &'a [u8]) -> Answer<'a> {
-        // `next(far)` answers the queue's first caller-bound frame: this piece's first, when no
-        // caller-bound frame is queued before it.
-        let pick = (!self.queued.iter().any(|(side, _)| *side == Side::Caller))
-            .then_some(Some(Side::Caller));
-        self.answer_with(pick, false, |unit, into| {
-            each!(unit, |u| u.carry_far_end(bytes, into))
-        })
-    }
-
-    /// The frames `carry` owes, queued as [`Self::take`] queues a plan's, but the one the answer
-    /// writes (`pick`, see [`Owing`]); then the answer: that frame, or what [`Self::next`]
-    /// (`near`) answers when the piece owed none it would take.
-    fn answer_with<'a>(
-        &mut self,
-        pick: Option<Option<Side>>,
-        near: bool,
-        carry: impl FnOnce(&mut Unit, &mut Owing<'_, 'a>) -> bool,
-    ) -> Answer<'a> {
-        let mut into = Owing {
-            queued: &mut self.queued,
-            pick,
-            answer: None,
-        };
-        let end = carry(&mut self.unit, &mut into);
-        let answer = into.answer;
-        self.ending |= end;
-        match answer {
-            Some(frame) => Answer {
-                frame: Some(frame),
-                done: false,
-            },
-            None => self.next(near).into(),
-        }
     }
 
     /// The tick clock reads `now_ns`: the session's clock starts on its first tick, and a
@@ -582,29 +459,27 @@ impl Live {
     /// The session's cumulative units, as the door reports them: (class index, amount), the
     /// zero classes left out; the fee unit is `1` once the far end has answered, unless the
     /// session is attached to a call whose SDP offer already reported the call's fee.
+    pub fn unit_counts(&self) -> impl Iterator<Item = (u32, u64)> {
+        let units: CumulativeUnits = each!(&self.unit, |u| u.units());
+        // Provider events mirror the SDP data channel, but caller audio injected on an attached
+        // sideband was admitted only there and still contributes its own ingress seconds.
+        let attached = self.call_id.is_some();
+        let fee = (self.answered && !attached).then_some((PER_SESSION_CLASS, 1));
+        units
+            .reported_counts()
+            .filter(move |(class, _)| {
+                !attached
+                    || crate::session_unit::CLASSES[*class as usize]
+                        == crate::meta::CLASS_AUDIO_SECONDS_IN
+            })
+            .chain(fee)
+    }
+
+    /// The session's cumulative units, as a list of their own: the tests' reading.
     #[cfg(test)]
     #[must_use]
     pub fn units(&self) -> Vec<(u32, u64)> {
         self.unit_counts().collect()
-    }
-
-    /// `units` (the tests'), one unit at a time in the same order, nothing collected: what each
-    /// answer reports.
-    pub fn each_unit(&self, mut unit: impl FnMut(u32, u64)) {
-        let units: CumulativeUnits = each!(&self.unit, |u| u.units());
-        let attached = self.call_id.is_some();
-        for (class, amount) in units.each_reported() {
-            // As `units`: an attached sideband reports only its own ingress seconds.
-            if !attached
-                || crate::session_unit::CLASSES[class as usize]
-                    == crate::meta::CLASS_AUDIO_SECONDS_IN
-            {
-                unit(class, amount);
-            }
-        }
-        if self.answered && !attached {
-            unit(PER_SESSION_CLASS, 1);
-        }
     }
 }
 

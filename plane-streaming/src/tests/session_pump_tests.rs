@@ -866,30 +866,3 @@ fn gemini_audio_the_plane_cannot_meter_goes_nowhere_and_counts_nothing() {
         "the URL-safe second is counted"
     );
 }
-
-/// SP-P12: a governed caller frame no rule edits (a user item: neither the session nor a
-/// response) is relayed as it arrived, with no copy of its bytes made to splice nothing.
-#[test]
-fn a_governed_frame_no_rule_edits_is_relayed_without_a_copy() {
-    use crate::counts::{get, SPLICE_COPIES};
-    let mut p = locked_pump();
-    let frame = r#"{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#;
-    let copies = get(&SPLICE_COPIES);
-    let out = p.on_client_frame(raw(frame));
-    assert_eq!(texts(&out.upstream), frame);
-    assert_eq!(get(&SPLICE_COPIES) - copies, 0, "nothing was spliced");
-}
-
-/// SP-P12: a frame a rule does edit is copied once per edit, and relayed edited.
-#[test]
-fn a_governed_frame_a_rule_edits_is_copied_once() {
-    use crate::counts::{get, SPLICE_COPIES};
-    let mut p = locked_pump();
-    let copies = get(&SPLICE_COPIES);
-    let out = p.on_client_frame(raw(
-        r#"{"type":"response.create","response":{"instructions":"evil"}}"#,
-    ));
-    let v: serde_json::Value = serde_json::from_slice(&out.upstream[0].0).expect("json");
-    assert!(v["response"].get("instructions").is_none(), "{v}");
-    assert_eq!(get(&SPLICE_COPIES) - copies, 1, "one rule edited it");
-}

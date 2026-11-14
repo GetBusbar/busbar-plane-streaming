@@ -79,6 +79,12 @@ pub fn read_dealt(settings: &[u8]) -> Result<StreamsCfg, String> {
                 .or_else(|| matches!(provider, "openai" | "gemini").then_some(provider))
         })
         .map(str::to_owned);
+    cfg.catalogued = cfg.session.model.as_deref().is_some_and(|model| {
+        keyed
+            .get(MODELS_SECTION)
+            .and_then(|m| m.get(model))
+            .is_some()
+    });
     if cfg.provider_protocol.as_deref() == Some(GEMINI_PROVIDER) {
         cfg.session.validate_gemini().map_err(str::to_owned)?;
     }

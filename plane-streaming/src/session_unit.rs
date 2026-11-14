@@ -5,7 +5,7 @@
 //! carrier's envelope where the session came in over the telephony door, the session's
 //! cumulative units and its wall-clock ceiling.
 
-use std::borrow::Cow;
+use bytes::Bytes;
 
 use crate::codec::ir::codec::peek::Head;
 use crate::codec::ir::codec::{DuplexReader, WireEvent};
@@ -41,19 +41,19 @@ pub struct CumulativeUnits(pub [u64; CLASSES.len()]);
 
 impl CumulativeUnits {
     /// The units as the door reports them: (class index, amount), the zero classes left out.
+    pub fn reported_counts(self) -> impl Iterator<Item = (u32, u64)> {
+        self.0
+            .into_iter()
+            .enumerate()
+            .filter(|(_, n)| *n != 0)
+            .map(|(i, n)| (i as u32, n))
+    }
+
+    /// The units as the door reports them, as a list of their own: the tests' reading.
     #[cfg(test)]
     #[must_use]
     pub fn reported(&self) -> Vec<(u32, u64)> {
-        self.each_reported().collect()
-    }
-
-    /// `reported` (the tests'), one unit at a time, in class order, nothing collected.
-    pub fn each_reported(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
-        self.0
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| **n != 0)
-            .map(|(i, n)| (i as u32, *n))
+        self.reported_counts().collect()
     }
 }
 
@@ -80,21 +80,12 @@ pub struct Plan {
     pub end: bool,
 }
 
-/// Where the frames one piece owes go, in the order they are owed (the far end's first): each
-/// borrowed from the piece where it is relayed unchanged, owned where the session wrote it.
-pub trait Carry<'a> {
-    /// A frame bound for the far end.
-    fn far_end(&mut self, frame: Cow<'a, [u8]>);
-    /// A frame bound for the caller.
-    fn caller(&mut self, frame: Cow<'a, [u8]>);
-}
-
-impl<'a> Carry<'a> for Plan {
-    fn far_end(&mut self, frame: Cow<'a, [u8]>) {
-        self.to_far_end.push(frame.into_owned());
-    }
-    fn caller(&mut self, frame: Cow<'a, [u8]>) {
-        self.to_caller.push(frame.into_owned());
+impl Plan {
+    /// Empty again, keeping the room its frame lists hold.
+    pub fn clear(&mut self) {
+        self.to_far_end.clear();
+        self.to_caller.clear();
+        self.end = false;
     }
 }
 
@@ -175,37 +166,38 @@ where
         self.pump.locked_update().map(|w| w.0)
     }
 
-    /// A piece from the caller, as a plan.
+    #[cfg(test)]
+    /// A piece from the caller.
     #[allow(clippy::wrong_self_convention)]
     pub fn from_caller(&mut self, bytes: &[u8]) -> Plan {
         let mut plan = Plan::default();
-        plan.end = self.carry_caller(bytes, &mut plan);
+        self.caller_piece_into(bytes, &mut plan);
         plan
     }
 
-    /// A piece from the caller: what it owes the far end goes to `to`, the frame itself borrowed
-    /// where it is relayed unchanged. Answers whether the session ended.
-    pub fn carry_caller<'a>(&mut self, bytes: &'a [u8], to: &mut dyn Carry<'a>) -> bool {
+    /// A piece from the caller: its frames pushed onto `plan`.
+    pub fn caller_piece_into(&mut self, bytes: &[u8], plan: &mut Plan) {
         if self.ended {
-            return false;
+            return;
         }
         let frame = match self.twilio.as_mut() {
-            None => Some((Cow::Borrowed(bytes), None)),
+            None => Some((WireEvent(Bytes::copy_from_slice(bytes)), None)),
             Some(bridge) => {
                 let step = bridge.from_caller(bytes);
                 let started = bridge.started();
                 let frame = match step {
-                    CallerStep::Append { frame, audio_len } => {
-                        Some((Cow::Owned(Vec::from(frame.0)), Some(audio_len)))
+                    CallerStep::Append { frame, audio_len } => Some((frame, Some(audio_len))),
+                    CallerStep::Stop | CallerStep::Refused => {
+                        self.end_session();
+                        plan.end = true;
+                        return;
                     }
-                    CallerStep::Stop | CallerStep::Refused => return self.end().end,
                     CallerStep::Nothing => None,
                 };
                 if started && !self.locked_told {
                     self.locked_told = true;
-                    if let Some(w) = self.pump.locked_update() {
-                        to.far_end(Cow::Owned(Vec::from(w.0)));
-                    }
+                    plan.to_far_end
+                        .extend(self.pump.locked_update().map(|w| w.0));
                 }
                 frame
             }
@@ -214,60 +206,62 @@ where
             self.outbound.clear();
             // The carrier's append was counted as it was written: the pump does not read it again
             // where the far end's dialect is the one the append is written in.
-            let upstream = match audio_len {
-                Some(audio_len) if C::KNOWN_APPEND => self.pump.client_append(frame, audio_len),
-                _ => self.pump.client_frame(frame),
-            };
-            if let Some(upstream) = upstream {
-                to.far_end(upstream);
+            match audio_len {
+                Some(audio_len) if C::KNOWN_APPEND => {
+                    self.pump
+                        .client_append(frame, audio_len, &mut self.outbound);
+                }
+                _ => self.pump.client_frame(frame, &mut self.outbound),
             }
+            plan.to_far_end
+                .extend(self.outbound.upstream.drain(..).map(|w| w.0));
         }
-        false
     }
 
-    /// A piece from the far end, as a plan.
     #[cfg(test)]
+    /// A piece from the far end.
     #[allow(clippy::wrong_self_convention)]
     pub fn from_far_end(&mut self, bytes: &[u8]) -> Plan {
         let mut plan = Plan::default();
-        plan.end = self.carry_far_end(bytes, &mut plan);
+        self.far_end_piece_into(bytes, &mut plan);
         plan
     }
 
-    /// A piece from the far end: what it owes the caller goes to `to`, the frame itself borrowed
-    /// where it is relayed unchanged. Answers whether the session ends after it.
-    pub fn carry_far_end<'a>(&mut self, bytes: &'a [u8], to: &mut dyn Carry<'a>) -> bool {
+    /// A piece from the far end: its frames pushed onto `plan`.
+    pub fn far_end_piece_into(&mut self, bytes: &[u8], plan: &mut Plan) {
         if self.ended {
-            return false;
+            return;
         }
         // The frame's head is read once: the meter and the carrier's envelope both read it.
         let head = if bytes.is_empty() {
             None
         } else {
-            Head::read_naming(bytes, C::METERED_MEMBERS)
+            Head::read(bytes)
         };
-        let down = self
-            .pump
-            .server_frame(head.as_ref(), bytes, &mut self.units);
-        if !bytes.is_empty() {
-            match &self.twilio {
-                Some(bridge) => {
-                    if let Some(frame) = head.as_ref().and_then(|h| bridge.to_caller_read(h, bytes))
-                    {
-                        to.caller(Cow::Owned(frame));
-                    }
-                }
-                None => to.caller(Cow::Borrowed(bytes)),
-            }
-        }
-        if down.usage_unreadable {
+        self.outbound.clear();
+        self.pump.server_frame(
+            head.as_ref(),
+            WireEvent(Bytes::copy_from_slice(bytes)),
+            &mut self.units,
+            &mut self.outbound,
+        );
+        relay(
+            &mut self.twilio,
+            Some(head.as_ref()),
+            &mut self.outbound.downlink,
+            &mut plan.to_caller,
+        );
+        if self.outbound.usage_unreadable {
             self.unreadable = true;
             self.floored = true;
         }
         plan.to_far_end
             .extend(self.outbound.upstream.drain(..).map(|w| w.0));
         // A turn sink that refuses to continue ends the session once the frame is relayed.
-        down.close && self.end().end
+        if self.outbound.close {
+            self.end_session();
+            plan.end = true;
+        }
     }
 
     /// Whether the far end sent a usage report the reader could not read and the kernel has not

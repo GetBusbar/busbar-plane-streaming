@@ -3,9 +3,8 @@
 
 //! The second dialect, Google **Gemini Live** (`BidiGenerateContent`): what a session meters off each frame.
 
-use super::peek::{base64_len_any_alphabet, head_of, HeadKeys, Lite};
-use super::{billed_count, usage_floor, usage_object, DuplexReader, Metered};
-use crate::codec::ir::config::{IrVad, MaxOutputTokens, SessionConfig};
+use super::peek::{base64_len_any_alphabet, Head, Lite};
+use super::{usage_floor, usage_object, DuplexReader, Metered, Unreadable};
 use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
 
@@ -18,7 +17,6 @@ use serde_json::{json, Value};
 
 /// The canonical message keys the usage conversion reads.
 mod wire {
-    pub const SETUP: &str = "setup";
     pub(crate) const USAGE_METADATA: &str = "usageMetadata";
 }
 
@@ -262,13 +260,16 @@ fn read_server<'l, 'a>(
 }
 
 impl DuplexReader for GeminiLiveCodec {
-    /// A frame that names usage or a tool call is the one read whole.
-    const METERED_MEMBERS: &'static [&'static str] =
-        &["usageMetadata", "usage_metadata", "toolCall", "tool_call"];
-
     /// Each call a `toolCall` opens (a frame that is a `setupComplete` or a `serverContent` opens no calls).
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8]) -> Vec<Metered> {
-        let metered = head.is_none_or(|h| h.named);
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
+        let metered = head.is_none_or(|h| {
+            h.keys.iter().any(|k| {
+                matches!(
+                    k.as_ref(),
+                    "usageMetadata" | "usage_metadata" | "toolCall" | "tool_call"
+                )
+            })
+        });
         if !metered {
             return;
         }
@@ -535,27 +536,6 @@ fn proto_text<'a, 'frame>(
         Some((_, Lite::Str(text))) => Ok(text),
         Some(_) => Err(crate::splice::Unmeterable),
         None => Ok(""),
-    }
-}
-
-/// A frame head's member names as `meter_down` reads them: counted, and whether any names a member
-/// the meter reads (usage or a tool call), without keeping them.
-#[derive(Default)]
-struct MeteredKeys {
-    count: usize,
-    any: bool,
-}
-
-impl<'a> HeadKeys<'a> for MeteredKeys {
-    fn push(&mut self, key: std::borrow::Cow<'a, str>) {
-        self.count += 1;
-        self.any |= matches!(
-            key.as_ref(),
-            "usageMetadata" | "usage_metadata" | "toolCall" | "tool_call"
-        );
-    }
-    fn count(&self) -> usize {
-        self.count
     }
 }
 
