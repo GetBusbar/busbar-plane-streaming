@@ -13,13 +13,13 @@ use peek::{base64_len, Head, Lite};
 /// The dialect wire `type` tokens the meter reads — named once here.
 pub(crate) mod wire {
     pub const INPUT_AUDIO_APPEND: &str = "input_audio_buffer.append";
-    pub const ITEM_CREATE: &str = "conversation.item.create";
-    pub const RESPONSE_CREATE: &str = "response.create";
-    pub const INPUT_AUDIO_PART: &str = "input_audio";
+    pub(crate) const ITEM_CREATE: &str = "conversation.item.create";
+    pub(crate) const RESPONSE_CREATE: &str = "response.create";
+    pub(crate) const INPUT_AUDIO_PART: &str = "input_audio";
     pub const OUTPUT_ITEM_ADDED: &str = "response.output_item.added";
-    pub const RESPONSE_DONE: &str = "response.done";
+    pub(crate) const RESPONSE_DONE: &str = "response.done";
     pub const ERROR: &str = "error";
-    pub const ITEM_FN_CALL: &str = "function_call";
+    pub(crate) const ITEM_FN_CALL: &str = "function_call";
 }
 
 /// ONE WIRE EVENT — the opaque, dialect-shaped message a session relays: the JSON bytes of one

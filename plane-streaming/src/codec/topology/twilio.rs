@@ -29,11 +29,11 @@ fn loggable(text: &str) -> String {
 }
 
 /// Twilio's negotiated µ-law encoding string on the `start` event's media format.
-pub const TWILIO_MULAW_ENCODING: &str = "audio/x-mulaw";
+pub(crate) const TWILIO_MULAW_ENCODING: &str = "audio/x-mulaw";
 /// The only sample rate the 8 kHz passthrough carrier accepts.
-pub const TWILIO_SAMPLE_RATE: u64 = 8000;
+pub(crate) const TWILIO_SAMPLE_RATE: u64 = 8000;
 /// The only channel count the mono barge-in arithmetic accepts.
-pub const TWILIO_CHANNELS: u64 = 1;
+pub(crate) const TWILIO_CHANNELS: u64 = 1;
 
 /// A REFUSAL on the Twilio envelope boundary — every variant fails closed rather than admitting a
 /// frame the session engine would then trust.
