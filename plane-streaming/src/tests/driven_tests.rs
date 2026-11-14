@@ -55,9 +55,9 @@ fn the_mint_dials_nothing_and_busbars_call_names_the_caller() {
         vec![
             (
                 "content-type",
-                "multipart/form-data; boundary=busbar-call-form".to_string()
+                "multipart/form-data; boundary=busbar-call-form"
             ),
-            ("OpenAI-Safety-Identifier", "vk-1".to_string()),
+            ("OpenAI-Safety-Identifier", "vk-1"),
         ]
     );
     assert!(
@@ -72,7 +72,7 @@ fn the_mint_dials_nothing_and_busbars_call_names_the_caller() {
         anonymous.fields,
         vec![(
             "content-type",
-            "multipart/form-data; boundary=busbar-call-form".to_string()
+            "multipart/form-data; boundary=busbar-call-form"
         )],
         "no reference lent, no caller named"
     );
@@ -96,7 +96,7 @@ fn a_minted_ticket_is_answered_and_a_failure_keeps_the_served_text() {
     assert_eq!(refused.status, 502);
     assert_eq!(
         refused.fields,
-        vec![("content-type", "application/json".to_string())]
+        vec![("content-type", "application/json".into())]
     );
     let v: serde_json::Value =
         serde_json::from_slice(&crate::tests::body_bytes(refused.body)).expect("json");
@@ -153,8 +153,8 @@ fn each_door_routes_and_meters_as_the_plane_answers() {
     assert_eq!(
         call.fields,
         vec![
-            (FIELD_CONTENT_TYPE, CALL_FORM_TYPE.to_string()),
-            (SAFETY_IDENTIFIER_HEADER, "vk-1".to_string())
+            (FIELD_CONTENT_TYPE, CALL_FORM_TYPE),
+            (SAFETY_IDENTIFIER_HEADER, "vk-1")
         ]
     );
     let mut units = crate::session_unit::CumulativeUnits::default();

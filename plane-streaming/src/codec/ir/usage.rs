@@ -33,13 +33,16 @@ pub struct IrDuplexUsage {
     pub floor: bool,
 }
 
-/// The one seam every billed count read in this crate goes through.
+/// The one seam every billed count read in this crate goes through: a count is the number a
+/// whole-frame `serde_json::Value` read reads it as (a whole number, or a float with no fraction
+/// below 2^53), read off the borrowed frame.
 #[must_use]
-pub fn read_count_u64(v: &serde_json::Value) -> Option<u64> {
-    if let Some(u) = v.as_u64() {
+pub fn read_count_u64(v: &crate::codec::ir::codec::peek::Lite<'_>) -> Option<u64> {
+    let (as_u64, as_f64) = v.as_number()?;
+    if let Some(u) = as_u64 {
         return Some(u);
     }
-    let f = v.as_f64()?;
+    let f = as_f64?;
 
     const EXACT_INTEGER_LIMIT: f64 = 9_007_199_254_740_992.0;
     if (0.0..EXACT_INTEGER_LIMIT).contains(&f) && f.fract() == 0.0 {

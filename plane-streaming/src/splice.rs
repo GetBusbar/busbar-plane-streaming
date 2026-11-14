@@ -3,34 +3,100 @@
 
 //! The governed splice: the one edit a same-dialect relay makes to a caller's bytes.
 
-use busbar_contract::spans::{self, value_end};
-use serde_json::{Map, Value};
+use std::borrow::Cow;
+use std::io::Write as _;
 
-use crate::codec::ir::codec::gemini::{setup_from_session_config, setup_locked, GeminiLiveCodec};
+use busbar_contract::spans::{self, value_end};
+use bytes::Bytes;
+use serde::Serialize;
+
+use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 use crate::codec::ir::codec::OpenAiRealtimeCodec;
-use crate::codec::ir::config::{MaxOutputTokens, SessionConfig};
+use crate::codec::ir::config::{self, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
 
-/// Where in a dialect's caller frame the governed object sits, and what is done to it.
+#[cfg(test)]
+use crate::codec::ir::config::{MaxOutputTokens, RuleSpec};
+#[cfg(test)]
+use serde_json::{Map, Value};
+
+/// Where in a dialect's caller frame the governed object sits, and what is done to it: compiled
+/// once at the lock ([`config::RuleSpec::compile`]), so every byte the splice writes that is not
+/// the caller's own is already written, never built per frame.
 #[derive(Debug)]
 pub struct Rule {
     /// The top-level member holding the governed object.
     pub at: &'static str,
-    /// The keys a caller never authors there.
-    pub cut: Vec<&'static str>,
-    /// The keys a caller never authors deeper down, each by its path from the governed object
-    /// (`["audio", "input", "transcription"]`: two objects down, then the key).
-    pub cut_under: Vec<&'static [&'static str]>,
-    /// The locked members put in, each over the caller's own (an object over an object is merged
-    /// member by member).
-    pub set: Map<String, Value>,
     /// The far end reads the object as protobuf JSON, which takes a field under its original
     /// snake_case name as well as its lowerCamelCase JSON name (`system_instruction` is
     /// `systemInstruction`): every key is compared under the lowerCamelCase name, so each spelling
     /// of a governed field is governed.
     pub proto_names: bool,
-    /// The numeric members capped at the session's ceiling ([`Cap`]).
-    pub caps: Vec<Cap>,
+    /// The governed object's own level.
+    pub node: Node,
+}
+
+/// One object level of a rule: the keys a caller never authors here, the locked members put in
+/// (each over the caller's own; an object over an object is merged member by member), the
+/// numeric members capped here, and the levels below that any of them reach into.
+#[derive(Debug, Default)]
+pub struct Node {
+    /// The keys a caller never authors here.
+    pub cut: Vec<&'static str>,
+    /// The members a cut deeper down reaches into, each with its level in [`Node::children`]:
+    /// rebuilt where the caller wrote them.
+    pub reach: Vec<(&'static str, usize)>,
+    /// The locked members, in the order they are written.
+    pub set: Vec<SetMember>,
+    /// The objects a cap reaches into that no locked member names, in name order.
+    pub under: Vec<UnderMember>,
+    /// The caps on this level's own members ([`Cap`]), in rule order.
+    pub caps: Vec<CapMember>,
+    /// The levels below the members a cut, a merged locked object or a cap reaches into.
+    pub children: Vec<Node>,
+}
+
+/// One locked member, its key and value already written.
+#[derive(Debug)]
+pub struct SetMember {
+    /// The key.
+    pub key: String,
+    /// The key as written, then its colon.
+    pub head: Vec<u8>,
+    /// The value is an object merged member by member into the caller's own object, where the
+    /// caller wrote one: the level it is merged under, in [`Node::children`].
+    pub merge: Option<usize>,
+    /// The value as written where it is not merged (under the caps written in the caller's
+    /// absence).
+    pub whole: Vec<u8>,
+}
+
+/// An object a cap reaches into that no locked member names.
+#[derive(Debug)]
+pub struct UnderMember {
+    /// The key.
+    pub key: &'static str,
+    /// The key as written, then its colon.
+    pub head: Vec<u8>,
+    /// The level below, in [`Node::children`].
+    pub child: usize,
+    /// A cap below is written in the caller's absence.
+    pub when_absent: bool,
+    /// The object written in place of whatever else the caller wrote there, or in its absence.
+    pub fresh: Vec<u8>,
+}
+
+/// A cap on one of a level's own members.
+#[derive(Debug)]
+pub struct CapMember {
+    /// The member's key.
+    pub key: &'static str,
+    /// The key as written, then its colon.
+    pub head: Vec<u8>,
+    /// The ceiling.
+    pub ceiling: u64,
+    /// The member is written at `ceiling` where the caller wrote none.
+    pub when_absent: bool,
 }
 
 /// A numeric member a rule caps: written once, as the lower of the caller's own value and
@@ -64,10 +130,11 @@ pub trait LockedKeys {
     /// The frame that tells the far end the session is locked to `locked`, in the shape its
     /// socket reads, for a caller-side envelope that configures nothing itself (the telephony
     /// carrier).
-    fn locked_frame(&self, locked: &SessionConfig) -> Option<Vec<u8>>;
-    /// The error frame that tells the caller why the plane ends the session (`code`, `message`);
-    /// `None` for a dialect with no in-band error.
-    fn ceiling_frame(&self, code: &str, message: &str) -> Option<Vec<u8>>;
+    fn locked_frame(&self, locked: &SessionConfig) -> Option<Bytes>;
+    /// The error frame that tells the caller the plane ends the session (`code`) because it
+    /// reached its configured ceiling of `ceiling_secs`; `None` for a dialect with no in-band
+    /// error.
+    fn ceiling_frame(&self, code: &str, ceiling_secs: u64) -> Option<Bytes>;
     /// Whether `frame` carries an item the caller may never author: a conversation item, or a
     /// per-response input item, in a role that instructs the model (`system`, `developer`). Such a
     /// frame goes nowhere. A frame whose bytes cannot be read here is answered `true`.
@@ -79,49 +146,25 @@ pub trait LockedKeys {
     fn uplink_format(&self, frame: &[u8]) -> Result<Option<AudioFormat>, Unmeterable>;
 }
 
-/// The OpenAI Realtime member a response's output ceiling is written in.
-const MAX_OUTPUT_TOKENS: &str = "max_output_tokens";
-/// The pre-GA spelling of a session's per-response output ceiling, which a far end may still read.
-const MAX_RESPONSE_OUTPUT_TOKENS: &str = "max_response_output_tokens";
-
-/// Gemini Live's `setup` member holding the output ceiling.
-const GENERATION_CONFIG: &str = "generationConfig";
-/// The path to Gemini Live's output ceiling under `setup`.
-const GENERATION_CONFIG_PATH: &[&str] = &[GENERATION_CONFIG];
-/// Gemini Live's output ceiling, under `setup.generationConfig`.
-const MAX_OUTPUT_TOKENS_LIVE: &str = "maxOutputTokens";
-
-/// The output ceiling `locked` states, as a whole number; `None` for none (or `"inf"`).
-fn output_ceiling(locked: &SessionConfig) -> Option<u64> {
-    match locked.max_output_tokens {
-        Some(MaxOutputTokens::Limit(n)) => Some(u64::from(n)),
-        _ => None,
-    }
-}
-
-/// [`output_ceiling`] as OpenAI Realtime takes it: within the range its GA socket accepts.
-fn realtime_ceiling(locked: &SessionConfig) -> Option<u64> {
-    match locked.max_output_tokens.map(MaxOutputTokens::realtime) {
-        Some(MaxOutputTokens::Limit(n)) => Some(u64::from(n)),
-        _ => None,
-    }
-}
-
-/// OpenAI Realtime: `session.update`'s `session`, and `response.create`'s `response`. A stored
-/// prompt (`prompt`) carries its own instructions and tools, so it is cut with them.
-const REALTIME_CUT: &[&str] = &["instructions", "tools", "prompt"];
-/// The input transcription a caller may not switch on: the locked session models none, and the
-/// provider bills a transcription model the plane does not meter (the GA spelling, by its path).
-const TRANSCRIPTION_PATH: &[&str] = &["audio", "input", "transcription"];
-/// The pre-GA spelling of the input transcription.
-const LEGACY_TRANSCRIPTION: &str = "input_audio_transcription";
-/// The members the lock writes whole: a tagged union (`turn_detection`) merged member by member
-/// would mix two variants' members.
-const WHOLE: &[&str] = &["turn_detection"];
-/// Gemini Live: `setup`'s system instruction and tools.
-const LIVE_CUT: &[&str] = &["systemInstruction", "tools"];
 /// The roles an item instructs the model in: never the caller's to author.
 const INSTRUCTING_ROLES: &[&str] = &["system", "developer"];
+
+/// The OpenAI Realtime `error` event, its members in name order.
+#[derive(Serialize)]
+struct ErrorEvent<'a> {
+    error: ErrorBody<'a>,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+/// An `error` event's `error`, its members in name order.
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    code: &'a str,
+    message: std::fmt::Arguments<'a>,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
 
 impl LockedKeys for OpenAiRealtimeCodec {
     const GOVERNED: &'static [&'static str] = &["session", "response", "item"];
@@ -129,165 +172,75 @@ impl LockedKeys for OpenAiRealtimeCodec {
     /// The locked keys in the GA `session` shape the GA socket reads; each locked key's pre-GA
     /// spelling is cut, so neither spelling of it is the caller's, and so is input transcription.
     fn configure_rule(&self, locked: &SessionConfig) -> Rule {
-        let mut set = locked.ga_session();
-        set.remove(MAX_OUTPUT_TOKENS);
-        // Model is set on the connection, not on session.update — including it would make every
-        // caller session.update carry a model the provider rejects (same strip as locked_frame).
-        set.remove("model");
-        let mut cut = REALTIME_CUT.to_vec();
-        cut.push("model");
-        cut.push(LEGACY_TRANSCRIPTION);
-        for (key, is_locked) in [
-            ("voice", locked.voice.is_some()),
-            ("modalities", !locked.modalities.is_empty()),
-            ("turn_detection", locked.turn_detection.is_some()),
-            ("input_audio_format", locked.input_audio_format.is_some()),
-            ("output_audio_format", locked.output_audio_format.is_some()),
-        ] {
-            if is_locked {
-                cut.push(key);
-            }
-        }
-        let caps = realtime_ceiling(locked)
-            .map(|ceiling| {
-                vec![
-                    Cap {
-                        path: &[],
-                        key: MAX_OUTPUT_TOKENS,
-                        ceiling,
-                        when_absent: true,
-                    },
-                    Cap {
-                        path: &[],
-                        key: MAX_RESPONSE_OUTPUT_TOKENS,
-                        ceiling,
-                        when_absent: false,
-                    },
-                ]
-            })
-            .unwrap_or_default();
-        Rule {
-            at: "session",
-            cut,
-            cut_under: vec![TRANSCRIPTION_PATH],
-            set,
-            proto_names: false,
-            caps,
-        }
+        config::realtime_configure_rule(locked)
     }
 
     /// `response.create`'s `response`: a caller's own `max_output_tokens` never lifts the
     /// ceiling, and a response is spoken in the locked voice and output format (each spelling).
     fn response_rule(&self, locked: &SessionConfig) -> Option<Rule> {
-        let mut cut = REALTIME_CUT.to_vec();
-        let mut output = Map::new();
-        if let Some(voice) = &locked.voice {
-            cut.push("voice");
-            output.insert("voice".into(), Value::from(voice.as_str()));
-        }
-        if let Some(format) = locked.output_audio_format {
-            cut.push("output_audio_format");
-            output.insert("format".into(), format.ga_format());
-        }
-        let mut set = Map::new();
-        if !locked.modalities.is_empty() {
-            cut.push("modalities");
-            set.insert(
-                "output_modalities".into(),
-                serde_json::json!(locked.modalities),
-            );
-        }
-        if let Some(choice) = &locked.tool_choice {
-            set.insert("tool_choice".into(), choice.clone());
-        }
-        if !output.is_empty() {
-            let mut audio = Map::new();
-            audio.insert("output".into(), Value::Object(output));
-            set.insert("audio".into(), Value::Object(audio));
-        }
-        Some(Rule {
-            at: "response",
-            cut,
-            cut_under: Vec::new(),
-            set,
-            proto_names: false,
-            caps: realtime_ceiling(locked)
-                .map(|ceiling| Cap {
-                    path: &[],
-                    key: MAX_OUTPUT_TOKENS,
-                    ceiling,
-                    when_absent: true,
-                })
-                .into_iter()
-                .collect(),
-        })
+        Some(config::realtime_response_rule(locked))
     }
 
     /// A GA `session.update` carrying the locked session ([`SessionConfig::ga_session`]).
-    fn locked_frame(&self, locked: &SessionConfig) -> Option<Vec<u8>> {
-        let mut session = locked.ga_session();
-        session.remove("model");
-        serde_json::to_vec(&serde_json::json!({
-            "type": "session.update",
-            "session": Value::Object(session),
-        }))
-        .ok()
+    fn locked_frame(&self, locked: &SessionConfig) -> Option<Bytes> {
+        config::realtime_locked_frame(locked)
     }
 
-    /// An `error` event naming `code` and `message`.
-    fn ceiling_frame(&self, code: &str, message: &str) -> Option<Vec<u8>> {
-        serde_json::to_vec(&serde_json::json!({
-            "type": "error",
-            "error": { "type": "invalid_request_error", "code": code, "message": message },
-        }))
-        .ok()
+    /// An `error` event naming `code` and the ceiling the session reached.
+    fn ceiling_frame(&self, code: &str, ceiling_secs: u64) -> Option<Bytes> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: the one error event a session past its ceiling is closed with"
+        )]
+        let frame = serde_json::to_vec(&ErrorEvent {
+            error: ErrorBody {
+                code,
+                message: format_args!(
+                    "the session reached its configured ceiling of {ceiling_secs} s (streams.session_max_secs)"
+                ),
+                kind: "invalid_request_error",
+            },
+            kind: "error",
+        });
+        frame.ok().map(Bytes::from)
     }
 
     /// `conversation.item.create`'s `item`, and `response.create`'s `response.input` items,
     /// read wherever they sit at the top level.
     fn authors_instructions(&self, frame: &[u8]) -> bool {
-        let Some((top, _)) = members(frame, ws(frame, 0)) else {
-            return true;
-        };
-        for m in &top {
-            let verdict = match m.key.as_str() {
-                "item" => instructs(frame, m.value.0),
-                "response" => input_instructs(frame, m.value.0),
+        let mut instructs_model = false;
+        let read = each_member(frame, ws(frame, 0), |key, m| {
+            let verdict = match key {
+                "item" => instructs(frame, m.at),
+                "response" => input_instructs(frame, m.at),
                 _ => Some(false),
             };
-            if verdict != Some(false) {
-                return true;
-            }
-        }
-        false
+            instructs_model |= verdict != Some(false);
+            Ok::<(), Unmeterable>(())
+        });
+        read.is_none() || instructs_model
     }
 
     /// The legacy `session.input_audio_format` and the GA `session.audio.input.format`, every
     /// spelling of each the frame carries.
     fn uplink_format(&self, frame: &[u8]) -> Result<Option<AudioFormat>, Unmeterable> {
-        let (top, _) = members(frame, ws(frame, 0)).ok_or(Unmeterable)?;
         let mut named = Named::default();
-        for session in top.iter().filter(|m| m.key == "session") {
-            if frame.get(session.value.0) != Some(&b'{') {
-                continue;
+        each_member(frame, ws(frame, 0), |key, session| {
+            if key != "session" || frame.get(session.at) != Some(&b'{') {
+                return Ok(());
             }
-            let (keys, _) = members(frame, session.value.0).ok_or(Unmeterable)?;
-            for m in &keys {
-                match m.key.as_str() {
-                    "input_audio_format" => {
-                        named.add(legacy_format(&frame[m.value.0..m.value.1])?)?
-                    }
-                    "audio" => {
-                        for input in nested(frame, m.value.0, "input")? {
-                            for format in nested(frame, input, "format")? {
-                                named.add(ga_format(frame, format)?)?;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+            each_member(frame, session.at, |key, m| match key {
+                "input_audio_format" => named.add(legacy_format(&frame[m.at..m.end])?),
+                "audio" => nested(frame, m.at, "input", |input| {
+                    nested(frame, input, "format", |format| {
+                        named.add(ga_format(frame, format)?)
+                    })
+                }),
+                _ => Ok(()),
+            })
+            .ok_or(Unmeterable)?
+        })
+        .ok_or(Unmeterable)??;
         Ok(named.0)
     }
 }
@@ -314,26 +267,27 @@ impl Named {
     }
 }
 
-/// The objects at every `key` member of the object at `b[open]` (none when `b[open]` is not an
-/// object: the far end refuses that shape itself).
-fn nested(b: &[u8], open: usize, key: &str) -> Result<Vec<usize>, Unmeterable> {
+/// Each object at a `key` member of the object at `b[open]`, where it starts, handed to `f` in
+/// order (none when `b[open]` is not an object: the far end refuses that shape itself).
+fn nested(
+    b: &[u8],
+    open: usize,
+    key: &str,
+    mut f: impl FnMut(usize) -> Result<(), Unmeterable>,
+) -> Result<(), Unmeterable> {
     if b.get(open) != Some(&b'{') {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let (keys, _) = members(b, open).ok_or(Unmeterable)?;
-    Ok(keys
-        .iter()
-        .filter(|m| m.key == key)
-        .map(|m| m.value.0)
-        .collect())
+    each_member(b, open, |k, m| if k == key { f(m.at) } else { Ok(()) }).ok_or(Unmeterable)?
 }
 
 /// A legacy format token (`"pcm16"`, `"g711_ulaw"`); `null` names none.
 fn legacy_format(value: &[u8]) -> Result<Option<AudioFormat>, Unmeterable> {
-    match serde_json::from_slice::<Option<String>>(value).map_err(|_| Unmeterable)? {
-        None => Ok(None),
-        Some(token) => AudioFormat::from_wire(&token).map(Some).ok_or(Unmeterable),
+    if value == b"null" {
+        return Ok(None);
     }
+    let token = text_of(value).ok_or(Unmeterable)?;
+    AudioFormat::from_wire(&token).map(Some).ok_or(Unmeterable)
 }
 
 /// A GA format object (`{"type":"audio/pcm","rate":24000}`, `{"type":"audio/pcmu"}`), or a
@@ -343,26 +297,33 @@ fn ga_format(b: &[u8], at: usize) -> Result<Option<AudioFormat>, Unmeterable> {
     if b.get(at) != Some(&b'{') {
         return legacy_format(&b[at..end]);
     }
-    let (keys, _) = members(b, at).ok_or(Unmeterable)?;
     let mut named = Named::default();
     let mut pcm = false;
-    for m in keys.iter().filter(|m| m.key == "type") {
-        let token: String =
-            serde_json::from_slice(&b[m.value.0..m.value.1]).map_err(|_| Unmeterable)?;
-        match token.as_str() {
+    each_member(b, at, |key, m| {
+        if key != "type" {
+            return Ok(());
+        }
+        let token = text_of(&b[m.at..m.end]).ok_or(Unmeterable)?;
+        match token.as_ref() {
             "audio/pcm" => pcm = true,
             "audio/pcmu" => named.add(Some(AudioFormat::G711Ulaw))?,
             _ => return Err(Unmeterable),
         }
-    }
+        Ok(())
+    })
+    .ok_or(Unmeterable)??;
     if pcm {
-        for m in keys.iter().filter(|m| m.key == "rate") {
-            let rate: u64 =
-                serde_json::from_slice(&b[m.value.0..m.value.1]).map_err(|_| Unmeterable)?;
+        each_member(b, at, |key, m| {
+            if key != "rate" {
+                return Ok(());
+            }
+            let rate: u64 = serde_json::from_slice(&b[m.at..m.end]).map_err(|_| Unmeterable)?;
             if rate != 24_000 {
                 return Err(Unmeterable);
             }
-        }
+            Ok(())
+        })
+        .ok_or(Unmeterable)??;
         named.add(Some(AudioFormat::Pcm16))?;
     }
     match named.0 {
@@ -379,18 +340,19 @@ fn instructs(b: &[u8], at: usize) -> Option<bool> {
     if b.get(at) != Some(&b'{') {
         return Some(false);
     }
-    let (keys, _) = members(b, at)?;
-    for m in keys.iter().filter(|m| m.key == "role") {
-        if let Ok(role) = serde_json::from_slice::<String>(&b[m.value.0..m.value.1]) {
-            if INSTRUCTING_ROLES
-                .iter()
-                .any(|r| r.eq_ignore_ascii_case(role.trim()))
-            {
-                return Some(true);
+    let mut instructing = false;
+    each_member(b, at, |key, m| {
+        if key == "role" {
+            if let Some(role) = text_of(&b[m.at..m.end]) {
+                instructing |= INSTRUCTING_ROLES
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(role.trim()));
             }
         }
-    }
-    Some(false)
+        Ok::<(), Unmeterable>(())
+    })?
+    .ok()?;
+    Some(instructing)
 }
 
 /// Whether the response object at `b[at]` carries, in any `input` array, an item in an
@@ -399,35 +361,56 @@ fn input_instructs(b: &[u8], at: usize) -> Option<bool> {
     if b.get(at) != Some(&b'{') {
         return Some(false);
     }
-    let (keys, _) = members(b, at)?;
-    for m in keys.iter().filter(|m| m.key == "input") {
-        for item in elements(b, m.value.0)? {
-            if instructs(b, item)? {
-                return Some(true);
-            }
+    // `Err(Some(true))`: an item in an instructing role; `Err(None)`: an `input` array or an item
+    // in it that cannot be read. Either ends the read, in the order the items are written.
+    let read = each_member(b, at, |key, m| {
+        if key != "input" {
+            return Ok(());
         }
+        // The array is read whole before any item in it is judged.
+        if each_element(b, m.at, |_| Ok::<(), ()>(())).is_err() {
+            return Err(None);
+        }
+        let judged = each_element(b, m.at, |item| match instructs(b, item) {
+            Some(false) => Ok(()),
+            Some(true) => Err(true),
+            None => Err(false),
+        });
+        match judged {
+            Ok(()) => Ok(()),
+            Err(Some(true)) => Err(Some(true)),
+            Err(_) => Err(None),
+        }
+    })?;
+    match read {
+        Ok(()) => Some(false),
+        Err(verdict) => verdict,
     }
-    Some(false)
 }
 
-/// Where each element of the array at `b[open]` starts; none when it is not an array.
-fn elements(b: &[u8], open: usize) -> Option<Vec<usize>> {
+/// Each element of the array at `b[open]`, where it starts, handed to `f` in order until `f`
+/// answers `Err(e)` (answered `Err(Some(e))`); nothing when `b[open]` is not an array, and
+/// `Err(None)` when it is one that cannot be read.
+fn each_element<E>(
+    b: &[u8],
+    open: usize,
+    mut f: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), Option<E>> {
     if b.get(open) != Some(&b'[') {
-        return Some(Vec::new());
+        return Ok(());
     }
-    let mut out = Vec::new();
     let mut i = ws(b, open + 1);
     if b.get(i) == Some(&b']') {
-        return Some(out);
+        return Ok(());
     }
     loop {
-        let end = value_end(b, i)?;
-        out.push(i);
+        let end = value_end(b, i).ok_or(None)?;
+        f(i).map_err(Some)?;
         let next = ws(b, end);
-        match b.get(next)? {
+        match b.get(next).ok_or(None)? {
             b',' => i = ws(b, next + 1),
-            b']' => return Some(out),
-            _ => return None,
+            b']' => return Ok(()),
+            _ => return Err(None),
         }
     }
 }
@@ -437,33 +420,7 @@ impl LockedKeys for GeminiLiveCodec {
 
     /// `setup`, locked to `locked`.
     fn configure_rule(&self, locked: &SessionConfig) -> Rule {
-        let mut set = setup_locked(locked);
-        let emptied = match set.get_mut(GENERATION_CONFIG) {
-            Some(Value::Object(config)) => {
-                config.remove(MAX_OUTPUT_TOKENS_LIVE);
-                config.is_empty()
-            }
-            _ => false,
-        };
-        if emptied {
-            set.remove(GENERATION_CONFIG);
-        }
-        Rule {
-            at: "setup",
-            cut: LIVE_CUT.to_vec(),
-            cut_under: Vec::new(),
-            set,
-            proto_names: true,
-            caps: output_ceiling(locked)
-                .map(|ceiling| Cap {
-                    path: GENERATION_CONFIG_PATH,
-                    key: MAX_OUTPUT_TOKENS_LIVE,
-                    ceiling,
-                    when_absent: true,
-                })
-                .into_iter()
-                .collect(),
-        }
+        config::gemini_configure_rule(locked)
     }
 
     fn response_rule(&self, _locked: &SessionConfig) -> Option<Rule> {
@@ -471,12 +428,12 @@ impl LockedKeys for GeminiLiveCodec {
     }
 
     /// A `setup` carrying the locked session.
-    fn locked_frame(&self, locked: &SessionConfig) -> Option<Vec<u8>> {
-        serde_json::to_vec(&setup_from_session_config(locked)).ok()
+    fn locked_frame(&self, locked: &SessionConfig) -> Option<Bytes> {
+        config::gemini_locked_frame(locked)
     }
 
     /// Gemini Live has no in-band error message: it reports errors with the socket's close.
-    fn ceiling_frame(&self, _code: &str, _message: &str) -> Option<Vec<u8>> {
+    fn ceiling_frame(&self, _code: &str, _ceiling_secs: u64) -> Option<Bytes> {
         None
     }
 
@@ -492,256 +449,199 @@ impl LockedKeys for GeminiLiveCodec {
     }
 }
 
-/// `frame` with `rule` applied to every top-level `rule.at` object; the frame unchanged when it
-/// holds none.
+/// `frame` with `rule` applied to its top-level `rule.at` object, written into `out` (which the
+/// caller has emptied); the frame unchanged when it holds none. `false` when the frame is not
+/// one JSON object, or names the governed object more than once, or the object cannot be read.
 #[must_use]
-pub fn splice(frame: &[u8], rule: &Rule) -> Option<Vec<u8>> {
-    let open = ws(frame, 0);
-    let (members, close) = members(frame, open)?;
-    if ws(frame, close) != frame.len() {
-        return None;
-    }
-    if members.iter().filter(|m| m.key == rule.at).nth(1).is_some() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(frame.len() + 64);
-    let mut at = 0;
-    for m in members.iter().filter(|m| m.key == rule.at) {
-        if frame.get(m.value.0) != Some(&b'{') {
-            continue;
-        }
-        let edited = object(
-            frame,
-            m.value.0,
-            Cuts {
-                here: &rule.cut,
-                under: &rule.cut_under,
-            },
-            &rule.set,
-            rule.proto_names,
-            &rule.caps,
-        )?;
-        out.extend_from_slice(&frame[at..m.value.0]);
-        out.extend_from_slice(&edited);
-        at = m.value.1;
-    }
-    out.extend_from_slice(&frame[at..]);
-    Some(out)
+pub fn splice_into(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> bool {
+    spliced(frame, rule, out).is_some()
 }
 
-/// One member of an object: its key as the far end reads it, where it starts and its value's span.
-struct JsonMember {
-    key: String,
-    start: usize,
-    value: (usize, usize),
+fn spliced(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Option<()> {
+    let open = ws(frame, 0);
+    let mut governed = 0_usize;
+    let mut at = None;
+    each_member(frame, open, |key, m| {
+        if key == rule.at {
+            governed += 1;
+            if frame.get(m.at) == Some(&b'{') {
+                at = Some((m.at, m.end));
+            }
+        }
+        Ok::<(), Unmeterable>(())
+    })?
+    .ok()?;
+    let (_, close) = spans::scan(frame, open, |_| {})?;
+    if ws(frame, close + 1) != frame.len() || governed > 1 {
+        return None;
+    }
+    out.reserve(frame.len() + 64);
+    let mut tail = 0;
+    if let Some((start, end)) = at {
+        out.extend_from_slice(&frame[..start]);
+        object(frame, start, &rule.node, rule.proto_names, out)?;
+        tail = end;
+    }
+    out.extend_from_slice(&frame[tail..]);
+    Some(())
+}
+
+/// `frame` with `rule` applied, as a frame of its own: the tests' reading of [`splice_into`].
+#[cfg(test)]
+#[must_use]
+pub fn splice(frame: &[u8], rule: &Rule) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    splice_into(frame, rule, &mut out).then_some(out)
 }
 
 /// `key` as a protobuf JSON reader resolves it when `proto` (its lowerCamelCase JSON name: an
-/// underscore is dropped and the letter after it raised), else as written.
-fn field_name(key: &str, proto: bool) -> std::borrow::Cow<'_, str> {
+/// underscore is dropped and the letter after it raised), else as written, is `name`.
+fn named(key: &str, proto: bool, name: &str) -> bool {
     if !proto || !key.contains('_') {
-        return std::borrow::Cow::Borrowed(key);
+        return key == name;
     }
-    let mut out = String::with_capacity(key.len());
+    let mut want = name.chars();
     let mut raise = false;
     for c in key.chars() {
         if c == '_' {
             raise = true;
         } else if raise {
-            out.extend(c.to_uppercase());
             raise = false;
-        } else {
-            out.push(c);
-        }
-    }
-    std::borrow::Cow::Owned(out)
-}
-
-/// The keys cut from one object: its own (`here`), and those deeper down, by their paths.
-#[derive(Clone, Copy)]
-struct Cuts<'c> {
-    here: &'c [&'static str],
-    under: &'c [&'static [&'static str]],
-}
-
-impl Cuts<'_> {
-    /// Whether a key under the member `name` is cut.
-    fn reaches(&self, name: &str) -> bool {
-        self.under.iter().any(|p| p.first() == Some(&name))
-    }
-
-    /// The cuts of the object under the member `name`: `(its own keys, those deeper down)`.
-    fn below(&self, name: &str) -> (Vec<&'static str>, Vec<&'static [&'static str]>) {
-        let mut here = Vec::new();
-        let mut under = Vec::new();
-        for &path in self.under.iter().filter(|p| p.first() == Some(&name)) {
-            match &path[1..] {
-                [key] => here.push(*key),
-                [] => {}
-                deeper => under.push(deeper),
+            for upper in c.to_uppercase() {
+                if want.next() != Some(upper) {
+                    return false;
+                }
             }
+        } else if want.next() != Some(c) {
+            return false;
         }
-        (here, under)
+    }
+    want.next().is_none()
+}
+
+/// The JSON string `raw` (quotes included), unescaped: borrowed from the frame where it holds no
+/// escape; `None` when it is no JSON string.
+fn text_of(raw: &[u8]) -> Option<Cow<'_, str>> {
+    match serde_json::from_slice::<&str>(raw) {
+        Ok(text) => Some(Cow::Borrowed(text)),
+        Err(_) => serde_json::from_slice::<String>(raw).ok().map(Cow::Owned),
     }
 }
 
-/// The object at `b[open]`, rebuilt: the caller's members not cut, not set and not capped, in
-/// order and byte for byte; then each `set` member (merged into the caller's when both are
-/// objects); then each object a cap reaches into that no `set` member names (the caller's
+/// Write the separator before every member but the first.
+fn sep(out: &mut Vec<u8>, first: &mut bool) {
+    if !std::mem::take(first) {
+        out.push(b',');
+    }
+}
+
+/// The object at `b[open]`, rebuilt into `out`: the caller's members not cut, not set and not
+/// capped, in order and byte for byte; then each `set` member (merged into the caller's when both
+/// are objects); then each object a cap reaches into that no `set` member names (the caller's
 /// object, rebuilt under its caps, or a new one in place of whatever else the caller wrote
 /// there, `null` included, or where a cap is written in the caller's absence); then each cap on
 /// this object's own members ([`Cap`]).
-fn object(
-    b: &[u8],
-    open: usize,
-    cut: Cuts<'_>,
-    set: &Map<String, Value>,
-    proto: bool,
-    caps: &[Cap],
-) -> Option<Vec<u8>> {
-    let (members, _) = members(b, open)?;
-    let here: Vec<Cap> = caps.iter().filter(|c| c.path.is_empty()).copied().collect();
-    let mut under: Vec<&str> = caps
-        .iter()
-        .filter_map(|c| c.path.first().copied())
-        .collect();
-    under.sort_unstable();
-    under.dedup();
-    let below = |parent: &str| -> Vec<Cap> {
-        caps.iter()
-            .filter(|c| c.path.first() == Some(&parent))
-            .map(|c| {
-                let path: &'static [&'static str] = c.path;
-                Cap {
-                    path: &path[1..],
-                    ..*c
-                }
-            })
-            .collect()
-    };
-    let capped = |name: &str| here.iter().any(|c| c.key == name);
-    let reaches = |name: &str| under.contains(&name);
-    let is_object = |m: &JsonMember| b.get(m.value.0) == Some(&b'{');
-    let mut out = vec![b'{'];
+fn object(b: &[u8], open: usize, node: &Node, proto: bool, out: &mut Vec<u8>) -> Option<()> {
+    out.push(b'{');
     let mut first = true;
-    let mut sep = |out: &mut Vec<u8>| {
-        if !std::mem::take(&mut first) {
-            out.push(b',');
+    each_member(b, open, |key, m| {
+        let skip = node.cut.iter().any(|c| named(key, proto, c))
+            || node.set.iter().any(|s| named(key, proto, &s.key))
+            || node.caps.iter().any(|c| named(key, proto, c.key))
+            || node.under.iter().any(|u| named(key, proto, u.key));
+        if skip {
+            return Ok(());
         }
-    };
-    for m in &members {
-        let name = field_name(&m.key, proto);
-        if cut.here.contains(&&*name) || set.contains_key(&*name) || capped(&name) || reaches(&name)
-        {
-            continue;
-        }
-        sep(&mut out);
-        if cut.reaches(&name) && is_object(m) {
-            // A key is cut deeper down: the member is rebuilt where the caller wrote it.
-            let (sub_here, sub_under) = cut.below(&name);
-            let sub = Cuts {
-                here: &sub_here,
-                under: &sub_under,
-            };
-            out.extend_from_slice(&b[m.start..m.value.0]);
-            out.extend_from_slice(&object(b, m.value.0, sub, &Map::new(), proto, &[])?);
-        } else {
-            out.extend_from_slice(&b[m.start..m.value.1]);
-        }
-    }
-
-    let theirs = |key: &str| {
-        members
+        sep(out, &mut first);
+        let reached = node
+            .reach
             .iter()
-            .rev()
-            .find(|m| field_name(&m.key, proto) == key && is_object(m))
-    };
-    for (key, value) in set {
-        sep(&mut out);
-        out.extend_from_slice(&serde_json::to_vec(key).ok()?);
-        out.push(b':');
-        let sub = below(key);
-        let (sub_here, sub_under) = cut.below(key);
-        let sub_cut = Cuts {
-            here: &sub_here,
-            under: &sub_under,
-        };
-        match (value, theirs(key)) {
-            (Value::Object(locked), Some(m)) if !WHOLE.contains(&key.as_str()) => {
-                out.extend_from_slice(&object(b, m.value.0, sub_cut, locked, proto, &sub)?);
+            .find(|(name, _)| named(key, proto, name))
+            .map(|&(_, child)| child);
+        match reached {
+            Some(child) if b.get(m.at) == Some(&b'{') => {
+                // A key is cut deeper down: the member is rebuilt where the caller wrote it.
+                out.extend_from_slice(&b[m.key_start..m.at]);
+                object(b, m.at, node.children.get(child).ok_or(())?, proto, out).ok_or(())
             }
-            (Value::Object(locked), _) => {
-                out.extend_from_slice(&serde_json::to_vec(&fresh(locked, &sub)).ok()?);
+            _ => {
+                out.extend_from_slice(&b[m.key_start..m.end]);
+                Ok(())
             }
-            _ => out.extend_from_slice(&serde_json::to_vec(value).ok()?),
+        }
+    })?
+    .ok()?;
+
+    for s in &node.set {
+        sep(out, &mut first);
+        out.extend_from_slice(&s.head);
+        let merged = s
+            .merge
+            .and_then(|child| Some((last_object(b, open, &s.key, proto)?, child)));
+        match merged {
+            Some((at, child)) => object(b, at, node.children.get(child)?, proto, out)?,
+            None => out.extend_from_slice(&s.whole),
         }
     }
-    for parent in under.iter().copied().filter(|p| !set.contains_key(*p)) {
-        let sub = below(parent);
-        let (sub_here, sub_under) = cut.below(parent);
-        let sub_cut = Cuts {
-            here: &sub_here,
-            under: &sub_under,
-        };
-        let rebuilt = match theirs(parent) {
-            Some(m) => object(b, m.value.0, sub_cut, &Map::new(), proto, &sub)?,
-
-            None if sub.iter().any(|c| c.when_absent)
-                || members.iter().any(|m| field_name(&m.key, proto) == parent) =>
-            {
-                serde_json::to_vec(&fresh(&Map::new(), &sub)).ok()?
+    for u in &node.under {
+        match last_object(b, open, u.key, proto) {
+            Some(at) => {
+                sep(out, &mut first);
+                out.extend_from_slice(&u.head);
+                object(b, at, node.children.get(u.child)?, proto, out)?;
             }
-            None => continue,
-        };
-        sep(&mut out);
-        out.extend_from_slice(&serde_json::to_vec(parent).ok()?);
-        out.push(b':');
-        out.extend_from_slice(&rebuilt);
+            None if u.when_absent || names(b, open, u.key, proto) => {
+                sep(out, &mut first);
+                out.extend_from_slice(&u.head);
+                out.extend_from_slice(&u.fresh);
+            }
+            None => {}
+        }
     }
-    for Cap {
-        key,
-        ceiling,
-        when_absent,
-        ..
-    } in here
-    {
-        let written: Vec<&JsonMember> = members
-            .iter()
-            .filter(|m| field_name(&m.key, proto) == key)
-            .collect();
-        if when_absent || !written.is_empty() {
-            let asked = written
-                .iter()
-                .map(|m| serde_json::from_slice::<u64>(&b[m.value.0..m.value.1]).unwrap_or(ceiling))
-                .fold(ceiling, u64::min);
-            sep(&mut out);
-            out.extend_from_slice(&serde_json::to_vec(key).ok()?);
-            out.push(b':');
-            out.extend_from_slice(asked.to_string().as_bytes());
+    for c in &node.caps {
+        let mut written = false;
+        let mut asked = c.ceiling;
+        each_member(b, open, |key, m| {
+            if named(key, proto, c.key) {
+                written = true;
+                asked =
+                    asked.min(serde_json::from_slice::<u64>(&b[m.at..m.end]).unwrap_or(c.ceiling));
+            }
+            Ok::<(), Unmeterable>(())
+        })?
+        .ok()?;
+        if c.when_absent || written {
+            sep(out, &mut first);
+            out.extend_from_slice(&c.head);
+            write!(out, "{asked}").ok()?;
         }
     }
     out.push(b'}');
-    Some(out)
+    Some(())
 }
 
-/// `locked` as a new object where the caller wrote none, with each cap that is written in the
-/// caller's absence ([`Cap::when_absent`]) at its ceiling.
-fn fresh(locked: &Map<String, Value>, caps: &[Cap]) -> Value {
-    let mut m = locked.clone();
-    'caps: for c in caps.iter().filter(|c| c.when_absent) {
-        let mut at = &mut m;
-        for p in c.path {
-            let next = at
-                .entry((*p).to_string())
-                .or_insert_with(|| Value::Object(Map::new()));
-            let Value::Object(o) = next else {
-                continue 'caps;
-            };
-            at = o;
+/// Where the value of the last member of the object at `b[open]` named `key` starts, when it is
+/// an object.
+fn last_object(b: &[u8], open: usize, key: &str, proto: bool) -> Option<usize> {
+    let mut last = None;
+    each_member(b, open, |k, m| {
+        if named(k, proto, key) && b.get(m.at) == Some(&b'{') {
+            last = Some(m.at);
         }
-        at.insert(c.key.to_string(), Value::from(c.ceiling));
-    }
-    Value::Object(m)
+        Ok::<(), Unmeterable>(())
+    })?
+    .ok()?;
+    last
+}
+
+/// Whether the object at `b[open]` names `key` at all.
+fn names(b: &[u8], open: usize, key: &str, proto: bool) -> bool {
+    let mut found = false;
+    let _ = each_member(b, open, |k, _| {
+        found |= named(k, proto, key);
+        Ok::<(), Unmeterable>(())
+    });
+    found
 }
 
 /// The index of the first byte at or after `i` that is not JSON whitespace.
@@ -752,23 +652,46 @@ fn ws(b: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// The members of the object at `b[open]` (the contract's scanner, each key read as JSON), and
-/// the index past its closing brace.
-fn members(b: &[u8], open: usize) -> Option<(Vec<JsonMember>, usize)> {
+/// Where one member of an object sits: its key's opening quote, and its value's span.
+#[derive(Clone, Copy)]
+struct Member {
+    key_start: usize,
+    at: usize,
+    end: usize,
+}
+
+/// Each member of the object at `b[open]` (the contract's scanner, each key read as JSON), its
+/// key and where it sits handed to `f` in order until `f` answers `Err`. `None` when `b[open]` is
+/// not one object whose every key reads as JSON: nothing is handed `f` then.
+fn each_member<E>(
+    b: &[u8],
+    open: usize,
+    mut f: impl FnMut(&str, Member) -> Result<(), E>,
+) -> Option<Result<(), E>> {
     if b.get(open) != Some(&b'{') {
         return None;
     }
-    let mut out = Vec::new();
     let mut keys = true;
-    let (_, close) = spans::scan(b, open, |m| match serde_json::from_slice(m.raw_key) {
-        Ok(key) => out.push(JsonMember {
-            key,
-            start: m.key_start,
-            value: (m.value_start, m.value_end),
-        }),
-        Err(_) => keys = false,
+    spans::scan(b, open, |m| keys &= text_of(m.raw_key).is_some())?;
+    if !keys {
+        return None;
+    }
+    let mut read = Ok(());
+    spans::scan(b, open, |m| {
+        if read.is_ok() {
+            if let Some(key) = text_of(m.raw_key) {
+                read = f(
+                    &key,
+                    Member {
+                        key_start: m.key_start,
+                        at: m.value_start,
+                        end: m.value_end,
+                    },
+                );
+            }
+        }
     })?;
-    keys.then_some((out, close + 1))
+    Some(read)
 }
 
 #[cfg(test)]
