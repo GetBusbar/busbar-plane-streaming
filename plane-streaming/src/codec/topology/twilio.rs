@@ -12,7 +12,7 @@ use busbar_contract::media::base64_decode;
 use busbar_contract::media::base64_encode;
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::codec::ir::codec::peek::{base64_len, Head, Lite};
+use crate::codec::ir::codec::peek::{base64_len, member, Head, Lite};
 use crate::codec::ir::codec::{wire, WireEvent};
 
 /// The most characters of a carrier-chosen string a log line repeats.
@@ -610,9 +610,9 @@ impl TwilioBridge {
         let envelope = self.envelope.as_ref()?;
         match kind {
             "response.output_audio.delta" | "response.audio.delta" => {
-                let top = Lite::read(frame)?;
-                let audio = match top.get("delta") {
-                    Some(Lite::Str(audio)) if base64_len(audio).is_some() => Some(audio.as_ref()),
+                // The frame is read whole (as `Lite::read` reads it), keeping only its `delta`.
+                let audio = match member(frame, "delta")? {
+                    Some(Lite::Str(audio)) if base64_len(&audio).is_some() => Some(audio),
                     _ => None,
                 };
                 if audio.is_none() && !self.told_unreadable.replace(true) {

@@ -16,7 +16,7 @@ use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::GeminiLiveCodec;
 use crate::config::StreamsCfg;
 use crate::driven::Door;
-use crate::session_unit::{CumulativeUnits, Plan, SessionUnit};
+use crate::session_unit::{Carry, CumulativeUnits, Frame, Plan, SessionUnit};
 
 pub use crate::codec::ir::config::{committed_session_config, hook_crossing};
 
@@ -72,6 +72,80 @@ pub struct Emit {
     pub frame: Option<(Side, Bytes)>,
     /// The session is over: this answer is its last.
     pub done: bool,
+}
+
+/// An answer as `on_piece` writes it: an [`Emit`] whose frame is borrowed from the piece it
+/// answers where the session relays that piece unchanged.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Answer<'a> {
+    /// The frame this answer writes, and the side it is bound for; `None` = nothing.
+    pub frame: Option<(Side, Frame<'a>)>,
+    /// The session is over: this answer is its last.
+    pub done: bool,
+}
+
+impl From<Emit> for Answer<'_> {
+    fn from(emit: Emit) -> Self {
+        Answer {
+            frame: emit.frame.map(|(side, frame)| (side, Frame::Owned(frame))),
+            done: emit.done,
+        }
+    }
+}
+
+impl Answer<'_> {
+    /// The answer, owning its frame: what a re-call answers it from.
+    #[must_use]
+    pub fn into_owned(self) -> Emit {
+        Emit {
+            frame: self.frame.map(|(side, frame)| (side, frame.into_owned())),
+            done: self.done,
+        }
+    }
+}
+
+/// The frames one piece owes, into a session's queues: every frame is queued (owned) in the order
+/// owed, but the one the answer takes, which is kept aside as it came (borrowed where the piece
+/// is relayed unchanged). `pick` names that frame: `Some(None)` the piece's first frame (the
+/// answer takes the oldest queued frame of either side, and none was queued), `Some(Some(side))`
+/// its first frame bound for `side` (the answer takes the oldest such frame, and none was
+/// queued), `None` none (the answer takes a frame queued before the piece).
+struct Owing<'q, 'a> {
+    far_queue: &'q mut VecDeque<(u64, Bytes)>,
+    caller_queue: &'q mut VecDeque<(u64, Bytes)>,
+    queued: &'q mut u64,
+    pick: Option<Option<Side>>,
+    answer: Option<(Side, Frame<'a>)>,
+}
+
+impl<'a> Owing<'_, 'a> {
+    fn owe(&mut self, side: Side, frame: Frame<'a>) {
+        let picked = self.answer.is_none()
+            && self
+                .pick
+                .is_some_and(|pick| pick.is_none_or(|wanted| wanted == side));
+        // The answer's frame takes its order as a queued one would, and is collected at once.
+        let order = *self.queued;
+        *self.queued += 1;
+        if picked {
+            self.answer = Some((side, frame));
+            return;
+        }
+        let queue = match side {
+            Side::FarEnd => &mut *self.far_queue,
+            Side::Caller => &mut *self.caller_queue,
+        };
+        queue.push_back((order, frame.into_owned()));
+    }
+}
+
+impl<'a> Carry<'a> for Owing<'_, 'a> {
+    fn far_end(&mut self, frame: Frame<'a>) {
+        self.owe(Side::FarEnd, frame);
+    }
+    fn caller(&mut self, frame: Frame<'a>) {
+        self.owe(Side::Caller, frame);
+    }
 }
 
 /// ONE LIVE SESSION on the door.
@@ -385,7 +459,8 @@ impl Live {
         plan.clear();
         each!(&mut self.unit, |u| {
             if !bytes.is_empty() {
-                u.caller_piece_into(bytes, plan);
+                let ended = u.caller_piece_into(bytes, plan);
+                plan.end |= ended;
             }
             if last {
                 u.end_session();
@@ -396,12 +471,74 @@ impl Live {
     }
 
     /// A far-end piece.
+    #[cfg(test)]
     #[allow(clippy::wrong_self_convention)]
     pub fn from_far_end(&mut self, bytes: &[u8]) {
         let plan = &mut self.plan;
         plan.clear();
-        each!(&mut self.unit, |u| u.far_end_piece_into(bytes, plan));
+        each!(&mut self.unit, |u| {
+            let ended = u.far_end_piece_into(bytes, plan);
+            plan.end |= ended;
+        });
         self.take();
+    }
+
+    /// A caller piece that is not the caller's last, and the answer to it: what
+    /// [`Self::from_caller`] (not `last`) and then [`Self::next`] (`near`) answer, the frame
+    /// borrowed from `bytes` where the session relays it unchanged and owes nothing before it.
+    pub fn answer_caller<'a>(&mut self, bytes: &'a [u8]) -> Answer<'a> {
+        if std::mem::take(&mut self.attach_opening) && bytes.is_empty() {
+            self.open_far(Bytes::new());
+        }
+        if bytes.is_empty() {
+            return self.next(true).into();
+        }
+        // `next(near)` answers the oldest queued frame, either side: this piece's first, when
+        // nothing is queued before it.
+        let pick = (self.far_queue.is_empty() && self.caller_queue.is_empty()).then_some(None);
+        self.answer_with(pick, true, |unit, into| {
+            each!(unit, |u| u.caller_piece_into(bytes, into))
+        })
+    }
+
+    /// A far-end piece, and the answer to it: what `from_far_end` (the tests') and then
+    /// [`Self::next`] (not `near`) answer, the frame borrowed from `bytes` where the session
+    /// relays it unchanged and owes the caller nothing before it.
+    pub fn answer_far_end<'a>(&mut self, bytes: &'a [u8]) -> Answer<'a> {
+        // `next(far)` answers the oldest caller-bound frame: this piece's first, when no
+        // caller-bound frame is queued before it.
+        let pick = self.caller_queue.is_empty().then_some(Some(Side::Caller));
+        self.answer_with(pick, false, |unit, into| {
+            each!(unit, |u| u.far_end_piece_into(bytes, into))
+        })
+    }
+
+    /// The frames `carry` owes, queued as [`Self::take`] queues a plan's, but the one the answer
+    /// writes (`pick`, see [`Owing`]); then the answer: that frame, or what [`Self::next`]
+    /// (`near`) answers when the piece owed none it would take.
+    fn answer_with<'a>(
+        &mut self,
+        pick: Option<Option<Side>>,
+        near: bool,
+        carry: impl FnOnce(&mut Unit, &mut Owing<'_, 'a>) -> bool,
+    ) -> Answer<'a> {
+        let mut into = Owing {
+            far_queue: &mut self.far_queue,
+            caller_queue: &mut self.caller_queue,
+            queued: &mut self.queued,
+            pick,
+            answer: None,
+        };
+        let end = carry(&mut self.unit, &mut into);
+        let answer = into.answer;
+        self.ending |= end;
+        match answer {
+            Some(frame) => Answer {
+                frame: Some(frame),
+                done: false,
+            },
+            None => self.next(near).into(),
+        }
     }
 
     /// The tick clock reads `now_ns`: the session's clock starts on its first tick, and a

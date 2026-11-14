@@ -7,7 +7,7 @@
 use std::cell::Cell;
 
 thread_local! {
-    /// [`crate::codec::ir::codec::peek::Head::read`] calls.
+    /// [`crate::codec::ir::codec::peek::Head::read_naming`] calls (every head read).
     pub(crate) static HEAD_READS: Cell<usize> = const { Cell::new(0) };
     /// [`crate::codec::ir::codec::peek::Lite::read`] calls.
     pub(crate) static LITE_READS: Cell<usize> = const { Cell::new(0) };
@@ -23,6 +23,8 @@ thread_local! {
     pub(crate) static SESSION_ROUTES: Cell<usize> = const { Cell::new(0) };
     /// A brokered caller's row count judged against [`crate::plane_door::MAX_CALLS_PER_CALLER`].
     pub(crate) static CALLER_CAP_CHECKS: Cell<usize> = const { Cell::new(0) };
+    /// Copies of a caller frame's bytes made while its governed objects are spliced.
+    pub(crate) static SPLICE_COPIES: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Count one occurrence on `counter`.
