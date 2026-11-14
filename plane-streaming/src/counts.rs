@@ -15,6 +15,10 @@ thread_local! {
     pub(crate) static BASE64_LENS: Cell<usize> = const { Cell::new(0) };
     /// JSON escapes of the Twilio `streamSid`.
     pub(crate) static SID_ESCAPES: Cell<usize> = const { Cell::new(0) };
+    /// A mint's entry read again off the unit's config, where core lends the entry it resolved.
+    pub(crate) static MINT_ENTRY_READS: Cell<usize> = const { Cell::new(0) };
+    /// `entitlement.check` asks the mint door makes over the pool scope.
+    pub(crate) static MINT_GRANT_ASKS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Count one occurrence on `counter`.
