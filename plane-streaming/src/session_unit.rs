@@ -5,7 +5,7 @@
 //! carrier's envelope where the session came in over the telephony door, the session's
 //! cumulative units and its wall-clock ceiling.
 
-use bytes::Bytes;
+use std::borrow::Cow;
 
 use crate::codec::ir::codec::peek::Head;
 use crate::codec::ir::codec::{DuplexReader, WireEvent};
@@ -41,14 +41,19 @@ pub struct CumulativeUnits(pub [u64; CLASSES.len()]);
 
 impl CumulativeUnits {
     /// The units as the door reports them: (class index, amount), the zero classes left out.
+    #[cfg(test)]
     #[must_use]
     pub fn reported(&self) -> Vec<(u32, u64)> {
+        self.each_reported().collect()
+    }
+
+    /// `reported` (the tests'), one unit at a time, in class order, nothing collected.
+    pub fn each_reported(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
         self.0
             .iter()
             .enumerate()
             .filter(|(_, n)| **n != 0)
             .map(|(i, n)| (i as u32, *n))
-            .collect()
     }
 }
 
@@ -73,6 +78,24 @@ pub struct Plan {
     pub to_caller: Vec<Vec<u8>>,
     /// The session ends after these frames.
     pub end: bool,
+}
+
+/// Where the frames one piece owes go, in the order they are owed (the far end's first): each
+/// borrowed from the piece where it is relayed unchanged, owned where the session wrote it.
+pub trait Carry<'a> {
+    /// A frame bound for the far end.
+    fn far_end(&mut self, frame: Cow<'a, [u8]>);
+    /// A frame bound for the caller.
+    fn caller(&mut self, frame: Cow<'a, [u8]>);
+}
+
+impl<'a> Carry<'a> for Plan {
+    fn far_end(&mut self, frame: Cow<'a, [u8]>) {
+        self.to_far_end.push(frame.into_owned());
+    }
+    fn caller(&mut self, frame: Cow<'a, [u8]>) {
+        self.to_caller.push(frame.into_owned());
+    }
 }
 
 /// ONE LIVE SESSION over the far end's codec `C`.
@@ -139,89 +162,77 @@ where
             .collect()
     }
 
-    /// A piece from the caller.
+    /// A piece from the caller, as a plan.
     #[allow(clippy::wrong_self_convention)]
     pub fn from_caller(&mut self, bytes: &[u8]) -> Plan {
+        let mut plan = Plan::default();
+        plan.end = self.carry_caller(bytes, &mut plan);
+        plan
+    }
+
+    /// A piece from the caller: what it owes the far end goes to `to`, the frame itself borrowed
+    /// where it is relayed unchanged. Answers whether the session ended.
+    pub fn carry_caller<'a>(&mut self, bytes: &'a [u8], to: &mut dyn Carry<'a>) -> bool {
         if self.ended {
-            return Plan::default();
+            return false;
         }
-        let (frame, mut to_far_end) = match self.twilio.as_mut() {
-            None => (
-                Some((WireEvent(Bytes::copy_from_slice(bytes)), None)),
-                Vec::new(),
-            ),
+        let frame = match self.twilio.as_mut() {
+            None => Some(Cow::Borrowed(bytes)),
             Some(bridge) => {
                 let step = bridge.from_caller(bytes);
                 let started = bridge.started();
                 let frame = match step {
-                    CallerStep::Append { frame, audio_len } => Some((frame, Some(audio_len))),
-                    CallerStep::Stop | CallerStep::Refused => return self.end(),
+                    CallerStep::Audio(w) => Some(Cow::Owned(Vec::from(w.0))),
+                    CallerStep::Stop | CallerStep::Refused => return self.end().end,
                     CallerStep::Nothing => None,
                 };
-                let mut told = Vec::new();
                 if started && !self.locked_told {
                     self.locked_told = true;
-                    told.extend(self.pump.locked_update().map(|w| Vec::from(w.0)));
+                    if let Some(w) = self.pump.locked_update() {
+                        to.far_end(Cow::Owned(Vec::from(w.0)));
+                    }
                 }
-                (frame, told)
+                frame
             }
         };
-        if let Some((frame, audio_len)) = frame {
-            // The carrier's append was counted as it was written: the pump does not read it again
-            // where the far end's dialect is the one the append is written in.
-            let out = match audio_len {
-                Some(audio_len) if C::KNOWN_APPEND => self.pump.on_client_append(frame, audio_len),
-                _ => self.pump.on_client_frame(frame),
-            };
-            to_far_end.extend(out.upstream.into_iter().map(|w| Vec::from(w.0)));
+        if let Some(upstream) = frame.and_then(|frame| self.pump.client_frame(frame)) {
+            to.far_end(upstream);
         }
-        Plan {
-            to_far_end,
-            to_caller: Vec::new(),
-            end: false,
-        }
+        false
     }
 
-    /// A piece from the far end.
+    /// A piece from the far end, as a plan.
+    #[cfg(test)]
     #[allow(clippy::wrong_self_convention)]
     pub fn from_far_end(&mut self, bytes: &[u8]) -> Plan {
+        let mut plan = Plan::default();
+        plan.end = self.carry_far_end(bytes, &mut plan);
+        plan
+    }
+
+    /// A piece from the far end: what it owes the caller goes to `to`, the frame itself borrowed
+    /// where it is relayed unchanged. Answers whether the session ends after it.
+    pub fn carry_far_end<'a>(&mut self, bytes: &'a [u8], to: &mut dyn Carry<'a>) -> bool {
         if self.ended {
-            return Plan::default();
+            return false;
         }
-        // The frame's head is read once: the meter and the carrier's envelope both read it.
-        let head = if bytes.is_empty() {
-            None
-        } else {
-            Head::read(bytes)
-        };
-        let out = self.pump.on_server_frame_read(
-            head.as_ref(),
-            WireEvent(Bytes::copy_from_slice(bytes)),
-            &mut self.units,
-        );
-        // The pump relays the far end's frame itself, so every downlink frame is `bytes`.
-        let to_caller = match &self.twilio {
-            Some(bridge) => out
-                .downlink
-                .iter()
-                .filter_map(|w| {
-                    debug_assert_eq!(&w.0[..], bytes);
-                    bridge.to_caller_read(head.as_ref()?, &w.0)
-                })
-                .collect(),
-            None => out.downlink.into_iter().map(|w| Vec::from(w.0)).collect(),
-        };
-        if out.usage_unreadable {
+        let down = self.pump.server_frame(bytes, &mut self.units);
+        if !bytes.is_empty() {
+            match &self.twilio {
+                Some(bridge) => {
+                    if let Some(frame) = bridge.to_caller(bytes) {
+                        to.caller(Cow::Owned(frame));
+                    }
+                }
+                None => to.caller(Cow::Borrowed(bytes)),
+            }
+        }
+        if down.usage_unreadable {
             self.unreadable = true;
             self.floored = true;
         }
         // A turn sink that refuses to continue ends the session once the frame is relayed.
-        let end = out.close && self.end().end;
-        Plan {
-            to_far_end: out.upstream.into_iter().map(|w| Vec::from(w.0)).collect(),
-            to_caller,
-            end,
-        }
+        down.close && self.end().end
     }
 
     /// Whether the far end sent a usage report the reader could not read and the kernel has not

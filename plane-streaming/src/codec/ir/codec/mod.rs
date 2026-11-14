@@ -8,7 +8,7 @@ use crate::codec::ir::usage::IrDuplexUsage;
 use serde_json::Value;
 
 pub mod peek;
-use peek::{base64_len, Head, Lite};
+use peek::{base64_len, head_type, Lite};
 
 /// The dialect wire `type` tokens the meter reads — named once here.
 pub(crate) mod wire {
@@ -115,10 +115,10 @@ impl DuplexReader for OpenAiRealtimeCodec {
     const KNOWN_APPEND: bool = true;
 
     /// A `response.done` (its usage), an `error`, and a `response.output_item.added` that adds a function call are the billable events.
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8]) -> Vec<Metered> {
-        let metered = head.is_none_or(|h| {
+    fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
+        let metered = head_type(frame).is_none_or(|ty| {
             matches!(
-                h.ty.as_deref(),
+                ty.as_deref(),
                 Some(wire::RESPONSE_DONE | wire::ERROR | wire::OUTPUT_ITEM_ADDED)
             )
         });
@@ -126,7 +126,8 @@ impl DuplexReader for OpenAiRealtimeCodec {
             return Vec::new();
         }
         if Lite::read(frame).is_none() {
-            return if head.is_some_and(|h| h.ty.as_deref() == Some(wire::RESPONSE_DONE)) {
+            return if head_type(frame).is_some_and(|ty| ty.as_deref() == Some(wire::RESPONSE_DONE))
+            {
                 vec![Metered::Usage(usage_floor(
                     frame.len(),
                     "the response exceeds the bounded JSON reader",
