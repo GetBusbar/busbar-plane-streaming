@@ -504,6 +504,8 @@ pub fn splice(frame: &[u8], rule: &Rule) -> Option<Vec<u8>> {
     if members.iter().filter(|m| m.key == rule.at).nth(1).is_some() {
         return None;
     }
+    #[cfg(test)]
+    crate::counts::bump(&crate::counts::SPLICE_COPIES);
     let mut out = Vec::with_capacity(frame.len() + 64);
     let mut at = 0;
     for m in members.iter().filter(|m| m.key == rule.at) {

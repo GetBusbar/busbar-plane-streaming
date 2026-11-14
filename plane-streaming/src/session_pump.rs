@@ -184,6 +184,10 @@ where
                 }
             }
 
+            #[cfg(test)]
+            if matches!(bytes, Cow::Borrowed(_)) {
+                crate::counts::bump(&crate::counts::SPLICE_COPIES);
+            }
             let bytes = bytes.into_owned();
             if bytes[..] != frame.0[..] {
                 spliced = Some(bytes);
