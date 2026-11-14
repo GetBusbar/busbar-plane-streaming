@@ -139,6 +139,11 @@ pub struct StreamsCfg {
     /// The configured model's provider protocol, used to reject incompatible session doors.
     #[serde(skip)]
     pub provider_protocol: Option<String>,
+    /// The session model is an entry of the host's `models` catalogue handed beside this
+    /// section ([`crate::plane_door::read_dealt`]): core folds it into the plane's routes and its
+    /// Approve judges a key's grant of it by the pool kind, so the mint door does not ask again.
+    #[serde(skip)]
+    pub catalogued: bool,
     /// The browser media listener where the SDP door's media associations arrive.
     /// Absent ⇒ no media is served, and the SDP door refuses every offer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +208,7 @@ impl Default for StreamsCfg {
             max_output_tokens: default_max_output_tokens(),
             upstream_model: None,
             provider_protocol: None,
+            catalogued: false,
             media: None,
         }
     }
