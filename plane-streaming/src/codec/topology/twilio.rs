@@ -554,6 +554,10 @@ impl TwilioBridge {
 
     /// Rewrite one frame bound for the caller into the carrier's envelope: model audio becomes a Twilio media event.
     #[must_use]
+    #[expect(
+        clippy::wrong_self_convention,
+        reason = "the bridge writes a frame bound to the caller; it converts nothing out of itself"
+    )]
     pub fn to_caller(&mut self, frame: &[u8]) -> Option<Bytes> {
         // The frame's type is read first, borrowing it: only a frame the carrier is told of is
         // read whole.

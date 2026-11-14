@@ -62,6 +62,9 @@ macro_rules! each {
     };
 }
 
+/// An answer's head: its status and its fields, in order.
+pub type Head = (u16, Vec<(&'static str, Cow<'static, str>)>);
+
 /// What one session answer carries.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Emit {
@@ -123,7 +126,7 @@ pub struct Live {
     pub(crate) short_far: Option<Emit>,
     /// The open's head (its status and fields) a short caller-side answer did not write: the
     /// re-call answers it with the parked emit (the open happened once, and is answered whole).
-    pub(crate) short_head: Option<(u16, Vec<(&'static str, Cow<'static, str>)>)>,
+    pub(crate) short_head: Option<Head>,
     /// The tickets the session's pieces crossed on, so its close forgets only its own.
     tickets: Vec<Ticket>,
 }

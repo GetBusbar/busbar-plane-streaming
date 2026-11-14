@@ -51,7 +51,17 @@ pub fn minted_answer(ticket: &Cred, expires_at_unix: u64) -> Result<SealedWrite,
 
 /// The record stored with a ticket: the session config its session is locked to.
 pub fn ticket_record(locked: &SessionConfig) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(locked).map_err(|e| format!("the locked session did not serialize: {e}"))
+    serde_json::to_vec(locked).map_err(unserialized)
+}
+
+/// Why the locked session could not be written: the words a failed mint or call is told in.
+fn unserialized(e: serde_json::Error) -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the words of a mint or call that fails because its session does not serialize"
+    )]
+    let why = format!("the locked session did not serialize: {e}");
+    why
 }
 
 /// The session config a ticket's record locks: read as session config is read.
@@ -61,15 +71,17 @@ pub use crate::codec::ir::config::locked_by;
 /// description fills.
 pub fn call_form(locked: &SessionConfig) -> Result<Vec<u8>, String> {
     let session = serde_json::to_vec(&serde_json::Value::Object(locked.ga_session()))
-        .map_err(|e| format!("the locked session did not serialize: {e}"))?;
+        .map_err(unserialized)?;
     let mut lead = Vec::with_capacity(session.len() + 256);
-    lead.extend_from_slice(format!("--{FORM_BOUNDARY}\r\n").as_bytes());
+    lead.extend_from_slice(concat!("--", form_boundary!(), "\r\n").as_bytes());
     lead.extend_from_slice(b"Content-Disposition: form-data; name=\"session\"\r\n");
     lead.extend_from_slice(b"Content-Type: application/json\r\n\r\n");
     lead.extend_from_slice(&session);
-    lead.extend_from_slice(format!("\r\n--{FORM_BOUNDARY}\r\n").as_bytes());
+    lead.extend_from_slice(concat!("\r\n--", form_boundary!(), "\r\n").as_bytes());
     lead.extend_from_slice(b"Content-Disposition: form-data; name=\"sdp\"\r\n");
-    lead.extend_from_slice(format!("Content-Type: {SDP_CONTENT_TYPE}\r\n\r\n").as_bytes());
+    lead.extend_from_slice(b"Content-Type: ");
+    lead.extend_from_slice(SDP_CONTENT_TYPE.as_bytes());
+    lead.extend_from_slice(b"\r\n\r\n");
     Ok(lead)
 }
 
