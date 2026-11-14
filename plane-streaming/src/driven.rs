@@ -137,7 +137,7 @@ impl Door {
 pub const REALTIME_SOCKET_PATH: &str = "/v1/realtime";
 
 /// The sideband door's path, before its `{call_id}` segment.
-pub const SIDEBAND_PREFIX: &str = "/v1/realtime/sideband/";
+pub(crate) const SIDEBAND_PREFIX: &str = "/v1/realtime/sideband/";
 
 /// Busbar's call a sideband arrival's `target` names: its `{call_id}` segment, less any query
 /// or fragment.
@@ -173,7 +173,7 @@ pub struct Attempt {
 /// caller named for the provider's attribution of the session (`OpenAI-Safety-Identifier`, the
 /// kernel's caller reference, never the principal).
 #[must_use]
-pub fn call_attempt(caller: Option<&str>) -> Attempt {
+pub(crate) fn call_attempt(caller: Option<&str>) -> Attempt {
     let mut fields = vec![(FIELD_CONTENT_TYPE, CALL_FORM_TYPE.to_string())];
     if let Some(r) = caller.filter(|r| !r.is_empty()) {
         fields.push((SAFETY_IDENTIFIER_HEADER, r.to_string()));
@@ -233,7 +233,7 @@ impl std::fmt::Debug for Reply {
 }
 
 /// The status the served plane answers a failed mint with.
-pub const MINT_FAILED_STATUS: u16 = 502;
+pub(crate) const MINT_FAILED_STATUS: u16 = 502;
 
 /// The served plane's 502 for a mint that failed for `reason`: the OpenAI REST error envelope
 /// the realtime SDKs read.
@@ -278,7 +278,7 @@ pub fn pool_resource(entry: &str) -> String {
 /// The status an SDP offer arriving as a plain request is refused with: 501 Not Implemented
 /// (RFC 9110 section 15.6.2): the door serves the offer only as a call session over the WebRTC
 /// carrier, which this unit does not carry.
-pub const SDP_PLAIN_REQUEST_STATUS: u16 = 501;
+pub(crate) const SDP_PLAIN_REQUEST_STATUS: u16 = 501;
 
 /// The refusal for an SDP offer that reached the SDP door as a plain request.
 #[must_use]
@@ -298,7 +298,7 @@ pub fn sdp_plain_request() -> Reply {
 }
 
 /// The status a mint for a key outside the session model's grant is refused with.
-pub const MINT_NOT_GRANTED_STATUS: u16 = 403;
+pub(crate) const MINT_NOT_GRANTED_STATUS: u16 = 403;
 
 /// The refusal of a mint whose key's grant does not reach `entry`, the model the ticket's call
 /// would be routed to (R10 grant ruling): the OpenAI REST error envelope the realtime SDKs read
@@ -322,7 +322,7 @@ pub fn mint_not_granted(entry: &str) -> Reply {
 }
 
 /// Why a minted ticket was not answered: it is not text.
-pub const MINTED_NOT_TEXT: &str = "the minted ticket is not text";
+pub(crate) const MINTED_NOT_TEXT: &str = "the minted ticket is not text";
 
 /// The caller's answer to a mint busbar answered: the ticket, sealed, and its expiry.
 #[must_use]

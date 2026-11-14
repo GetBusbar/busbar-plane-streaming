@@ -26,7 +26,7 @@ pub enum MaxOutputTokens {
 
 /// The most output tokens OpenAI Realtime's GA socket takes for one response (`1` to `4096`, or
 /// `"inf"`): a higher figure is refused there, with every other key of the update it rides in.
-pub const REALTIME_MAX_OUTPUT_TOKENS: u32 = 4096;
+pub(crate) const REALTIME_MAX_OUTPUT_TOKENS: u32 = 4096;
 
 impl MaxOutputTokens {
     /// The ceiling as OpenAI Realtime takes it: a limit within `1..=`[`REALTIME_MAX_OUTPUT_TOKENS`]

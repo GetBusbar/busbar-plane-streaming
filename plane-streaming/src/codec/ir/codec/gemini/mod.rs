@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 /// The canonical message keys the setup and usage conversion write.
 mod wire {
     pub const SETUP: &str = "setup";
-    pub const USAGE_METADATA: &str = "usageMetadata";
+    pub(crate) const USAGE_METADATA: &str = "usageMetadata";
 }
 
 /// THE Gemini Live DIALECT CODEC — the plane's SECOND dialect. A unit struct: stateless and
