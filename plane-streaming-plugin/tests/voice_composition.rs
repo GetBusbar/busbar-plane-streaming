@@ -10,9 +10,9 @@ use busbar_contract::abi::plane::{
 use busbar_plugin_loader::dispatch::{DispatchConfig, Dispatcher};
 use serde_json::{json, Value};
 use voice_abi::*;
-#[path = "support/mint_entitlement.rs"]
-mod mint_entitlement;
-use mint_entitlement::GrantReply;
+#[path = "support/mint_grant.rs"]
+mod mint_grant;
+use mint_grant::GrantReply;
 
 const USAGE_DONE: &[u8] = br#"{"type":"response.done","response":{"usage":{"input_token_details":{"audio_tokens":10,"text_tokens":3},"output_token_details":{"audio_tokens":20,"text_tokens":4}}}}"#;
 const GEMINI_USAGE: &[u8] = br#"{"usageMetadata":{"promptTokenCount":140,"responseTokenCount":80,"totalTokenCount":220,"promptTokensDetails":[{"modality":"TEXT","tokenCount":40},{"modality":"AUDIO","tokenCount":100}],"responseTokensDetails":[{"modality":"AUDIO","tokenCount":80}]}}"#;
@@ -33,7 +33,7 @@ fn downlink(n: usize) -> Vec<u8> {
 fn provider_credentials_stay_on_declared_needs_and_mint_dials_nothing() {
     let mut deliveries = Vec::new();
     for dropped in [false, true] {
-        let (d, host) = mint_entitlement::dispatcher(GrantReply::Denied);
+        let (d, host) = mint_grant::dispatcher(GrantReply::Denied);
         let p = load(&d, "voice-credentials", dropped);
         let served = p.served();
         assert_eq!(open(&p, SESSION, Some(PUBLIC)).outcome, Outcome::Ready);
@@ -703,7 +703,7 @@ fn audit_rows_name_the_pool_once_and_never_create_private_records() {
     const AUDIT_KIND: &str = "streaming_session";
     let mut deliveries = Vec::new();
     for dropped in [false, true] {
-        let (d, host) = mint_entitlement::dispatcher(GrantReply::Denied);
+        let (d, host) = mint_grant::dispatcher(GrantReply::Denied);
         let p = load(&d, "voice-audit", dropped);
         assert_eq!(p.served().audit_kind, AUDIT_KIND);
         assert_eq!(p.served().op_classes, [SESSION_OPEN_ACTION]);
@@ -993,11 +993,11 @@ fn assert_default_lock(lock: &Value) {
 }
 
 #[test]
-fn unavailable_entitlement_is_a_service_failure_without_a_policy_audit() {
+fn unavailable_grant_is_a_service_failure_without_a_policy_audit() {
     for dropped in [false, true] {
         for bound in [false, true] {
             let (dispatcher, host) = if bound {
-                let (dispatcher, host) = mint_entitlement::dispatcher(GrantReply::Failed);
+                let (dispatcher, host) = mint_grant::dispatcher(GrantReply::Failed);
                 (dispatcher, Some(host))
             } else {
                 (
