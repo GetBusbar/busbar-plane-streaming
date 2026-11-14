@@ -1886,14 +1886,18 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
         head = live.short_head.take();
     }
     let recorded = head.is_some();
-    let emit = match short {
-        Some(emit) => emit,
-        None if head.is_some() => crate::session_door::Emit::default(),
+    let emit: crate::session_door::Answer<'_> = match short {
+        Some(emit) => emit.into(),
+        None if head.is_some() => crate::session_door::Answer::default(),
         None => {
             let caller_last = given.from() == FROM_CALLER && given.flags() & PIECE_LAST != 0;
             let bytes = input.bytes().bytes();
+            // The answer a caller's or far end's piece is written from, its frame borrowed
+            // from the piece where the session relays it unchanged.
+            let mut answered = None;
             match given.from() {
-                FROM_CALLER => live.from_caller(bytes, caller_last),
+                FROM_CALLER if caller_last => live.from_caller(bytes, true),
+                FROM_CALLER => answered = Some(live.answer_caller(bytes)),
 
                 FROM_FAR_END if door == Door::Sdp && given.flags() & PIECE_HAS_STATUS != 0 => {
                     if (200..300).contains(&given.status_code()) {
@@ -1923,7 +1927,7 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
                     if upgrade_accepted(given.flags(), given.status_code(), given.status_class()) {
                         live.accept();
                     }
-                    live.from_far_end(bytes);
+                    answered = Some(live.answer_far_end(bytes));
                     p.far_end_ended(door, given.flags(), live.call_id(), live.accepted());
                 }
                 FROM_KERNEL => {}
@@ -1931,14 +1935,16 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
             }
 
             if caller_last {
-                crate::session_door::Emit {
+                crate::session_door::Answer {
                     frame: None,
                     done: true,
                 }
+            } else if let Some(answered) = answered {
+                answered
             } else if given.from() == FROM_KERNEL && given.attempt_no() > 0 {
-                crate::session_door::Emit::default()
+                crate::session_door::Answer::default()
             } else {
-                live.next(near)
+                live.next(near).into()
             }
         }
     };
@@ -1946,14 +1952,14 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
         (input.fields_buf(), input.units_buf(), input.arena_buf());
 
     let floored = live.floored();
-    for (class, amount) in live.units() {
+    live.each_unit(|class, amount| {
         let floor = floored && class == crate::session_unit::TEXT_TOKENS_OUT;
         units.push(UnitCount {
             class,
             source: if floor { UNITS_FLOOR } else { UNITS_REPORTED },
             amount,
         });
-    }
+    });
     let target = match emit.frame {
         Some((Side::FarEnd, _)) => door
             .route(caller)
@@ -1975,10 +1981,10 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
     drop(target);
     if busbar_contract::abi::sdk::plane::settle_piece(out, &fields, &units, &arena, None) {
         if near {
-            live.short_near = Some(emit);
+            live.short_near = Some(emit.into_owned());
             live.short_head = head;
         } else {
-            live.short_far = Some(emit);
+            live.short_far = Some(emit.into_owned());
         }
         return Outcome::Failed;
     }
@@ -1998,7 +2004,7 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
             } else {
                 EMIT_TO_FAR_END | PIECE_OUT_TEXT
             };
-            if let Err(words) = live.near.owe(frame, flags, input, out) {
+            if let Err(words) = live.near.owe_frame(frame, flags, input, out) {
                 out.error(words);
                 return Outcome::Failed;
             }
@@ -2006,7 +2012,7 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
         }
         Some((Side::Caller, frame)) => {
             let owed = if near { &mut live.near } else { &mut live.far };
-            if let Err(words) = owed.owe(frame, PIECE_OUT_TEXT, input, out) {
+            if let Err(words) = owed.owe_frame(frame, PIECE_OUT_TEXT, input, out) {
                 out.error(words);
                 return Outcome::Failed;
             }

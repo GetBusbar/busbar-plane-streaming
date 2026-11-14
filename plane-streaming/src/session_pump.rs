@@ -16,7 +16,9 @@ use crate::splice::{splice, LockedKeys, Rule};
 /// The reason code of the error frame a session past its configured ceiling is closed with.
 pub const SESSION_CEILING_REASON: &str = "session_expired";
 
-/// ONE FRAME'S PLAN: what the caller carries to each side, and whether the session ends.
+/// ONE FRAME'S PLAN: what the caller carries to each side, and whether the session ends (the
+/// tests' view of [`SessionPump::client_frame`] and [`SessionPump::server_frame`]).
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct Outbound {
     /// Frames bound for the far end.
@@ -33,6 +35,16 @@ pub struct Outbound {
 pub trait TurnSink {
     /// One turn closed.
     fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters) -> bool;
+}
+
+/// What a far-end frame settled: whether the session must close, and whether its usage report
+/// could not be read.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Down {
+    /// The session must close: its turn sink answered that it may not continue.
+    pub close: bool,
+    /// The far end reported usage the reader could not read: the turn bills the plane's floor.
+    pub usage_unreadable: bool,
 }
 
 /// The session pump over the session's codec `C`.
@@ -101,50 +113,67 @@ where
         Some(WireEvent(frame.into()))
     }
 
-    /// A frame from the far end.
-    #[cfg(test)]
-    pub fn on_server_frame(&mut self, frame: WireEvent, sink: &mut dyn TurnSink) -> Outbound {
-        let bytes = frame.0.clone();
-        self.on_server_frame_read(Head::read(&bytes).as_ref(), frame, sink)
-    }
-
-    /// A frame from the far end whose head the caller already read as `head` (`None`: it is not
-    /// a JSON object): the frame's one head read, shared with whatever envelope it is relayed in.
-    pub fn on_server_frame_read(
-        &mut self,
-        head: Option<&Head<'_>>,
-        frame: WireEvent,
-        sink: &mut dyn TurnSink,
-    ) -> Outbound {
-        let mut out = Outbound::default();
-        if frame.0.is_empty() {
-            return out;
+    /// A frame from the far end: what it meters is settled. The frame itself, when it is not
+    /// empty, is relayed to the caller unchanged (the caller of this writes it, borrowed or owned).
+    pub fn server_frame(&mut self, frame: &[u8], sink: &mut dyn TurnSink) -> Down {
+        let mut down = Down::default();
+        if frame.is_empty() {
+            return down;
         }
-        for metered in self.codec.meter_head(head, &frame.0) {
+        for metered in self.codec.meter_down(frame) {
             match metered {
                 Metered::Usage(u) => {
-                    out.usage_unreadable |= u.floor;
-                    self.settle_turn(sink, Some(&u), &mut out);
+                    down.usage_unreadable |= u.floor;
+                    down.close |= self.settle_turn(sink, Some(&u));
                 }
-                Metered::Error => self.settle_turn(sink, None, &mut out),
+                Metered::Error => down.close |= self.settle_turn(sink, None),
                 Metered::ToolOpen => self.turn.open_tool_call(),
             }
         }
-        out.downlink.push(frame);
-        out
+        down
     }
 
-    /// A FRAME FROM THE CALLER.
-    pub fn on_client_frame(&mut self, frame: WireEvent) -> Outbound {
-        let mut out = Outbound::default();
+    /// A frame from the far end, as the tests read the plan: [`Self::server_frame`], the frame
+    /// relayed to the caller.
+    #[cfg(test)]
+    pub fn on_server_frame(&mut self, frame: WireEvent, sink: &mut dyn TurnSink) -> Outbound {
+        let down = self.server_frame(&frame.0, sink);
+        Outbound {
+            upstream: Vec::new(),
+            downlink: if frame.0.is_empty() {
+                Vec::new()
+            } else {
+                vec![frame]
+            },
+            close: down.close,
+            usage_unreadable: down.usage_unreadable,
+        }
+    }
 
+    /// A FRAME FROM THE CALLER, as the tests read the plan: [`Self::client_frame`].
+    #[cfg(test)]
+    pub fn on_client_frame(&mut self, frame: WireEvent) -> Outbound {
+        let upstream = match self.client_frame(Cow::Borrowed(&frame.0[..])) {
+            None => Vec::new(),
+            Some(Cow::Borrowed(_)) => vec![frame.clone()],
+            Some(Cow::Owned(edited)) => vec![WireEvent(edited.into())],
+        };
+        Outbound {
+            upstream,
+            ..Outbound::default()
+        }
+    }
+
+    /// A FRAME FROM THE CALLER: what the far end is sent for it (the frame itself, borrowed as it
+    /// came, or its governed splice), or `None` where it is not relayed.
+    pub fn client_frame<'a>(&mut self, frame: Cow<'a, [u8]>) -> Option<Cow<'a, [u8]>> {
         let mut switch = None;
 
         // A frame the meter cannot read (not JSON, or more values than it reads) is never
         // relayed: whatever audio it carries could not be counted.
-        let Some(read) = Lite::read(&frame.0) else {
+        let Some(read) = Lite::read(&frame) else {
             self.dropped("it is not a JSON frame the meter reads");
-            return out;
+            return None;
         };
         let plain =
             Lite::keys(&read).is_some_and(|mut keys| !keys.any(|k| C::GOVERNED.contains(&k)));
@@ -153,39 +182,39 @@ where
                 .locked_config
                 .as_ref()
                 .and_then(|c| c.input_audio_format);
-            let Ok(named) = self.codec.uplink_format(&frame.0) else {
+            let Ok(named) = self.codec.uplink_format(&frame) else {
                 self.dropped("it names an uplink audio format the plane cannot meter");
-                return out;
+                return None;
             };
             match (locked_format, named) {
                 (Some(locked), Some(named)) if locked != named => {
                     self.dropped("it names an uplink audio format other than the locked one");
-                    return out;
+                    return None;
                 }
                 (None, Some(named)) => switch = Some(named),
                 _ => {}
             }
-            if self.locked_config.is_some() && self.codec.authors_instructions(&frame.0) {
+            if self.locked_config.is_some() && self.codec.authors_instructions(&frame) {
                 self.dropped("it authors an instruction the locked session holds");
-                return out;
+                return None;
             }
         }
 
         let mut spliced = None;
         if !plain && !self.rules.is_empty() {
-            let mut bytes = Cow::Borrowed(&frame.0[..]);
+            let mut bytes = Cow::Borrowed(&frame[..]);
             for rule in &self.rules {
                 match splice(&bytes, rule) {
                     Some(edited) => bytes = Cow::Owned(edited),
                     None => {
                         self.dropped("its governed object cannot be read as one JSON object");
-                        return out;
+                        return None;
                     }
                 }
             }
 
             let bytes = bytes.into_owned();
-            if bytes[..] != frame.0[..] {
+            if bytes[..] != frame[..] {
                 spliced = Some(bytes);
             }
         }
@@ -207,18 +236,18 @@ where
                      frame is not relayed, and nor is any like it on this session"
                 );
             }
-            return out;
+            return None;
         }
+        drop(read);
 
         if let Some(named) = switch {
             self.audio_in = named;
         }
         self.turn = counted;
-        out.upstream.push(match spliced {
-            Some(bytes) => WireEvent(bytes.into()),
+        Some(match spliced {
+            Some(bytes) => Cow::Owned(bytes),
             None => frame,
-        });
-        out
+        })
     }
 
     /// A caller frame known to be the dialect's plain uplink append
@@ -248,18 +277,11 @@ where
         }
     }
 
-    /// Close the open turn: its usage and counters go to `sink`; a sink that refuses to
-    /// continue closes the session.
-    fn settle_turn(
-        &mut self,
-        sink: &mut dyn TurnSink,
-        usage: Option<&IrDuplexUsage>,
-        out: &mut Outbound,
-    ) {
+    /// Close the open turn: its usage and counters go to `sink`. Answers whether the session
+    /// must close: the sink refused to continue.
+    fn settle_turn(&mut self, sink: &mut dyn TurnSink, usage: Option<&IrDuplexUsage>) -> bool {
         let counters = self.turn.close();
-        if !sink.turn_closed(usage, counters) {
-            out.close = true;
-        }
+        !sink.turn_closed(usage, counters)
     }
 
     /// The open turn's counters as they stand: what [`Self::settle_open_turn`] would settle now.
@@ -273,8 +295,7 @@ where
         if self.turn.is_empty() {
             return;
         }
-        let mut out = Outbound::default();
-        self.settle_turn(sink, None, &mut out);
+        self.settle_turn(sink, None);
     }
 }
 
