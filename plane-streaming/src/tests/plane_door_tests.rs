@@ -366,9 +366,10 @@ fn another_callers_offers_never_drop_a_live_call() {
     assert!(brokered.admits(0));
     brokered.record("rtc_a".to_string(), "tenant-a".to_string(), 0);
     for i in 0..MAX_CALLS_PER_CALLER {
+        assert!(brokered.admits_for(0, Some("tenant-b")));
         assert!(brokered.record(format!("rtc_b{i}"), "tenant-b".to_string(), 0));
     }
-    assert!(!brokered.record("rtc_late".into(), "tenant-b".into(), 0));
+    assert!(!brokered.admits_for(0, Some("tenant-b")));
     assert!(brokered.owns("rtc_a", "tenant-a", 0));
     assert!(brokered.owns("rtc_b0", "tenant-b", 0));
     assert_eq!(brokered.per_caller["tenant-b"].len(), MAX_CALLS_PER_CALLER);
@@ -385,7 +386,7 @@ fn a_caller_at_its_cap_refuses_without_evicting_live_rows() {
     }
     brokered.record("rtc_b_second".to_string(), "tenant-b".to_string(), 0);
     assert!(brokered.admits(0), "the caller at its cap is not refused");
-    assert!(!brokered.record("rtc_a_next".to_string(), "tenant-a".to_string(), 0));
+    assert!(!brokered.admits_for(0, Some("tenant-a")));
     assert!(!brokered.owns("rtc_a_next", "tenant-a", 0));
     assert!(brokered.owns("rtc_a0", "tenant-a", 0));
     for i in 1..MAX_CALLS_PER_CALLER {

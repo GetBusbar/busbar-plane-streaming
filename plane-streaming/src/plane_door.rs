@@ -862,13 +862,13 @@ impl Brokered {
         self.admits(now_ms) && caller.is_none_or(|caller| !self.caller_at_cap(caller))
     }
 
-    /// The far end created `call` for `caller` at `now_ms`.
+    /// The far end created `call` for `caller` at `now_ms`. The caller's cap is judged once, by
+    /// [`Self::admits_for`] before the offer takes anything, under the same sessions guard this
+    /// record runs under (no other offer records a call in between); the instance bound is
+    /// still held at insert.
     fn record(&mut self, call: String, caller: String, now_ms: u64) -> bool {
         self.expire(now_ms);
-        if self.owners.contains_key(&call)
-            || self.owners.len() >= MAX_BROKERED_CALLS
-            || (!caller.is_empty() && self.caller_at_cap(&caller))
-        {
+        if self.owners.contains_key(&call) || self.owners.len() >= MAX_BROKERED_CALLS {
             return false;
         }
         let row = BrokeredRow {
