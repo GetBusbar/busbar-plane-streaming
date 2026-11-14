@@ -245,6 +245,7 @@ fn plane() -> Plane {
         wake: None,
         driver: Mutex::new((Ticket::NONE, 0)),
         arrived: Mutex::new(HashMap::new()),
+        ticket_rooms: TicketRooms::new(),
     }
 }
 
@@ -866,4 +867,42 @@ fn settings_schema_integer_tokens_match_native_parser() {
             );
         }
     }
+}
+
+/// A ticket room goes back wiped over what the host wrote, and only that: the record is admission
+/// material, and the wipe costs the record's length, not the room's.
+#[test]
+fn a_ticket_room_is_wiped_over_the_record_and_reused() {
+    let rooms = TicketRooms::new();
+    let first = {
+        let mut room = rooms.take();
+        assert_eq!(
+            room.len(),
+            busbar_contract::abi::host::service::MAX_TICKET_RECORD as usize
+        );
+        room.fill(0xA5);
+        room.written(512);
+        room.as_ptr()
+    };
+    let room = rooms.take();
+    assert_eq!(room.as_ptr(), first, "the same room comes back");
+    assert!(room[..512].iter().all(|b| *b == 0), "the record is wiped");
+    assert!(
+        room[512..].iter().all(|b| *b == 0xA5),
+        "past the record is untouched"
+    );
+}
+
+/// A take that never answered (a panic, a failed take) wipes the whole room.
+#[test]
+fn an_unanswered_ticket_room_is_wiped_whole() {
+    let rooms = TicketRooms::new();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut room = rooms.take();
+        room.fill(0xA5);
+        panic!("the take panics before it answers");
+    }));
+    assert!(panicked.is_err());
+    let room = rooms.take();
+    assert!(room.iter().all(|b| *b == 0), "every byte is wiped");
 }
