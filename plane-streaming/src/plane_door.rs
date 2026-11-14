@@ -32,6 +32,7 @@ type Services = KindServices<busbar_contract::plugin::markers::PlaneKind>;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use zeroize::Zeroize;
 
 use crate::piece::{self, Owed};
 use busbar_contract::abi::hook::REQUEST_STREAM;
@@ -956,6 +957,88 @@ pub struct Plane {
     /// opens or the unit ends: the session opens under the generation its arrival was routed and
     /// granted by, not one a refresh published in between.
     arrived: Mutex<HashMap<u64, Arc<StreamsCfg>>>,
+    /// The rooms `ticket.take` answers into, one per concurrent take, reused: never per call.
+    ticket_rooms: TicketRooms,
+}
+
+/// The rooms a ticket record is taken into: each allocated (zeroed) once, at most once per
+/// concurrent take over the instance's life, and reused. The record is admission material, so
+/// every byte the host may have written is wiped before a room goes back, and the rooms are wiped
+/// in full when the instance drops.
+struct TicketRooms {
+    free: Mutex<Vec<Box<[u8]>>>,
+}
+
+impl TicketRooms {
+    fn new() -> Self {
+        Self {
+            free: Mutex::new(Vec::with_capacity(MAX_INFLIGHT as usize)),
+        }
+    }
+
+    /// A room for one take; wiped and back in the pool when the guard drops, on every exit. The
+    /// lock is held only for the `pop`, never across the host crossing.
+    fn take(&self) -> TicketRoom<'_> {
+        let held = lock(&self.free).pop();
+        let room = held.unwrap_or_else(grow_ticket_room);
+        TicketRoom {
+            pool: self,
+            written: room.len(),
+            room: Some(room),
+        }
+    }
+}
+
+impl Drop for TicketRooms {
+    fn drop(&mut self) {
+        for room in lock(&self.free).iter_mut() {
+            room[..].zeroize();
+        }
+    }
+}
+
+/// A new room, sized to the largest record the host may write.
+#[cold]
+fn grow_ticket_room() -> Box<[u8]> {
+    vec![0u8; busbar_contract::abi::host::service::MAX_TICKET_RECORD as usize].into_boxed_slice()
+}
+
+/// One take's room, lent from [`TicketRooms`].
+struct TicketRoom<'a> {
+    pool: &'a TicketRooms,
+    /// How many leading bytes the host may have written: the whole room until the take answers
+    /// (so a panic or a failed take wipes it all), then the record's length.
+    written: usize,
+    room: Option<Box<[u8]>>,
+}
+
+impl TicketRoom<'_> {
+    /// The host wrote at most `len` leading bytes.
+    fn written(&mut self, len: usize) {
+        self.written = len.min(self.written);
+    }
+}
+
+impl std::ops::Deref for TicketRoom<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.room.as_deref().expect("a lent room")
+    }
+}
+
+impl std::ops::DerefMut for TicketRoom<'_> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.room.as_deref_mut().expect("a lent room")
+    }
+}
+
+impl Drop for TicketRoom<'_> {
+    fn drop(&mut self) {
+        if let Some(mut room) = self.room.take() {
+            room[..self.written].zeroize();
+            lock(&self.pool.free).push(room);
+        }
+    }
 }
 
 /// A ticketless handle for immediate query services. Durable ticket minting uses
@@ -1034,11 +1117,19 @@ impl Plane {
             .services
             .as_ref()
             .ok_or("the host handed the plane no services")?;
-        let mut room = vec![0u8; busbar_contract::abi::host::service::MAX_TICKET_RECORD as usize];
-        services
+        // A pooled room; the guard wipes what the host wrote before it goes back, on every exit.
+        let mut room = self.ticket_rooms.take();
+        let taken = services
             .ticket_take(UNTICKETED, &mut room)
-            .map(|r| r.map(<[u8]>::to_vec))
-            .map_err(|cause| format!("the host's ticket take failed ({cause:?})"))
+            .map(|r| r.map(<[u8]>::to_vec));
+        match &taken {
+            Ok(Some(record)) => room.written(record.len()),
+            // No ticket admitted the unit: the host wrote no record.
+            Ok(None) => room.written(0),
+            // A failed take may have written anywhere: the whole room is wiped.
+            Err(_) => {}
+        }
+        taken.map_err(|cause| format!("the host's ticket take failed ({cause:?})"))
     }
 
     /// The session config the ticket that admitted this crossing's unit locks; `None` for a unit
@@ -1288,6 +1379,7 @@ impl PlaneLife for Plane {
             wake,
             driver: Mutex::new((Ticket::NONE, 0)),
             arrived: Mutex::new(HashMap::new()),
+            ticket_rooms: TicketRooms::new(),
         };
         let first = plane.publish(input.open().generation(), cfg);
         Ok(life::Opened { plane, first })
