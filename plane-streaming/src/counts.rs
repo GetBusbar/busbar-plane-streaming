@@ -19,6 +19,8 @@ thread_local! {
     pub(crate) static MINT_ENTRY_READS: Cell<usize> = const { Cell::new(0) };
     /// `entitlement.check` asks the mint door makes over the pool scope.
     pub(crate) static MINT_GRANT_ASKS: Cell<usize> = const { Cell::new(0) };
+    /// A session's dial route (verb, target, fields) stated on a far-bound frame.
+    pub(crate) static SESSION_ROUTES: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Count one occurrence on `counter`.
