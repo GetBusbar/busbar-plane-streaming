@@ -118,6 +118,10 @@ pub trait DuplexReader {
     /// uplink append, so the carrier's own count of its audio is the count a re-read would make.
     const KNOWN_APPEND: bool = false;
 
+    /// The top-level member names a far-end frame's head is read for ([`Head::read_naming`]):
+    /// a frame that names one is one [`Self::meter_head`] may meter.
+    const METERED_MEMBERS: &'static [&'static str] = &[];
+
     /// What a far-end frame whose head the caller already read as `head` (`None`: it is not a
     /// JSON object) says that a session meters, pushed onto `out` in the order the frame says
     /// it; nothing for a frame that says none of it.
@@ -142,7 +146,11 @@ pub(crate) trait MeterDown {
 impl<R: DuplexReader + ?Sized> MeterDown for R {
     fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
         let mut out = Vec::new();
-        self.meter_head(Head::read(frame).as_ref(), frame, &mut out);
+        self.meter_head(
+            Head::read_naming(frame, Self::METERED_MEMBERS).as_ref(),
+            frame,
+            &mut out,
+        );
         out
     }
 }

@@ -446,14 +446,11 @@ impl LockedKeys for GeminiLiveCodec {
 }
 
 /// `frame` with `rule` applied to its top-level `rule.at` object, written into `out` (which the
-/// caller has emptied); the frame unchanged when it holds none. `false` when the frame is not
-/// one JSON object, or names the governed object more than once, or the object cannot be read.
+/// caller has emptied): `Some(true)`. A frame that holds no such object is unchanged and nothing
+/// is written, no copy of it made: `Some(false)`. `None` when the frame is not one JSON object,
+/// or names the governed object more than once, or the object cannot be read.
 #[must_use]
-pub fn splice_into(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> bool {
-    spliced(frame, rule, out).is_some()
-}
-
-fn spliced(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Option<()> {
+pub fn splice_into(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Option<bool> {
     let open = ws(frame, 0);
     let mut governed = 0_usize;
     let mut at = None;
@@ -471,15 +468,16 @@ fn spliced(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Option<()> {
     if ws(frame, close + 1) != frame.len() || governed > 1 {
         return None;
     }
+    let Some((start, end)) = at else {
+        return Some(false);
+    };
+    #[cfg(test)]
+    crate::counts::bump(&crate::counts::SPLICE_COPIES);
     out.reserve(frame.len() + 64);
-    let mut tail = 0;
-    if let Some((start, end)) = at {
-        out.extend_from_slice(&frame[..start]);
-        object(frame, start, &rule.node, rule.proto_names, out)?;
-        tail = end;
-    }
-    out.extend_from_slice(&frame[tail..]);
-    Some(())
+    out.extend_from_slice(&frame[..start]);
+    object(frame, start, &rule.node, rule.proto_names, out)?;
+    out.extend_from_slice(&frame[end..]);
+    Some(true)
 }
 
 /// `frame` with `rule` applied, as a frame of its own: the tests' reading of [`splice_into`].
@@ -487,7 +485,11 @@ fn spliced(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Option<()> {
 #[must_use]
 pub fn splice(frame: &[u8], rule: &Rule) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    splice_into(frame, rule, &mut out).then_some(out)
+    if splice_into(frame, rule, &mut out)? {
+        Some(out)
+    } else {
+        Some(frame.to_vec())
+    }
 }
 
 /// `key` as a protobuf JSON reader resolves it when `proto` (its lowerCamelCase JSON name: an

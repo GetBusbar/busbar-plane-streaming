@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apac        let metered = head.is_none_or(|h| h.named);e-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The second dialect, Google **Gemini Live** (`BidiGenerateContent`): what a session meters off each frame.
@@ -260,16 +260,13 @@ fn read_server<'l, 'a>(
 }
 
 impl DuplexReader for GeminiLiveCodec {
+    /// A frame that names usage or a tool call is the one read whole.
+    const METERED_MEMBERS: &'static [&'static str] =
+        &["usageMetadata", "usage_metadata", "toolCall", "tool_call"];
+
     /// Each call a `toolCall` opens (a frame that is a `setupComplete` or a `serverContent` opens no calls).
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
-        let metered = head.is_none_or(|h| {
-            h.keys.iter().any(|k| {
-                matches!(
-                    k.as_ref(),
-                    "usageMetadata" | "usage_metadata" | "toolCall" | "tool_call"
-                )
-            })
-        });
+        let metered = head.is_none_or(|h| h.named);
         if !metered {
             return;
         }

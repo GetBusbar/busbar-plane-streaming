@@ -348,43 +348,121 @@ impl<'de> Visitor<'de> for LiteVisitor<'_> {
     }
 }
 
-/// A frame's top-level member names and its `type` (the last one written, where that is a
-/// string), read leniently: what a far-end frame says it is before anything reads what it carries.
+/// A frame's head, read leniently: its `type` (the last one written, where that is a string) and
+/// whether any top-level member is one of the names the read was asked after. What a far-end frame
+/// says it is before anything reads what it carries; the member names are matched as they are
+/// read, never kept, so a head is read without allocating.
 #[derive(Debug, Default)]
 pub struct Head<'a> {
-    /// The top-level member names, in the order written.
-    pub keys: Vec<Cow<'a, str>>,
+    /// Whether a top-level member names one of the names the head was read for.
+    pub named: bool,
     /// The `type` member, where the last one written is a string.
     pub ty: Option<Cow<'a, str>>,
 }
 
 impl<'a> Head<'a> {
-    /// `frame`'s head; `None` when it is not a JSON object.
+    /// `frame`'s head, asked after no member name; `None` when it is not a JSON object.
     #[must_use]
     pub fn read(frame: &'a [u8]) -> Option<Self> {
+        Self::read_naming(frame, &[])
+    }
+
+    /// `frame`'s head, [`Head::named`] answering whether a top-level member is one of `names`;
+    /// `None` when it is not a JSON object.
+    #[must_use]
+    pub fn read_naming(frame: &'a [u8], names: &[&str]) -> Option<Self> {
         #[cfg(test)]
         crate::counts::bump(&crate::counts::HEAD_READS);
-        serde_json::from_slice(frame).ok()
+        head_of(
+            frame,
+            Named {
+                names,
+                count: 0,
+                any: false,
+            },
+        )
+        .map(|(keys, ty)| Head {
+            named: keys.any,
+            ty,
+        })
     }
 }
 
-impl<'de> Deserialize<'de> for Head<'de> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_map(HeadVisitor)
+/// What a head read does with each top-level member name, in the order written.
+pub(crate) trait HeadKeys<'a> {
+    /// One more member name.
+    fn push(&mut self, key: Cow<'a, str>);
+    /// How many member names were pushed.
+    fn count(&self) -> usize;
+}
+
+/// The tests' reading of a head: every member name kept.
+#[cfg(test)]
+impl<'a> HeadKeys<'a> for Vec<Cow<'a, str>> {
+    fn push(&mut self, key: Cow<'a, str>) {
+        Vec::push(self, key);
+    }
+    fn count(&self) -> usize {
+        self.len()
     }
 }
 
-struct HeadVisitor;
+/// Member names counted, and matched against `names`, not kept.
+struct Named<'n> {
+    names: &'n [&'n str],
+    count: usize,
+    any: bool,
+}
 
-impl<'de> Visitor<'de> for HeadVisitor {
-    type Value = Head<'de>;
+impl<'a> HeadKeys<'a> for Named<'_> {
+    fn push(&mut self, key: Cow<'a, str>) {
+        self.count += 1;
+        self.any |= self.names.contains(&key.as_ref());
+    }
+    fn count(&self) -> usize {
+        self.count
+    }
+}
+
+/// `frame`'s head, its member names handed to `keys`; `None` when it is not a JSON object.
+pub(crate) fn head_of<'a, K: HeadKeys<'a>>(
+    frame: &'a [u8],
+    keys: K,
+) -> Option<(K, Option<Cow<'a, str>>)> {
+    let mut de = serde_json::Deserializer::from_slice(frame);
+    let head = HeadVisitor(keys).deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    Some((head.keys, head.ty))
+}
+
+/// A head read whose member names go to `K`.
+struct HeadOf<'a, K> {
+    keys: K,
+    ty: Option<Cow<'a, str>>,
+}
+
+impl<'de, K: HeadKeys<'de>> DeserializeSeed<'de> for HeadVisitor<K> {
+    type Value = HeadOf<'de, K>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+struct HeadVisitor<K>(K);
+
+impl<'de, K: HeadKeys<'de>> Visitor<'de> for HeadVisitor<K> {
+    type Value = HeadOf<'de, K>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON object")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut head = Head::default();
+        let mut head = HeadOf {
+            keys: self.0,
+            ty: None,
+        };
         while let Some(k) = map.next_key::<Lite<'de>>()? {
             let Lite::Str(k) = k else {
                 return Err(A::Error::custom("a member name that is not a string"));
@@ -397,12 +475,93 @@ impl<'de> Visitor<'de> for HeadVisitor {
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
-            if head.keys.len() >= MAX_LITE_NODES {
+            if head.keys.count() >= MAX_LITE_NODES {
                 return Err(A::Error::custom("too many frame members"));
             }
             head.keys.push(k);
         }
         Ok(head)
+    }
+}
+
+/// The top-level member `key` of `frame`, the last one written (as [`Lite::get`] answers it), read
+/// exactly as [`Lite::read`] reads the frame: `None` where that read fails (the same grammar, the
+/// same budget of values), `Some(None)` where the frame names no such member or is not an object.
+/// Only the member is kept: no other member of the object is held.
+#[must_use]
+pub fn member<'a>(frame: &'a [u8], key: &str) -> Option<Option<Lite<'a>>> {
+    let budget = Cell::new(MAX_LITE_NODES);
+    let mut de = serde_json::Deserializer::from_slice(frame);
+    let member = MemberSeed {
+        budget: &budget,
+        key,
+    }
+    .deserialize(&mut de)
+    .ok()?;
+    de.end().ok()?;
+    Some(member)
+}
+
+/// One whole frame read under [`Lite::read`]'s budget, keeping only its top-level member `key`.
+struct MemberSeed<'b, 'k> {
+    budget: &'b Cell<usize>,
+    key: &'k str,
+}
+
+impl<'de> DeserializeSeed<'de> for MemberSeed<'_, '_> {
+    type Value = Option<Lite<'de>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+/// Every value that is not an object is read as [`LiteVisitor`] reads it, and names no member.
+macro_rules! not_an_object {
+    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
+        $(
+            fn $name<E: Error>(self, $($arg: $ty),*) -> Result<Self::Value, E> {
+                LiteVisitor(self.budget).$name::<E>($($arg),*).map(|_| None)
+            }
+        )*
+    };
+}
+
+impl<'de> Visitor<'de> for MemberSeed<'_, '_> {
+    type Value = Option<Lite<'de>>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    not_an_object! {
+        visit_borrowed_str(v: &'de str);
+        visit_str(v: &str);
+        visit_string(v: String);
+        visit_bool(v: bool);
+        visit_i64(v: i64);
+        visit_u64(v: u64);
+        visit_f64(v: f64);
+        visit_unit();
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        LiteVisitor(self.budget).visit_seq(seq).map(|_| None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        LiteVisitor(self.budget).spend::<A::Error>()?;
+        let mut kept = None;
+        while let Some(k) = map.next_key_seed(LiteSeed(self.budget))? {
+            let Lite::Str(k) = k else {
+                return Err(A::Error::custom("a member name that is not a string"));
+            };
+            let v = map.next_value_seed(LiteSeed(self.budget))?;
+            if k == self.key {
+                kept = Some(v);
+            }
+        }
+        Ok(kept)
     }
 }
 

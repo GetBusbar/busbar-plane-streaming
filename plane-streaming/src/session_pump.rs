@@ -17,7 +17,8 @@ pub const SESSION_CEILING_REASON: &str = "session_expired";
 /// ONE FRAME'S PLAN: what the caller carries to each side, and whether the session ends.
 #[derive(Debug, Default)]
 pub struct Outbound {
-    /// Frames bound for the far end.
+    /// Frames bound for the far end (the tests' reading of [`SessionPump::client_frame`]).
+    #[cfg(test)]
     pub upstream: Vec<WireEvent>,
     /// Frames bound for the caller.
     pub downlink: Vec<WireEvent>,
@@ -30,6 +31,7 @@ pub struct Outbound {
 impl Outbound {
     /// Empty again, keeping the room its frame lists hold.
     pub fn clear(&mut self) {
+        #[cfg(test)]
         self.upstream.clear();
         self.downlink.clear();
         self.close = false;
@@ -115,21 +117,22 @@ where
     }
 
     /// A frame from the far end whose head the caller already read as `head` (`None`: it is not
-    /// a JSON object), its plan written into `out`: the frame's one head read, shared with
-    /// whatever envelope it is relayed in.
+    /// a JSON object), what it meters settled into `out`: the frame's one head read, shared with
+    /// whatever envelope it is relayed in. The frame itself, when it is not empty, is relayed to
+    /// the caller unchanged: the caller of this writes it, borrowed or owned, in that envelope.
     pub fn server_frame(
         &mut self,
         head: Option<&Head<'_>>,
-        frame: WireEvent,
+        frame: &[u8],
         sink: &mut dyn TurnSink,
         out: &mut Outbound,
     ) {
-        if frame.0.is_empty() {
+        if frame.is_empty() {
             return;
         }
         let mut metered = std::mem::take(&mut self.metered);
         metered.clear();
-        self.codec.meter_head(head, &frame.0, &mut metered);
+        self.codec.meter_head(head, frame, &mut metered);
         for m in metered.drain(..) {
             match m {
                 Metered::Usage(u) => {
@@ -141,18 +144,19 @@ where
             }
         }
         self.metered = metered;
-        out.downlink.push(frame);
     }
 
-    /// A FRAME FROM THE CALLER, its plan written into `out`.
-    pub fn client_frame(&mut self, frame: WireEvent, out: &mut Outbound) {
+    /// A FRAME FROM THE CALLER: what the far end is sent for it. `None`: it is not relayed;
+    /// `Some(None)`: the frame itself, as it came; `Some(Some(edited))`: its governed splice,
+    /// written into the pump's reused buffer.
+    pub fn client_frame(&mut self, frame: &[u8]) -> Option<Option<&[u8]>> {
         let mut switch = None;
 
         // A frame the meter cannot read (not JSON, or more values than it reads) is never
         // relayed: whatever audio it carries could not be counted.
-        let Some(read) = Lite::read(&frame.0) else {
+        let Some(read) = Lite::read(frame) else {
             self.dropped("it is not a JSON frame the meter reads");
-            return;
+            return None;
         };
         let plain =
             Lite::keys(&read).is_some_and(|mut keys| !keys.any(|k| C::GOVERNED.contains(&k)));
@@ -161,50 +165,52 @@ where
                 .locked_config
                 .as_ref()
                 .and_then(|c| c.input_audio_format);
-            let Ok(named) = self.codec.uplink_format(&frame.0) else {
+            let Ok(named) = self.codec.uplink_format(frame) else {
                 self.dropped("it names an uplink audio format the plane cannot meter");
-                return;
+                return None;
             };
             match (locked_format, named) {
                 (Some(locked), Some(named)) if locked != named => {
                     self.dropped("it names an uplink audio format other than the locked one");
-                    return;
+                    return None;
                 }
                 (None, Some(named)) => switch = Some(named),
                 _ => {}
             }
-            if self.locked_config.is_some() && self.codec.authors_instructions(&frame.0) {
+            if self.locked_config.is_some() && self.codec.authors_instructions(frame) {
                 self.dropped("it authors an instruction the locked session holds");
-                return;
+                return None;
             }
         }
 
-        // Each rule writes the frame its predecessor left into the other reused buffer.
+        // Each rule that edits the frame writes the frame its predecessor left into the other
+        // reused buffer; a rule with nothing to edit leaves it where it lies, uncopied. `last` is
+        // where the frame as edited so far lies: `None` the frame itself.
         let mut last: Option<usize> = None;
         if !plain {
+            let mut unread = false;
             let [first, second] = &mut self.spliced;
             for rule in self.configure.iter().chain(self.response.iter()) {
                 let (from, into): (&[u8], &mut Vec<u8>) = match last {
-                    None => (&frame.0[..], &mut *first),
+                    None => (frame, &mut *first),
                     Some(0) => (&first[..], &mut *second),
                     Some(_) => (&second[..], &mut *first),
                 };
                 into.clear();
-                if !splice_into(from, rule, into) {
-                    last = None;
-                    break;
+                match splice_into(from, rule, into) {
+                    None => {
+                        unread = true;
+                        break;
+                    }
+                    Some(false) => {}
+                    Some(true) => last = Some(usize::from(last == Some(0))),
                 }
-                last = Some(usize::from(last == Some(0)));
             }
-            let ruled = self.configure.is_some() || self.response.is_some();
-            if ruled && last.is_none() {
+            if unread {
                 self.dropped("its governed object cannot be read as one JSON object");
-                return;
+                return None;
             }
         }
-        let spliced = last
-            .map(|i| &self.spliced[i][..])
-            .filter(|bytes| **bytes != frame.0[..]);
 
         // One read of the frame's audio: counted only once all of it is known to be countable.
         let mut counted = self.turn;
@@ -223,40 +229,46 @@ where
                      frame is not relayed, and nor is any like it on this session"
                 );
             }
-            return;
+            return None;
         }
 
-        let upstream = match spliced {
-            Some(bytes) => WireEvent(bytes::Bytes::copy_from_slice(bytes)),
-            None => frame,
-        };
         if let Some(named) = switch {
             self.audio_in = named;
         }
         self.turn = counted;
-        out.upstream.push(upstream);
+        Some(
+            last.map(|i| &self.spliced[i][..])
+                .filter(|bytes| **bytes != *frame),
+        )
     }
 
     /// A caller frame known to be the dialect's plain uplink append
     /// (`{"type":"input_audio_buffer.append","audio":"…"}`, no governed member) whose audio its
     /// writer already counted as `audio_len` decoded bytes ([`DuplexReader::KNOWN_APPEND`]): the
     /// tail [`Self::client_frame`] runs for such a frame (nothing to splice, nothing to refuse,
-    /// the audio counted in the session's format), without reading the frame again.
-    pub fn client_append(&mut self, frame: WireEvent, audio_len: usize, out: &mut Outbound) {
+    /// the audio counted in the session's format), without reading the frame again. The frame
+    /// is relayed as it came.
+    pub fn client_append(&mut self, audio_len: usize) {
         debug_assert!(
             C::KNOWN_APPEND,
             "only a dialect whose append the writer knows"
         );
         self.turn.admit_audio(self.audio_in, audio_len);
-        out.upstream.push(frame);
     }
 
     /// A frame from the far end: its plan.
     #[cfg(test)]
     pub fn on_server_frame(&mut self, frame: WireEvent, sink: &mut dyn TurnSink) -> Outbound {
         let mut out = Outbound::default();
-        let bytes = frame.0.clone();
-        self.server_frame(Head::read(&bytes).as_ref(), frame, sink, &mut out);
+        self.server_frame(
+            Head::read_naming(&frame.0, C::METERED_MEMBERS).as_ref(),
+            &frame.0,
+            sink,
+            &mut out,
+        );
+        if !frame.0.is_empty() {
+            out.downlink.push(frame);
+        }
         out
     }
 
@@ -264,7 +276,13 @@ where
     #[cfg(test)]
     pub fn on_client_frame(&mut self, frame: WireEvent) -> Outbound {
         let mut out = Outbound::default();
-        self.client_frame(frame, &mut out);
+        match self.client_frame(&frame.0) {
+            None => {}
+            Some(None) => out.upstream.push(frame),
+            Some(Some(edited)) => out
+                .upstream
+                .push(WireEvent(bytes::Bytes::copy_from_slice(edited))),
+        }
         out
     }
 
