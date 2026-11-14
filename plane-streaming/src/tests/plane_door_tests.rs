@@ -201,6 +201,7 @@ fn held_mint() -> Held {
         owed: Owed::default(),
         short: None,
         tickets: Vec::new(),
+        model: None,
     }
 }
 
@@ -875,8 +876,9 @@ const CATALOGUED: &[u8] =
     br#"{"streams":{"session":{"model":"m-cap"}},"models":{"m-cap":{"provider":"openai"}}}"#;
 
 /// A mint unit held under `settings` (dealt) as unit `unit`.
-fn mint_under(p: &Plane, unit: u64, settings: &[u8]) {
+fn mint_under(p: &Plane, unit: u64, settings: &[u8]) -> Held {
     assert!(p.arrive_under(unit, Arc::new(read_dealt(settings).unwrap())));
+    p.held(0, unit).expect("a mint unit")
 }
 
 /// SP-AP5 / SP-V1: a catalogue model's mint reads the entry core lent the piece and asks the
@@ -885,9 +887,9 @@ fn mint_under(p: &Plane, unit: u64, settings: &[u8]) {
 fn a_catalogue_mint_reads_cores_entry_and_asks_no_grant() {
     use crate::counts::{get, MINT_ENTRY_READS, MINT_GRANT_ASKS};
     let p = plane();
-    mint_under(&p, 7, CATALOGUED);
+    let held = mint_under(&p, 7, CATALOGUED);
     let (reads, asks) = (get(&MINT_ENTRY_READS), get(&MINT_GRANT_ASKS));
-    assert_eq!(p.mint_grant(7, Some("m-cap")), MintGrant::Granted);
+    assert_eq!(p.mint_grant(&held, Some("m-cap")), MintGrant::Granted);
     assert_eq!(
         get(&MINT_ENTRY_READS) - reads,
         0,
@@ -906,11 +908,34 @@ fn a_catalogue_mint_reads_cores_entry_and_asks_no_grant() {
 fn a_mint_core_did_not_judge_by_pool_keeps_its_one_ask() {
     use crate::counts::{get, MINT_GRANT_ASKS};
     let p = plane();
-    mint_under(&p, 7, br#"{"streams":{"session":{"model":"m-cap"}}}"#);
-    mint_under(&p, 8, CATALOGUED);
-    for (unit, member) in [(7, Some("m-cap")), (7, None), (8, None)] {
+    let local = mint_under(&p, 7, br#"{"streams":{"session":{"model":"m-cap"}}}"#);
+    let catalogued = mint_under(&p, 8, CATALOGUED);
+    for (unit, held, member) in [
+        (7, &local, Some("m-cap")),
+        (7, &local, None),
+        (8, &catalogued, None),
+    ] {
         let asks = get(&MINT_GRANT_ASKS);
-        assert_eq!(p.mint_grant(unit, member), MintGrant::Granted);
+        assert_eq!(p.mint_grant(held, member), MintGrant::Granted);
         assert_eq!(get(&MINT_GRANT_ASKS) - asks, 1, "unit {unit}, {member:?}");
+    }
+}
+
+/// SP-AP5: only a catalogue model core resolved is read as granted: `read_dealt` marks the
+/// session model a catalogue entry exactly when the dealt `models` section names it.
+#[test]
+fn a_session_model_is_catalogued_only_when_the_catalogue_names_it() {
+    assert!(read_dealt(CATALOGUED).unwrap().catalogued);
+    for settings in [
+        &br#"{"streams":{"session":{"model":"m-cap"}}}"#[..],
+        br#"{"streams":{"session":{"model":"m-cap"}},"models":{"other":{"provider":"openai"}}}"#,
+        br#"{"streams":{"session":{}},"models":{"m-cap":{"provider":"openai"}}}"#,
+        br#"{"session":{"model":"m-cap"}}"#,
+    ] {
+        assert!(
+            !read_dealt(settings).unwrap().catalogued,
+            "{}",
+            String::from_utf8_lossy(settings)
+        );
     }
 }
