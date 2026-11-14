@@ -867,3 +867,50 @@ fn settings_schema_integer_tokens_match_native_parser() {
         }
     }
 }
+
+/// The settings a catalogue-folded session model is dealt under: `streams.session.model` names
+/// an entry of the host's `models` catalogue, which core folds into the plane's routes and
+/// judges by the pool kind at Approve.
+const CATALOGUED: &[u8] =
+    br#"{"streams":{"session":{"model":"m-cap"}},"models":{"m-cap":{"provider":"openai"}}}"#;
+
+/// A mint unit held under `settings` (dealt) as unit `unit`.
+fn mint_under(p: &Plane, unit: u64, settings: &[u8]) {
+    assert!(p.arrive_under(unit, Arc::new(read_dealt(settings).unwrap())));
+}
+
+/// SP-AP5 / SP-V1: a catalogue model's mint reads the entry core lent the piece and asks the
+/// host no grant (core's Approve judged `pool:<entry>` for it microseconds earlier).
+#[test]
+fn a_catalogue_mint_reads_cores_entry_and_asks_no_grant() {
+    use crate::counts::{get, MINT_ENTRY_READS, MINT_GRANT_ASKS};
+    let p = plane();
+    mint_under(&p, 7, CATALOGUED);
+    let (reads, asks) = (get(&MINT_ENTRY_READS), get(&MINT_GRANT_ASKS));
+    assert_eq!(p.mint_grant(7, Some("m-cap")), MintGrant::Granted);
+    assert_eq!(
+        get(&MINT_ENTRY_READS) - reads,
+        0,
+        "the entry is core's, not re-read off the config"
+    );
+    assert_eq!(
+        get(&MINT_GRANT_ASKS) - asks,
+        0,
+        "core judged the catalogue entry's pool grant"
+    );
+}
+
+/// SP-AP5: a session model that is no catalogue entry (core judged it by the session kind, not
+/// the pool kind: owner item O2), and a mint core lent no entry, keep the plane's one ask.
+#[test]
+fn a_mint_core_did_not_judge_by_pool_keeps_its_one_ask() {
+    use crate::counts::{get, MINT_GRANT_ASKS};
+    let p = plane();
+    mint_under(&p, 7, br#"{"streams":{"session":{"model":"m-cap"}}}"#);
+    mint_under(&p, 8, CATALOGUED);
+    for (unit, member) in [(7, Some("m-cap")), (7, None), (8, None)] {
+        let asks = get(&MINT_GRANT_ASKS);
+        assert_eq!(p.mint_grant(unit, member), MintGrant::Granted);
+        assert_eq!(get(&MINT_GRANT_ASKS) - asks, 1, "unit {unit}, {member:?}");
+    }
+}

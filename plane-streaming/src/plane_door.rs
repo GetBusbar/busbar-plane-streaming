@@ -644,6 +644,17 @@ struct Held {
     tickets: Vec<Ticket>,
 }
 
+/// Whether a mint goes on: the key's grant of the session's model, as far as the plane asks it.
+#[derive(Debug, PartialEq, Eq)]
+enum MintGrant {
+    /// The mint goes on.
+    Granted,
+    /// The key is not granted the entry named: the caller is refused, explained.
+    NotGranted(String),
+    /// The host could not check the grant.
+    Unchecked(String),
+}
+
 /// The request units in flight, by the kernel's unit key, and the tickets their pieces crossed on,
 /// so a cancel on a unit's ticket forgets it.
 #[derive(Default)]
@@ -1016,6 +1027,8 @@ impl Plane {
     /// one the kernel's pool guard judges a routed entry by): a mint routes nowhere (it dials
     /// nothing), so the plane asks before it mints, never after.
     fn mint_granted(&self, entry: &str) -> Result<bool, String> {
+        #[cfg(test)]
+        crate::counts::bump(&crate::counts::MINT_GRANT_ASKS);
         let Some(services) = self.services.as_ref() else {
             return Ok(true);
         };
@@ -1025,6 +1038,20 @@ impl Plane {
                 tracing::warn!(?cause, "the host's entitlement check failed");
                 GRANT_UNCHECKED.to_string()
             })
+    }
+
+    /// Whether unit `unit`'s mint may go on, `member` the entry core lent the piece.
+    fn mint_grant(&self, unit: u64, _member: Option<&str>) -> MintGrant {
+        let Some(entry) = self.cfg_for(unit).and_then(|cfg| cfg.session.model.clone()) else {
+            return MintGrant::Granted;
+        };
+        #[cfg(test)]
+        crate::counts::bump(&crate::counts::MINT_ENTRY_READS);
+        match self.mint_granted(&entry) {
+            Ok(false) => MintGrant::NotGranted(entry),
+            Err(why) => MintGrant::Unchecked(why),
+            Ok(true) => MintGrant::Granted,
+        }
     }
 
     /// TAKE what admitted the unit this crossing serves (`ticket.take`): `Some` a ticket's
@@ -1562,14 +1589,11 @@ fn answer_piece(
         Answer::Nothing => (Outcome::Ready, false),
         Answer::Refused => (Outcome::Refused, true),
         Answer::Mint { ttl_secs, record } => {
-            let answer = match p
-                .cfg_for(input.unit())
-                .and_then(|cfg| cfg.session.model.clone())
-                .map(|entry| (p.mint_granted(&entry), entry))
-            {
-                Some((Ok(false), entry)) => held.unit.not_granted(&entry),
-                Some((Err(why), _)) => held.unit.minted(Err(why)),
-                _ => {
+            let member = input.member().as_str().ok().filter(|m| !m.is_empty());
+            let answer = match p.mint_grant(input.unit(), member) {
+                MintGrant::NotGranted(entry) => held.unit.not_granted(&entry),
+                MintGrant::Unchecked(why) => held.unit.minted(Err(why)),
+                MintGrant::Granted => {
                     let handle = CompletionHandle {
                         ticket: input.head().ticket(),
                         seq: 0,
