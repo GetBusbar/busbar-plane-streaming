@@ -177,8 +177,8 @@ pub struct Attempt<'a> {
 /// caller named for the provider's attribution of the session (`OpenAI-Safety-Identifier`, the
 /// kernel's caller reference, never the principal).
 #[must_use]
-pub fn call_attempt(caller: Option<&str>) -> Attempt<'_> {
-    let mut fields = vec![(FIELD_CONTENT_TYPE, CALL_FORM_TYPE)];
+pub(crate) fn call_attempt(caller: Option<&str>) -> Attempt {
+    let mut fields = vec![(FIELD_CONTENT_TYPE, CALL_FORM_TYPE.to_string())];
     if let Some(r) = caller.filter(|r| !r.is_empty()) {
         fields.push((SAFETY_IDENTIFIER_HEADER, r));
     }

@@ -453,6 +453,138 @@ impl Route {
     }
 }
 
+/// Judge a settings blob with the plane's grammar; an empty blob is the default section.
+pub fn read_settings(settings: &[u8]) -> Result<StreamsCfg, String> {
+    if settings.is_empty() {
+        return Ok(StreamsCfg::default());
+    }
+    checked(serde_json::from_slice::<StreamsCfg>(settings).map_err(|e| e.to_string())?)
+}
+
+/// THE SECTION'S OWN RULE, on whichever form handed it: its two token ceilings must both hold.
+fn checked(cfg: StreamsCfg) -> Result<StreamsCfg, String> {
+    match cfg.ceilings_conflict() {
+        Some(reason) => Err(reason),
+        None => Ok(cfg),
+    }
+}
+
+/// The settings the host hands, read: the plane's grammar over its own `streams:` section, with
+/// the session model's provider wire model resolved from the `models` section beside it.
+pub fn read_dealt(settings: &[u8]) -> Result<StreamsCfg, String> {
+    let Ok(serde_json::Value::Object(mut keyed)) =
+        serde_json::from_slice::<serde_json::Value>(settings)
+    else {
+        return read_settings(settings);
+    };
+    let Some(section) = keyed.remove(SECTION) else {
+        if keyed.contains_key(PROVIDERS_SECTION) || keyed.contains_key(MODELS_SECTION) {
+            return Err(format!(
+                "the settings name the `{PROVIDERS_SECTION}`/`{MODELS_SECTION}` sections the \
+                 plane reads but no `{SECTION}` section"
+            ));
+        }
+        return read_settings(settings);
+    };
+    let mut cfg = if section.is_null() {
+        StreamsCfg::default()
+    } else {
+        checked(serde_json::from_value::<StreamsCfg>(section).map_err(|e| e.to_string())?)?
+    };
+    cfg.upstream_model = cfg
+        .session
+        .model
+        .as_deref()
+        .and_then(|model| {
+            keyed
+                .get(MODELS_SECTION)?
+                .get(model)?
+                .get(UPSTREAM_MODEL_KEY)
+        })
+        .and_then(serde_json::Value::as_str)
+        .filter(|wire| !wire.is_empty())
+        .map(str::to_owned);
+    cfg.provider_protocol = cfg
+        .session
+        .model
+        .as_deref()
+        .and_then(|model| keyed.get(MODELS_SECTION)?.get(model)?.get("provider"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|provider| {
+            keyed
+                .get(PROVIDERS_SECTION)
+                .and_then(|providers| providers.get(provider))
+                .and_then(|entry| entry.get("protocol"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| matches!(provider, "openai" | "gemini").then_some(provider))
+        })
+        .map(str::to_owned);
+    cfg.catalogued = cfg.session.model.as_deref().is_some_and(|model| {
+        keyed
+            .get(MODELS_SECTION)
+            .and_then(|m| m.get(model))
+            .is_some()
+    });
+    if cfg.provider_protocol.as_deref() == Some(GEMINI_PROVIDER) {
+        cfg.session.validate_gemini().map_err(str::to_owned)?;
+    }
+    Ok(cfg)
+}
+
+/// ONE READING of the public base URL: parse it and REPLACE the path wholesale, dropping query
+/// and fragment, so a public URL with a path of its own cannot produce a second spelling.
+#[must_use]
+pub fn absolute(public_url: &str, path: &str) -> Option<String> {
+    let mut u = url::Url::parse(public_url).ok()?;
+    u.set_path(path);
+    u.set_query(None);
+    u.set_fragment(None);
+    Some(u.to_string())
+}
+
+/// One generation's answer: the strings its snapshot names, read once from the public base URL.
+pub struct Generation {
+    generation: u64,
+    audience: String,
+    resource_metadata: String,
+}
+
+impl Generation {
+    /// The generation `generation` of a plane whose deployment states `public_url`.
+    #[must_use]
+    pub fn build(generation: u64, public_url: Option<&str>) -> Self {
+        let (audience, resource_metadata) = public_url
+            .and_then(|p| Some((absolute(p, MOUNT_PATH)?, absolute(p, METADATA_PATH)?)))
+            .unwrap_or_default();
+        Generation {
+            generation,
+            audience,
+            resource_metadata,
+        }
+    }
+
+    /// Its generation.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Its snapshot as the plane publishes it: every door claimed and the audience and metadata
+    /// URL bound, or, with no receiving side, nothing claimed.
+    #[must_use]
+    pub fn snapshot(&self) -> SnapshotSpec {
+        if self.audience.is_empty() {
+            return SnapshotSpec::default();
+        }
+        SnapshotSpec {
+            claims: ROUTES.iter().map(Route::claim).collect(),
+            audience: Some(self.audience.clone()),
+            resource_metadata: Some(self.resource_metadata.clone()),
+            ..SnapshotSpec::default()
+        }
+    }
+}
+
 /// The plane's refusal code for an arrival on a claim it does not publish: no door of the plane
 /// serves it (a 404).
 pub(crate) const REFUSAL_NO_DOOR: u32 = 1;
@@ -1011,7 +1143,9 @@ impl Plane {
     /// WHETHER THE UNIT'S KEY IS GRANTED `entry` (`entitlement.check` over the pool scope, the
     /// one the kernel's pool guard judges a routed entry by): a mint routes nowhere (it dials
     /// nothing), so the plane asks before it mints, never after.
-    fn mint_granted(&self, entry: &str) -> Result<bool, &'static str> {
+    fn mint_granted(&self, entry: &str) -> Result<bool, String> {
+        #[cfg(test)]
+        crate::counts::bump(&crate::counts::MINT_GRANT_ASKS);
         let Some(services) = self.services.as_ref() else {
             return Ok(true);
         };
@@ -1023,10 +1157,52 @@ impl Plane {
             })
     }
 
-    /// The session config the ticket that admitted this crossing's unit locks (`ticket.take`:
-    /// `Some` a ticket's record, `None` a key, or the host's refusal: no such unit, or taken
-    /// already); `None` for a unit a key admitted. A failure is said in one log line and
-    /// answered as `Err` with the words the caller is refused in.
+    /// Whether `held`'s mint may go on, `member` the entry core lent the piece (its scope
+    /// resolved at verify; absent where core resolved none). The entry is core's where it lent
+    /// one, else the session model `held` read off the unit's config once. A catalogue entry
+    /// core resolved was judged by the pool kind at core's Approve (the secondary scope it
+    /// seals for a catalogue-folded route), so it is not asked again; any other entry (a
+    /// session model core judged by the session kind, owner item O2) keeps the plane's ask.
+    fn mint_grant(&self, held: &Held, member: Option<&str>) -> MintGrant {
+        let Some(model) = held.model.as_ref() else {
+            return MintGrant::Granted;
+        };
+        if model.catalogued && member == Some(model.name.as_str()) {
+            return MintGrant::Granted;
+        }
+        let entry = member.unwrap_or(&model.name);
+        match self.mint_granted(entry) {
+            Ok(false) => MintGrant::NotGranted(entry.to_owned()),
+            Err(why) => MintGrant::Unchecked(why),
+            Ok(true) => MintGrant::Granted,
+        }
+    }
+
+    /// TAKE what admitted the unit this crossing serves (`ticket.take`): `Some` a ticket's
+    /// record, `None` a key, or the host's refusal (no such unit, or taken already).
+    fn take_ticket(&self) -> Result<Option<Vec<u8>>, String> {
+        let services = self
+            .services
+            .as_ref()
+            .ok_or("the host handed the plane no services")?;
+        // A pooled room; the guard wipes what the host wrote before it goes back, on every exit.
+        let mut room = self.ticket_rooms.take();
+        let taken = services
+            .ticket_take(UNTICKETED, &mut room)
+            .map(|r| r.map(<[u8]>::to_vec));
+        match &taken {
+            Ok(Some(record)) => room.written(record.len()),
+            // No ticket admitted the unit: the host wrote no record.
+            Ok(None) => room.written(0),
+            // A failed take may have written anywhere: the whole room is wiped.
+            Err(_) => {}
+        }
+        taken.map_err(|cause| format!("the host's ticket take failed ({cause:?})"))
+    }
+
+    /// The session config the ticket that admitted this crossing's unit locks; `None` for a unit
+    /// a key admitted. A failure is said in one log line and answered as `Err` with the words the
+    /// caller is refused in.
     fn ticketed(&self) -> Result<Option<SessionConfig>, &'static str> {
         let Some(services) = self.services.as_ref() else {
             tracing::warn!(
@@ -1576,15 +1752,11 @@ fn answer_piece(
         Answer::Nothing => (Outcome::Ready, false),
         Answer::Refused => (Outcome::Refused, true),
         Answer::Mint { ttl_secs, record } => {
-            let cfg = p.cfg_for(input.unit());
-            let answer = match cfg
-                .as_deref()
-                .and_then(|cfg| cfg.session.model.as_deref())
-                .map(|entry| (p.mint_granted(entry), entry))
-            {
-                Some((Ok(false), entry)) => held.unit.not_granted(entry),
-                Some((Err(why), _)) => held.unit.minted(Err(why)),
-                _ => {
+            let member = input.member().as_str().ok().filter(|m| !m.is_empty());
+            let answer = match p.mint_grant(held, member) {
+                MintGrant::NotGranted(entry) => held.unit.not_granted(&entry),
+                MintGrant::Unchecked(why) => held.unit.minted(Err(why)),
+                MintGrant::Granted => {
                     let handle = CompletionHandle {
                         ticket: input.head().ticket(),
                         seq: 0,
@@ -1876,7 +2048,7 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
         (input.fields_buf(), input.units_buf(), input.arena_buf());
 
     let floored = live.floored();
-    for (class, amount) in live.unit_counts() {
+    live.each_unit(|class, amount| {
         let floor = floored && class == crate::session_unit::TEXT_TOKENS_OUT;
         units.push(UnitCount {
             class,
@@ -2007,25 +2179,17 @@ slot!(
             }
             return Outcome::Ready;
         }
-        return Outcome::Ready;
-    }
-    if given.stream() != 0 {
-        return session_piece(p, input, out);
-    }
-    let mut units = lock(&p.units);
-    if piece::is_recall(input) {
-        if let Some(held) = units.held.get_mut(&given.unit()) {
-            if held.owed.pending() {
-                let paid = held.owed.pay(input, out);
-                if paid != Ok(false) {
-                    units.forget(given.unit());
-                    lock(&p.arrived).remove(&given.unit());
-                }
-                return match paid {
-                    Ok(_) => Outcome::Ready,
-                    Err(words) => {
-                        out.error(words);
-                        Outcome::Failed
+        if given.stream() != 0 {
+            return session_piece(p, input, &mut out);
+        }
+        let mut units = lock(&p.units);
+        if piece::is_recall(input) {
+            if let Some(held) = units.held.get_mut(&given.unit()) {
+                if held.owed.pending() {
+                    let paid = held.owed.pay(input, &mut out);
+                    if paid != Ok(false) {
+                        units.forget(given.unit());
+                        lock(&p.arrived).remove(&given.unit());
                     }
                     return match paid {
                         Ok(_) => Outcome::Ready,
@@ -2046,11 +2210,25 @@ slot!(
                 return Outcome::Refused;
             }
         }
-    };
-    let (outcome, done) = answer_piece(p, held, answer, input, out);
-    if done || outcome == Outcome::Refused {
-        units.forget(given.unit());
-        lock(&p.arrived).remove(&given.unit());
+        units.crossed(given.unit(), given.head().ticket());
+        let Some(held) = units.held.get_mut(&given.unit()) else {
+            return Outcome::Failed;
+        };
+        let answer = match held.short.take() {
+            Some(answer) => answer,
+            None => {
+                let Some(piece) = piece_of(input) else {
+                    return Outcome::Refused;
+                };
+                held.unit.on_piece(piece)
+            }
+        };
+        let (outcome, done) = answer_piece(p, held, answer, input, &mut out);
+        if done || outcome == Outcome::Refused {
+            units.forget(given.unit());
+            lock(&p.arrived).remove(&given.unit());
+        }
+        outcome
     }
 );
 
@@ -2144,22 +2322,7 @@ pub(crate) const BUDGET_EXHAUSTED_CODE: &str = "budget_exhausted";
 /// `error` event naming the budget; nothing in a dialect with no in-band error (Gemini Live
 /// closes, Twilio Media Streams has no error event).
 #[must_use]
-pub fn session_cut_render(dialect: u32, text: &str) -> Vec<u8> {
-    /// The `error` event, its members in name order.
-    #[derive(serde::Serialize)]
-    struct Event<'a> {
-        error: Body<'a>,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
-    /// The event's `error`, its members in name order.
-    #[derive(serde::Serialize)]
-    struct Body<'a> {
-        code: &'static str,
-        message: &'a str,
-        #[serde(rename = "type")]
-        kind: &'static str,
-    }
+pub(crate) fn session_cut_render(dialect: u32, text: &str) -> Vec<u8> {
     if dialect != REALTIME_DIALECT {
         return Vec::new();
     }

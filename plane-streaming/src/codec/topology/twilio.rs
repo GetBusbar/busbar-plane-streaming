@@ -12,7 +12,7 @@ use busbar_contract::media::base64_decode;
 use busbar_contract::media::base64_encode;
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::codec::ir::codec::peek::{base64_len, member, Head, Lite};
+use crate::codec::ir::codec::peek::{base64_len, head_type, member, Lite};
 use crate::codec::ir::codec::{wire, WireEvent};
 
 /// The most characters of a carrier-chosen string a log line repeats.
@@ -621,12 +621,7 @@ impl TwilioBridge {
                          gap, and no later such frame on this call is said"
                     );
                 }
-                let audio = audio?;
-                out.reserve(envelope.media_prefix.len() + audio.len() + MEDIA_SUFFIX.len());
-                out.put_slice(&envelope.media_prefix);
-                out.put_slice(audio.as_bytes());
-                out.put_slice(MEDIA_SUFFIX);
-                Some(out.split().freeze())
+                Some(envelope.media(&audio?))
             }
             "input_audio_buffer.speech_started" => Some(envelope.clear.clone()),
             _ => None,

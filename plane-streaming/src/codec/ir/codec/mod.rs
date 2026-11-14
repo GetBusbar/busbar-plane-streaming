@@ -9,7 +9,7 @@ use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
 
 pub mod peek;
-use peek::{base64_len, Head, Lite, Spelled};
+use peek::{base64_len, head_type, Lite};
 
 /// The dialect wire `type` tokens the meter reads — named once here.
 pub(crate) mod wire {
@@ -118,10 +118,22 @@ pub trait DuplexReader {
     /// uplink append, so the carrier's own count of its audio is the count a re-read would make.
     const KNOWN_APPEND: bool = false;
 
-    /// What a far-end frame whose head the caller already read as `head` (`None`: it is not a
-    /// JSON object) says that a session meters, pushed onto `out` in the order the frame says
-    /// it; nothing for a frame that says none of it.
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>);
+    /// The top-level member names a far-end frame's head is read for ([`Head::read_naming`]):
+    /// a frame that names one is one [`Self::meter_head`] may meter.
+    const METERED_MEMBERS: &'static [&'static str] = &[];
+
+    /// What a far-end frame says that a session meters; empty for a frame that says none of it.
+    #[cfg(test)]
+    fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
+        self.meter_head(
+            Head::read_naming(frame, Self::METERED_MEMBERS).as_ref(),
+            frame,
+        )
+    }
+
+    /// [`Self::meter_down`] of `frame` whose head the caller already read as `head` (`None`: it
+    /// is not a JSON object).
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8]) -> Vec<Metered>;
 
     /// The uplink audio of a caller frame read whole as `top`: each blob's stated format (`None`:
     fn uplink_audio(
