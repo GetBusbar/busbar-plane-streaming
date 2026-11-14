@@ -266,9 +266,13 @@ fn meter_value(frame: &[u8]) -> Result<Value, serde_json::Error> {
 }
 
 impl DuplexReader for GeminiLiveCodec {
+    /// A frame that names usage or a tool call is the one read whole.
+    const METERED_MEMBERS: &'static [&'static str] =
+        &["usageMetadata", "usage_metadata", "toolCall", "tool_call"];
+
     /// Each call a `toolCall` opens (a frame that is a `setupComplete` or a `serverContent` opens no calls).
-    fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
-        let metered = head_of::<MeteredKeys>(frame).is_none_or(|(keys, _)| keys.any);
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8]) -> Vec<Metered> {
+        let metered = head.is_none_or(|h| h.named);
         if !metered {
             return Vec::new();
         }

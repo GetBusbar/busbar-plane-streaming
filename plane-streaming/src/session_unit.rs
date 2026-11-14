@@ -7,6 +7,10 @@
 
 use std::borrow::Cow;
 
+// The suite (`tests/session_unit_tests.rs`, through `super::*`) builds its frames as `Bytes`.
+#[cfg(test)]
+use bytes::Bytes;
+
 use crate::codec::ir::codec::peek::Head;
 use crate::codec::ir::codec::{DuplexReader, WireEvent};
 use crate::codec::ir::config::SessionConfig;
@@ -177,12 +181,14 @@ where
             return false;
         }
         let frame = match self.twilio.as_mut() {
-            None => Some(Cow::Borrowed(bytes)),
+            None => Some((Cow::Borrowed(bytes), None)),
             Some(bridge) => {
                 let step = bridge.from_caller(bytes);
                 let started = bridge.started();
                 let frame = match step {
-                    CallerStep::Audio(w) => Some(Cow::Owned(Vec::from(w.0))),
+                    CallerStep::Append { frame, audio_len } => {
+                        Some((Cow::Owned(Vec::from(frame.0)), Some(audio_len)))
+                    }
                     CallerStep::Stop | CallerStep::Refused => return self.end().end,
                     CallerStep::Nothing => None,
                 };
@@ -195,8 +201,16 @@ where
                 frame
             }
         };
-        if let Some(upstream) = frame.and_then(|frame| self.pump.client_frame(frame)) {
-            to.far_end(upstream);
+        if let Some((frame, audio_len)) = frame {
+            // The carrier's append was counted as it was written: the pump does not read it again
+            // where the far end's dialect is the one the append is written in.
+            let upstream = match audio_len {
+                Some(audio_len) if C::KNOWN_APPEND => self.pump.client_append(frame, audio_len),
+                _ => self.pump.client_frame(frame),
+            };
+            if let Some(upstream) = upstream {
+                to.far_end(upstream);
+            }
         }
         false
     }
@@ -216,11 +230,20 @@ where
         if self.ended {
             return false;
         }
-        let down = self.pump.server_frame(bytes, &mut self.units);
+        // The frame's head is read once: the meter and the carrier's envelope both read it.
+        let head = if bytes.is_empty() {
+            None
+        } else {
+            Head::read_naming(bytes, C::METERED_MEMBERS)
+        };
+        let down = self
+            .pump
+            .server_frame(head.as_ref(), bytes, &mut self.units);
         if !bytes.is_empty() {
             match &self.twilio {
                 Some(bridge) => {
-                    if let Some(frame) = bridge.to_caller(bytes) {
+                    if let Some(frame) = head.as_ref().and_then(|h| bridge.to_caller_read(h, bytes))
+                    {
                         to.caller(Cow::Owned(frame));
                     }
                 }

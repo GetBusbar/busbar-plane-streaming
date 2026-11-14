@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use busbar_contract::media::{base64_decode, base64_encode};
 
-use crate::codec::ir::codec::peek::{base64_len, head_type, member, Lite};
+use crate::codec::ir::codec::peek::{base64_len, member, Head, Lite};
 use crate::codec::ir::codec::{wire, WireEvent};
 
 /// The most characters of a carrier-chosen string a log line repeats.
@@ -534,7 +534,7 @@ impl TwilioBridge {
                          gap, and no later such frame on this call is said"
                     );
                 }
-                Some(self.media_frame(&audio?))
+                Some(envelope.media(&audio?))
             }
             "input_audio_buffer.speech_started" => Some(envelope.clear.to_vec()),
             _ => None,
