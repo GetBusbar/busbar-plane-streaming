@@ -91,30 +91,30 @@ pub const SCOPE: &str = "session";
 /// The plane's human label.
 pub const LABEL: &str = "Streaming";
 /// What one live session on this plane is called.
-pub const SUBJECT_NOUN: &str = "streaming session";
+pub(crate) const SUBJECT_NOUN: &str = "streaming session";
 /// The singular noun for one session, in admin responses.
-pub const ADMIN_NOUN: &str = "streaming-session";
+pub(crate) const ADMIN_NOUN: &str = "streaming-session";
 /// The record resource kind a session is audited under.
 pub const AUDIT_KIND: &str = "streaming_session";
 /// The section the plane reads but does not own: the upstream destinations (core's grammar, as the
 /// llm door consumes it).
-pub const PROVIDERS_SECTION: &str = "providers";
+pub(crate) const PROVIDERS_SECTION: &str = "providers";
 /// The section the plane reads but does not own: the model catalog, whose entry for the session
 /// model names the provider's wire model (`upstream_model`).
-pub const MODELS_SECTION: &str = "models";
+pub(crate) const MODELS_SECTION: &str = "models";
 /// A model entry's provider wire-model override, inside [`MODELS_SECTION`].
-pub const UPSTREAM_MODEL_KEY: &str = "upstream_model";
+pub(crate) const UPSTREAM_MODEL_KEY: &str = "upstream_model";
 /// Where, inside `streams:`, the upstream a session dials is named.
-pub const EGRESS_TARGET: &str = "session.model";
+pub(crate) const EGRESS_TARGET: &str = "session.model";
 /// The inbound auth style of a keyed door.
 pub const KEY_AUTH: &str = "bearer";
 /// The inbound auth style of the telephony door: the carrier's signed request.
 pub const SIGNATURE_AUTH: &str = "webhook-signature";
 
 /// The mount every door of the plane sits under.
-pub const MOUNT_PATH: &str = "/v1/realtime";
+pub(crate) const MOUNT_PATH: &str = "/v1/realtime";
 /// The metadata URL a refused caller is pointed at (bound, never claimed: 1.5.5 parity).
-pub const METADATA_PATH: &str = "/.well-known/oauth-protected-resource/v1/realtime";
+pub(crate) const METADATA_PATH: &str = "/.well-known/oauth-protected-resource/v1/realtime";
 
 /// An absent string.
 const NONE: AbiStr = AbiStr::ABSENT;
@@ -150,9 +150,9 @@ pub const DIALECTS_BY_NAME: &[&str] = &[
 ];
 
 /// The provider protocol whose realtime dialect is OpenAI Realtime.
-pub const OPENAI_PROVIDER: &str = "openai";
+pub(crate) const OPENAI_PROVIDER: &str = "openai";
 /// The provider protocol whose realtime dialect is Gemini Live.
-pub const GEMINI_PROVIDER: &str = "gemini";
+pub(crate) const GEMINI_PROVIDER: &str = "gemini";
 
 const DIALECTS: &[AbiStr] = &[
     abi_str(DIALECTS_BY_NAME[0]),
@@ -163,9 +163,9 @@ const DIALECTS: &[AbiStr] = &[
 ];
 
 /// The OpenAI Realtime far end's credential style (`Authorization: Bearer`).
-pub const REALTIME_STYLE: &str = "bearer";
+pub(crate) const REALTIME_STYLE: &str = "bearer";
 /// The Gemini Live far end's credential style (the `x-goog-api-key` header).
-pub const LIVE_STYLE: &str = "x-goog-api-key";
+pub(crate) const LIVE_STYLE: &str = "x-goog-api-key";
 
 const fn dialect_auth(dialect: u32, style: &'static str) -> DialectAuth {
     DialectAuth {
@@ -250,7 +250,7 @@ const fn outbound(transport: &'static str, style: &'static str) -> Need {
 const KEEP_LOCATION: &[AbiStr] = &[abi_str(crate::driven::FIELD_LOCATION)];
 
 /// The settings block the browser's media listener is bound from (`streams.media`).
-pub const MEDIA_SETTINGS: &str = "media";
+pub(crate) const MEDIA_SETTINGS: &str = "media";
 
 /// The plane's connection needs: its keyed doors and its telephony door inbound; outbound, to
 /// the upstream `streams.session.model` names, OpenAI Realtime's socket under its bearer style,
@@ -574,24 +574,24 @@ impl Generation {
 
 /// The plane's refusal code for an arrival on a claim it does not publish: no door of the plane
 /// serves it (a 404).
-pub const REFUSAL_NO_DOOR: u32 = 1;
+pub(crate) const REFUSAL_NO_DOOR: u32 = 1;
 
 /// The plane's refusal code for a sideband arrival when [`MAX_PENDING_CALLS`] arrivals already
 /// wait for their sessions: the instance holds as many as it admits (a 429).
-pub const REFUSAL_CALLS_FULL: u32 = 2;
+pub(crate) const REFUSAL_CALLS_FULL: u32 = 2;
 
 /// The plane's refusal code for an SDP offer arriving while the instance holds
 /// [`MAX_BROKERED_CALLS`] live calls (a 429, its words [`CALLS_FULL_TEXT`]).
-pub const REFUSAL_OFFERS_FULL: u32 = 3;
+pub(crate) const REFUSAL_OFFERS_FULL: u32 = 3;
 
 /// The plane's refusal code for a request unit (the mint door's) arriving while the instance
 /// holds [`MAX_UNITS`] units in flight (a 429, its words [`CALLS_FULL_TEXT`]).
-pub const REFUSAL_UNITS_FULL: u32 = 4;
+pub(crate) const REFUSAL_UNITS_FULL: u32 = 4;
 
 /// The plane's refusal code for a session (a door that opens one) arriving while the instance
 /// holds [`crate::session_door::MAX_SESSIONS`] live sessions (a 429, its words
 /// [`CALLS_FULL_TEXT`]).
-pub const REFUSAL_SESSIONS_FULL: u32 = 5;
+pub(crate) const REFUSAL_SESSIONS_FULL: u32 = 5;
 
 /// The status [`REFUSAL_CALLS_FULL`], [`REFUSAL_OFFERS_FULL`], [`REFUSAL_UNITS_FULL`] and
 /// [`REFUSAL_SESSIONS_FULL`] wear.
@@ -629,7 +629,7 @@ pub const REALTIME_CALL_MAX_MS: u64 = 60 * 60 * 1000;
 /// While a brokered row waits for its age to start (no tick has run since it was recorded), the
 /// longest the door waits for its next tick, in milliseconds: a row's age starts at most this
 /// late, so it expires at most this much after its lifetime, never before it.
-pub const BROKERED_TICK_MS: u64 = 60 * 1000;
+pub(crate) const BROKERED_TICK_MS: u64 = 60 * 1000;
 
 /// One unit on a one-request door, kept from its first piece to the caller's answer.
 struct Held {
@@ -966,19 +966,19 @@ const UNTICKETED: CompletionHandle = CompletionHandle {
 };
 
 /// Why a mint answered no ticket: the host served none (none is minted, or the host refused).
-pub const MINTED_NONE: &str = "the host minted no ticket";
+pub(crate) const MINTED_NONE: &str = "the host minted no ticket";
 
 /// Why a mint answered no ticket: the host's entitlement check failed, so whether the key is
 /// granted the session's model is not known (never told as a policy refusal).
-pub const GRANT_UNCHECKED: &str = "the host could not check the key's grant";
+pub(crate) const GRANT_UNCHECKED: &str = "the host could not check the key's grant";
 
 /// The words an SDP offer is refused in when the ticket that admitted it cannot be taken or read.
-pub const TICKET_UNREAD_TEXT: &str =
+pub(crate) const TICKET_UNREAD_TEXT: &str =
     "the realtime call's ephemeral secret could not be read; mint a new one and retry";
 
 /// The words an SDP offer is refused in when busbar cannot place its own call (no call id could
 /// be drawn, or the locked session does not serialize).
-pub const CALL_UNPLACED_TEXT: &str = "busbar could not place the realtime call; retry";
+pub(crate) const CALL_UNPLACED_TEXT: &str = "busbar could not place the realtime call; retry";
 
 /// Nanoseconds per millisecond, on the kernel's tick clock.
 const NS_PER_MS: u64 = 1_000_000;
@@ -2103,14 +2103,14 @@ fn error_shape(kind: &str, message: &str, code: Option<&str>) -> Vec<u8> {
 const REALTIME_DIALECT: u32 = 0;
 
 /// The error code a live session's budget cut is told under.
-pub const BUDGET_EXHAUSTED_CODE: &str = "budget_exhausted";
+pub(crate) const BUDGET_EXHAUSTED_CODE: &str = "budget_exhausted";
 
 /// A live session's budget cut, told in its stream (where the protocol carries a place to say
 /// so, a cut ends the stream with an error frame naming budget exhaustion): OpenAI Realtime's
 /// `error` event naming the budget; nothing in a dialect with no in-band error (Gemini Live
 /// closes, Twilio Media Streams has no error event).
 #[must_use]
-pub fn session_cut_render(dialect: u32, text: &str) -> Vec<u8> {
+pub(crate) fn session_cut_render(dialect: u32, text: &str) -> Vec<u8> {
     if dialect != REALTIME_DIALECT {
         return Vec::new();
     }

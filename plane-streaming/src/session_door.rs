@@ -229,7 +229,7 @@ impl Live {
 
     /// Whether the session keeps a wall-clock ceiling of its own.
     #[must_use]
-    pub fn has_ceiling(&self) -> bool {
+    pub(crate) fn has_ceiling(&self) -> bool {
         self.ceiling_secs.is_some()
     }
 
