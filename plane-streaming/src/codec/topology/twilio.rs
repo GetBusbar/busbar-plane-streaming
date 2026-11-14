@@ -475,6 +475,8 @@ impl TwilioBridge {
                          gap, and no later such frame on this call is said"
                     );
                 }
+                #[cfg(test)]
+                crate::counts::bump(&crate::counts::SID_ESCAPES);
                 let sid = serde_json::to_string(sid).expect("a string serializes");
                 Some(
                     format!(
