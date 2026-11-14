@@ -79,7 +79,14 @@ fn provider_credentials_stay_on_declared_needs_and_mint_dials_nothing() {
             assert_eq!(served.need_auths[index].1, style);
             assert_eq!(served.need_transports[index], "ws");
             assert!(served.need_targets[index].is_empty());
-            assert!(!ride.verb.is_empty() && !ride.target.is_empty());
+            // The realtime door dialed on its lock frame (`initial`); the kernel keeps that
+            // first turn's route, so the ride states none. The Gemini door's first far-bound
+            // frame is the ride, which states the route (SP-R4).
+            if initial.to_far {
+                assert!(ride.verb.is_empty() && ride.target.is_empty());
+            } else {
+                assert!(!ride.verb.is_empty() && !ride.target.is_empty());
+            }
             for (name, value) in &ride.fields {
                 assert!(![
                     "authorization",
@@ -442,9 +449,17 @@ fn provider_frames_use_actual_declared_socket_needs_and_report_usage() {
                 .filter(|a| a.to_far && !a.emitted.is_empty())
                 .collect();
             assert!(!far.is_empty());
-            assert!(far
-                .iter()
-                .all(|a| a.need == need && a.verb == "GET" && dials_socket(&a.target, socket)));
+            assert!(far.iter().all(|a| a.need == need));
+            // Only the frame that dials the session states its route (SP-R4): the realtime
+            // door's lock frame (`initial`, before these), else the first of these.
+            let routed = usize::from(!initial.to_far);
+            for (index, a) in far.iter().enumerate() {
+                if index < routed {
+                    assert!(a.verb == "GET" && dials_socket(&a.target, socket));
+                } else {
+                    assert!(a.verb.is_empty() && a.target.is_empty(), "frame {index}");
+                }
+            }
             let units = &answers.last().unwrap().units;
             let got: Vec<_> = units
                 .iter()
@@ -650,11 +665,14 @@ fn routes_and_attempts_preserve_fresh_dials_without_early_output() {
             }
         }
         assert!(dry);
-        assert!(turn.iter().any(|a| !a.emitted.is_empty()
-            && a.to_far
-            && a.verb == "GET"
-            && dials_socket(&a.target, "/v1/realtime")
-            && a.need == 4));
+        assert!(turn
+            .iter()
+            .any(|a| !a.emitted.is_empty() && a.to_far && a.need == 4));
+        assert!(
+            turn.iter()
+                .all(|a| !a.to_far || (a.verb.is_empty() && a.target.is_empty())),
+            "the session dialed on its lock frame: no later frame states a route"
+        );
         let mut attempts = Vec::new();
         for attempt_no in [1, 2] {
             let a = piece(

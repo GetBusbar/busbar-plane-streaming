@@ -26,15 +26,19 @@ fn assert_answer(a: &abi::Answer, claim: u32) {
     );
     if !a.emitted.is_empty() && a.to_far {
         assert_eq!(a.need, if claim == 5 { 4 } else { 5 });
-        assert_eq!(a.verb, "GET");
-        assert!(abi::dials_socket(
-            &a.target,
-            if claim == 5 {
-                "/v1/realtime"
-            } else {
-                "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-            }
-        ));
+        // The frame that dials the session states its route; a frame after it states none,
+        // the kernel keeping the first turn's route (SP-R4).
+        if !a.verb.is_empty() || !a.target.is_empty() {
+            assert_eq!(a.verb, "GET");
+            assert!(abi::dials_socket(
+                &a.target,
+                if claim == 5 {
+                    "/v1/realtime"
+                } else {
+                    "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+                }
+            ));
+        }
     }
     assert!(a.units.iter().all(|u| u.1 == UNITS_REPORTED));
 }

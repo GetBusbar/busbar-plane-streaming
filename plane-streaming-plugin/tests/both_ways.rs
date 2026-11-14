@@ -2136,10 +2136,11 @@ fn a_plain_realtime_session_opens_on_its_own_door_with_no_call() {
         assert!(
             plain.starts_with("Ready")
                 && plain.contains("far=true")
-                && plain.contains("verb=GET target=/v1/realtime?model=m-cap ")
+                && plain.contains("verb= target= ")
                 && plain.contains("input_audio_buffer.append"),
             "a plain session opens with no call and dials the realtime socket naming the \
-             session's model (never the caller's own `?model=`): {plain}"
+             session's model (never the caller's own `?model=`) on its lock frame; the kernel \
+             keeps that route, so the audio after it states none: {plain}"
         );
 
         assert_eq!(
