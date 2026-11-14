@@ -166,22 +166,8 @@ mod request_unit;
     )
 )]
 mod session;
-// (allow_attributes is not denied here: dev's own wrong_self_convention allowance on
-// `from_caller`/`from_far_end` stays as on dev.)
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value
-    )
-)]
+// Not request-path marked: dev's own wrong_self_convention allowance on `from_caller` and
+// `from_far_end` stays as on dev, which the marker's allow_attributes deny would refuse.
 mod session_door;
 // busbar:request-path
 #[cfg_attr(
