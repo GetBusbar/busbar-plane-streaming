@@ -512,6 +512,12 @@ pub fn read_dealt(settings: &[u8]) -> Result<StreamsCfg, String> {
                 .or_else(|| matches!(provider, "openai" | "gemini").then_some(provider))
         })
         .map(str::to_owned);
+    cfg.catalogued = cfg.session.model.as_deref().is_some_and(|model| {
+        keyed
+            .get(MODELS_SECTION)
+            .and_then(|m| m.get(model))
+            .is_some()
+    });
     if cfg.provider_protocol.as_deref() == Some(GEMINI_PROVIDER) {
         cfg.session.validate_gemini().map_err(str::to_owned)?;
     }
@@ -642,6 +648,16 @@ struct Held {
     short: Option<Answer>,
     /// The tickets the unit's pieces crossed on, so its end forgets only its own.
     tickets: Vec<Ticket>,
+    /// The session model the unit's config names, read once when its first piece is held.
+    model: Option<SessionModel>,
+}
+
+/// The session model a unit's config names, as the mint door asks a key's grant of it.
+struct SessionModel {
+    /// The model's entry name.
+    name: String,
+    /// It is a catalogue entry ([`StreamsCfg::catalogued`]).
+    catalogued: bool,
 }
 
 /// Whether a mint goes on: the key's grant of the session's model, as far as the plane asks it.
@@ -1040,15 +1056,22 @@ impl Plane {
             })
     }
 
-    /// Whether unit `unit`'s mint may go on, `member` the entry core lent the piece.
-    fn mint_grant(&self, unit: u64, _member: Option<&str>) -> MintGrant {
-        let Some(entry) = self.cfg_for(unit).and_then(|cfg| cfg.session.model.clone()) else {
+    /// Whether `held`'s mint may go on, `member` the entry core lent the piece (its scope
+    /// resolved at verify; absent where core resolved none). The entry is core's where it lent
+    /// one, else the session model `held` read off the unit's config once. A catalogue entry
+    /// core resolved was judged by the pool kind at core's Approve (the secondary scope it
+    /// seals for a catalogue-folded route), so it is not asked again; any other entry (a
+    /// session model core judged by the session kind, owner item O2) keeps the plane's ask.
+    fn mint_grant(&self, held: &Held, member: Option<&str>) -> MintGrant {
+        let Some(model) = held.model.as_ref() else {
             return MintGrant::Granted;
         };
-        #[cfg(test)]
-        crate::counts::bump(&crate::counts::MINT_ENTRY_READS);
-        match self.mint_granted(&entry) {
-            Ok(false) => MintGrant::NotGranted(entry),
+        if model.catalogued && member == Some(model.name.as_str()) {
+            return MintGrant::Granted;
+        }
+        let entry = member.unwrap_or(&model.name);
+        match self.mint_granted(entry) {
+            Ok(false) => MintGrant::NotGranted(entry.to_owned()),
             Err(why) => MintGrant::Unchecked(why),
             Ok(true) => MintGrant::Granted,
         }
@@ -1156,6 +1179,10 @@ impl Plane {
             owed: Owed::default(),
             short: None,
             tickets: Vec::new(),
+            model: cfg.session.model.clone().map(|name| SessionModel {
+                name,
+                catalogued: cfg.catalogued,
+            }),
         })
     }
 
@@ -1590,7 +1617,7 @@ fn answer_piece(
         Answer::Refused => (Outcome::Refused, true),
         Answer::Mint { ttl_secs, record } => {
             let member = input.member().as_str().ok().filter(|m| !m.is_empty());
-            let answer = match p.mint_grant(input.unit(), member) {
+            let answer = match p.mint_grant(held, member) {
                 MintGrant::NotGranted(entry) => held.unit.not_granted(&entry),
                 MintGrant::Unchecked(why) => held.unit.minted(Err(why)),
                 MintGrant::Granted => {
