@@ -1258,8 +1258,8 @@ pub(crate) mod session_door {
                 .durability
                 .lock()
                 .expect("unpoisoned")
-                .audit_records
-                .clone();
+                .audit_records()
+                .to_vec();
             records
                 .iter()
                 .filter(|r| {
@@ -1298,8 +1298,8 @@ pub(crate) mod session_door {
                 .durability
                 .lock()
                 .expect("unpoisoned")
-                .audit_records
-                .clone()
+                .audit_records()
+                .to_vec()
         }
 
         async fn local_ticket(&mut self) -> String {
