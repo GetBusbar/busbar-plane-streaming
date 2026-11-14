@@ -259,11 +259,7 @@ fn refusal(
     code: &'static str,
     message: fmt::Arguments<'_>,
 ) -> Reply {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refusal's body, written once for the one request it refuses"
-    )]
-    let body = serde_json::to_vec(&ErrorEnvelope {
+    let body = crate::cold::json(&ErrorEnvelope {
         error: ErrorBody {
             code,
             message,
@@ -312,12 +308,7 @@ pub const OFFER_AUDIT_ACTION: &str = "realtime_call.offer";
 /// The audit resource naming the pool of `entry` (the scope the grant is judged under).
 #[must_use]
 pub fn pool_resource(entry: &str) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the audit row of a refused request names its pool, once per refusal"
-    )]
-    let resource = format!("pool:{entry}");
-    resource
+    crate::cold::words(format_args!("pool:{entry}"))
 }
 
 /// The status an SDP offer arriving as a plain request is refused with: 501 Not Implemented

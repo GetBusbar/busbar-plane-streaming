@@ -58,6 +58,9 @@ mod claims;
 #[allow(missing_docs)]
 mod codec;
 mod config;
+// Once-per-failure, -refusal or -open allocations (TODO(cold): not request-path marked until the
+// central cold module lands).
+mod cold;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -163,6 +166,8 @@ mod request_unit;
     )
 )]
 mod session;
+// (allow_attributes is not denied here: dev's own wrong_self_convention allowance on
+// `from_caller`/`from_far_end` stays as on dev.)
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -174,9 +179,7 @@ mod session;
         clippy::format_push_string,
         clippy::needless_collect,
         clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
+        clippy::needless_pass_by_value
     )
 )]
 mod session_door;

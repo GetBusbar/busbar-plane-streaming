@@ -9,6 +9,8 @@ pub const PLANE_KEY: &str = "streaming";
 pub mod ir;
 
 /// The one topology module that is a GRAMMAR rather than a dial: it keeps its `topology::` parent for the carrier envelope.
+// (allow_attributes is not denied here: dev's own wrong_self_convention allowance on
+// `TwilioBridge::from_caller` stays as on dev.)
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -20,9 +22,7 @@ pub mod ir;
         clippy::format_push_string,
         clippy::needless_collect,
         clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
+        clippy::needless_pass_by_value
     )
 )]
 pub mod topology {

@@ -999,8 +999,7 @@ impl Plane {
         let unit = match RequestUnit::open(door, Arc::clone(&locked)) {
             Some(unit) => unit,
             None if door == Door::Sdp => {
-                // busbar:expect(bp::clone_alloc, reason = "error: a plain SDP offer is refused; its audit row names the pool it was for")
-                let entry = cfg.session.model.clone();
+                let entry = crate::cold::owned(&cfg.session.model);
                 RequestUnit::plain_offer(locked, entry)
             }
             None => return None,
@@ -1151,16 +1150,12 @@ impl PlaneLife for Plane {
         >,
     ) -> Result<life::Opened<Self>, Refusal> {
         let cfg = read_dealt(input.open().settings().bytes()).map_err(Refusal::refused)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: the instance keeps the deployment's public URL from its open"
-        )]
         let public_url = input
             .public_url()
             .as_str()
             .ok()
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .map(crate::cold::owned);
         let wake = host.and_then(Wake::of);
         let services = host.and_then(Services::of);
         let plane = Plane {
@@ -2011,19 +2006,15 @@ fn error_shape(kind: &str, message: &str, code: Option<&str>) -> Vec<u8> {
         #[serde(rename = "type")]
         kind: &'a str,
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a refusal's body, written once for the one request it refuses"
-    )]
-    let body = serde_json::to_vec(&Envelope {
+    crate::cold::json(&Envelope {
         error: Body {
             code,
             message,
             param: (),
             kind,
         },
-    });
-    body.unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
 /// The OpenAI Realtime dialect's index in the tail's dialects.
@@ -2056,19 +2047,15 @@ pub fn session_cut_render(dialect: u32, text: &str) -> Vec<u8> {
     if dialect != REALTIME_DIALECT {
         return Vec::new();
     }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the one error event a session's budget cut ends its stream with"
-    )]
-    let frame = serde_json::to_vec(&Event {
+    crate::cold::json(&Event {
         error: Body {
             code: BUDGET_EXHAUSTED_CODE,
             message: text,
             kind: "invalid_request_error",
         },
         kind: "error",
-    });
-    frame.unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
 slot!(
