@@ -84,8 +84,20 @@ pub(crate) fn usage_floor(report_len: usize, message: &str) -> IrDuplexUsage {
 
 /// THE METER'S READS of one dialect, both directions. Stateless: nothing a frame says changes how another frame is interpreted.
 pub trait DuplexReader {
-    /// What a far-end frame says that a session meters; empty for a frame that says none of it .
-    fn meter_down(&self, frame: &[u8]) -> Vec<Metered>;
+    /// Whether the caller-side append this plane writes for a carrier's audio
+    /// (`{"type":"input_audio_buffer.append","audio":"…"}`, no governed member) is this dialect's
+    /// uplink append, so the carrier's own count of its audio is the count a re-read would make.
+    const KNOWN_APPEND: bool = false;
+
+    /// What a far-end frame says that a session meters; empty for a frame that says none of it.
+    #[cfg(test)]
+    fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
+        self.meter_head(Head::read(frame).as_ref(), frame)
+    }
+
+    /// [`Self::meter_down`] of `frame` whose head the caller already read as `head` (`None`: it
+    /// is not a JSON object).
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8]) -> Vec<Metered>;
 
     /// The uplink audio of a caller frame read whole as `top`: each blob's stated format (`None`:
     fn uplink_audio(
@@ -100,9 +112,11 @@ pub trait DuplexReader {
 pub struct OpenAiRealtimeCodec;
 
 impl DuplexReader for OpenAiRealtimeCodec {
+    const KNOWN_APPEND: bool = true;
+
     /// A `response.done` (its usage), an `error`, and a `response.output_item.added` that adds a function call are the billable events.
-    fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
-        let metered = Head::read(frame).is_none_or(|h| {
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8]) -> Vec<Metered> {
+        let metered = head.is_none_or(|h| {
             matches!(
                 h.ty.as_deref(),
                 Some(wire::RESPONSE_DONE | wire::ERROR | wire::OUTPUT_ITEM_ADDED)
@@ -112,9 +126,7 @@ impl DuplexReader for OpenAiRealtimeCodec {
             return Vec::new();
         }
         if Lite::read(frame).is_none() {
-            return if Head::read(frame)
-                .is_some_and(|h| h.ty.as_deref() == Some(wire::RESPONSE_DONE))
-            {
+            return if head.is_some_and(|h| h.ty.as_deref() == Some(wire::RESPONSE_DONE)) {
                 vec![Metered::Usage(usage_floor(
                     frame.len(),
                     "the response exceeds the bounded JSON reader",
