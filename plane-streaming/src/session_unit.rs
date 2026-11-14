@@ -222,14 +222,22 @@ where
         if self.ended {
             return;
         }
+        // The frame's head is read once: the meter and the carrier's envelope both read it.
+        let head = if bytes.is_empty() {
+            None
+        } else {
+            Head::read(bytes)
+        };
         self.outbound.clear();
         self.pump.server_frame(
+            head.as_ref(),
             WireEvent(Bytes::copy_from_slice(bytes)),
             &mut self.units,
             &mut self.outbound,
         );
         relay(
             &mut self.twilio,
+            Some(head.as_ref()),
             &mut self.outbound.downlink,
             &mut plan.to_caller,
         );
@@ -271,6 +279,7 @@ where
         self.outbound.downlink.extend(told);
         relay(
             &mut self.twilio,
+            None,
             &mut self.outbound.downlink,
             &mut plan.to_caller,
         );
