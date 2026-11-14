@@ -50,6 +50,8 @@ zeroize = { workspace = true }
 # The one log line an unreadable usage report raises (`busbar_contract::diag_warn!`): the door's
 # call capture carries it to the plugin's host log, compiled in or dropped in.
 tracing = { workspace = true }
+# The request-path maps' hasher (the fleet's shared alias): no SipHash per lookup.
+foldhash = { workspace = true }
 
 [dev-dependencies]
 jsonschema = { workspace = true }
