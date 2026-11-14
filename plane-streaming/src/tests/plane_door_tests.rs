@@ -790,8 +790,8 @@ fn settings_schema_matches_locked_session_keys_and_defaults() {
         .map(String::as_str)
         .collect();
     let mut expected = crate::config::SESSION_KEYS.to_vec();
-    actual.sort_unstable();
-    expected.sort_unstable();
+    actual.sort();
+    expected.sort();
     assert_eq!(actual, expected);
     let defaults = read_settings(b"").unwrap();
     assert_eq!(
