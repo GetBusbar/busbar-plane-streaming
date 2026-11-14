@@ -63,10 +63,7 @@ fn row() -> LinkedRow {
 fn tail() -> &'static busbar_contract::abi::plane::PlaneTail {
     use busbar_contract::abi::plane::PlaneTail;
     // SAFETY: the door's `'static` Door, its Statement, and the plane tail it points at.
-    #[allow(unused_unsafe)]
-    unsafe {
-        &*(*door().statement()).kind_tail().cast::<PlaneTail>()
-    }
+    unsafe { &*(*door().statement()).kind_tail().cast::<PlaneTail>() }
 }
 
 /// The need a far request rides, as `OnPieceOut::need` names it: the index plus one of the outbound
