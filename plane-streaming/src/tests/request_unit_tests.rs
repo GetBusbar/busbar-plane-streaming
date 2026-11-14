@@ -92,7 +92,7 @@ fn a_minted_ticket_is_answered_in_the_shape_sdks_read() {
 fn a_refused_mint_keeps_the_served_text() {
     let mut unit = RequestUnit::open(Door::Mint, locked()).expect("a request door");
     let _ = unit.on_piece(piece(From::Caller, b"", true));
-    let Answer::ToCaller(reply) = unit.minted(Err("no principal".into())) else {
+    let Answer::ToCaller(reply) = unit.minted(Err("no principal")) else {
         panic!("answered");
     };
     assert_eq!(reply.status, 502);

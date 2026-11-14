@@ -1648,7 +1648,7 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
         live.attach(upstream);
     }
 
-    let mut head: Option<(u16, Vec<(&'static str, Cow<'static, str>)>)> = None;
+    let mut head: Option<crate::session_door::Head> = None;
     if let Some((id, form, locked)) = placed {
         {
             let mut brokered = lock(&p.brokered);
