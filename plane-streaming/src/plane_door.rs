@@ -513,6 +513,12 @@ pub fn read_dealt(settings: &[u8]) -> Result<StreamsCfg, String> {
                 .or_else(|| matches!(provider, "openai" | "gemini").then_some(provider))
         })
         .map(str::to_owned);
+    cfg.catalogued = cfg.session.model.as_deref().is_some_and(|model| {
+        keyed
+            .get(MODELS_SECTION)
+            .and_then(|m| m.get(model))
+            .is_some()
+    });
     if cfg.provider_protocol.as_deref() == Some(GEMINI_PROVIDER) {
         cfg.session.validate_gemini().map_err(str::to_owned)?;
     }
@@ -643,6 +649,27 @@ struct Held {
     short: Option<Answer>,
     /// The tickets the unit's pieces crossed on, so its end forgets only its own.
     tickets: Vec<Ticket>,
+    /// The session model the unit's config names, read once when its first piece is held.
+    model: Option<SessionModel>,
+}
+
+/// The session model a unit's config names, as the mint door asks a key's grant of it.
+struct SessionModel {
+    /// The model's entry name.
+    name: String,
+    /// It is a catalogue entry ([`StreamsCfg::catalogued`]).
+    catalogued: bool,
+}
+
+/// Whether a mint goes on: the key's grant of the session's model, as far as the plane asks it.
+#[derive(Debug, PartialEq, Eq)]
+enum MintGrant {
+    /// The mint goes on.
+    Granted,
+    /// The key is not granted the entry named: the caller is refused, explained.
+    NotGranted(String),
+    /// The host could not check the grant.
+    Unchecked(String),
 }
 
 /// The request units in flight, by the kernel's unit key, and the tickets their pieces crossed on,
@@ -1099,6 +1126,8 @@ impl Plane {
     /// one the kernel's pool guard judges a routed entry by): a mint routes nowhere (it dials
     /// nothing), so the plane asks before it mints, never after.
     fn mint_granted(&self, entry: &str) -> Result<bool, String> {
+        #[cfg(test)]
+        crate::counts::bump(&crate::counts::MINT_GRANT_ASKS);
         let Some(services) = self.services.as_ref() else {
             return Ok(true);
         };
@@ -1108,6 +1137,27 @@ impl Plane {
                 tracing::warn!(?cause, "the host's entitlement check failed");
                 GRANT_UNCHECKED.to_string()
             })
+    }
+
+    /// Whether `held`'s mint may go on, `member` the entry core lent the piece (its scope
+    /// resolved at verify; absent where core resolved none). The entry is core's where it lent
+    /// one, else the session model `held` read off the unit's config once. A catalogue entry
+    /// core resolved was judged by the pool kind at core's Approve (the secondary scope it
+    /// seals for a catalogue-folded route), so it is not asked again; any other entry (a
+    /// session model core judged by the session kind, owner item O2) keeps the plane's ask.
+    fn mint_grant(&self, held: &Held, member: Option<&str>) -> MintGrant {
+        let Some(model) = held.model.as_ref() else {
+            return MintGrant::Granted;
+        };
+        if model.catalogued && member == Some(model.name.as_str()) {
+            return MintGrant::Granted;
+        }
+        let entry = member.unwrap_or(&model.name);
+        match self.mint_granted(entry) {
+            Ok(false) => MintGrant::NotGranted(entry.to_owned()),
+            Err(why) => MintGrant::Unchecked(why),
+            Ok(true) => MintGrant::Granted,
+        }
     }
 
     /// TAKE what admitted the unit this crossing serves (`ticket.take`): `Some` a ticket's
@@ -1220,6 +1270,10 @@ impl Plane {
             owed: Owed::default(),
             short: None,
             tickets: Vec::new(),
+            model: cfg.session.model.clone().map(|name| SessionModel {
+                name,
+                catalogued: cfg.catalogued,
+            }),
         })
     }
 
@@ -1654,14 +1708,11 @@ fn answer_piece(
         Answer::Nothing => (Outcome::Ready, false),
         Answer::Refused => (Outcome::Refused, true),
         Answer::Mint { ttl_secs, record } => {
-            let answer = match p
-                .cfg_for(input.unit())
-                .and_then(|cfg| cfg.session.model.clone())
-                .map(|entry| (p.mint_granted(&entry), entry))
-            {
-                Some((Ok(false), entry)) => held.unit.not_granted(&entry),
-                Some((Err(why), _)) => held.unit.minted(Err(why)),
-                _ => {
+            let member = input.member().as_str().ok().filter(|m| !m.is_empty());
+            let answer = match p.mint_grant(held, member) {
+                MintGrant::NotGranted(entry) => held.unit.not_granted(&entry),
+                MintGrant::Unchecked(why) => held.unit.minted(Err(why)),
+                MintGrant::Granted => {
                     let handle = CompletionHandle {
                         ticket: input.head().ticket(),
                         seq: 0,
