@@ -34,6 +34,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use foldhash::{HashMap, HashMapExt};
+
 use crate::piece::{self, Owed};
 use busbar_contract::abi::hook::REQUEST_STREAM;
 use busbar_contract::abi::host::conn::connector::{
@@ -527,7 +529,7 @@ struct Held {
 #[derive(Default)]
 struct Units {
     held: BTreeMap<u64, Held>,
-    tickets: foldhash::HashMap<Ticket, u64>,
+    tickets: HashMap<Ticket, u64>,
 }
 
 impl Units {
@@ -633,8 +635,8 @@ impl PendingCalls {
 /// instead. Expiry is read at each tick, offer and attach, on the door's tick clock.
 #[derive(Default)]
 struct Brokered {
-    owners: foldhash::HashMap<String, BrokeredRow>,
-    per_caller: foldhash::HashMap<String, VecDeque<String>>,
+    owners: HashMap<String, BrokeredRow>,
+    per_caller: HashMap<String, VecDeque<String>>,
 }
 
 /// One brokered call's row.
@@ -833,7 +835,7 @@ pub struct Plane {
     /// The section each session unit arrived under, by the kernel's unit key, until its session
     /// opens or the unit ends: the session opens under the generation its arrival was routed and
     /// granted by, not one a refresh published in between.
-    arrived: Mutex<foldhash::HashMap<u64, Arc<StreamsCfg>>>,
+    arrived: Mutex<HashMap<u64, Arc<StreamsCfg>>>,
 }
 
 /// A ticketless handle for immediate query services. Durable ticket minting uses
@@ -1172,7 +1174,7 @@ impl PlaneLife for Plane {
             sessions: Mutex::new(Sessions::default()),
             wake,
             driver: Mutex::new((Ticket::NONE, 0)),
-            arrived: Mutex::new(foldhash::HashMap::default()),
+            arrived: Mutex::new(HashMap::new()),
         };
         let first = plane.publish(input.open().generation(), cfg);
         Ok(life::Opened { plane, first })
