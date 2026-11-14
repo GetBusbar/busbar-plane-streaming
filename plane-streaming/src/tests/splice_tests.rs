@@ -87,9 +87,16 @@ fn the_bytes_around_the_governed_object_are_copied_as_they_arrived() {
 
 #[test]
 fn a_frame_without_the_governed_object_is_unchanged() {
+    use crate::counts::{get, SPLICE_COPIES};
     let frame = br#"{"type":"response.create"}"#;
+    let copies = get(&SPLICE_COPIES);
     let out = splice(frame, &rule(serde_json::json!({}))).expect("spliced");
     assert_eq!(out, frame.to_vec());
+    assert_eq!(
+        get(&SPLICE_COPIES) - copies,
+        0,
+        "SP-P12: nothing to splice, no copy"
+    );
 }
 
 #[test]

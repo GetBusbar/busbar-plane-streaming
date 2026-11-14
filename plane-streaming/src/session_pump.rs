@@ -202,20 +202,26 @@ where
 
         let mut spliced = None;
         if !plain && !self.rules.is_empty() {
-            let mut bytes = Cow::Borrowed(&frame[..]);
+            // A rule with nothing to edit hands the frame back borrowed: only an edit copies it.
+            let mut bytes = Cow::Borrowed(&frame.0[..]);
             for rule in &self.rules {
-                match splice(&bytes, rule) {
-                    Some(edited) => bytes = Cow::Owned(edited),
+                let edited = match splice(&bytes, rule) {
+                    Some(Cow::Borrowed(_)) => None,
+                    Some(Cow::Owned(edited)) => Some(edited),
                     None => {
                         self.dropped("its governed object cannot be read as one JSON object");
                         return None;
                     }
+                };
+                if let Some(edited) = edited {
+                    bytes = Cow::Owned(edited);
                 }
             }
 
-            let bytes = bytes.into_owned();
-            if bytes[..] != frame[..] {
-                spliced = Some(bytes);
+            if let Cow::Owned(bytes) = bytes {
+                if bytes[..] != frame.0[..] {
+                    spliced = Some(bytes);
+                }
             }
         }
 
