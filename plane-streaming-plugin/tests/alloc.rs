@@ -429,7 +429,10 @@ fn a_ticketed_sdp_projection_zero_fills_no_ticket_room_per_call() {
         body.contains("xxxxxxxx"),
         "the measured projection answers the ticket's session: {body}"
     );
-    eprintln!("[alloc] ticketed SDP project: {cost:?}");
+    eprintln!(
+        "[alloc] ticketed SDP project: allocs {} bytes {} zeroed {} largest {}",
+        cost.allocs, cost.bytes, cost.zeroed, cost.largest
+    );
     assert!(
         cost.zeroed <= 1_024 && cost.largest < 4_096,
         "a ticketed SDP project is over its budget (zeroed <= 1024, largest < 4096): \
