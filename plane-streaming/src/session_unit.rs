@@ -7,6 +7,10 @@
 
 use std::borrow::Cow;
 
+// The suite (`tests/session_unit_tests.rs`, through `super::*`) builds its frames as `Bytes`.
+#[cfg(test)]
+use bytes::Bytes;
+
 use crate::codec::ir::codec::peek::Head;
 use crate::codec::ir::codec::{DuplexReader, WireEvent};
 use crate::codec::ir::config::SessionConfig;
