@@ -408,13 +408,8 @@ fn is_g711_ulaw(encoding: &str, sample_rate: u64, channels: u64) -> bool {
 
 /// The refusal of a negotiated media format that is not the locked carrier's.
 fn format_mismatch(encoding: &str, sample_rate: u64, channels: u64) -> TwilioError {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the refusal that ends the call names the format the carrier asked for"
-    )]
-    let encoding = encoding.to_owned();
     TwilioError::FormatMismatch {
-        encoding,
+        encoding: crate::cold::owned(encoding),
         sample_rate,
         channels,
     }
@@ -470,10 +465,7 @@ impl TwilioBridge {
     }
 
     /// Read one caller frame. A start with no stream id, or in another media format, is refused; so is malformed media.
-    #[expect(
-        clippy::wrong_self_convention,
-        reason = "the bridge reads a frame from the caller; it converts nothing into itself"
-    )]
+    #[allow(clippy::wrong_self_convention)]
     pub fn from_caller(&mut self, frame: &[u8]) -> CallerStep {
         let Some(top) = Lite::read(frame) else {
             return refused(&TwilioError::Malformed);
@@ -589,19 +581,23 @@ impl TwilioBridge {
     /// Rewrite one frame bound for the caller into the carrier's envelope: model audio becomes a Twilio media event.
     #[cfg(test)]
     #[must_use]
-    #[expect(
-        clippy::wrong_self_convention,
-        reason = "the bridge writes a frame bound to the caller; it converts nothing out of itself"
-    )]
-    pub fn to_caller(&mut self, frame: &[u8]) -> Option<Bytes> {
+    pub fn to_caller(&self, frame: &[u8]) -> Option<Bytes> {
         // The frame's type is read first, borrowing it: only a frame the carrier is told of is
         // read whole.
-        self.to_caller_read(&Head::read(frame)?, frame)
+        self.write_to_caller(&Head::read(frame)?, frame, &mut BytesMut::new())
     }
 
     /// [`Self::to_caller`] of `frame` whose head the caller already read as `head`.
     #[must_use]
     pub fn to_caller_read(&mut self, head: &Head<'_>, frame: &[u8]) -> Option<Bytes> {
+        let mut out = std::mem::take(&mut self.out);
+        let written = self.write_to_caller(head, frame, &mut out);
+        self.out = out;
+        written
+    }
+
+    /// [`Self::to_caller_read`], written into `out` (the bridge's reused envelope buffer).
+    fn write_to_caller(&self, head: &Head<'_>, frame: &[u8], out: &mut BytesMut) -> Option<Bytes> {
         let kind = head.ty.as_deref()?;
         // Function-call frames are not forwarded: the carrier speaks only media, mark and clear,
         // and relaying tool names or arguments would leak data to the telephony transport.
@@ -626,12 +622,11 @@ impl TwilioBridge {
                     );
                 }
                 let audio = audio?;
-                self.out
-                    .reserve(envelope.media_prefix.len() + audio.len() + MEDIA_SUFFIX.len());
-                self.out.put_slice(&envelope.media_prefix);
-                self.out.put_slice(audio.as_bytes());
-                self.out.put_slice(MEDIA_SUFFIX);
-                Some(self.out.split().freeze())
+                out.reserve(envelope.media_prefix.len() + audio.len() + MEDIA_SUFFIX.len());
+                out.put_slice(&envelope.media_prefix);
+                out.put_slice(audio.as_bytes());
+                out.put_slice(MEDIA_SUFFIX);
+                Some(out.split().freeze())
             }
             "input_audio_buffer.speech_started" => Some(envelope.clear.clone()),
             _ => None,

@@ -166,12 +166,17 @@ where
         self.pump.locked_update().map(|w| w.0)
     }
 
+    #[cfg(test)]
+    /// A piece from the caller.
+    #[allow(clippy::wrong_self_convention)]
+    pub fn from_caller(&mut self, bytes: &[u8]) -> Plan {
+        let mut plan = Plan::default();
+        self.caller_piece_into(bytes, &mut plan);
+        plan
+    }
+
     /// A piece from the caller: its frames pushed onto `plan`.
-    #[expect(
-        clippy::wrong_self_convention,
-        reason = "the session reads a piece from the caller; it converts nothing into itself"
-    )]
-    pub fn from_caller_into(&mut self, bytes: &[u8], plan: &mut Plan) {
+    pub fn caller_piece_into(&mut self, bytes: &[u8], plan: &mut Plan) {
         if self.ended {
             return;
         }
@@ -213,12 +218,17 @@ where
         }
     }
 
+    #[cfg(test)]
+    /// A piece from the far end.
+    #[allow(clippy::wrong_self_convention)]
+    pub fn from_far_end(&mut self, bytes: &[u8]) -> Plan {
+        let mut plan = Plan::default();
+        self.far_end_piece_into(bytes, &mut plan);
+        plan
+    }
+
     /// A piece from the far end: its frames pushed onto `plan`.
-    #[expect(
-        clippy::wrong_self_convention,
-        reason = "the session reads a piece from the far end; it converts nothing into itself"
-    )]
-    pub fn from_far_end_into(&mut self, bytes: &[u8], plan: &mut Plan) {
+    pub fn far_end_piece_into(&mut self, bytes: &[u8], plan: &mut Plan) {
         if self.ended {
             return;
         }
@@ -300,28 +310,6 @@ impl<C> SessionUnit<C>
 where
     C: DuplexReader + LockedKeys,
 {
-    /// A piece from the caller.
-    #[expect(
-        clippy::wrong_self_convention,
-        reason = "the session reads a piece from the caller; it converts nothing into itself"
-    )]
-    pub fn from_caller(&mut self, bytes: &[u8]) -> Plan {
-        let mut plan = Plan::default();
-        self.from_caller_into(bytes, &mut plan);
-        plan
-    }
-
-    /// A piece from the far end.
-    #[expect(
-        clippy::wrong_self_convention,
-        reason = "the session reads a piece from the far end; it converts nothing into itself"
-    )]
-    pub fn from_far_end(&mut self, bytes: &[u8]) -> Plan {
-        let mut plan = Plan::default();
-        self.from_far_end_into(bytes, &mut plan);
-        plan
-    }
-
     /// The session reached its wall-clock ceiling.
     pub fn close_at_ceiling(&mut self, ceiling_secs: u64) -> Plan {
         let mut plan = Plan::default();

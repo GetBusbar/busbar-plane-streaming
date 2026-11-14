@@ -344,10 +344,7 @@ impl Live {
     }
 
     /// A caller piece; `last` = the caller's side ended.
-    #[expect(
-        clippy::wrong_self_convention,
-        reason = "the session reads a piece from the caller; it converts nothing into itself"
-    )]
+    #[allow(clippy::wrong_self_convention)]
     pub fn from_caller(&mut self, bytes: &[u8], last: bool) {
         if std::mem::take(&mut self.attach_opening) && bytes.is_empty() && !last {
             self.open_far(Bytes::new());
@@ -356,7 +353,7 @@ impl Live {
         plan.clear();
         each!(&mut self.unit, |u| {
             if !bytes.is_empty() {
-                u.from_caller_into(bytes, plan);
+                u.caller_piece_into(bytes, plan);
             }
             if last {
                 u.end_session();
@@ -367,14 +364,11 @@ impl Live {
     }
 
     /// A far-end piece.
-    #[expect(
-        clippy::wrong_self_convention,
-        reason = "the session reads a piece from the far end; it converts nothing into itself"
-    )]
+    #[allow(clippy::wrong_self_convention)]
     pub fn from_far_end(&mut self, bytes: &[u8]) {
         let plan = &mut self.plan;
         plan.clear();
-        each!(&mut self.unit, |u| u.from_far_end_into(bytes, plan));
+        each!(&mut self.unit, |u| u.far_end_piece_into(bytes, plan));
         self.take();
     }
 

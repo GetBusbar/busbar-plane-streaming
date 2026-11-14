@@ -188,11 +188,7 @@ impl LockedKeys for OpenAiRealtimeCodec {
 
     /// An `error` event naming `code` and the ceiling the session reached.
     fn ceiling_frame(&self, code: &str, ceiling_secs: u64) -> Option<Bytes> {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the one error event a session past its ceiling is closed with"
-        )]
-        let frame = serde_json::to_vec(&ErrorEvent {
+        crate::cold::json(&ErrorEvent {
             error: ErrorBody {
                 code,
                 message: format_args!(
@@ -201,8 +197,8 @@ impl LockedKeys for OpenAiRealtimeCodec {
                 kind: "invalid_request_error",
             },
             kind: "error",
-        });
-        frame.ok().map(Bytes::from)
+        })
+        .map(Bytes::from)
     }
 
     /// `conversation.item.create`'s `item`, and `response.create`'s `response.input` items,

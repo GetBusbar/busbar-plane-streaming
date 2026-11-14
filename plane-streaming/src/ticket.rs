@@ -56,12 +56,7 @@ pub fn ticket_record(locked: &SessionConfig) -> Result<Vec<u8>, String> {
 
 /// Why the locked session could not be written: the words a failed mint or call is told in.
 fn unserialized(e: &serde_json::Error) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the words of a mint or call that fails because its session does not serialize"
-    )]
-    let why = format!("the locked session did not serialize: {e}");
-    why
+    crate::cold::words(format_args!("the locked session did not serialize: {e}"))
 }
 
 /// The session config a ticket's record locks: read as session config is read.
