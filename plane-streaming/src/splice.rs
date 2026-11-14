@@ -492,10 +492,10 @@ impl LockedKeys for GeminiLiveCodec {
     }
 }
 
-/// `frame` with `rule` applied to every top-level `rule.at` object; the frame unchanged when it
-/// holds none.
+/// `frame` with `rule` applied to every top-level `rule.at` object; the frame unchanged, borrowed
+/// and not copied, when it holds none.
 #[must_use]
-pub fn splice(frame: &[u8], rule: &Rule) -> Option<Vec<u8>> {
+pub fn splice<'f>(frame: &'f [u8], rule: &Rule) -> Option<std::borrow::Cow<'f, [u8]>> {
     let open = ws(frame, 0);
     let (members, close) = members(frame, open)?;
     if ws(frame, close) != frame.len() {
@@ -503,6 +503,12 @@ pub fn splice(frame: &[u8], rule: &Rule) -> Option<Vec<u8>> {
     }
     if members.iter().filter(|m| m.key == rule.at).nth(1).is_some() {
         return None;
+    }
+    if !members
+        .iter()
+        .any(|m| m.key == rule.at && frame.get(m.value.0) == Some(&b'{'))
+    {
+        return Some(std::borrow::Cow::Borrowed(frame));
     }
     #[cfg(test)]
     crate::counts::bump(&crate::counts::SPLICE_COPIES);
@@ -528,7 +534,7 @@ pub fn splice(frame: &[u8], rule: &Rule) -> Option<Vec<u8>> {
         at = m.value.1;
     }
     out.extend_from_slice(&frame[at..]);
-    Some(out)
+    Some(std::borrow::Cow::Owned(out))
 }
 
 /// One member of an object: its key as the far end reads it, where it starts and its value's span.
