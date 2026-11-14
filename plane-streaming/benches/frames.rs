@@ -14,193 +14,218 @@
 //! matching cases, `BUSBAR_BENCH_LOOP=<n>` runs the first matching case `n` times for a profiler,
 //! `BUSBAR_BENCH_DUMP=1` prints each case's checksum of every byte and unit the session answered.
 
-// The test modules the source files name come in under `--cfg test` too (cargo passes it to a
-// `harness = false` target built for `cargo bench` or `clippy --all-targets`): their `#[test]`s are
-// dropped without `--test`, and what is left of them is unused here.
-#![allow(unused, missing_docs, unreachable_pub)]
-#![allow(clippy::all)]
+// Cargo checks a `harness = false` target in test mode (`--all-targets`) with `--cfg test` but no
+// test harness, which would bring in every source file's test module with none of its tests: the
+// sources and the bench are compiled only outside that mode, where `main` has nothing to run.
+//
+// The crate root mirrors the library's (`src/lib.rs`): the same private modules and the same one
+// public item, so what is live here is what is live in the library, plus what the bench drives.
 
+#[cfg(not(test))]
 #[path = "../src/claims.rs"]
 mod claims;
+#[cfg(not(test))]
 #[path = "../src/codec/mod.rs"]
 mod codec;
+#[cfg(not(test))]
 #[path = "../src/config.rs"]
 mod config;
+#[cfg(not(test))]
 #[path = "../src/driven.rs"]
 mod driven;
+#[cfg(not(test))]
 #[path = "../src/meta.rs"]
 mod meta;
+#[cfg(not(test))]
 #[path = "../src/piece.rs"]
 mod piece;
+#[cfg(not(test))]
 #[path = "../src/plane_door.rs"]
 mod plane_door;
+#[cfg(not(test))]
 #[path = "../src/provider.rs"]
 mod provider;
+#[cfg(not(test))]
 #[path = "../src/request_unit.rs"]
 mod request_unit;
+#[cfg(not(test))]
 #[path = "../src/session.rs"]
 mod session;
+#[cfg(not(test))]
 #[path = "../src/session_door.rs"]
 mod session_door;
+#[cfg(not(test))]
 #[path = "../src/session_pump.rs"]
 mod session_pump;
+#[cfg(not(test))]
 #[path = "../src/session_unit.rs"]
 mod session_unit;
+#[cfg(not(test))]
 #[path = "../src/splice.rs"]
 mod splice;
-#[cfg(test)]
-#[path = "../src/tests/mod.rs"]
-mod tests;
+#[cfg(not(test))]
 #[path = "../src/ticket.rs"]
 mod ticket;
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+/// The library's one public item, as `src/lib.rs` exports it.
+#[cfg(not(test))]
+pub use plane_door::{door, MACRO_DOOR};
 
-use busbar_contract::abi::mechanism::ticket::Ticket;
-use busbar_contract::media::base64_encode;
-
-use config::StreamsCfg;
-use driven::Door;
-use session_door::{Sessions, Side};
-
-/// Counts allocations (and reallocations) while switched on.
-struct Counting;
-
-static ON: AtomicBool = AtomicBool::new(false);
-static ALLOCS: AtomicU64 = AtomicU64::new(0);
-static BYTES: AtomicU64 = AtomicU64::new(0);
-
-// SAFETY: every call is forwarded unchanged to `System`; the counters are plain atomics and never
-// allocate.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-            BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        }
-        // SAFETY: the caller's layout contract is passed through.
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from `System` with `layout`.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-            BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        }
-        // SAFETY: the caller's layout contract is passed through.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if ON.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-            BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
-        }
-        // SAFETY: `ptr`/`layout` came from `System`; `new_size` is the caller's.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
+fn main() {
+    #[cfg(not(test))]
+    run::main();
 }
 
-#[global_allocator]
-static GLOBAL: Counting = Counting;
+/// The bench itself: the counting allocator, the cases and the timed loop.
+#[cfg(not(test))]
+mod run {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::hint::black_box;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Instant;
 
-const STREAM: u64 = 7;
-const TICKET: Ticket = Ticket {
-    slot: 3,
-    generation: 1,
-};
+    use busbar_contract::abi::mechanism::ticket::Ticket;
+    use busbar_contract::media::base64_encode;
 
-/// FNV-1a over everything a piece answered.
-#[derive(Clone, Copy)]
-struct Sum(u64);
+    use crate::config::StreamsCfg;
+    use crate::driven::Door;
+    use crate::session_door::{Sessions, Side};
 
-impl Sum {
-    fn feed(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+    /// Counts allocations (and reallocations) while switched on.
+    struct Counting;
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    static ALLOCS: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+
+    // SAFETY: every call is forwarded unchanged to `System`; the counters are plain atomics and never
+    // allocate.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if ON.load(Ordering::Relaxed) {
+                ALLOCS.fetch_add(1, Ordering::Relaxed);
+                BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            }
+            // SAFETY: the caller's layout contract is passed through.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: `ptr` came from `System` with `layout`.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if ON.load(Ordering::Relaxed) {
+                ALLOCS.fetch_add(1, Ordering::Relaxed);
+                BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            }
+            // SAFETY: the caller's layout contract is passed through.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            if ON.load(Ordering::Relaxed) {
+                ALLOCS.fetch_add(1, Ordering::Relaxed);
+                BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+            }
+            // SAFETY: `ptr`/`layout` came from `System`; `new_size` is the caller's.
+            unsafe { System.realloc(ptr, layout, new_size) }
         }
     }
-}
 
-/// One piece through the session, as `plane_door::session_piece` serves it once the session is
-/// open: the crossing, the read, the one answer (written into `reply`), the units, the dial target.
-fn piece(
-    sessions: &mut Sessions,
-    door: Door,
-    near: bool,
-    bytes: &[u8],
-    reply: &mut Vec<u8>,
-    sum: &mut Sum,
-) {
-    sessions.crossed(STREAM, TICKET);
-    let live = sessions.get(STREAM).expect("the session is open");
-    let emit = if near {
-        live.answer_caller(bytes)
-    } else {
-        live.answer_far_end(bytes)
+    #[global_allocator]
+    static GLOBAL: Counting = Counting;
+
+    const STREAM: u64 = 7;
+    const TICKET: Ticket = Ticket {
+        slot: 3,
+        generation: 1,
     };
-    let floored = live.floored();
-    live.each_unit(|class, amount| {
-        sum.feed(&class.to_le_bytes());
-        sum.feed(&amount.to_le_bytes());
-        sum.feed(&[u8::from(floored)]);
-    });
-    if let Some((side, frame)) = emit.frame {
-        if side == Side::FarEnd {
-            let attempt = door.route(None).expect("a session door dials");
-            let target = live.dial_target(attempt.target);
-            sum.feed(target.as_bytes());
+
+    /// FNV-1a over everything a piece answered.
+    #[derive(Clone, Copy)]
+    struct Sum(u64);
+
+    impl Sum {
+        fn feed(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 ^= u64::from(b);
+                self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+            }
         }
-        reply.clear();
-        reply.extend_from_slice(&frame);
-        sum.feed(&[side as u8]);
-        sum.feed(reply);
     }
-    sum.feed(&[u8::from(live.take_unreadable()), u8::from(live.ready())]);
-}
 
-/// A case: the door, the frames that open the session (each a caller piece when `true`), and the
-/// one piece measured.
-struct Case {
-    name: &'static str,
-    door: Door,
-    opening: Vec<(bool, Vec<u8>)>,
-    near: bool,
-    frame: Vec<u8>,
-}
+    /// One piece through the session, as `plane_door::session_piece` serves it once the session is
+    /// open: the crossing, the read, the one answer (written into `reply`), the units, the dial target.
+    fn piece(
+        sessions: &mut Sessions,
+        door: Door,
+        near: bool,
+        bytes: &[u8],
+        reply: &mut Vec<u8>,
+        sum: &mut Sum,
+    ) {
+        sessions.crossed(STREAM, TICKET);
+        let live = sessions.get(STREAM).expect("the session is open");
+        let emit = if near {
+            live.answer_caller(bytes)
+        } else {
+            live.answer_far_end(bytes)
+        };
+        let floored = live.floored();
+        live.each_unit(|class, amount| {
+            sum.feed(&class.to_le_bytes());
+            sum.feed(&amount.to_le_bytes());
+            sum.feed(&[u8::from(floored)]);
+        });
+        if let Some((side, frame)) = emit.frame {
+            if side == Side::FarEnd {
+                let attempt = door.route(None).expect("a session door dials");
+                let target = live.dial_target(attempt.target);
+                sum.feed(target.as_bytes());
+            }
+            reply.clear();
+            reply.extend_from_slice(&frame);
+            sum.feed(&[side as u8]);
+            sum.feed(reply);
+        }
+        sum.feed(&[u8::from(live.take_unreadable()), u8::from(live.ready())]);
+    }
 
-fn b64(len: usize) -> String {
-    let raw: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
-    base64_encode(&raw)
-}
+    /// A case: the door, the frames that open the session (each a caller piece when `true`), and the
+    /// one piece measured.
+    struct Case {
+        name: &'static str,
+        door: Door,
+        opening: Vec<(bool, Vec<u8>)>,
+        near: bool,
+        frame: Vec<u8>,
+    }
 
-const TWILIO_START: &str = r#"{"event":"start","sequenceNumber":"1","start":{"accountSid":"ACXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","callSid":"CAXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","tracks":["inbound"],"mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1},"customParameters":{"FirstName":"Jane"}},"streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"}"#;
+    fn b64(len: usize) -> String {
+        let raw: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+        base64_encode(&raw)
+    }
 
-fn rt_append(raw: usize) -> Vec<u8> {
-    format!(
-        r#"{{"event_id":"evt_client_0042","type":"input_audio_buffer.append","audio":"{}"}}"#,
-        b64(raw)
-    )
-    .into_bytes()
-}
+    const TWILIO_START: &str = r#"{"event":"start","sequenceNumber":"1","start":{"accountSid":"ACXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","callSid":"CAXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","tracks":["inbound"],"mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1},"customParameters":{"FirstName":"Jane"}},"streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"}"#;
 
-fn rt_audio_delta(raw: usize) -> Vec<u8> {
-    format!(
+    fn rt_append(raw: usize) -> Vec<u8> {
+        format!(
+            r#"{{"event_id":"evt_client_0042","type":"input_audio_buffer.append","audio":"{}"}}"#,
+            b64(raw)
+        )
+        .into_bytes()
+    }
+
+    fn rt_audio_delta(raw: usize) -> Vec<u8> {
+        format!(
         r#"{{"type":"response.output_audio.delta","event_id":"event_CQ2k9pQ1n0aJ7xY","response_id":"resp_CQ2k9o3SxwZy","item_id":"item_CQ2k9oBVv1M8","output_index":0,"content_index":0,"delta":"{}"}}"#,
         b64(raw)
     )
     .into_bytes()
-}
+    }
 
-fn cases() -> Vec<Case> {
-    let twilio_open = vec![(true, TWILIO_START.as_bytes().to_vec())];
-    vec![
+    fn cases() -> Vec<Case> {
+        let twilio_open = vec![(true, TWILIO_START.as_bytes().to_vec())];
+        vec![
         Case {
             name: "rt_up_append_20ms",
             door: Door::Realtime,
@@ -291,106 +316,107 @@ fn cases() -> Vec<Case> {
             frame: br#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":140,"responseTokenCount":80,"totalTokenCount":220,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":100},{"modality":"TEXT","tokenCount":40}],"responseTokensDetails":[{"modality":"AUDIO","tokenCount":60},{"modality":"TEXT","tokenCount":20}]}}"#.to_vec(),
         },
     ]
-}
-
-/// A session on `case.door`, opened and past every opening frame (and their answers).
-fn open(case: &Case, cfg: &StreamsCfg, reply: &mut Vec<u8>) -> Sessions {
-    let mut sessions = Sessions::default();
-    sessions
-        .get_or_open(STREAM, case.door, cfg)
-        .expect("the session opens");
-    let mut sink = Sum(0);
-    for (near, frame) in &case.opening {
-        piece(&mut sessions, case.door, *near, frame, reply, &mut sink);
     }
-    // Drain whatever the opening still owes (the locked session told the far end).
-    let live = sessions.get(STREAM).expect("open");
-    while live.next(true).frame.is_some() {}
-    sessions
-}
 
-const BATCH: usize = 2_000;
-const BATCHES: usize = 15;
+    /// A session on `case.door`, opened and past every opening frame (and their answers).
+    fn open(case: &Case, cfg: &StreamsCfg, reply: &mut Vec<u8>) -> Sessions {
+        let mut sessions = Sessions::default();
+        sessions
+            .get_or_open(STREAM, case.door, cfg)
+            .expect("the session opens");
+        let mut sink = Sum(0);
+        for (near, frame) in &case.opening {
+            piece(&mut sessions, case.door, *near, frame, reply, &mut sink);
+        }
+        // Drain whatever the opening still owes (the locked session told the far end).
+        let live = sessions.get(STREAM).expect("open");
+        while live.next(true).frame.is_some() {}
+        sessions
+    }
 
-fn main() {
-    let only = std::env::var("BUSBAR_BENCH_ONLY").ok();
-    let looping: Option<usize> = std::env::var("BUSBAR_BENCH_LOOP")
-        .ok()
-        .and_then(|n| n.parse().ok());
-    let dump = std::env::var_os("BUSBAR_BENCH_DUMP").is_some();
-    let cfg = StreamsCfg::default();
-    let mut reply = Vec::with_capacity(1 << 16);
-    println!(
-        "{:<28} {:>7} {:>10} {:>10} {:>10} {:>18}",
-        "case (per piece)", "allocs", "bytes", "min ns", "p50 ns", "checksum"
-    );
-    for case in cases() {
-        if only.as_deref().is_some_and(|o| !case.name.contains(o)) {
-            continue;
-        }
-        let mut sessions = open(&case, &cfg, &mut reply);
-        if let Some(n) = looping {
-            let mut sum = Sum(0);
-            for _ in 0..n {
-                piece(
-                    &mut sessions,
-                    case.door,
-                    case.near,
-                    &case.frame,
-                    &mut reply,
-                    &mut sum,
-                );
-            }
-            println!("{} looped {n}: {:016x}", case.name, sum.0);
-            return;
-        }
-        // Checksum and allocations of one piece (deterministic), then warm.
-        let mut sum = Sum(0xcbf2_9ce4_8422_2325);
-        ALLOCS.store(0, Ordering::Relaxed);
-        BYTES.store(0, Ordering::Relaxed);
-        ON.store(true, Ordering::SeqCst);
-        piece(
-            &mut sessions,
-            case.door,
-            case.near,
-            &case.frame,
-            &mut reply,
-            &mut sum,
-        );
-        ON.store(false, Ordering::SeqCst);
-        let (allocs, bytes) = (
-            ALLOCS.load(Ordering::Relaxed),
-            BYTES.load(Ordering::Relaxed),
-        );
-        if dump {
-            println!("{}: reply {}", case.name, String::from_utf8_lossy(&reply));
-        }
-        let mut times = Vec::with_capacity(BATCHES);
-        let mut black = Sum(0);
-        for _ in 0..BATCHES {
-            let t = Instant::now();
-            for _ in 0..BATCH {
-                piece(
-                    &mut sessions,
-                    case.door,
-                    case.near,
-                    black_box(&case.frame),
-                    &mut reply,
-                    &mut black,
-                );
-            }
-            times.push(t.elapsed().as_nanos() as f64 / BATCH as f64);
-        }
-        black_box(black.0);
-        times.sort_by(f64::total_cmp);
+    const BATCH: usize = 2_000;
+    const BATCHES: usize = 15;
+
+    pub(super) fn main() {
+        let only = std::env::var("BUSBAR_BENCH_ONLY").ok();
+        let looping: Option<usize> = std::env::var("BUSBAR_BENCH_LOOP")
+            .ok()
+            .and_then(|n| n.parse().ok());
+        let dump = std::env::var_os("BUSBAR_BENCH_DUMP").is_some();
+        let cfg = StreamsCfg::default();
+        let mut reply = Vec::with_capacity(1 << 16);
         println!(
-            "{:<28} {:>7} {:>10} {:>10.0} {:>10.0} {:>18x}",
-            case.name,
-            allocs,
-            bytes,
-            times[0],
-            times[BATCHES / 2],
-            sum.0
+            "{:<28} {:>7} {:>10} {:>10} {:>10} {:>18}",
+            "case (per piece)", "allocs", "bytes", "min ns", "p50 ns", "checksum"
         );
+        for case in cases() {
+            if only.as_deref().is_some_and(|o| !case.name.contains(o)) {
+                continue;
+            }
+            let mut sessions = open(&case, &cfg, &mut reply);
+            if let Some(n) = looping {
+                let mut sum = Sum(0);
+                for _ in 0..n {
+                    piece(
+                        &mut sessions,
+                        case.door,
+                        case.near,
+                        &case.frame,
+                        &mut reply,
+                        &mut sum,
+                    );
+                }
+                println!("{} looped {n}: {:016x}", case.name, sum.0);
+                return;
+            }
+            // Checksum and allocations of one piece (deterministic), then warm.
+            let mut sum = Sum(0xcbf2_9ce4_8422_2325);
+            ALLOCS.store(0, Ordering::Relaxed);
+            BYTES.store(0, Ordering::Relaxed);
+            ON.store(true, Ordering::SeqCst);
+            piece(
+                &mut sessions,
+                case.door,
+                case.near,
+                &case.frame,
+                &mut reply,
+                &mut sum,
+            );
+            ON.store(false, Ordering::SeqCst);
+            let (allocs, bytes) = (
+                ALLOCS.load(Ordering::Relaxed),
+                BYTES.load(Ordering::Relaxed),
+            );
+            if dump {
+                println!("{}: reply {}", case.name, String::from_utf8_lossy(&reply));
+            }
+            let mut times = Vec::with_capacity(BATCHES);
+            let mut black = Sum(0);
+            for _ in 0..BATCHES {
+                let t = Instant::now();
+                for _ in 0..BATCH {
+                    piece(
+                        &mut sessions,
+                        case.door,
+                        case.near,
+                        black_box(&case.frame),
+                        &mut reply,
+                        &mut black,
+                    );
+                }
+                times.push(t.elapsed().as_nanos() as f64 / BATCH as f64);
+            }
+            black_box(black.0);
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{:<28} {:>7} {:>10} {:>10.0} {:>10.0} {:>18x}",
+                case.name,
+                allocs,
+                bytes,
+                times[0],
+                times[BATCHES / 2],
+                sum.0
+            );
+        }
     }
 }
