@@ -251,7 +251,10 @@ fn a_second_start_does_not_rebind_the_calls_stream() {
         "media for a stream the call did not start is not admitted"
     );
     assert!(
-        matches!(bridge.from_caller(&media_of("MZa")), CallerStep::Audio(_)),
+        matches!(
+            bridge.from_caller(&media_of("MZa")),
+            CallerStep::Append { .. }
+        ),
         "the stream the call started still is"
     );
 }
@@ -274,11 +277,17 @@ fn audit_bridge_preserves_base64_without_decode_encode() {
     use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
     let mut bridge = TwilioBridge::default();
     bridge.from_caller(br#"{"event":"start","start":{"streamSid":"MZ1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#);
-    let CallerStep::Audio(wire) =
-        bridge.from_caller(br#"{"event":"media","streamSid":"MZ1","media":{"payload":"AQID"}}"#)
+    let CallerStep::Append {
+        frame: wire,
+        audio_len,
+    } = bridge.from_caller(br#"{"event":"media","streamSid":"MZ1","media":{"payload":"AQID"}}"#)
     else {
         panic!("audio");
     };
+    assert_eq!(
+        audio_len, 3,
+        "the count the bridge made while reading the frame"
+    );
     let value: serde_json::Value = serde_json::from_slice(&wire.0).unwrap();
     assert_eq!(value["audio"], "AQID");
     let wire = bridge
@@ -349,7 +358,7 @@ fn the_written_envelopes_are_the_templates_bytes() {
             "streamSid": sid,
             "media": { "payload": "AQID" },
         }));
-        let CallerStep::Audio(append) = bridge.from_caller(&media) else {
+        let CallerStep::Append { frame: append, .. } = bridge.from_caller(&media) else {
             panic!("the admitted stream's media is audio");
         };
         assert_eq!(
