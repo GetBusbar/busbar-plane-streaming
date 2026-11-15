@@ -8,8 +8,8 @@ const DECLARES: &[u8] = include_bytes!("../../plane-streaming/declares.json");
 
 #[test]
 fn the_statement_states_the_whole_declares_document() {
-    let row = busbar_plugin_loader::dispatch::LinkedRow::of(busbar_plane_streaming::door).unwrap();
-    let read = busbar_contract::abi::mechanism::rendering::read(&row.statement).unwrap();
+    let statement = busbar_plugin_test::rendering_of(busbar_plane_streaming::door).unwrap();
+    let read = busbar_contract::abi::mechanism::rendering::read(&statement).unwrap();
     assert_eq!(
         busbar_contract::abi::mechanism::extensions::declares(&read.extensions.bytes),
         Some(DECLARES),
