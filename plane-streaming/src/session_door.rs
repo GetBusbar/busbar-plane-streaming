@@ -148,6 +148,10 @@ impl<'a> Carry<'a> for Owing<'_, 'a> {
     }
 }
 
+/// The route a far-bound frame dials ([`Live::far_route`]): its verb, its target under the member's
+/// base URL, and its head fields.
+pub type FarRoute<'a> = (&'static str, &'a str, Vec<(&'static str, &'a str)>);
+
 /// ONE LIVE SESSION on the door.
 #[derive(Debug)]
 pub struct Live {
@@ -385,11 +389,7 @@ impl Live {
     /// the member's base URL, and its head fields), `caller` the caller's reference: stated only
     /// until the session has dialed ([`Self::dial`]); `None` after.
     #[must_use]
-    pub fn far_route<'a>(
-        &'a self,
-        door: Door,
-        caller: Option<&'a str>,
-    ) -> Option<(&'static str, &'a str, Vec<(&'static str, &'a str)>)> {
+    pub fn far_route<'a>(&'a self, door: Door, caller: Option<&'a str>) -> Option<FarRoute<'a>> {
         if self.dialed {
             return None;
         }

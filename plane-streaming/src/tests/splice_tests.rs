@@ -301,7 +301,7 @@ fn a_gemini_callers_output_cap_is_the_lower_of_its_own_and_the_ceiling() {
 #[test]
 fn a_frame_repeating_the_governed_member_is_refused_never_amplified() {
     let locked = rule(serde_json::json!({"instructions": "x".repeat(4096)}));
-    let mut frame = String::from(r#"{"type":"session.update""#);
+    let mut frame = r#"{"type":"session.update""#.to_owned();
     for _ in 0..1000 {
         frame.push_str(r#","session":{}"#);
     }

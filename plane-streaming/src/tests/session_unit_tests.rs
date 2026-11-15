@@ -142,7 +142,7 @@ fn a_stop_settles_the_open_turns_counters_once() {
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
 
-    let _ = s.from_caller(&media("MZ1", &[0; 16_000]));
+    let _ = s.from_caller(&media("MZ1", &vec![0; 16_000]));
     let seconds = CLASSES
         .iter()
         .position(|c| *c == meta::CLASS_AUDIO_SECONDS_IN)
@@ -200,7 +200,7 @@ fn admitted_milliseconds_meter_as_whole_seconds_rounded_up() {
 fn a_stop_settles_the_open_turns_tool_calls_too() {
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
-    let _ = s.from_caller(&media("MZ1", &[0; 8_000]));
+    let _ = s.from_caller(&media("MZ1", &vec![0; 8_000]));
     let open = json(serde_json::json!({"type":"response.output_item.added",
         "item":{"type":"function_call","call_id":"c1","name":"lookup"}}));
     let _ = s.from_far_end(&open);

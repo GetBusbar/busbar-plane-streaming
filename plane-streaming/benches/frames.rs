@@ -21,6 +21,22 @@
 // The crate root mirrors the library's (`src/lib.rs`): the same private modules and the same one
 // public item, so what is live here is what is live in the library, plus what the bench drives.
 
+// busbar:request-path (as `src/lib.rs` marks it)
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 #[cfg(not(test))]
 #[path = "../src/claims.rs"]
 mod claims;
@@ -33,6 +49,22 @@ mod cold;
 #[cfg(not(test))]
 #[path = "../src/config.rs"]
 mod config;
+// busbar:request-path (as `src/lib.rs` marks it)
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 #[cfg(not(test))]
 #[path = "../src/driven.rs"]
 mod driven;
@@ -42,33 +74,177 @@ mod lifecycle;
 #[cfg(not(test))]
 #[path = "../src/meta.rs"]
 mod meta;
+// busbar:request-path (as `src/lib.rs` marks it)
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 #[cfg(not(test))]
 #[path = "../src/piece.rs"]
 mod piece;
+// busbar:request-path (as `src/lib.rs` marks it)
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 #[cfg(not(test))]
 #[path = "../src/plane_door.rs"]
 mod plane_door;
+// busbar:request-path (as `src/lib.rs` marks it)
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 #[cfg(not(test))]
 #[path = "../src/provider.rs"]
 mod provider;
+// busbar:request-path (as `src/lib.rs` marks it)
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 #[cfg(not(test))]
 #[path = "../src/request_unit.rs"]
 mod request_unit;
+// busbar:request-path (as `src/lib.rs` marks it)
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 #[cfg(not(test))]
 #[path = "../src/session.rs"]
 mod session;
 #[cfg(not(test))]
 #[path = "../src/session_door.rs"]
 mod session_door;
+// busbar:request-path (as `src/lib.rs` marks it)
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 #[cfg(not(test))]
 #[path = "../src/session_pump.rs"]
 mod session_pump;
+// busbar:request-path (as `src/lib.rs` marks it)
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 #[cfg(not(test))]
 #[path = "../src/session_unit.rs"]
 mod session_unit;
+// busbar:request-path (as `src/lib.rs` marks it)
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 #[cfg(not(test))]
 #[path = "../src/splice.rs"]
 mod splice;
+// busbar:request-path (as `src/lib.rs` marks it)
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 #[cfg(not(test))]
 #[path = "../src/ticket.rs"]
 mod ticket;

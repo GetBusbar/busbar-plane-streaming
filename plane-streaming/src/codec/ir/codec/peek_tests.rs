@@ -113,14 +113,14 @@ fn lean_read_frames() -> Vec<Vec<u8>> {
         MAX_LITE_NODES / 2 - 2,
         MAX_LITE_NODES,
     ] {
-        let mut f = String::from(r#"{"type":"t","delta":"QUJD""#);
+        let mut f = r#"{"type":"t","delta":"QUJD""#.to_owned();
         for i in 0..n {
             f.push_str(&format!(",\"k{i}\":0"));
         }
         f.push('}');
         frames.push(f.into_bytes());
     }
-    let mut deep = String::from(r#"{"delta":"QUJD","x":"#);
+    let mut deep = r#"{"delta":"QUJD","x":"#.to_owned();
     deep.push_str(&"[".repeat(MAX_LITE_NODES));
     deep.push_str(&"]".repeat(MAX_LITE_NODES));
     deep.push('}');

@@ -21,8 +21,8 @@
 //! ## The dependency seam, stated honestly
 //!
 //! Measured with `cargo tree -p busbar-plane-streaming --edges normal --depth 1`, this crate's whole
-//! direct closure is `busbar-contract` + `serde` + `serde_json` + `bytes` + `url` + `zeroize` +
-//! `tracing` — the codecs are
+//! direct closure is `busbar-contract` + `serde` + `serde_json` + `bytes` + `url` + `tracing` +
+//! `foldhash` — the codecs are
 //! this crate's own `codec` module, not a named dependency, and no async runtime (`tokio`,
 //! `futures`, `hyper`) is reachable from here.
 //!
@@ -58,8 +58,7 @@ mod claims;
 #[allow(missing_docs)]
 mod codec;
 mod config;
-// Once-per-failure, -refusal or -open allocations (TODO(cold): not request-path marked until the
-// central cold module lands).
+// Once-per-failure, -refusal or -open allocations: the sanctioned cold module, unmarked.
 mod cold;
 // busbar:request-path
 #[cfg_attr(
