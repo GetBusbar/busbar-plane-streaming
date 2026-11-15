@@ -49,6 +49,10 @@ url = { workspace = true }
 tracing = { workspace = true }
 # The request-path maps' hasher (the fleet's shared alias): no SipHash per lookup.
 foldhash = { workspace = true }
+# THE FRAME READ'S ARENA (`codec::ir::codec::peek::Arena`): a meter read lays a frame's objects,
+# arrays and escaped strings out in the reading thread's one bump arena, reset per read: no heap
+# allocation per frame once it is warm.
+bumpalo = { workspace = true, features = ["collections"] }
 
 [dev-dependencies]
 jsonschema = { workspace = true }

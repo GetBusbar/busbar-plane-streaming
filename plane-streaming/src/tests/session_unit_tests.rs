@@ -441,7 +441,7 @@ fn known_append_counts_match_reread() {
                 String::from_utf8_lossy(&frame)
             );
             for up in plan.to_far_end {
-                let out = reread.on_client_frame(WireEvent(Bytes::from(up)));
+                let out = reread.on_client_frame(WireEvent(up));
                 assert_eq!(out.upstream.len(), 1);
             }
         }

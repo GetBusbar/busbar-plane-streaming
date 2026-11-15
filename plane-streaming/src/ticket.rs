@@ -86,7 +86,8 @@ pub fn call_id(random: &[u8; 16]) -> String {
     let mut id = [0u8; CALL_ID_LEN];
     let (prefix, digits) = id.split_at_mut(CALL_ID_PREFIX.len());
     prefix.copy_from_slice(CALL_ID_PREFIX.as_bytes());
-    for (pair, b) in digits.chunks_exact_mut(2).zip(random) {
+    let (pairs, _) = digits.as_chunks_mut::<2>();
+    for (pair, b) in pairs.iter_mut().zip(random) {
         pair[0] = HEX_DIGITS[usize::from(b >> 4)];
         pair[1] = HEX_DIGITS[usize::from(b & 0x0f)];
     }

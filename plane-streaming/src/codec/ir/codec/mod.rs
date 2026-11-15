@@ -9,7 +9,7 @@ use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
 
 pub mod peek;
-use peek::{base64_len, Head, Lite, Spelled};
+use peek::{base64_len, Arena, Head, Lite, Spelled};
 
 /// The dialect wire `type` tokens the meter reads — named once here.
 pub(crate) mod wire {
@@ -173,7 +173,8 @@ impl DuplexReader for OpenAiRealtimeCodec {
         if !metered {
             return;
         }
-        let Some(v) = Lite::read(frame) else {
+        let arena = Arena::lend();
+        let Some(v) = Lite::read_in(frame, &arena) else {
             if head.is_some_and(|h| h.ty.as_deref() == Some(wire::RESPONSE_DONE)) {
                 out.push(Metered::Usage(usage_floor(
                     frame.len(),
@@ -224,7 +225,7 @@ impl DuplexReader for OpenAiRealtimeCodec {
                     .transpose()?
                     .flatten();
                 if let Some(Lite::Arr(items)) = input {
-                    for item in items {
+                    for item in items.iter() {
                         item_audio(Some(item), admit)?;
                     }
                 }
@@ -276,7 +277,7 @@ fn item_audio(
         return Ok(());
     };
     if let Some(Lite::Arr(parts)) = only(item, "content")? {
-        for part in parts {
+        for part in parts.iter() {
             if frame_type(part)? == wire::INPUT_AUDIO_PART {
                 admit(None, audio_len(part)?);
             }

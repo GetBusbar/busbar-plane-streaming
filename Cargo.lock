@@ -451,6 +451,7 @@ dependencies = [
 name = "busbar-plane-streaming"
 version = "1.6.0"
 dependencies = [
+ "bumpalo",
  "busbar-contract",
  "bytes",
  "foldhash",
