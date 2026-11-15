@@ -2257,7 +2257,14 @@ fn every_upstream_facing_model_field_names_the_upstream_model() {
             Outcome::Ready
         );
         let initial = b.call(p, &live_push(71, PLAIN_CLAIM, FROM_CALLER, 0, &[]));
-        assert!(initial.contains("session.update"), "{initial}");
+        // The host's initial empty crossing dials (native initialization): the dial names the
+        // upstream model, and no later frame dials again.
+        assert!(
+            initial.contains("session.update")
+                && initial.contains("far=true")
+                && initial.contains("target=/v1/realtime?model=gpt-realtime-wire"),
+            "the connection dials its upstream model: {initial}"
+        );
         let update = br#"{"type":"session.update","session":{"type":"realtime","model":"caller-forbidden"}}"#;
         let spliced = b.call(
             p,
@@ -2268,7 +2275,7 @@ fn every_upstream_facing_model_field_names_the_upstream_model() {
         );
         assert!(
             spliced.contains("far=true")
-                && spliced.contains("target=/v1/realtime?model=gpt-realtime-wire")
+                && spliced.contains(" verb= target= ")
                 && !spliced.contains("caller-forbidden"),
             "the connection keeps its upstream model: {spliced}"
         );
