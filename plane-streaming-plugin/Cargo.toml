@@ -24,6 +24,9 @@ busbar-plane-streaming = { path = "../plane-streaming" }
 busbar-contract = { workspace = true }
 
 [dev-dependencies]
+# The plugin test facade (SDK-SAFE-TEST-HOST): the safe host, the reviewed boundary rows and R131's scan
+# (`tests/abi_scan.rs`). A test loads and drives the door through it with no `unsafe`. Dev-only.
+busbar-plugin-test = { workspace = true }
 # Ordinary tests (`tests/conformance.rs` and `tests/both_ways.rs`) load the linked door and
 # dlopens the built cdylib over busbar's REAL loader: dev-only, never in the shipped artifact.
 busbar-plugin-loader = { workspace = true , features = ["test-support"] }
