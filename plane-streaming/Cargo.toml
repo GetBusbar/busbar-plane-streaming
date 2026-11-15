@@ -61,6 +61,9 @@ jsonschema = { workspace = true }
 # forge their own. Dev-only and feature-gated, so it is absent from every release build.
 busbar-contract = { workspace = true, features = ["test-seal"] }
 tracing-subscriber = { workspace = true }
+# The plugin test facade (SDK-SAFE-TEST-HOST): the `frames` bench counts allocations with its one
+# reviewed allocator (`Watch`), so no test-reachable file here holds `unsafe`. Dev-only.
+busbar-plugin-test = { workspace = true }
 # THE DOOR, BOTH WAYS lives in the cdylib twin (`plane-streaming-plugin/tests/both_ways.rs`): the
 # loader is that crate's dev-dependency, never this one's, so the logic crate's one busbar edge is
 # the contract (the fleet's twin rule, as mcp, a2a and decisions hold it). The voice fixtures are exercised by ordinary tests

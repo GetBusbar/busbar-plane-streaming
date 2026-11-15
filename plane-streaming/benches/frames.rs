@@ -7,7 +7,8 @@
 //! (copied into a stand-in reply buffer), the units it reports, the target a far-bound frame dials.
 //!
 //! The library is `#![forbid(unsafe_code)]` and keeps its modules private, so this target compiles
-//! the same source files as its own crate root (`#[path]`) and owns a counting global allocator.
+//! the same source files as its own crate root (`#[path]`). Its global allocator is the plugin test
+//! facade's `Watch` (SDK-SAFE-TEST-HOST 3.4), the one reviewed counting allocator: no `unsafe` here.
 //! No ABI frame is built: the crossing itself is the host's cost, measured in core.
 //!
 //! `cargo bench -p busbar-plane-streaming --bench frames`; `BUSBAR_BENCH_ONLY=<substring>` keeps the
@@ -261,60 +262,22 @@ fn main() {
 /// The bench itself: the counting allocator, the cases and the timed loop.
 #[cfg(not(test))]
 mod run {
-    use std::alloc::{GlobalAlloc, Layout, System};
     use std::hint::black_box;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Instant;
 
     use busbar_contract::abi::mechanism::ticket::Ticket;
     use busbar_contract::media::base64_encode;
+    use busbar_plugin_test::Watch;
 
     use crate::config::StreamsCfg;
     use crate::driven::Door;
     use crate::session_door::{Sessions, Side};
 
-    /// Counts allocations (and reallocations) while switched on.
-    struct Counting;
-
-    static ON: AtomicBool = AtomicBool::new(false);
-    static ALLOCS: AtomicU64 = AtomicU64::new(0);
-    static BYTES: AtomicU64 = AtomicU64::new(0);
-
-    // SAFETY: every call is forwarded unchanged to `System`; the counters are plain atomics and never
-    // allocate.
-    unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            if ON.load(Ordering::Relaxed) {
-                ALLOCS.fetch_add(1, Ordering::Relaxed);
-                BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-            }
-            // SAFETY: the caller's layout contract is passed through.
-            unsafe { System.alloc(layout) }
-        }
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            // SAFETY: `ptr` came from `System` with `layout`.
-            unsafe { System.dealloc(ptr, layout) }
-        }
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            if ON.load(Ordering::Relaxed) {
-                ALLOCS.fetch_add(1, Ordering::Relaxed);
-                BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-            }
-            // SAFETY: the caller's layout contract is passed through.
-            unsafe { System.alloc_zeroed(layout) }
-        }
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            if ON.load(Ordering::Relaxed) {
-                ALLOCS.fetch_add(1, Ordering::Relaxed);
-                BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
-            }
-            // SAFETY: `ptr`/`layout` came from `System`; `new_size` is the caller's.
-            unsafe { System.realloc(ptr, layout, new_size) }
-        }
-    }
-
+    /// Counts allocations (and reallocations, each as its new block) while armed, on every thread:
+    /// the facade's reviewed allocator (`busbar_plugin_test::Watch`), which forwards every call to
+    /// `System`.
     #[global_allocator]
-    static GLOBAL: Counting = Counting;
+    static GLOBAL: Watch = Watch::new();
 
     const STREAM: u64 = 7;
     const TICKET: Ticket = Ticket {
@@ -553,22 +516,17 @@ mod run {
             }
             // Checksum and allocations of one piece (deterministic), then warm.
             let mut sum = Sum(0xcbf2_9ce4_8422_2325);
-            ALLOCS.store(0, Ordering::Relaxed);
-            BYTES.store(0, Ordering::Relaxed);
-            ON.store(true, Ordering::SeqCst);
-            piece(
-                &mut sessions,
-                case.door,
-                case.near,
-                &case.frame,
-                &mut reply,
-                &mut sum,
-            );
-            ON.store(false, Ordering::SeqCst);
-            let (allocs, bytes) = (
-                ALLOCS.load(Ordering::Relaxed),
-                BYTES.load(Ordering::Relaxed),
-            );
+            let counted = GLOBAL.armed(&[], || {
+                piece(
+                    &mut sessions,
+                    case.door,
+                    case.near,
+                    &case.frame,
+                    &mut reply,
+                    &mut sum,
+                );
+            });
+            let (allocs, bytes) = (counted.allocs, counted.alloc_bytes);
             if dump {
                 println!("{}: reply {}", case.name, String::from_utf8_lossy(&reply));
             }
