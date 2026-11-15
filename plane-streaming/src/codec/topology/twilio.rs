@@ -589,14 +589,14 @@ impl TwilioBridge {
 
     /// [`Self::to_caller`] of `frame` whose head the caller already read as `head`.
     #[must_use]
-    pub fn to_caller_read(&mut self, head: &Head<'_>, frame: &[u8]) -> Option<Bytes> {
+    pub fn rewrite_for_caller(&mut self, head: &Head<'_>, frame: &[u8]) -> Option<Bytes> {
         let mut out = std::mem::take(&mut self.out);
         let written = self.write_to_caller(head, frame, &mut out);
         self.out = out;
         written
     }
 
-    /// [`Self::to_caller_read`], written into `out` (the bridge's reused envelope buffer).
+    /// [`Self::rewrite_for_caller`], written into `out` (the bridge's reused envelope buffer).
     fn write_to_caller(&self, head: &Head<'_>, frame: &[u8], out: &mut BytesMut) -> Option<Bytes> {
         let kind = head.ty.as_deref()?;
         // Function-call frames are not forwarded: the carrier speaks only media, mark and clear,

@@ -64,9 +64,9 @@ pub(crate) fn sealed_minted(
     expires_at_unix: u64,
 ) -> busbar_contract::abi::sdk::Minted {
     busbar_contract::abi::sdk::Minted {
-        ticket: busbar_contract::abi::sdk::cred::Cred::captured(zeroize::Zeroizing::new(
-            ticket.as_bytes().to_vec(),
-        )),
+        ticket: busbar_contract::abi::sdk::cred::Cred::captured(
+            busbar_contract::secure::SecureVec::from(ticket.as_bytes()),
+        ),
         expires_at_unix,
     }
 }

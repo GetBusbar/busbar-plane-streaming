@@ -319,7 +319,7 @@ impl busbar_contract::services::HostServices for RecordHost {
     fn ticket_take(&self, _caller: &Caller, _unit: Option<u64>) -> Stored {
         use busbar_contract::abi::host::service::TICKET_TAKEN;
         let mut stored = Stored::ready(TICKET_TAKEN);
-        stored.bytes = self.record.clone();
+        stored.bytes.clone_from(&self.record);
         stored
     }
     fn random_fill(&self, _len: u64) -> Stored {

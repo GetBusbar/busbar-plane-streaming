@@ -42,11 +42,8 @@ pub struct CumulativeUnits(pub [u64; CLASSES.len()]);
 impl CumulativeUnits {
     /// The units as the door reports them: (class index, amount), the zero classes left out.
     pub fn reported_counts(self) -> impl Iterator<Item = (u32, u64)> {
-        self.0
-            .into_iter()
-            .enumerate()
-            .filter(|(_, n)| *n != 0)
-            .map(|(i, n)| (i as u32, n))
+        let Self(counts) = self;
+        (0u32..).zip(counts).filter(|&(_, n)| n != 0)
     }
 
     /// The units as the door reports them, as a list of their own: the tests' reading.
@@ -166,9 +163,9 @@ fn relay(
     for w in frames.drain(..) {
         let frame = match twilio.as_mut() {
             Some(bridge) => match head {
-                Some(Some(head)) => bridge.to_caller_read(head, &w.0),
+                Some(Some(head)) => bridge.rewrite_for_caller(head, &w.0),
                 Some(None) => None,
-                None => Head::read(&w.0).and_then(|head| bridge.to_caller_read(&head, &w.0)),
+                None => Head::read(&w.0).and_then(|head| bridge.rewrite_for_caller(&head, &w.0)),
             },
             None => Some(w.0),
         };
@@ -299,7 +296,9 @@ where
         if !bytes.is_empty() {
             match self.twilio.as_mut() {
                 Some(bridge) => {
-                    if let Some(frame) = head.as_ref().and_then(|h| bridge.to_caller_read(h, bytes))
+                    if let Some(frame) = head
+                        .as_ref()
+                        .and_then(|h| bridge.rewrite_for_caller(h, bytes))
                     {
                         to.caller(Frame::Owned(frame));
                     }

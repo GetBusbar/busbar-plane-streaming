@@ -31,9 +31,10 @@
 type Services = KindServices<busbar_contract::plugin::markers::PlaneKind>;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use zeroize::Zeroize;
+
+use busbar_contract::secure::SecureVec;
 
 use foldhash::{HashMap, HashMapExt};
 
@@ -651,14 +652,38 @@ impl PendingCalls {
 /// The live calls busbar placed for its SDP door, by busbar's own call id, each with the caller
 /// reference of the unit whose offer placed it (a sideband attaches only to its own caller's call,
 /// and may attach again after its sideband closes) and the provider's call id once the provider
-/// named it, and each caller's calls, oldest first. A call leaves when its session ends, when the
+/// named it, and how many calls each caller holds. A call leaves when its session ends, when the
 /// far end ends it (seen through its sideband), when it is older than [`REALTIME_CALL_MAX_MS`] (it
 /// has certainly ended). Calls beyond [`MAX_CALLS_PER_CALLER`] are refused without evicting live work. At [`MAX_BROKERED_CALLS`] unexpired rows a new offer is refused
 /// instead. Expiry is read at each tick, offer and attach, on the door's tick clock.
+///
+/// Every lookup is by key: the provider's call id is indexed beside the rows, and the rows are
+/// indexed in expiry order (`unaged` by when they were recorded, `aged` by when their age
+/// started), so an expiry pass touches only the rows it stamps or frees and the next tick is the
+/// first key, never a sweep over every row.
 #[derive(Default)]
 struct Brokered {
     owners: HashMap<String, BrokeredRow>,
-    per_caller: HashMap<String, VecDeque<String>>,
+    per_caller: HashMap<String, CallerCalls>,
+    /// Busbar's call each provider call id resolves to, once the provider named it.
+    by_upstream: HashMap<String, String>,
+    /// The rows whose age has not started, by (`recorded`, `seq`).
+    unaged: BTreeMap<(u64, u64), String>,
+    /// The rows whose age has started, by (`since`, `seq`): the first expires first.
+    aged: BTreeMap<(u64, u64), String>,
+    /// The next row's sequence number: two rows recorded at one reading stay distinct keys.
+    next_seq: u64,
+}
+
+/// How many live calls one caller holds.
+#[derive(Default)]
+struct CallerCalls(usize);
+
+impl CallerCalls {
+    /// The caller's live calls.
+    fn len(&self) -> usize {
+        self.0
+    }
 }
 
 /// One brokered call's row.
@@ -674,6 +699,8 @@ struct BrokeredRow {
     /// was created, so the call's age, counted from it, is never more than its true age. `None`
     /// until the clock moves past `recorded`.
     since: Option<u64>,
+    /// The row's sequence number: its key in the expiry index beside `recorded` or `since`.
+    seq: u64,
     /// The session the call was placed locked to: a sideband attached to it is governed by the
     /// same lock, never the newest generation's.
     locked: Option<Arc<SessionConfig>>,
@@ -682,21 +709,23 @@ struct BrokeredRow {
 
 impl Brokered {
     /// Every row older than [`REALTIME_CALL_MAX_MS`] at `now_ms` (the tick clock) is freed: its call
-    /// has certainly ended.
+    /// has certainly ended. The rows recorded before `now_ms` start their age at it first.
     fn expire(&mut self, now_ms: u64) {
-        let mut expired = Vec::new();
-        for (call, row) in &mut self.owners {
-            if row.since.is_none() && now_ms > row.recorded {
+        while let Some(first) = self.unaged.first_entry() {
+            if first.key().0 >= now_ms {
+                break;
+            }
+            let ((_, seq), call) = first.remove_entry();
+            if let Some(row) = self.owners.get_mut(&call) {
                 row.since = Some(now_ms);
             }
-            if row
-                .since
-                .is_some_and(|since| now_ms.saturating_sub(since) >= REALTIME_CALL_MAX_MS)
-            {
-                expired.push(call.clone());
-            }
+            self.aged.insert((now_ms, seq), call);
         }
-        for call in expired {
+        while let Some(first) = self.aged.first_entry() {
+            if now_ms.saturating_sub(first.key().0) < REALTIME_CALL_MAX_MS {
+                break;
+            }
+            let call = first.remove();
             self.end(&call);
         }
     }
@@ -705,13 +734,15 @@ impl Brokered {
     /// a row: the earliest moment a row whose age has started expires, or, for a row whose age
     /// has not started, [`BROKERED_TICK_MS`] from `now_ms`.
     fn next_tick_ms(&self, now_ms: u64) -> Option<u64> {
-        self.owners
-            .values()
-            .map(|row| match row.since {
-                Some(since) => since.saturating_add(REALTIME_CALL_MAX_MS),
-                None => now_ms.saturating_add(BROKERED_TICK_MS),
-            })
-            .min()
+        let aged = self
+            .aged
+            .first_key_value()
+            .map(|((since, _), _)| since.saturating_add(REALTIME_CALL_MAX_MS));
+        let unaged = (!self.unaged.is_empty()).then(|| now_ms.saturating_add(BROKERED_TICK_MS));
+        match (aged, unaged) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Whether a new call may be brokered at `now_ms`: the instance holds fewer than
@@ -740,28 +771,37 @@ impl Brokered {
     /// The far end created `call` for `caller` at `now_ms`. The caller's cap is judged once, by
     /// [`Self::admits_for`] before the offer takes anything, under the same sessions guard this
     /// record runs under (no other offer records a call in between); the instance bound is
-    /// still held at insert.
+    /// still held at insert. The index's copy of the call id and a newly seen caller's key are
+    /// made once per opened call, in the cold module.
     fn record(&mut self, call: String, caller: String, now_ms: u64) -> bool {
         self.expire(now_ms);
         if self.owners.contains_key(&call) || self.owners.len() >= MAX_BROKERED_CALLS {
             return false;
         }
+        // A call placed with no caller reference is no sideband's to attach to: it counts toward
+        // the instance's bound, but it is no caller's, so it counts toward no caller's cap.
+        if !caller.is_empty() {
+            match self.per_caller.get_mut(caller.as_str()) {
+                Some(rows) => rows.0 += 1,
+                None => {
+                    self.per_caller
+                        .insert(crate::cold::owned(&caller), CallerCalls(1));
+                }
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.unaged.insert((now_ms, seq), crate::cold::owned(&call));
         let row = BrokeredRow {
-            owner: caller.clone(),
+            owner: caller,
             upstream: None,
             recorded: now_ms,
             since: None,
+            seq,
             locked: None,
             cfg: None,
         };
-        if let Some(previous) = self.owners.insert(call.clone(), row) {
-            self.release(&previous.owner, &call);
-        }
-        // A call placed with no caller reference is no sideband's to attach to: it counts toward
-        // the instance's bound, but it shares no caller's queue, so it displaces no other call.
-        if !caller.is_empty() {
-            self.per_caller.entry(caller).or_default().push_back(call);
-        }
+        self.owners.insert(call, row);
         true
     }
 
@@ -775,12 +815,19 @@ impl Brokered {
 
     /// The provider named busbar's call `call` `upstream`.
     fn named(&mut self, call: &str, upstream: String) {
-        if let Some(row) = self.owners.get_mut(call) {
-            row.upstream = Some(upstream);
+        let Some(row) = self.owners.get_mut(call) else {
+            return;
+        };
+        if let Some(previous) = row.upstream.take() {
+            if self.by_upstream.get(&previous).map(String::as_str) == Some(call) {
+                self.by_upstream.remove(&previous);
+            }
         }
+        self.by_upstream
+            .insert(crate::cold::owned(&upstream), crate::cold::owned(call));
+        row.upstream = Some(upstream);
     }
 
-    /// The provider's call busbar's call `call` resolves to, when `call` is live at `now_ms`,
     /// The provider's call busbar's call `call` resolves to and the session it was placed locked
     /// to, when `call` is live at `now_ms` and `caller`'s.
     fn attach(
@@ -803,32 +850,34 @@ impl Brokered {
 
     /// The provider ended its call `upstream`: busbar's call that resolves to it is freed.
     fn end_upstream(&mut self, upstream: &str) {
-        let call = self
-            .owners
-            .iter()
-            .find(|(_, row)| row.upstream.as_deref() == Some(upstream))
-            .map(|(call, _)| call.clone());
-        if let Some(call) = call {
+        if let Some(call) = self.by_upstream.remove(upstream) {
             self.end(&call);
         }
     }
 
     /// `call` ended: its row is freed. Answers whether it was held.
     fn end(&mut self, call: &str) -> bool {
-        match self.owners.remove(call) {
-            Some(row) => {
-                self.release(&row.owner, call);
-                true
+        let Some(row) = self.owners.remove(call) else {
+            return false;
+        };
+        match row.since {
+            Some(since) => self.aged.remove(&(since, row.seq)),
+            None => self.unaged.remove(&(row.recorded, row.seq)),
+        };
+        if let Some(upstream) = row.upstream.as_deref() {
+            if self.by_upstream.get(upstream).map(String::as_str) == Some(call) {
+                self.by_upstream.remove(upstream);
             }
-            None => false,
         }
+        self.release(&row.owner);
+        true
     }
 
-    /// `call` is no longer `caller`'s.
-    fn release(&mut self, caller: &str, call: &str) {
+    /// One of `caller`'s calls is no longer held.
+    fn release(&mut self, caller: &str) {
         if let Some(rows) = self.per_caller.get_mut(caller) {
-            rows.retain(|c| c != call);
-            if rows.is_empty() {
+            rows.0 = rows.0.saturating_sub(1);
+            if rows.0 == 0 {
                 self.per_caller.remove(caller);
             }
         }
@@ -876,10 +925,10 @@ pub struct Plane {
 
 /// The rooms a ticket record is taken into: each allocated (zeroed) once, at most once per
 /// concurrent take over the instance's life, and reused. The record is admission material, so
-/// every byte the host may have written is wiped before a room goes back, and the rooms are wiped
-/// in full when the instance drops.
+/// every byte the host may have written is wiped before a room goes back, and each room is a
+/// [`SecureVec`], volatile-wiped when the instance drops it.
 struct TicketRooms {
-    free: Mutex<Vec<Box<[u8]>>>,
+    free: Mutex<Vec<SecureVec>>,
 }
 
 impl TicketRooms {
@@ -902,18 +951,10 @@ impl TicketRooms {
     }
 }
 
-impl Drop for TicketRooms {
-    fn drop(&mut self) {
-        for room in lock(&self.free).iter_mut() {
-            room[..].zeroize();
-        }
-    }
-}
-
 /// A new room, sized to the largest record the host may write.
 #[cold]
-fn grow_ticket_room() -> Box<[u8]> {
-    vec![0u8; busbar_contract::abi::host::service::MAX_TICKET_RECORD as usize].into_boxed_slice()
+fn grow_ticket_room() -> SecureVec {
+    SecureVec::zeroed(busbar_contract::abi::host::service::MAX_TICKET_RECORD as usize)
 }
 
 /// One take's room, lent from [`TicketRooms`].
@@ -922,7 +963,7 @@ struct TicketRoom<'a> {
     /// How many leading bytes the host may have written: the whole room until the take answers
     /// (so a panic or a failed take wipes it all), then the record's length.
     written: usize,
-    room: Option<Box<[u8]>>,
+    room: Option<SecureVec>,
 }
 
 impl TicketRoom<'_> {
@@ -948,10 +989,20 @@ impl std::ops::DerefMut for TicketRoom<'_> {
 impl Drop for TicketRoom<'_> {
     fn drop(&mut self) {
         if let Some(mut room) = self.room.take() {
-            room[..self.written].zeroize();
+            // A plain fill, as the secure buffers wipe what they keep and reuse: the room is read
+            // again by the next take, so the stores are not dead; the volatile wipe is the
+            // `SecureVec`'s own, when the room is freed.
+            room[..self.written].fill(0);
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
             lock(&self.pool.free).push(room);
         }
     }
+}
+
+thread_local! {
+    /// The `pool:<entry>` target an entitlement ask names, written per ask into this thread's one
+    /// buffer, reused: never a fresh string per mint.
+    static SCOPE_TEXT: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// A ticketless handle for immediate query services. Durable ticket minting uses
@@ -1017,8 +1068,14 @@ impl Plane {
         let Some(services) = self.services.as_ref() else {
             return Ok(true);
         };
-        services
-            .entitled(UNTICKETED, &format!("{POOL_SCOPE}:{entry}"))
+        SCOPE_TEXT
+            .with_borrow_mut(|target| {
+                target.clear();
+                target.push_str(POOL_SCOPE);
+                target.push(':');
+                target.push_str(entry);
+                services.entitled(UNTICKETED, target)
+            })
             .map_err(|cause| {
                 tracing::warn!(?cause, "the host's entitlement check failed");
                 GRANT_UNCHECKED
@@ -1470,7 +1527,7 @@ slot!(Arrive, ArriveIn, ArriveOut, |instance, input, out| {
             out.set(|o| &o.refusal_status, 404);
             return Outcome::Refused;
         };
-        if !lock(&p.calls).pend(input.unit(), call.to_string()) {
+        if !lock(&p.calls).pend(input.unit(), crate::cold::owned(call)) {
             out.set(|o| &o.refusal, REFUSAL_CALLS_FULL);
             out.set(|o| &o.refusal_status, STATUS_CALLS_FULL);
             out.error(CALLS_FULL_TEXT);
@@ -1786,7 +1843,11 @@ fn session_piece(p: &Plane, input: Lent<'_, OnPieceIn>, out: &mut Out<'_, OnPiec
     if let Some((id, form, locked)) = placed {
         {
             let mut brokered = lock(&p.brokered);
-            if !brokered.record(id.clone(), caller.unwrap_or_default().to_string(), now_ms) {
+            if !brokered.record(
+                id.clone(),
+                crate::cold::owned(caller.unwrap_or_default()),
+                now_ms,
+            ) {
                 sessions.close(given.stream());
                 out.error(CALLS_FULL_TEXT);
                 return Outcome::Refused;
@@ -2338,10 +2399,7 @@ slot!(Project, ProjectIn, ProjectOut, |instance, input, out| {
             }
             None => locked,
         };
-        let Ok(body) = serde_json::to_vec(&params) else {
-            return Outcome::Refused;
-        };
-        (Some(body), rewritten)
+        (Some(params), rewritten)
     } else if rewrite.is_empty() {
         (None, false)
     } else {
@@ -2357,7 +2415,14 @@ slot!(Project, ProjectIn, ProjectOut, |instance, input, out| {
         .model
         .as_deref()
         .map(|m| arena.span(m.as_bytes()));
-    let body = body.as_deref().map(|b| arena.span(b));
+    // The session body is serialized straight into the arena, never through a per-call copy.
+    let body = match body {
+        Some(params) => match span_json(&mut arena, &params) {
+            Some(span) => Some(span),
+            None => return Outcome::Refused,
+        },
+        None => None,
+    };
     let short = !(signals.fits() && arena.fits() && turns.fits());
     let (sw, snd) = signals.settle(short);
     let (aw, and) = arena.settle(short);
@@ -2422,6 +2487,46 @@ const MAX_INFLIGHT: u32 = 64;
 
 /// JSON Schema for the settings accepted by this plane's lifecycle readers.
 const SETTINGS_SCHEMA: &[u8] = include_bytes!("settings.schema.json");
+
+/// `value` serialized as JSON straight into the host's `arena`, and the [`Span`] it fills there;
+/// `None` where it does not serialize. Bytes past the arena's room are counted, not written, as
+/// [`HostBuf::span`] counts them, so a short arena names the room the re-call needs.
+fn span_json<T: serde::Serialize>(arena: &mut HostBuf<'_, u8>, value: &T) -> Option<Span> {
+    let mut at = ArenaWriter {
+        arena,
+        offset: None,
+        len: 0,
+    };
+    serde_json::to_writer(&mut at, value).ok()?;
+    Some(Span {
+        offset: at
+            .offset
+            .map_or(u32::MAX, |o| u32::try_from(o).unwrap_or(u32::MAX)),
+        len: u32::try_from(at.len).unwrap_or(u32::MAX),
+    })
+}
+
+/// Bytes written into a host arena from where they start.
+struct ArenaWriter<'w, 'a> {
+    arena: &'w mut HostBuf<'a, u8>,
+    /// The arena index the first write landed at.
+    offset: Option<usize>,
+    /// How many bytes were written.
+    len: usize,
+}
+
+impl std::io::Write for ArenaWriter<'_, '_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let at = self.arena.extend(bytes);
+        self.offset.get_or_insert(at);
+        self.len = self.len.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// The Statement: the plane's name and version, its sections, its needs, its tail, its
 /// extensions and the mark words its issued ids carry.

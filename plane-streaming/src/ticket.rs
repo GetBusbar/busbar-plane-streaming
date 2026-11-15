@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use std::fmt::Write as _;
-
 use busbar_contract::abi::sdk::cred::{Cred, NotJsonText, SealedJson, SealedWrite};
 
 use crate::codec::ir::config::SessionConfig;
@@ -49,56 +47,58 @@ pub fn minted_answer(ticket: &Cred, expires_at_unix: u64) -> Result<SealedWrite,
         .encoded()
 }
 
-/// The record stored with a ticket: the session config its session is locked to.
+/// The record stored with a ticket: the session config its session is locked to, serialized once
+/// per mint (the cold module's copy).
 pub fn ticket_record(locked: &SessionConfig) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(locked).map_err(|e| unserialized(&e))
-}
-
-/// Why the locked session could not be written: the words a failed mint or call is told in.
-fn unserialized(e: &serde_json::Error) -> String {
-    crate::cold::words(format_args!("the locked session did not serialize: {e}"))
+    crate::cold::locked_record(locked)
 }
 
 /// The session config a ticket's record locks: read as session config is read.
 pub use crate::codec::ir::config::locked_by;
 
 /// The upstream call's form ([`CALL_FORM_TYPE`]): its body up to the opened part busbar's own
-/// description fills.
+/// description fills, written once per placed call (the cold module's copy). The session part is
+/// the session object as `serde_json` writes it compactly (its `Display`).
 pub fn call_form(locked: &SessionConfig) -> Result<Vec<u8>, String> {
-    let session = serde_json::to_vec(&serde_json::Value::Object(locked.ga_session()))
-        .map_err(|e| unserialized(&e))?;
-    let mut lead = Vec::with_capacity(session.len() + 256);
-    lead.extend_from_slice(b"--");
-    lead.extend_from_slice(FORM_BOUNDARY.as_bytes());
-    lead.extend_from_slice(b"\r\n");
-    lead.extend_from_slice(b"Content-Disposition: form-data; name=\"session\"\r\n");
-    lead.extend_from_slice(b"Content-Type: application/json\r\n\r\n");
-    lead.extend_from_slice(&session);
-    lead.extend_from_slice(b"\r\n--");
-    lead.extend_from_slice(FORM_BOUNDARY.as_bytes());
-    lead.extend_from_slice(b"\r\n");
-    lead.extend_from_slice(b"Content-Disposition: form-data; name=\"sdp\"\r\n");
-    lead.extend_from_slice(b"Content-Type: ");
-    lead.extend_from_slice(SDP_CONTENT_TYPE.as_bytes());
-    lead.extend_from_slice(b"\r\n\r\n");
-    Ok(lead)
+    let session = serde_json::Value::Object(locked.ga_session());
+    Ok(crate::cold::words(format_args!(
+        "--{FORM_BOUNDARY}\r\n\
+         Content-Disposition: form-data; name=\"session\"\r\n\
+         Content-Type: application/json\r\n\r\n\
+         {session}\r\n\
+         --{FORM_BOUNDARY}\r\n\
+         Content-Disposition: form-data; name=\"sdp\"\r\n\
+         Content-Type: {SDP_CONTENT_TYPE}\r\n\r\n"
+    ))
+    .into_bytes())
 }
 
-/// Busbar's own call id, from 16 bytes of the host's randomness.
+/// The lowercase hex digits a call id spells its randomness in.
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// How long busbar's own call id is: [`CALL_ID_PREFIX`] and two hex digits per random byte.
+const CALL_ID_LEN: usize = CALL_ID_PREFIX.len() + 32;
+
+/// Busbar's own call id, from 16 bytes of the host's randomness: spelled on the stack, kept as
+/// one owned copy per placed call (the cold module's).
 #[must_use]
 pub fn call_id(random: &[u8; 16]) -> String {
-    let mut id = String::with_capacity(CALL_ID_PREFIX.len() + 32);
-    id.push_str(CALL_ID_PREFIX);
-    for b in random {
-        let _ = write!(id, "{b:02x}");
+    let mut id = [0u8; CALL_ID_LEN];
+    let (prefix, digits) = id.split_at_mut(CALL_ID_PREFIX.len());
+    prefix.copy_from_slice(CALL_ID_PREFIX.as_bytes());
+    for (pair, b) in digits.chunks_exact_mut(2).zip(random) {
+        pair[0] = HEX_DIGITS[usize::from(b >> 4)];
+        pair[1] = HEX_DIGITS[usize::from(b & 0x0f)];
     }
-    id
+    std::str::from_utf8(&id)
+        .map(crate::cold::owned)
+        .unwrap_or_default()
 }
 
-/// The `Location` of busbar's call `id`.
+/// The `Location` of busbar's call `id`, written once per placed call (the cold module's copy).
 #[must_use]
 pub fn call_location(id: &str) -> String {
-    format!("{CALLS_PATH}/{id}")
+    crate::cold::words(format_args!("{CALLS_PATH}/{id}"))
 }
 
 /// A call id in a `Location`: the last path segment that is one, less any query or fragment.
@@ -114,7 +114,7 @@ pub fn call_id_of(location: &str) -> Option<String> {
             seg.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
-        .map(str::to_string)
+        .map(crate::cold::owned)
 }
 
 #[cfg(test)]

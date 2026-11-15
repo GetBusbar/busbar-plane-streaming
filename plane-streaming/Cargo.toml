@@ -44,9 +44,6 @@ bytes = { workspace = true }
 # metadata URL
 # replace the path of the deployment's public URL and drop its query and fragment, parsed once.
 url = { workspace = true }
-# THE GATHERED MINT ANSWER IS WIPED (`request_unit::RequestUnit::far`): the far end's answer carries
-# the live `ek_` secret until the SDK captures it.
-zeroize = { workspace = true }
 # The one log line an unreadable usage report raises (`busbar_contract::diag_warn!`): the door's
 # call capture carries it to the plugin's host log, compiled in or dropped in.
 tracing = { workspace = true }
