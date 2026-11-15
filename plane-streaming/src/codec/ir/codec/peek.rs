@@ -2,10 +2,13 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! A FRAME READ FOR THE METER, NOT FOR ITS PAYLOAD.
+//!
+//! A frame is read into an [`Arena`] lent from the reading thread's one bump arena: its objects,
+//! arrays and escaped strings are laid out there, and the arena is reset and kept when the read
+//! is dropped, so after the first frames a read allocates nothing.
 
-use serde::de::{
-    Deserialize, DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor,
-};
+use bumpalo::Bump;
+use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
@@ -16,36 +19,118 @@ use std::fmt;
 pub const MAX_LITE_NODES: usize = 1 << 16;
 
 /// One JSON value, read as a whole-frame `serde_json::Value` read takes it, with its strings
-/// borrowed from the frame where they hold no escape.
+/// borrowed from the frame where they hold no escape and from the read's [`Arena`] where they
+/// do; its objects and arrays live in the arena. Nothing in it owns heap memory.
 #[derive(Debug)]
 pub enum Lite<'a> {
     /// A string.
     Str(Cow<'a, str>),
     /// An object's members, in the order written.
-    Obj(Vec<(Cow<'a, str>, Lite<'a>)>),
+    Obj(&'a [(Cow<'a, str>, Lite<'a>)]),
     /// An array.
-    Arr(Vec<Lite<'a>>),
+    Arr(&'a [Lite<'a>]),
     /// JSON `null` (ProtoJSON reads a null field as unset).
     Null,
     /// A boolean.
     Bool(bool),
     /// A number, where the reader hands it as one (a reader with `serde_json/arbitrary_precision`
     /// hands it as its one-member token object instead: [`Lite::count`] reads both).
-    Num(serde_json::Number),
+    Num(Num),
+}
+
+/// A number a reader handed as one, as the `serde_json::Number` it would read it into holds it.
+#[derive(Debug, Clone, Copy)]
+pub enum Num {
+    /// A whole number of no sign.
+    Unsigned(u64),
+    /// A whole number that may be negative.
+    Signed(i64),
+    /// A finite float.
+    Float(f64),
+}
+
+impl Num {
+    /// `serde_json::Number`'s `as_u64` and `as_f64` of this number.
+    fn readings(self) -> (Option<u64>, Option<f64>) {
+        match self {
+            Num::Unsigned(u) => (Some(u), Some(u as f64)),
+            Num::Signed(i) => (u64::try_from(i).ok(), Some(i as f64)),
+            Num::Float(f) => (None, Some(f)),
+        }
+    }
+}
+
+impl fmt::Display for Num {
+    /// As `serde_json::Number` prints it.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Num::Unsigned(u) => write!(f, "{u}"),
+            Num::Signed(i) => write!(f, "{i}"),
+            Num::Float(x) => match serde_json::Number::from_f64(x) {
+                Some(n) => write!(f, "{n}"),
+                None => f.write_str("null"),
+            },
+        }
+    }
+}
+
+thread_local! {
+    /// This thread's one frame-read arena, while no read holds it.
+    static ARENA: Cell<Option<Bump>> = const { Cell::new(None) };
+}
+
+/// The arena one frame read lays its values out in: this thread's arena, lent for the read and
+/// reset and handed back when this drops, its memory kept for the next read. A read nested in
+/// another (never on dev) is lent a fresh arena of its own.
+pub struct Arena(Bump);
+
+impl Arena {
+    /// This thread's arena, lent.
+    #[must_use]
+    pub fn lend() -> Self {
+        Self(ARENA.with(Cell::take).unwrap_or_default())
+    }
+}
+
+impl std::ops::Deref for Arena {
+    type Target = Bump;
+    fn deref(&self) -> &Bump {
+        &self.0
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        let mut bump = std::mem::take(&mut self.0);
+        bump.reset();
+        let _ = ARENA.try_with(|slot| slot.set(Some(bump)));
+    }
 }
 
 impl<'a> Lite<'a> {
-    /// `frame` read whole; `None` where a `Value` read of it fails, or where it holds more than
-    /// [`MAX_LITE_NODES`] values.
+    /// `frame` read whole, its values laid out in `arena`; `None` where a `Value` read of it
+    /// fails, or where it holds more than [`MAX_LITE_NODES`] values.
     #[must_use]
-    pub fn read(frame: &'a [u8]) -> Option<Self> {
+    pub fn read_in(frame: &'a [u8], arena: &'a Bump) -> Option<Self> {
         #[cfg(test)]
         crate::counts::bump(&crate::counts::LITE_READS);
         let budget = Cell::new(MAX_LITE_NODES);
         let mut de = serde_json::Deserializer::from_slice(frame);
-        let lite = LiteSeed(&budget).deserialize(&mut de).ok()?;
+        let lite = LiteSeed {
+            budget: &budget,
+            arena,
+        }
+        .deserialize(&mut de)
+        .ok()?;
         de.end().ok()?;
         Some(lite)
+    }
+
+    /// [`Self::read_in`] an arena of the read's own, kept for the test's life: the tests' reading.
+    #[cfg(test)]
+    #[must_use]
+    pub fn read(frame: &'a [u8]) -> Option<Self> {
+        Self::read_in(frame, Box::leak(Box::new(Bump::new())))
     }
 
     /// The one member `key` of an object: `Err` where the object names it more than once (a reader
@@ -96,7 +181,7 @@ impl<'a> Lite<'a> {
     #[must_use]
     pub fn as_number(&self) -> Option<(Option<u64>, Option<f64>)> {
         match self {
-            Lite::Num(n) => Some((n.as_u64(), n.as_f64())),
+            Lite::Num(n) => Some(n.readings()),
             _ => self.token_digits().map(|digits| {
                 (
                     digits.parse::<u64>().ok(),
@@ -181,7 +266,7 @@ fn spell(v: &Lite<'_>, w: &mut Cut<'_, '_>) -> fmt::Result {
             loop {
                 // The least name past `prev`, and the last member written under it.
                 let mut next: Option<(&str, &Lite<'_>)> = None;
-                for (k, value) in members {
+                for (k, value) in members.iter() {
                     let k: &str = k;
                     if prev.is_some_and(|p| k <= p) {
                         continue;
@@ -243,59 +328,62 @@ fn spell_str(s: &str, w: &mut Cut<'_, '_>) -> fmt::Result {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ambiguous;
 
-impl<'de> Deserialize<'de> for Lite<'de> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let budget = Cell::new(MAX_LITE_NODES);
-        LiteSeed(&budget).deserialize(d)
+/// Spend one value of a frame's `budget`, or refuse the frame once it is spent.
+fn spend<E: Error>(budget: &Cell<usize>) -> Result<(), E> {
+    match budget.get().checked_sub(1) {
+        Some(left) => {
+            budget.set(left);
+            Ok(())
+        }
+        None => Err(E::custom("a frame of more values than the meter reads")),
     }
 }
 
-/// One value read under a frame's shared budget of values ([`MAX_LITE_NODES`]).
-struct LiteSeed<'b>(&'b Cell<usize>);
+/// One value read under a frame's shared budget of values ([`MAX_LITE_NODES`]), laid out in
+/// the read's arena.
+#[derive(Clone, Copy)]
+struct LiteSeed<'b, 'a> {
+    budget: &'b Cell<usize>,
+    arena: &'a Bump,
+}
 
-impl<'de> DeserializeSeed<'de> for LiteSeed<'_> {
-    type Value = Lite<'de>;
+impl<'a> DeserializeSeed<'a> for LiteSeed<'_, 'a> {
+    type Value = Lite<'a>;
 
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_any(LiteVisitor(self.0))
+    fn deserialize<D: Deserializer<'a>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(LiteVisitor(self))
     }
 }
 
-struct LiteVisitor<'b>(&'b Cell<usize>);
+struct LiteVisitor<'b, 'a>(LiteSeed<'b, 'a>);
 
-impl LiteVisitor<'_> {
+impl LiteVisitor<'_, '_> {
     /// Spend one value of the frame's budget, or refuse the frame once it is spent.
     fn spend<E: Error>(&self) -> Result<(), E> {
-        match self.0.get().checked_sub(1) {
-            Some(left) => {
-                self.0.set(left);
-                Ok(())
-            }
-            None => Err(E::custom("a frame of more values than the meter reads")),
-        }
+        spend(self.0.budget)
     }
 }
 
-impl<'de> Visitor<'de> for LiteVisitor<'_> {
-    type Value = Lite<'de>;
+impl<'a> Visitor<'a> for LiteVisitor<'_, 'a> {
+    type Value = Lite<'a>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON value")
     }
 
-    fn visit_borrowed_str<E: Error>(self, v: &'de str) -> Result<Self::Value, E> {
+    fn visit_borrowed_str<E: Error>(self, v: &'a str) -> Result<Self::Value, E> {
         self.spend::<E>()?;
         Ok(Lite::Str(Cow::Borrowed(v)))
     }
 
+    /// A string the reader unescaped: laid out in the arena.
     fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
         self.spend::<E>()?;
-        Ok(Lite::Str(Cow::Owned(v.to_owned())))
+        Ok(Lite::Str(Cow::Borrowed(self.0.arena.alloc_str(v))))
     }
 
     fn visit_string<E: Error>(self, v: String) -> Result<Self::Value, E> {
-        self.spend::<E>()?;
-        Ok(Lite::Str(Cow::Owned(v)))
+        self.visit_str(&v)
     }
 
     fn visit_bool<E: Error>(self, v: bool) -> Result<Self::Value, E> {
@@ -305,19 +393,21 @@ impl<'de> Visitor<'de> for LiteVisitor<'_> {
 
     fn visit_i64<E: Error>(self, v: i64) -> Result<Self::Value, E> {
         self.spend::<E>()?;
-        Ok(Lite::Num(v.into()))
+        Ok(Lite::Num(Num::Signed(v)))
     }
 
     fn visit_u64<E: Error>(self, v: u64) -> Result<Self::Value, E> {
         self.spend::<E>()?;
-        Ok(Lite::Num(v.into()))
+        Ok(Lite::Num(Num::Unsigned(v)))
     }
 
     fn visit_f64<E: Error>(self, v: f64) -> Result<Self::Value, E> {
         self.spend::<E>()?;
-        serde_json::Number::from_f64(v)
-            .map(Lite::Num)
-            .ok_or_else(|| E::custom("a number JSON cannot hold"))
+        if v.is_finite() {
+            Ok(Lite::Num(Num::Float(v)))
+        } else {
+            Err(E::custom("a number JSON cannot hold"))
+        }
     }
 
     fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
@@ -325,26 +415,212 @@ impl<'de> Visitor<'de> for LiteVisitor<'_> {
         Ok(Lite::Null)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+    fn visit_seq<A: SeqAccess<'a>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         self.spend::<A::Error>()?;
-        let mut out = Vec::new();
-        while let Some(v) = seq.next_element_seed(LiteSeed(self.0))? {
-            out.push(v);
+        let mut items = bumpalo::collections::Vec::new_in(self.0.arena);
+        while let Some(v) = seq.next_element_seed(self.0)? {
+            items.push(v);
         }
-        Ok(Lite::Arr(out))
+        Ok(Lite::Arr(items.into_bump_slice()))
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+    fn visit_map<A: MapAccess<'a>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         self.spend::<A::Error>()?;
-        let mut out = Vec::new();
-        while let Some(k) = map.next_key_seed(LiteSeed(self.0))? {
+        let mut members = bumpalo::collections::Vec::new_in(self.0.arena);
+        while let Some(k) = map.next_key_seed(self.0)? {
             let Lite::Str(k) = k else {
                 return Err(A::Error::custom("a member name that is not a string"));
             };
-            let v = map.next_value_seed(LiteSeed(self.0))?;
-            out.push((k, v));
+            let v = map.next_value_seed(self.0)?;
+            members.push((k, v));
         }
-        Ok(Lite::Obj(out))
+        Ok(Lite::Obj(members.into_bump_slice()))
+    }
+}
+
+/// One value walked under a budget of values as [`LiteSeed`] reads it (the same grammar, the same
+/// budget), and kept nowhere.
+#[derive(Clone, Copy)]
+struct Skim<'b>(&'b Cell<usize>);
+
+impl<'de> DeserializeSeed<'de> for Skim<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Skim<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_str<E: Error>(self, _: &str) -> Result<(), E> {
+        spend(self.0)
+    }
+
+    fn visit_bool<E: Error>(self, _: bool) -> Result<(), E> {
+        spend(self.0)
+    }
+
+    fn visit_i64<E: Error>(self, _: i64) -> Result<(), E> {
+        spend(self.0)
+    }
+
+    fn visit_u64<E: Error>(self, _: u64) -> Result<(), E> {
+        spend(self.0)
+    }
+
+    fn visit_f64<E: Error>(self, v: f64) -> Result<(), E> {
+        spend(self.0)?;
+        if v.is_finite() {
+            Ok(())
+        } else {
+            Err(E::custom("a number JSON cannot hold"))
+        }
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<(), E> {
+        spend(self.0)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        spend(self.0)?;
+        while seq.next_element_seed(self)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        spend(self.0)?;
+        while map.next_key_seed(SkimText(self.0))?.is_some() {
+            map.next_value_seed(self)?;
+        }
+        Ok(())
+    }
+}
+
+/// A member name walked under a budget of values as [`LiteSeed`] reads one, and kept nowhere.
+/// Anything but a string is refused.
+#[derive(Clone, Copy)]
+struct SkimText<'b>(&'b Cell<usize>);
+
+impl<'de> DeserializeSeed<'de> for SkimText<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SkimText<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E: Error>(self, _: &str) -> Result<(), E> {
+        spend(self.0)
+    }
+}
+
+/// One string read under a budget of values as [`LiteSeed`] reads a member name: borrowed from
+/// the frame where it holds no escape; one that does is copied (an escaped member name or `type`
+/// is no dialect's: the cold module's copy). Anything but a string is refused.
+#[derive(Clone, Copy)]
+struct Text<'b>(&'b Cell<usize>);
+
+impl<'de> DeserializeSeed<'de> for Text<'_> {
+    type Value = Cow<'de, str>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Text<'_> {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_borrowed_str<E: Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        spend(self.0)?;
+        Ok(Cow::Borrowed(v))
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
+        spend(self.0)?;
+        Ok(Cow::Owned(crate::cold::owned(v)))
+    }
+
+    fn visit_string<E: Error>(self, v: String) -> Result<Self::Value, E> {
+        spend(self.0)?;
+        Ok(Cow::Owned(v))
+    }
+}
+
+/// A head's `type` value, read under a budget of values as [`LiteSeed`] reads it: the string it
+/// is, or `None` for any other value (walked and kept nowhere).
+#[derive(Clone, Copy)]
+struct TypeSeed<'b>(&'b Cell<usize>);
+
+impl<'de> DeserializeSeed<'de> for TypeSeed<'_> {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+/// Every value that is not a string is walked as [`Skim`] walks it, and is no `type`.
+macro_rules! no_type {
+    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
+        $(
+            fn $name<E: Error>(self, $($arg: $ty),*) -> Result<Self::Value, E> {
+                Skim(self.0).$name::<E>($($arg),*).map(|()| None)
+            }
+        )*
+    };
+}
+
+impl<'de> Visitor<'de> for TypeSeed<'_> {
+    type Value = Option<Cow<'de, str>>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_borrowed_str<E: Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        Text(self.0).visit_borrowed_str(v).map(Some)
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
+        Text(self.0).visit_str(v).map(Some)
+    }
+
+    fn visit_string<E: Error>(self, v: String) -> Result<Self::Value, E> {
+        Text(self.0).visit_string(v).map(Some)
+    }
+
+    no_type! {
+        visit_bool(v: bool);
+        visit_i64(v: i64);
+        visit_u64(v: u64);
+        visit_f64(v: f64);
+        visit_unit();
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        Skim(self.0).visit_seq(seq).map(|()| None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        Skim(self.0).visit_map(map).map(|()| None)
     }
 }
 
@@ -390,8 +666,10 @@ impl<'a> Head<'a> {
 
 /// What a head read does with each top-level member name, in the order written.
 pub(crate) trait HeadKeys<'a> {
-    /// One more member name.
+    /// One more member name, borrowed from the frame.
     fn push(&mut self, key: Cow<'a, str>);
+    /// One more member name the reader unescaped, lent for this call only.
+    fn push_lent(&mut self, key: &str);
     /// How many member names were pushed.
     fn count(&self) -> usize;
 }
@@ -401,6 +679,9 @@ pub(crate) trait HeadKeys<'a> {
 impl<'a> HeadKeys<'a> for Vec<Cow<'a, str>> {
     fn push(&mut self, key: Cow<'a, str>) {
         Vec::push(self, key);
+    }
+    fn push_lent(&mut self, key: &str) {
+        Vec::push(self, Cow::Owned(key.to_owned()));
     }
     fn count(&self) -> usize {
         self.len()
@@ -418,6 +699,10 @@ impl<'a> HeadKeys<'a> for Named<'_> {
     fn push(&mut self, key: Cow<'a, str>) {
         self.count += 1;
         self.any |= self.names.contains(&key.as_ref());
+    }
+    fn push_lent(&mut self, key: &str) {
+        self.count += 1;
+        self.any |= self.names.contains(&key);
     }
     fn count(&self) -> usize {
         self.count
@@ -463,38 +748,71 @@ impl<'de, K: HeadKeys<'de>> Visitor<'de> for HeadVisitor<K> {
             keys: self.0,
             ty: None,
         };
-        while let Some(k) = map.next_key::<Lite<'de>>()? {
-            let Lite::Str(k) = k else {
-                return Err(A::Error::custom("a member name that is not a string"));
-            };
-            if k == "type" {
-                head.ty = match map.next_value::<Lite<'de>>()? {
-                    Lite::Str(t) => Some(t),
-                    _ => None,
-                };
+        while let Some(is_type) = map.next_key_seed(KeySeed {
+            keys: &mut head.keys,
+        })? {
+            if is_type {
+                head.ty = map.next_value_seed(TypeSeed(&Cell::new(MAX_LITE_NODES)))?;
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
-            if head.keys.count() >= MAX_LITE_NODES {
-                return Err(A::Error::custom("too many frame members"));
-            }
-            head.keys.push(k);
         }
         Ok(head)
     }
 }
 
+/// One member name of a head, handed to its [`HeadKeys`] as it is read (one the reader unescaped
+/// only lent, never copied); answers whether it is `type`. A name past [`MAX_LITE_NODES`] of
+/// them refuses the frame.
+struct KeySeed<'k, K> {
+    keys: &'k mut K,
+}
+
+impl<'de, K: HeadKeys<'de>> DeserializeSeed<'de> for KeySeed<'_, K> {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de, K: HeadKeys<'de>> Visitor<'de> for KeySeed<'_, K> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a member name")
+    }
+
+    fn visit_borrowed_str<E: Error>(self, v: &'de str) -> Result<bool, E> {
+        if self.keys.count() >= MAX_LITE_NODES {
+            return Err(E::custom("too many frame members"));
+        }
+        self.keys.push(Cow::Borrowed(v));
+        Ok(v == "type")
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<bool, E> {
+        if self.keys.count() >= MAX_LITE_NODES {
+            return Err(E::custom("too many frame members"));
+        }
+        self.keys.push_lent(v);
+        Ok(v == "type")
+    }
+}
+
 /// The top-level member `key` of `frame`, the last one written (as [`Lite::get`] answers it), read
-/// exactly as [`Lite::read`] reads the frame: `None` where that read fails (the same grammar, the
-/// same budget of values), `Some(None)` where the frame names no such member or is not an object.
-/// Only the member is kept: no other member of the object is held.
+/// exactly as [`Lite::read_in`] reads the frame: `None` where that read fails (the same grammar,
+/// the same budget of values), `Some(None)` where the frame names no such member or is not an
+/// object. Only the member is kept, laid out in `arena`: every other value is walked and held
+/// nowhere.
 #[must_use]
-pub fn member<'a>(frame: &'a [u8], key: &str) -> Option<Option<Lite<'a>>> {
+pub fn member_in<'a>(frame: &'a [u8], key: &str, arena: &'a Bump) -> Option<Option<Lite<'a>>> {
     let budget = Cell::new(MAX_LITE_NODES);
     let mut de = serde_json::Deserializer::from_slice(frame);
     let member = MemberSeed {
         budget: &budget,
         key,
+        arena,
     }
     .deserialize(&mut de)
     .ok()?;
@@ -502,42 +820,48 @@ pub fn member<'a>(frame: &'a [u8], key: &str) -> Option<Option<Lite<'a>>> {
     Some(member)
 }
 
-/// One whole frame read under [`Lite::read`]'s budget, keeping only its top-level member `key`.
-struct MemberSeed<'b, 'k> {
-    budget: &'b Cell<usize>,
-    key: &'k str,
+/// [`member_in`] an arena of the read's own, kept for the test's life: the tests' reading.
+#[cfg(test)]
+#[must_use]
+pub fn member<'a>(frame: &'a [u8], key: &str) -> Option<Option<Lite<'a>>> {
+    member_in(frame, key, Box::leak(Box::new(Bump::new())))
 }
 
-impl<'de> DeserializeSeed<'de> for MemberSeed<'_, '_> {
-    type Value = Option<Lite<'de>>;
+/// One whole frame read under [`Lite::read_in`]'s budget, keeping only its top-level member `key`.
+struct MemberSeed<'b, 'k, 'a> {
+    budget: &'b Cell<usize>,
+    key: &'k str,
+    arena: &'a Bump,
+}
 
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+impl<'a> DeserializeSeed<'a> for MemberSeed<'_, '_, 'a> {
+    type Value = Option<Lite<'a>>;
+
+    fn deserialize<D: Deserializer<'a>>(self, d: D) -> Result<Self::Value, D::Error> {
         d.deserialize_any(self)
     }
 }
 
-/// Every value that is not an object is read as [`LiteVisitor`] reads it, and names no member.
+/// Every value that is not an object is walked as [`Skim`] walks it, and names no member.
 macro_rules! not_an_object {
     ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
         $(
             fn $name<E: Error>(self, $($arg: $ty),*) -> Result<Self::Value, E> {
-                LiteVisitor(self.budget).$name::<E>($($arg),*).map(|_| None)
+                Skim(self.budget).$name::<E>($($arg),*).map(|()| None)
             }
         )*
     };
 }
 
-impl<'de> Visitor<'de> for MemberSeed<'_, '_> {
-    type Value = Option<Lite<'de>>;
+impl<'a> Visitor<'a> for MemberSeed<'_, '_, 'a> {
+    type Value = Option<Lite<'a>>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON value")
     }
 
     not_an_object! {
-        visit_borrowed_str(v: &'de str);
         visit_str(v: &str);
-        visit_string(v: String);
         visit_bool(v: bool);
         visit_i64(v: i64);
         visit_u64(v: u64);
@@ -545,23 +869,57 @@ impl<'de> Visitor<'de> for MemberSeed<'_, '_> {
         visit_unit();
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-        LiteVisitor(self.budget).visit_seq(seq).map(|_| None)
+    fn visit_seq<A: SeqAccess<'a>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        Skim(self.budget).visit_seq(seq).map(|()| None)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        LiteVisitor(self.budget).spend::<A::Error>()?;
+    fn visit_map<A: MapAccess<'a>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        spend::<A::Error>(self.budget)?;
+        let seed = LiteSeed {
+            budget: self.budget,
+            arena: self.arena,
+        };
         let mut kept = None;
-        while let Some(k) = map.next_key_seed(LiteSeed(self.budget))? {
-            let Lite::Str(k) = k else {
-                return Err(A::Error::custom("a member name that is not a string"));
-            };
-            let v = map.next_value_seed(LiteSeed(self.budget))?;
-            if k == self.key {
-                kept = Some(v);
+        while let Some(is_key) = map.next_key_seed(NameIs {
+            budget: self.budget,
+            key: self.key,
+        })? {
+            if is_key {
+                kept = Some(map.next_value_seed(seed)?);
+            } else {
+                map.next_value_seed(Skim(self.budget))?;
             }
         }
         Ok(kept)
+    }
+}
+
+/// A member name read under a budget of values as [`LiteSeed`] reads one, answering whether it
+/// is `key`, and kept nowhere. Anything but a string is refused.
+#[derive(Clone, Copy)]
+struct NameIs<'b, 'k> {
+    budget: &'b Cell<usize>,
+    key: &'k str,
+}
+
+impl<'de> DeserializeSeed<'de> for NameIs<'_, '_> {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NameIs<'_, '_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a member name")
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<bool, E> {
+        spend(self.budget)?;
+        Ok(v == self.key)
     }
 }
 

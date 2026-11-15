@@ -3,7 +3,7 @@
 
 //! The session pump: what one live session does with each frame, in both directions, sans I/O.
 
-use crate::codec::ir::codec::peek::{Head, Lite};
+use crate::codec::ir::codec::peek::{Arena, Head, Lite};
 use crate::codec::ir::codec::{DuplexReader, Metered, WireEvent};
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::media::AudioFormat;
@@ -154,7 +154,8 @@ where
 
         // A frame the meter cannot read (not JSON, or more values than it reads) is never
         // relayed: whatever audio it carries could not be counted.
-        let Some(read) = Lite::read(frame) else {
+        let arena = Arena::lend();
+        let Some(read) = Lite::read_in(frame, &arena) else {
             self.dropped("it is not a JSON frame the meter reads");
             return None;
         };

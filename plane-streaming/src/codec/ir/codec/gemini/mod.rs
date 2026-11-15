@@ -3,7 +3,7 @@
 
 //! The second dialect, Google **Gemini Live** (`BidiGenerateContent`): what a session meters off each frame.
 
-use super::peek::{base64_len_any_alphabet, Head, Lite};
+use super::peek::{base64_len_any_alphabet, Arena, Head, Lite};
 use super::{usage_floor, usage_object, DuplexReader, Metered, Unreadable};
 use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
@@ -151,7 +151,7 @@ fn check_usage<'l, 'a>(um: &'l Lite<'a>) -> Result<(), Unreadable<'l, 'a>> {
         let Lite::Arr(items) = value else {
             return Err(Unreadable::Said("Gemini token details is not an array"));
         };
-        for item in items {
+        for item in items.iter() {
             if !matches!(item, Lite::Obj(_)) || item.as_number().is_some() {
                 return Err(Unreadable::Said("Gemini token detail is not an object"));
             }
@@ -174,7 +174,7 @@ fn proto_field<'l, 'a>(top: &'l Lite<'a>, names: &[&str]) -> Option<&'l Lite<'a>
 /// The `*TokensDetails` array `names` names in a usage report [`check_usage`] judged.
 fn details<'l, 'a>(um: &'l Lite<'a>, names: &[&str]) -> &'l [Lite<'a>] {
     match proto_field(um, names) {
-        Some(Lite::Arr(items)) => items,
+        Some(Lite::Arr(items)) => *items,
         _ => &[],
     }
 }
@@ -270,7 +270,8 @@ impl DuplexReader for GeminiLiveCodec {
         if !metered {
             return;
         }
-        let Some(top) = Lite::read(frame) else {
+        let arena = Arena::lend();
+        let Some(top) = Lite::read_in(frame, &arena) else {
             // Valid JSON the meter will not read whole (more values than it reads) may carry a
             // usage report: it bills the floor. Bytes that are not JSON at all are said, once each.
             if serde_json::from_slice::<serde::de::IgnoredAny>(frame).is_ok() {
@@ -314,7 +315,7 @@ impl DuplexReader for GeminiLiveCodec {
         }
 
         if let Lite::Obj(members) = top {
-            for (key, value) in members {
+            for (key, value) in members.iter() {
                 if matches!(key.as_ref(), "realtimeInput" | "realtime_input")
                     && !matches!(value, Lite::Null)
                     && !std::ptr::eq(value, ri)
@@ -336,12 +337,12 @@ fn realtime_audio(
         return Err(Unmeterable);
     };
 
-    for (key, value) in members {
+    for (key, value) in members.iter() {
         match (key.as_ref(), value) {
             ("audio", Lite::Null) | ("mediaChunks" | "media_chunks", Lite::Null) => {}
             ("audio", value) => validate_blob(value)?,
             ("mediaChunks" | "media_chunks", Lite::Arr(chunks)) => {
-                for chunk in chunks {
+                for chunk in chunks.iter() {
                     validate_blob(chunk)?;
                 }
             }
@@ -350,12 +351,12 @@ fn realtime_audio(
         }
     }
     let chunks = match proto_member(ri, &["mediaChunks", "media_chunks"])? {
-        Some((_, Lite::Arr(chunks))) => chunks.as_slice(),
+        Some((_, Lite::Arr(chunks))) => *chunks,
         Some(_) => return Err(Unmeterable),
         None => &[],
     };
     let audio = proto_member(ri, &["audio"])?;
-    for chunk in chunks {
+    for chunk in chunks.iter() {
         if is_audio(chunk)? {
             if audio.is_some() {
                 return Err(Unmeterable);
@@ -405,13 +406,13 @@ fn client_audio(
 ) -> Result<(), crate::splice::Unmeterable> {
     use crate::splice::Unmeterable;
     let turns = match proto_member(content, &["turns"])? {
-        Some((_, Lite::Arr(turns))) => turns.as_slice(),
+        Some((_, Lite::Arr(turns))) => *turns,
         Some(_) => return Err(Unmeterable),
         None => &[],
     };
     for turn in turns {
         let parts = match proto_member(turn, &["parts"])? {
-            Some((_, Lite::Arr(parts))) => parts.as_slice(),
+            Some((_, Lite::Arr(parts))) => *parts,
             Some(_) => return Err(Unmeterable),
             None => &[],
         };
@@ -471,7 +472,7 @@ fn validate_blob(blob: &Lite<'_>) -> Result<(), crate::splice::Unmeterable> {
     let Lite::Obj(members) = blob else {
         return Err(Unmeterable);
     };
-    for (key, value) in members {
+    for (key, value) in members.iter() {
         if key == "data" {
             if let Lite::Str(data) = value {
                 if base64_len_any_alphabet(data).is_none() {
@@ -523,7 +524,7 @@ fn proto_text<'a, 'frame>(
     names: &[&str],
 ) -> Result<&'a str, crate::splice::Unmeterable> {
     if let Lite::Obj(members) = top {
-        for (key, value) in members {
+        for (key, value) in members.iter() {
             if names.contains(&key.as_ref()) && !matches!(value, Lite::Str(_) | Lite::Null) {
                 return Err(crate::splice::Unmeterable);
             }

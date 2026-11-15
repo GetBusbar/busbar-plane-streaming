@@ -12,7 +12,7 @@ use busbar_contract::media::base64_decode;
 use busbar_contract::media::base64_encode;
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::codec::ir::codec::peek::{base64_len, member, Head, Lite};
+use crate::codec::ir::codec::peek::{base64_len, member_in, Arena, Head, Lite};
 use crate::codec::ir::codec::{wire, WireEvent};
 
 /// The most characters of a carrier-chosen string a log line repeats.
@@ -467,7 +467,8 @@ impl TwilioBridge {
     /// Read one caller frame. A start with no stream id, or in another media format, is refused; so is malformed media.
     #[allow(clippy::wrong_self_convention)]
     pub fn from_caller(&mut self, frame: &[u8]) -> CallerStep {
-        let Some(top) = Lite::read(frame) else {
+        let arena = Arena::lend();
+        let Some(top) = Lite::read_in(frame, &arena) else {
             return refused(&TwilioError::Malformed);
         };
         if top.str_at("event") == "media" {
@@ -611,7 +612,8 @@ impl TwilioBridge {
         match kind {
             "response.output_audio.delta" | "response.audio.delta" => {
                 // The frame is read whole (as `Lite::read` reads it), keeping only its `delta`.
-                let audio = match member(frame, "delta")? {
+                let arena = Arena::lend();
+                let audio = match member_in(frame, "delta", &arena)? {
                     Some(Lite::Str(audio)) if base64_len(&audio).is_some() => Some(audio),
                     _ => None,
                 };
