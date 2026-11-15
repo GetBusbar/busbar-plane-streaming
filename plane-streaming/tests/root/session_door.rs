@@ -334,6 +334,14 @@ pub(crate) mod session_door {
         (port, heard)
     }
 
+    /// The gate hook these cells stage: core's in-tree HTTP-calling hook-kind double
+    /// (`plugin-loader/tests/fixtures/http_hook_door.rs`), never a sibling plugin. It POSTs each op
+    /// to the cell's own in-process target ([`global_gate`]) and lowers the target's JSON reply
+    /// through the SDK's shared reply lowering, so the cell scripts the verdict itself.
+    fn gate_hook_library() -> std::path::PathBuf {
+        crate::root::test_plugins::http_hook_library()
+    }
+
     async fn global_gate(
         reply: serde_json::Value,
         armed: Arc<std::sync::atomic::AtomicBool>,
@@ -358,10 +366,7 @@ pub(crate) mod session_door {
             }),
         );
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let path = std::path::PathBuf::from(
-            std::env::var_os("BUSBAR_TEST_WEBREQUEST_CDYLIB")
-                .expect("BUSBAR_TEST_WEBREQUEST_CDYLIB names the actual built hook"),
-        );
+        let path = gate_hook_library();
         let statement = crate::root::loader::dispatch::rendering_of_library(&path)
             .expect("the actual hook statement reads")
             .expect("the actual hook exports its statement");
@@ -871,10 +876,7 @@ pub(crate) mod session_door {
         std::fs::write(directory.join("store.tar.gz"), archive)
             .expect("stage the actual store archive");
         if !opts.hooks.is_empty() {
-            let path = std::path::PathBuf::from(
-                std::env::var_os("BUSBAR_TEST_WEBREQUEST_CDYLIB")
-                    .expect("BUSBAR_TEST_WEBREQUEST_CDYLIB names the actual built hook"),
-            );
+            let path = gate_hook_library();
             let statement = crate::root::loader::dispatch::rendering_of_library(&path)
                 .expect("the actual hook statement reads")
                 .expect("the actual hook exports its statement");
@@ -896,7 +898,7 @@ pub(crate) mod session_door {
                 &library,
             );
             std::fs::write(directory.join("hook.tar.gz"), archive)
-                .expect("stage the actual webrequest hook");
+                .expect("stage the hook-kind double");
         }
         let settings = crate::root::test_plugins::application_store_settings(&directory);
         let signing_file = directory.join("signing.key");
