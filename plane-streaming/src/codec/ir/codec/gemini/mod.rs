@@ -174,7 +174,7 @@ fn proto_field<'l, 'a>(top: &'l Lite<'a>, names: &[&str]) -> Option<&'l Lite<'a>
 /// The `*TokensDetails` array `names` names in a usage report [`check_usage`] judged.
 fn details<'l, 'a>(um: &'l Lite<'a>, names: &[&str]) -> &'l [Lite<'a>] {
     match proto_field(um, names) {
-        Some(Lite::Arr(items)) => *items,
+        Some(Lite::Arr(items)) => items,
         _ => &[],
     }
 }
