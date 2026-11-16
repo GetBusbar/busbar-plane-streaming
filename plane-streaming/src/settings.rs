@@ -58,8 +58,15 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
     else {
         return Err("streams settings: must be an object".to_owned());
     };
-    // Core's value: the plane never reads it from the operator's bag.
-    bag.remove(PUBLIC_URL_KEY);
+    // Core's value: the plane never reads it from the operator's bag, but the bag still holds to the
+    // grammar the schema states for it (a string or null).
+    if let Some(url) = bag.remove(PUBLIC_URL_KEY) {
+        if !(url.is_string() || url.is_null()) {
+            return Err(format!(
+                "streams settings: `{PUBLIC_URL_KEY}` must be a string or null"
+            ));
+        }
+    }
     let mut converted = false;
     let mut section = match bag.remove(SECTION) {
         Some(section) => {

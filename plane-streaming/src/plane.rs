@@ -171,6 +171,12 @@ struct Live {
     attach: Option<String>,
     /// The far end accepted the session: its fee unit is incurred.
     accepted: bool,
+    /// The client has its 101: the upgrade is committed and the session continues on the adopted
+    /// socket. Until then every answer may still be an attempt verdict or the client's refusal.
+    committed: bool,
+    /// The far end refused this attempt's upgrade and the plane told core so (ATTEMPT): the rest of
+    /// that attempt's exchange is not the session's, until core dials the next attempt.
+    refused_attempt: bool,
     /// The session is over: no frame is relayed after it.
     ended: bool,
 }
@@ -427,6 +433,21 @@ fn read_head(bytes: &[u8]) -> (u32, Option<String>) {
 /// The far end accepted the upgrade or the call.
 fn accepted_status(status: u32) -> bool {
     (101..300).contains(&status)
+}
+
+/// The attempt verdict and failure class for a far end that refused a socket door's upgrade with
+/// `status`: a refused credential or spent account marks the member down (HARD); any other refusal
+/// is this member's failure of this request, and another member may serve it (RETRY).
+fn attempt_verdict(status: u32) -> (u32, u32) {
+    match status {
+        401 | 403 => (p::ATT_HARD, p::FC_AUTH),
+        402 => (p::ATT_HARD, p::FC_BILLING),
+        429 => (p::ATT_RETRY, p::FC_RATE_LIMIT),
+        408 | 504 => (p::ATT_RETRY, p::FC_TIMEOUT),
+        503 => (p::ATT_RETRY, p::FC_OVERLOADED),
+        500..=599 => (p::ATT_RETRY, p::FC_SERVER),
+        _ => (p::ATT_RETRY, p::FC_PROTOCOL),
+    }
 }
 
 /// A dialect word that names `door`'s provider protocol (or the realtime dialect it is spoken as).
@@ -697,15 +718,9 @@ impl Streaming {
                 return Err(Fail::refused_because(refused::R_CONFIG, why.to_owned()));
             }
         }
-        // An upgrade route's commit: the plane answers 101, and the same session continues on the
-        // adopted socket; core then picks the member and calls `upstream`.
-        out.put_pod(
-            t::RESPOND,
-            &p::Respond {
-                status: 101,
-                flags: 0,
-            },
-        )?;
+        // FORWARD: core picks the member and calls `upstream`. The upgrade route's commit, RESPOND(101),
+        // is the answer to the far end's acceptance (the attempt rule): a request answer never carries
+        // both a FORWARD and a to-client record (IF §8.6, FAULT BadRecords naming FORWARD).
         out.put_pod(
             t::FORWARD,
             &p::Forward {
@@ -724,6 +739,8 @@ impl Streaming {
                 unit: None,
                 attach,
                 accepted: false,
+                committed: false,
+                refused_attempt: false,
                 ended: false,
             })),
         })
@@ -992,11 +1009,44 @@ impl Streaming {
                     finish(out)?;
                 }
             }
+            // The rest of an attempt the far end refused is not the session's: core walks on.
+            p::FROM_UPSTREAM if live.refused_attempt => {}
             p::FROM_UPSTREAM if flags & p::P_HEAD != 0 => {
                 let (status, _) = read_head(bytes);
                 if !accepted_status(status) {
-                    live.ended = true;
-                    return finish(out).map_err(Fail::from);
+                    if live.committed {
+                        live.ended = true;
+                        return finish(out).map_err(Fail::from);
+                    }
+                    // Before the commit a refusal is this attempt's, not the client's: core dials the
+                    // next member or answers P_EXHAUSTED, and nothing reaches the client until then.
+                    live.refused_attempt = true;
+                    let (verdict, class) = attempt_verdict(status);
+                    out.put_pod_tail(
+                        t::ATTEMPT,
+                        &p::AttemptRec {
+                            verdict,
+                            class,
+                            retry_after_s: 0,
+                        },
+                        crate::cold::words(format_args!(
+                            "the far end refused the upgrade (status {status})"
+                        ))
+                        .as_bytes(),
+                    )?;
+                    return Ok(());
+                }
+                // The far end accepted: the client's upgrade commits now (ATT_OK implied), and the
+                // same session continues on the adopted socket.
+                if !live.committed {
+                    out.put_pod(
+                        t::RESPOND,
+                        &p::Respond {
+                            status: 101,
+                            flags: 0,
+                        },
+                    )?;
+                    live.committed = true;
                 }
                 live.accepted = true;
                 // The native sockets are told the locked session as the far end accepts them; the
@@ -1051,7 +1101,25 @@ impl Streaming {
                 }
                 Self::live_usage(live, out)?;
                 live.ended = true;
-                finish(out)?;
+                if live.committed || flags & p::P_CLIENT_GONE != 0 {
+                    finish(out)?;
+                } else {
+                    // The client never had its 101: it is told why (core's refusal when core gave
+                    // up on every member, else the far end's failure), then the session ends.
+                    let (status, body) = match first::<p::RefusalRec>(bytes, t::REFUSAL) {
+                        Some((refusal, text)) => (
+                            refusal.status,
+                            reply::refusal_render(
+                                refusal.status,
+                                refusal.code,
+                                std::str::from_utf8(text).unwrap_or_default(),
+                            ),
+                        ),
+                        None => (reply::CALL_FAILED_STATUS, reply::call_failed(0)),
+                    };
+                    respond_json(out, status, &body)?;
+                    out.put(t::FINISH, &[])?;
+                }
             }
             _ => {}
         }
@@ -1111,6 +1179,7 @@ impl Plane for Streaming {
                 let locked = self.cfg.wire_session(live.locked.clone(), wire);
                 live.unit = Some(Unit::open(live.door, locked));
                 live.accepted = false;
+                live.refused_attempt = false;
                 let model = wire.or(self.cfg.session.model.as_deref());
                 let path = dial_target(
                     target.base_path.get(),
