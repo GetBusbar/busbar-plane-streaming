@@ -99,8 +99,7 @@ pub(crate) fn usage_object<'l, 'a>(
 
 /// What an unreadable usage report bills (spend is always attributed and nothing is silent): the byte-derived floor is attributed to output text.
 pub(crate) fn usage_floor(report_len: usize, message: impl fmt::Display) -> IrDuplexUsage {
-    busbar_contract::diag_warn!(
-        busbar_contract::diagnostic::USAGE_TAP_DECODE_FAILED,
+    tracing::warn!(
         delivered = report_len,
         "{message}: usage is unreadable; billing the floor estimate, never 0"
     );

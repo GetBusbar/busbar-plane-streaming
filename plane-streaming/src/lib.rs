@@ -3,117 +3,45 @@
 //!
 //! ## What this crate is
 //!
-//! The plane's door ([`door`]) and everything it answers with: the Statement tail and the
-//! per-generation snapshot, the driver answers for the one-request doors ([`driven`]), and one live
-//! session as the driver serves it ([`session_unit`] over the frame pump [`session_pump`]). The
-//! meter's reads of each dialect (OpenAI Realtime, Gemini Live) and the session config they lock
-//! are this crate's own `codec` module; the
+//! The plane as a MIN-3 `kind: plane` plugin: [`plane::Streaming`] implements the SDK's `Open` and
+//! `Plane` traits, and [`PLUGIN`] is the header a build that links this crate registers and the
+//! cdylib twin exports as its one symbol. Everything the plane answers with is here: the doors
+//! ([`door`]), the settings and their one migration ([`settings`]), the words a client is answered in
+//! ([`reply`]), the calls busbar brokered ([`calls`]), and one live session as the driver serves it
+//! (`session_unit` over the frame pump `session_pump`). The meter's reads of each dialect (OpenAI
+//! Realtime, Gemini Live) and the session config they lock are this crate's own `codec` module; the
 //! Twilio Media Streams envelope is [`codec::topology::twilio`]. No wire format is written twice.
 //!
 //! ## What this crate is not
 //!
-//! It holds no governance, no breaker, no hook seat and no arithmetic over a metered quantity. Those
-//! are units, on the far side of the kernel from a plane. The metering method here returns
-//! LOCATORS — the class and the quantity the codec (or this crate's own bookkeeping) already
-//! computed — never a price. The routing method returns a plan, never a connection. Nothing here
-//! opens a socket, reads a file, or reads a clock other than the one the context hands it.
+//! It holds no governance, no breaker, no hook seat, no price and no credential. The plane reports
+//! facts, usage and intents; core decides. It opens no socket, reads no file, and reads no clock
+//! other than the one the host hands it.
 //!
 //! ## The dependency seam, stated honestly
 //!
-//! Measured with `cargo tree -p busbar-plane-streaming --edges normal --depth 1`, this crate's whole
-//! direct closure is `busbar-contract` + `serde` + `serde_json` + `bytes` + `url` + `tracing` +
-//! `foldhash` + `bumpalo` — the codecs are
-//! this crate's own `codec` module, not a named dependency, and no async runtime (`tokio`,
-//! `futures`, `hyper`) is reachable from here.
-//!
-//! What this crate DOES use is [`codec::ir`] — the plane-4 duplex/session intermediate
-//! representation and both dialect codecs — which is pure, sync, and free of any async surface.
+//! This crate's one busbar edge is `busbar-plugin-abi` (IF 15 rule 1a). The codecs are this crate's
+//! own `codec` module, and no async runtime (`tokio`, `futures`, `hyper`) is reachable from here.
 //!
 //! ## What it holds across calls
 //!
-//! A door instance holds its live generations; a live session's state (the codec's decode state, the
-//! open turn's counters and the session's cumulative units) is a [`session_unit::SessionUnit`].
+//! A plane instance holds its settings and the live calls it brokered; a live session's state (the
+//! codec's decode state, the open turn's counters and the session's cumulative units) is a
+//! `SessionUnit`, owned by the request's slot.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod claims;
-
+pub mod calls;
 #[allow(missing_docs)]
 mod codec;
 mod config;
 // Once-per-failure, -refusal or -open allocations: the sanctioned cold module, unmarked.
 mod cold;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod driven;
-mod lifecycle;
+pub mod door;
+mod media;
 mod meta;
-/// What an `on_piece` answer owes the reply buffer across re-calls, and the one settle of its buffers.
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod piece;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod plane_door;
+pub mod plane;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -131,23 +59,7 @@ mod plane_door;
     )
 )]
 mod provider;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod request_unit;
+pub mod reply;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -165,9 +77,6 @@ mod request_unit;
     )
 )]
 mod session;
-// Not request-path marked: dev's own wrong_self_convention allowance on `from_caller` and
-// `from_far_end` stays as on dev, which the marker's allow_attributes deny would refuse.
-mod session_door;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -202,6 +111,8 @@ mod session_pump;
     )
 )]
 mod session_unit;
+pub mod settings;
+mod spans;
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -219,30 +130,11 @@ mod session_unit;
     )
 )]
 mod splice;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
-mod ticket;
 
 #[cfg(test)]
 mod tests;
 
-/// Test-only occurrence counters: how many times a per-frame read ran, per test thread.
 #[cfg(test)]
 pub(crate) mod counts;
 
-/// The door: this plugin's one public item.
-pub use plane_door::{door, MACRO_DOOR};
+pub use plane::{Streaming, PLUGIN};
