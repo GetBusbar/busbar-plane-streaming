@@ -68,9 +68,9 @@ fn line<'a>(name: &'a str, value: &'a str) -> Pair<'a> {
 }
 
 /// The doors the plane declares answer as they did: the three socket doors that need no brokered call
-/// commit their upgrade (101) and go on to a member, the telephony door among them with its signature
-/// line present; a sideband for a call no offer placed is refused, and a request for a route the plane
-/// never declared is refused too.
+/// go on to a member and commit their upgrade (101) as it accepts, the telephony door among them with
+/// its signature line present; a sideband for a call no offer placed is refused, and a request for a
+/// route the plane never declared is refused too.
 #[test]
 fn the_doors_answer_as_declared() {
     let twilio = [line("x-twilio-signature", "c2lnbmF0dXJl")];
