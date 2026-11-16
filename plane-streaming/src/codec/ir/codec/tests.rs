@@ -7,7 +7,7 @@ use super::*;
 use serde_json::{json, Value};
 
 fn b64(bytes: &[u8]) -> String {
-    busbar_contract::media::base64_encode(bytes)
+    crate::media::base64_encode(bytes)
 }
 
 fn down(src: &Value) -> Vec<Metered> {

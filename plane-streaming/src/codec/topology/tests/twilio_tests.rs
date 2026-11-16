@@ -193,7 +193,7 @@ fn media_of(sid: &str) -> Vec<u8> {
     frame(serde_json::json!({
         "event": "media",
         "streamSid": sid,
-        "media": { "payload": busbar_contract::media::base64_encode(&[0xff; 160]) },
+        "media": { "payload": crate::media::base64_encode(&[0xff; 160]) },
     }))
 }
 

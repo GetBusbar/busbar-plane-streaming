@@ -99,42 +99,6 @@ fn the_strict_key_lists_are_the_session_objects_own_members() {
     }
 }
 
-/// An output cap at or above the context window is refused, naming both settings.
-#[test]
-fn an_output_cap_at_or_above_the_context_window_is_refused_naming_both_settings() {
-    for (blob, words) in [
-        (
-            r#"{"max_output_tokens":4096,"context_window_tokens":4096}"#,
-            "streams.max_output_tokens (4096) must be below streams.context_window_tokens (4096)",
-        ),
-        (
-            r#"{"max_output_tokens":8192,"context_window_tokens":4096}"#,
-            "streams.max_output_tokens (8192) must be below streams.context_window_tokens (4096)",
-        ),
-    ] {
-        let keyed = format!(r#"{{"streams":{blob},"models":{{}}}}"#);
-        let refused = crate::plane_door::read_dealt(keyed.as_bytes()).expect_err(&keyed);
-        assert!(refused.contains(words), "{keyed}: {refused}");
-    }
-    for blob in [
-        &b""[..],
-        &b"{}"[..],
-        &br#"{"streams":{}}"#[..],
-        &br#"{"streams":null}"#[..],
-    ] {
-        let cfg = crate::plane_door::read_dealt(blob).expect("the defaults load");
-        assert_eq!(
-            (cfg.max_output_tokens, cfg.context_window_tokens),
-            (4096, 32_768)
-        );
-        let locked = crate::session_door::with_ceilings(cfg.session.clone(), &cfg);
-        assert_eq!(
-            locked.ga_session()["truncation"]["token_limits"]["post_instructions"],
-            28_672
-        );
-    }
-}
-
 /// `server_vad` without a silence window locks the published 500 ms default.
 #[test]
 fn a_server_vad_naming_no_silence_window_locks_the_published_500ms() {

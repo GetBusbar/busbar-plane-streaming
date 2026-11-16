@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+use super::*;
+
+/// A sideband attaches only to its own subject's call, and only once the provider named it.
+#[test]
+fn a_call_attaches_only_for_its_own_subject_once_named() {
+    let mut calls = Calls::default();
+    assert!(calls.record("rtc_a", "alice", 0));
+    assert_eq!(calls.attach("rtc_a", "alice", 1), None, "not named yet");
+    calls.named("rtc_a", "rtc_provider");
+    assert_eq!(
+        calls.attach("rtc_a", "alice", 1).as_deref(),
+        Some("rtc_provider")
+    );
+    assert_eq!(calls.attach("rtc_a", "bob", 1), None, "another subject's");
+    assert_eq!(
+        calls.attach("rtc_a", "", 1),
+        None,
+        "no subject owns nothing"
+    );
+    assert_eq!(
+        calls.attach("rtc_a", "alice", 2).as_deref(),
+        Some("rtc_provider"),
+        "a sideband may attach again after its first closes"
+    );
+}
+
+/// A subject holds at most `MAX_CALLS_PER_SUBJECT` calls; an ended call frees its place.
+#[test]
+fn a_subject_is_held_to_its_cap_and_an_ended_call_frees_a_place() {
+    let mut calls = Calls::default();
+    for n in 0..MAX_CALLS_PER_SUBJECT {
+        assert!(calls.record(&format!("rtc_{n}"), "alice", 0), "{n}");
+    }
+    assert!(!calls.admits(0, "alice"));
+    assert!(!calls.record("rtc_over", "alice", 0));
+    assert!(calls.admits(0, "bob"), "the cap is the subject's own");
+    assert!(calls.end("rtc_0"));
+    assert!(calls.record("rtc_over", "alice", 0));
+    assert!(!calls.end("rtc_0"), "ending twice frees nothing twice");
+}
+
+/// A call older than the provider's published limit has certainly ended: it no longer attaches, and
+/// at the instance bound its place is reclaimed rather than refusing a new offer.
+#[test]
+fn a_call_older_than_the_provider_limit_is_gone() {
+    let mut calls = Calls::default();
+    assert!(calls.record("rtc_a", "alice", 0));
+    calls.named("rtc_a", "rtc_provider");
+    assert!(calls.holds("rtc_a"));
+    assert_eq!(
+        calls.attach("rtc_a", "alice", REALTIME_CALL_MAX_MS),
+        None,
+        "expired on read"
+    );
+    assert!(!calls.holds("rtc_a"));
+    assert!(calls.is_empty());
+
+    for n in 0..MAX_BROKERED_CALLS {
+        assert!(calls.record(&format!("rtc_{n}"), &format!("s{n}"), 0));
+    }
+    assert!(!calls.admits(1, "late"), "full, none yet expired");
+    assert!(
+        calls.admits(REALTIME_CALL_MAX_MS, "late"),
+        "full of expired"
+    );
+    assert_eq!(calls.len(), 0);
+}
