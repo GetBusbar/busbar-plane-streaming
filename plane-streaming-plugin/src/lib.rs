@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `streaming` plane as a droppable busbar plugin: the `cdylib` a signed tarball carries
+//! The `streaming` plane as a droppable `kind: plane` plugin: the logic crate exposes only its
+//! `PLUGIN` header, exported here as this image's ONE symbol, `busbar_plugin` (`export!`, whose one
+//! `#[unsafe(no_mangle)]` attribute is the only `unsafe` token a plugin crate carries, so this crate
+//! cannot `forbid(unsafe_code)`). The logic crate holds no `unsafe` and exports nothing, so a build
+//! that links it carries no symbol.
 
-#![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
-busbar_contract::export_door!(busbar_plane_streaming::door);
+busbar_plugin_abi::export!(busbar_plane_streaming::PLUGIN);

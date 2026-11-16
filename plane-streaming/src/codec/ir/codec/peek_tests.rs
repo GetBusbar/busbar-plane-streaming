@@ -39,7 +39,7 @@ fn the_counted_length_is_the_decoded_length_and_refuses_what_the_decode_refuses(
     ] {
         assert_eq!(
             base64_len(b64),
-            busbar_contract::media::base64_decode(b64).map(|b| bytes::Bytes::from_owner(b).len()),
+            crate::media::base64_decode(b64).map(|b| bytes::Bytes::from_owner(b).len()),
             "{b64:?}"
         );
     }

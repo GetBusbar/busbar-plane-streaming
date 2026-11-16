@@ -21,7 +21,7 @@ thread_local! {
     pub(crate) static MINT_GRANT_ASKS: Cell<usize> = const { Cell::new(0) };
     /// A session's dial route (verb, target, fields) stated on a far-bound frame.
     pub(crate) static SESSION_ROUTES: Cell<usize> = const { Cell::new(0) };
-    /// A brokered caller's row count judged against [`crate::plane_door::MAX_CALLS_PER_CALLER`].
+    /// A brokered caller's row count judged against [`crate::calls::MAX_CALLS_PER_SUBJECT`].
     pub(crate) static CALLER_CAP_CHECKS: Cell<usize> = const { Cell::new(0) };
     /// Copies of a caller frame's bytes made while its governed objects are spliced.
     pub(crate) static SPLICE_COPIES: Cell<usize> = const { Cell::new(0) };

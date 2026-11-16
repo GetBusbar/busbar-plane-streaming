@@ -64,7 +64,7 @@ fn call_frames(id: &str, name: &str, args: &str) -> [WireEvent; 3] {
 fn a_usage_report_closes_the_turn_with_its_counters_and_the_session_continues() {
     let mut p = pump();
     let mut sink = Turns::default();
-    let b64 = busbar_contract::media::base64_encode(&vec![0u8; 48_000]);
+    let b64 = crate::media::base64_encode(&vec![0u8; 48_000]);
     let up = p.on_client_frame(wire(serde_json::json!({
         "type":"input_audio_buffer.append","audio": b64
     })));
@@ -277,7 +277,7 @@ fn an_ungoverned_session_relays_a_call_and_never_answers_it() {
 
 fn uplink_ms(ms: usize) -> WireEvent {
     wire(serde_json::json!({"type":"input_audio_buffer.append",
-        "audio": busbar_contract::media::base64_encode(&vec![0u8; ms * 48])}))
+        "audio": crate::media::base64_encode(&vec![0u8; ms * 48])}))
 }
 
 #[test]
@@ -359,7 +359,7 @@ fn twenty_turns_of_1050_ms_bill_21_audio_seconds_not_40() {
     let mut p = pump();
     let mut sink = Turns::default();
 
-    let b64 = busbar_contract::media::base64_encode(&vec![0u8; 1050 * 48]);
+    let b64 = crate::media::base64_encode(&vec![0u8; 1050 * 48]);
     for _ in 0..20 {
         let _ = p.on_client_frame(wire(serde_json::json!({
             "type":"input_audio_buffer.append","audio": b64
@@ -375,7 +375,7 @@ fn twenty_turns_of_1050_ms_bill_21_audio_seconds_not_40() {
 fn the_part_of_a_millisecond_a_frame_leaves_over_is_carried_not_floored() {
     let mut p = pump();
     let mut sink = Turns::default();
-    let b64 = busbar_contract::media::base64_encode(&[0u8; 50]);
+    let b64 = crate::media::base64_encode(&[0u8; 50]);
     for _ in 0..960 {
         let _ = p.on_client_frame(wire(serde_json::json!({
             "type":"input_audio_buffer.append","audio": b64
@@ -391,7 +391,7 @@ fn the_part_of_a_millisecond_a_frame_leaves_over_is_carried_not_floored() {
 fn gemini_uplink(rate: u32, bytes: usize) -> WireEvent {
     wire(serde_json::json!({"realtimeInput":{"audio":{
         "mimeType": format!("audio/pcm;rate={rate}"),
-        "data": busbar_contract::media::base64_encode(&vec![0u8; bytes])
+        "data": crate::media::base64_encode(&vec![0u8; bytes])
     }}}))
 }
 
@@ -442,7 +442,7 @@ fn a_barge_in_is_relayed_unchanged_and_nothing_goes_upstream() {
     let mut sink = Turns::default();
     let _ = p.on_server_frame(
         wire(serde_json::json!({"type":"response.output_audio.delta",
-            "delta": busbar_contract::media::base64_encode(&[0u8; 96]),"item_id":"i1"})),
+            "delta": crate::media::base64_encode(&[0u8; 96]),"item_id":"i1"})),
         &mut sink,
     );
     let frame = r#"{"type":"input_audio_buffer.speech_started","item_id":"i1","audio_start_ms":1234,"event_id":"ev_9"}"#;
@@ -464,7 +464,7 @@ fn a_barge_in_is_relayed_unchanged_and_nothing_goes_upstream() {
 fn a_same_dialect_far_end_frame_reaches_the_caller_byte_for_byte() {
     let mut p = locked_pump();
     let mut sink = Turns::default();
-    let b64 = busbar_contract::media::base64_encode(&[1u8; 96]);
+    let b64 = crate::media::base64_encode(&[1u8; 96]);
     let frames = [
         format!(r#"{{"type":"response.output_audio.delta","event_id":"ev_1","response_id":"r1","item_id":"i1","output_index":0,"content_index":0,"delta":"{b64}"}}"#),
         r#"{"type":"response.output_audio_transcript.delta","event_id":"ev_2","delta":"hel"}"#.to_string(),
@@ -670,7 +670,7 @@ fn a_governed_object_is_governed_whatever_the_frame_says_its_type_is() {
 /// `bytes` of uplink audio, as one append.
 fn uplink_bytes(bytes: usize) -> WireEvent {
     wire(serde_json::json!({"type":"input_audio_buffer.append",
-        "audio": busbar_contract::media::base64_encode(&vec![0u8; bytes])}))
+        "audio": crate::media::base64_encode(&vec![0u8; bytes])}))
 }
 
 /// A GA update to mu-law changes uplink metering to mu-law.
@@ -783,7 +783,7 @@ fn a_user_items_input_audio_part_is_counted_as_uplink_audio() {
             serde_json::json!({"type":"conversation.item.create","item":{
             "type":"message","role":"user","content":[
                 {"type":"input_text","text":"hello"},
-                {"type":"input_audio","audio": busbar_contract::media::base64_encode(&vec![0u8; 48_000])}
+                {"type":"input_audio","audio": crate::media::base64_encode(&vec![0u8; 48_000])}
             ]}}),
         );
         assert_eq!(
@@ -805,7 +805,7 @@ fn a_user_items_input_audio_part_is_counted_as_uplink_audio() {
 #[test]
 fn gemini_audio_the_plane_cannot_meter_goes_nowhere_and_counts_nothing() {
     let pcm16k = |data: String| serde_json::json!({"mimeType":"audio/pcm;rate=16000","data":data});
-    let b64 = |n: usize| busbar_contract::media::base64_encode(&vec![0u8; n]);
+    let b64 = |n: usize| crate::media::base64_encode(&vec![0u8; n]);
     let refused = [
         gemini_uplink(48_000, 9_600),
         gemini_uplink(44_100, 9_600),
@@ -839,7 +839,7 @@ fn gemini_audio_the_plane_cannot_meter_goes_nowhere_and_counts_nothing() {
             "nothing of a refused frame is counted: {sent}"
         );
     }
-    let url_safe = busbar_contract::media::base64_encode(&vec![0xfb_u8; 32_000])
+    let url_safe = crate::media::base64_encode(&vec![0xfb_u8; 32_000])
         .replace('+', "-")
         .replace('/', "_");
     assert!(url_safe.contains('-') && url_safe.contains('_'));

@@ -2,7 +2,7 @@
 //! Published Twilio fixture and route predicates over the owning private implementation.
 
 use crate::codec::topology::twilio::{assert_g711_ulaw, TwilioEnvelope, TwilioEvent};
-use busbar_contract::media::base64_decode;
+use crate::media::base64_decode;
 use serde_json::Value;
 fn fixture(name: &str) -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

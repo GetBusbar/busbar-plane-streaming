@@ -8,8 +8,8 @@ use std::fmt;
 #[cfg(test)]
 use serde::Serialize;
 
-use busbar_contract::media::base64_decode;
-use busbar_contract::media::base64_encode;
+use crate::media::base64_decode;
+use crate::media::base64_encode;
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::codec::ir::codec::peek::{base64_len, member_in, Arena, Head, Lite};

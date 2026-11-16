@@ -2,9 +2,6 @@
 //! closed turn's counts per declared class.
 
 use crate::codec::ir::{AudioFormat, IrDuplexUsage};
-#[cfg(test)]
-use busbar_contract::ids::MeterClassId;
-
 use crate::meta;
 
 /// The plane's own bookkeeping for the current, still-open turn.
@@ -119,7 +116,7 @@ impl TurnCounters {
 pub fn class_counts(
     usage: Option<&IrDuplexUsage>,
     counters: TurnCounters,
-) -> Vec<(MeterClassId, u64)> {
+) -> Vec<(&'static str, u64)> {
     crate::session_unit::CLASSES
         .into_iter()
         .zip(class_amounts(usage, counters))
