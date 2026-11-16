@@ -3,6 +3,9 @@
 # `cargo deny check` on it (busbar's plugin-ci.yml at the pin). The license allowlist is busbar's own;
 # reviewed git sources are the pinned core and explicit
 # dependency-policy exceptions listed below.
+# IF 15 rule 0: dev edges (busbar-plugin-test and what it pulls in) are governed by rule 1b alone.
+exclude-dev = true
+
 [graph]
 all-features = false
 
