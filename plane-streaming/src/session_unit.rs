@@ -19,7 +19,7 @@ use crate::splice::LockedKeys;
 
 /// The billable classes a session reports, in the tail's order (their index is the class a unit
 /// count names).
-pub const CLASSES: [busbar_contract::ids::MeterClassId; 8] = [
+pub const CLASSES: [&'static str; 8] = [
     meta::CLASS_AUDIO_TOKENS_IN,
     meta::CLASS_AUDIO_TOKENS_OUT,
     meta::CLASS_TEXT_TOKENS_IN,

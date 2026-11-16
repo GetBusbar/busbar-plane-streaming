@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::io::Write as _;
 
-use busbar_contract::spans::{self, value_end};
+use crate::spans::{self, value_end};
 use bytes::Bytes;
 use serde::Serialize;
 

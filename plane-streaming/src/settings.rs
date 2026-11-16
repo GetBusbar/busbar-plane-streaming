@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The plane's settings, and the one place an older shape is converted: `open` is the migration
+//! (MIN-3 round 31), keyed on the bag's own shape, on every load path.
+//!
+//! The canonical bag is the `streams:` section itself (the locked `session`, its ceilings), with core's
+//! `public_url` written at `/public_url` by core. Two older shapes are read and handed back through
+//! `Open::settled`:
+//!
+//! - the 1.5 wrapper `{"streams": {..}, "models": .., "providers": ..}`: the section is lifted out; the
+//!   `models` and `providers` sections are core's own and are dropped here;
+//! - a `media` key in the section (`{"listen": "ip:port"}`): the browser media listener is core route
+//!   config now (`routes.<id>.media`), handed over once as `CORE_CFG(ROUTE_MEDIA)` for the SDP door's
+//!   route and removed from the bag.
+
+use crate::config::{MediaCfg, StreamsCfg};
+
+/// The key core writes its top-level `public_url` under (D_PUBLIC_URL_PATH is `/public_url`).
+pub const PUBLIC_URL_KEY: &str = "public_url";
+
+/// The key a 1.5 section held the browser media listener under.
+const MEDIA_KEY: &str = "media";
+
+/// The 1.5 section wrapper's own key.
+const SECTION: &str = "streams";
+
+/// The two sections a 1.5 settings blob carried beside the plane's own.
+const HOST_SECTIONS: [&str; 2] = ["models", "providers"];
+
+/// The plane's settings, read.
+#[derive(Debug)]
+pub struct Read {
+    /// The section the plane runs on.
+    pub cfg: StreamsCfg,
+    /// The canonical bag, when the bag was an older shape (so `settled` can hand it back).
+    pub canonical: Option<String>,
+    /// The browser media listener an older bag named: core route config now.
+    pub media: Option<MediaCfg>,
+}
+
+/// Judge `settings` (any supported shape) with the plane's grammar; an empty bag is the default
+/// section. The canonical bag handed back for an older shape is the operator's own section as they
+/// wrote it (minus `media`), never the plane's defaults filled in.
+///
+/// # Errors
+/// The words the operator is refused in, naming the setting.
+pub fn read(settings: &[u8]) -> Result<Read, String> {
+    if settings.is_empty() {
+        return Ok(Read {
+            cfg: StreamsCfg::default(),
+            canonical: None,
+            media: None,
+        });
+    }
+    let serde_json::Value::Object(mut bag) =
+        serde_json::from_slice::<serde_json::Value>(settings).map_err(|e| e.to_string())?
+    else {
+        return Err("streams settings: must be an object".to_owned());
+    };
+    // Core's value: the plane never reads it from the operator's bag.
+    bag.remove(PUBLIC_URL_KEY);
+    let mut converted = false;
+    let mut section = match bag.remove(SECTION) {
+        Some(section) => {
+            converted = true;
+            if section.is_null() {
+                serde_json::Value::Object(serde_json::Map::new())
+            } else {
+                section
+            }
+        }
+        None => {
+            if let Some(name) = HOST_SECTIONS.iter().find(|name| bag.contains_key(**name)) {
+                return Err(format!(
+                    "the settings name the `{name}` section the plane does not own, but no \
+                     `{SECTION}` section"
+                ));
+            }
+            serde_json::Value::Object(bag)
+        }
+    };
+    // The media listener is core route config now: lifted out of the section, judged by its own grammar.
+    let mut media = None;
+    if let serde_json::Value::Object(members) = &mut section {
+        if let Some(listener) = members.remove(MEDIA_KEY) {
+            converted = true;
+            if !listener.is_null() {
+                media = Some(
+                    serde_json::from_value::<MediaCfg>(listener)
+                        .map_err(|e| format!("streams.media: {e}"))?,
+                );
+            }
+        }
+    }
+    let cfg = serde_json::from_value::<StreamsCfg>(section.clone()).map_err(|e| e.to_string())?;
+    if let Some(reason) = cfg.ceilings_conflict() {
+        return Err(reason);
+    }
+    let canonical = if converted {
+        Some(serde_json::to_string(&section).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    Ok(Read {
+        cfg,
+        canonical,
+        media,
+    })
+}
+
+#[cfg(test)]
+#[path = "tests/settings_tests.rs"]
+mod tests;

@@ -923,7 +923,7 @@ impl<'de> Visitor<'de> for NameIs<'_, '_> {
     }
 }
 
-/// The length [`busbar_contract::media::base64_decode`] decodes `b64` to, counted without decoding or allocating the payload.
+/// The length [`crate::media::base64_decode`] decodes `b64` to, counted without decoding or allocating the payload.
 #[must_use]
 pub fn base64_len(b64: &str) -> Option<usize> {
     #[cfg(test)]
