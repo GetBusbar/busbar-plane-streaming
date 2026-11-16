@@ -73,9 +73,11 @@ fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
 /// ceilings with the attempt's wire model named.
 #[test]
 fn a_session_locks_under_the_ceilings_and_the_telephony_carriers_format() {
-    let cfg = StreamsCfg::default();
+    // The section names the catalog alias as its session model: only that model is renamed to the
+    // attempt's wire model (`StreamsCfg::wire_session`); a session naming any other model is not.
+    let mut cfg = StreamsCfg::default();
+    cfg.session.model = Some("alias".to_owned());
     let mut base = cfg.session.clone();
-    base.model = Some("alias".to_owned());
     base.input_audio_format = Some(AudioFormat::Pcm16);
     let twilio = locked_for(Door::Twilio, &cfg, base.clone(), Some("gpt-realtime"));
     assert_eq!(twilio.input_audio_format, Some(AudioFormat::G711Ulaw));
