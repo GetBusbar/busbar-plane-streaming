@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Admission and malformed metadata tests against the actual streaming plane.
+//!
+//! The malformed-metadata and failing-READY cases (`support/door_refusals.rs`,
+//! `support/host_refusals.rs`) run on the plugin test facade (`busbar_plugin_test`). The first case
+//! here stays on the loader's own rows: it compares the rendering the dropped library itself
+//! answers (`rendering_of_library`) and the loaded plugins' name, kind and in-flight cap, none of
+//! which the facade serves yet (core ask: handoff sth-p-d).
 use busbar_plugin_loader::dispatch::kinds::plane::Plane;
 use busbar_plugin_loader::dispatch::{
     load_dropped, load_linked, rendering_of_library, Bind, ConnTable, DispatchConfig, Dispatcher,
@@ -71,8 +77,8 @@ fn actual_cdylib_and_linked_streaming_statements_match() {
 
 #[test]
 fn declared_network_schemes_match_the_actual_streaming_statement() {
-    let row = LinkedRow::of(busbar_plane_streaming::door).unwrap();
-    let statement = busbar_contract::abi::mechanism::rendering::read(&row.statement).unwrap();
+    let stated = busbar_plugin_test::rendering_of(busbar_plane_streaming::door).unwrap();
+    let statement = busbar_contract::abi::mechanism::rendering::read(&stated).unwrap();
     let declares: serde_json::Value =
         serde_json::from_str(include_str!("../../plane-streaming/declares.json")).unwrap();
     let mut expected: Vec<_> = declares["needs"]
