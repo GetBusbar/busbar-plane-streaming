@@ -36,7 +36,7 @@ fn start(encoding: &str) -> Vec<u8> {
 
 fn media(sid: &str, bytes: &[u8]) -> Vec<u8> {
     json(serde_json::json!({"event":"media","streamSid":sid,
-        "media":{"payload": busbar_contract::media::base64_encode(bytes)}}))
+        "media":{"payload": crate::media::base64_encode(bytes)}}))
 }
 
 fn telephony() -> SessionUnit<OpenAiRealtimeCodec> {
@@ -59,7 +59,7 @@ fn the_callers_audio_on_the_telephony_door_reaches_the_far_end() {
     let up = text(&plan.to_far_end);
     assert!(up.contains("input_audio_buffer.append"), "{up}");
     assert!(
-        up.contains(&busbar_contract::media::base64_encode(&[0x7f; 160])),
+        up.contains(&crate::media::base64_encode(&[0x7f; 160])),
         "the caller's audio passes through unchanged: {up}"
     );
 }
@@ -89,7 +89,7 @@ fn model_audio_and_a_barge_in_reach_the_caller_in_the_carriers_envelope() {
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
     let delta = json(serde_json::json!({"type":"response.output_audio.delta",
-        "delta": busbar_contract::media::base64_encode(&[9; 16]),
+        "delta": crate::media::base64_encode(&[9; 16]),
         "item_id":"it1","output_index":0,"content_index":0}));
     let plan = s.from_far_end(&delta);
     let down = text(&plan.to_caller);
@@ -214,7 +214,7 @@ fn a_stop_settles_the_open_turns_tool_calls_too() {
 #[test]
 fn one_full_turn_reports_the_six_classes_the_served_plane_metered() {
     let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
-    let pcm = busbar_contract::media::base64_encode(&vec![0u8; 48_000]);
+    let pcm = crate::media::base64_encode(&vec![0u8; 48_000]);
     let _ = s.from_caller(&json(
         serde_json::json!({"type":"input_audio_buffer.append","audio":pcm}),
     ));

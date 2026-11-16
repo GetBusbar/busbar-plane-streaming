@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+use super::*;
+
+/// An output cap at or above the context window is refused, naming both settings (the 1.5 grammar
+/// test, over every shape the bag arrives in).
+#[test]
+fn an_output_cap_at_or_above_the_context_window_is_refused_naming_both_settings() {
+    for (blob, words) in [
+        (
+            r#"{"max_output_tokens":4096,"context_window_tokens":4096}"#,
+            "streams.max_output_tokens (4096) must be below streams.context_window_tokens (4096)",
+        ),
+        (
+            r#"{"max_output_tokens":8192,"context_window_tokens":4096}"#,
+            "streams.max_output_tokens (8192) must be below streams.context_window_tokens (4096)",
+        ),
+    ] {
+        for bag in [
+            blob.to_owned(),
+            format!(r#"{{"streams":{blob},"models":{{}}}}"#),
+        ] {
+            let refused = read(bag.as_bytes()).expect_err(&bag);
+            assert!(refused.contains(words), "{bag}: {refused}");
+        }
+    }
+}
+
+/// An empty bag, `{}` and a null or empty wrapped section load the defaults, with the section's
+/// two ceilings applied to the locked session.
+#[test]
+fn the_default_bags_load_the_default_section() {
+    for blob in [
+        &b""[..],
+        &b"{}"[..],
+        &br#"{"streams":{}}"#[..],
+        &br#"{"streams":null}"#[..],
+        &br#"{"public_url":"https://gw.example"}"#[..],
+        &br#"{"public_url":null}"#[..],
+    ] {
+        let read = read(blob).expect("the defaults load");
+        assert_eq!(
+            (read.cfg.max_output_tokens, read.cfg.context_window_tokens),
+            (4096, 32_768)
+        );
+        let locked = crate::plane::with_ceilings(read.cfg.session.clone(), &read.cfg);
+        assert_eq!(
+            locked.ga_session()["truncation"]["token_limits"]["post_instructions"],
+            28_672
+        );
+    }
+}
+
+/// Core's `public_url` is core's: the operator's bag never carries it into the section, and a bag
+/// holding only it is canonical already (nothing to write back).
+#[test]
+fn the_public_url_is_core_s_and_a_canonical_bag_writes_nothing_back() {
+    let read = read(br#"{"public_url":"https://gw.example","session_max_secs":600}"#).unwrap();
+    assert_eq!(read.canonical, None);
+    assert_eq!(read.media, None);
+    assert_eq!(
+        read.cfg.session_max_secs.map(std::num::NonZeroU32::get),
+        Some(600)
+    );
+}
+
+/// The 1.5 wrapper is lifted, and handed back as the bare section.
+#[test]
+fn the_wrapped_section_is_lifted_and_handed_back_canonical() {
+    let old = br#"{"streams":{"session":{"model":"realtime","voice":"alloy"}},
+        "models":{"realtime":{"provider":"openai"}},"providers":{"openai":{}}}"#;
+    let read = read(old).unwrap();
+    let canonical = read.canonical.expect("an older shape is converted");
+    let again = super::read(canonical.as_bytes()).unwrap();
+    assert_eq!(again.canonical, None, "canonical is a fixed point");
+    assert_eq!(again.cfg, read.cfg);
+    assert_eq!(read.cfg.session.model.as_deref(), Some("realtime"));
+    assert!(!canonical.contains("providers"), "{canonical}");
+}
+
+/// The media listener leaves the bag for core's route config.
+#[test]
+fn the_media_listener_leaves_the_bag_for_core() {
+    let read = read(br#"{"media":{"listen":"203.0.113.5:4000"}}"#).unwrap();
+    assert_eq!(
+        read.media,
+        Some(MediaCfg {
+            listen: "203.0.113.5:4000".to_owned()
+        })
+    );
+    let canonical = read.canonical.expect("converted");
+    assert!(!canonical.contains("media"), "{canonical}");
+}
+
+/// A section the plane does not own without the plane's own is refused, and so is a bag that is no
+/// object, and an unknown key is refused with the grammar's words.
+#[test]
+fn a_bag_that_is_no_section_is_refused() {
+    assert!(read(br#"{"providers":{}}"#).is_err());
+    assert!(read(b"[]").is_err());
+    assert!(read(br#"{"nonsense":1}"#).is_err());
+}
+
+/// The describe-time schema and the reader agree on representative bags: every shape the schema
+/// admits the reader takes (the canonical section, core's `public_url`, the 1.5 wrapper), and the
+/// ones the schema refuses the reader refuses.
+#[test]
+fn the_schema_and_the_reader_agree() {
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../settings.schema.json")).expect("schema JSON");
+    let validator = jsonschema::validator_for(&schema).expect("a valid settings schema");
+    for (bag, accepted) in [
+        (r#"{}"#, true),
+        (r#"{"public_url":"https://gw.example"}"#, true),
+        (r#"{"public_url":null,"session_max_secs":600}"#, true),
+        (r#"{"session":{"model":"realtime","voice":"alloy"}}"#, true),
+        (
+            r#"{"streams":{"session":{}},"models":{},"providers":{}}"#,
+            true,
+        ),
+        (r#"{"streams":null}"#, true),
+        (r#"{"media":{"listen":"203.0.113.5:4000"}}"#, true),
+        (r#"{"session_max_secs":0}"#, false),
+        (r#"{"nonsense":1}"#, false),
+        (r#"{"public_url":5}"#, false),
+        (r#"{"max_output_tokens":"many"}"#, false),
+    ] {
+        let value: serde_json::Value = serde_json::from_str(bag).unwrap();
+        assert_eq!(validator.is_valid(&value), accepted, "schema: {bag}");
+        if accepted {
+            assert!(read(bag.as_bytes()).is_ok(), "reader: {bag}");
+        } else {
+            assert!(read(bag.as_bytes()).is_err(), "reader: {bag}");
+        }
+    }
+}
