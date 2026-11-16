@@ -265,7 +265,7 @@ fn usage_falls_back_to_stated_totals_when_the_modality_breakdown_is_absent() {
     let sum_of = |names: &[&str]| -> u64 {
         billed
             .iter()
-            .filter(|(c, _)| names.contains(&c.as_str()))
+            .filter(|(c, _)| names.contains(c))
             .map(|(_, n)| n)
             .sum()
     };
@@ -391,7 +391,7 @@ fn cached_content_tokens_are_not_billed_twice() {
 
     let billed = crate::session::class_counts(Some(u), crate::session::TurnCounters::default());
     assert!(
-        billed.iter().all(|(c, _)| c.as_str() != "cached_tokens"),
+        billed.iter().all(|(c, _)| *c != "cached_tokens"),
         "the cached subset is never a class of its own: {billed:?}"
     );
     assert_eq!(

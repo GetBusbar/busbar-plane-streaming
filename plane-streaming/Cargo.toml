@@ -48,3 +48,5 @@ bumpalo = { workspace = true, features = ["collections"] }
 [dev-dependencies]
 # The schema test validates the embedded settings schema against representative bags.
 jsonschema = { workspace = true }
+# The unreadable-usage test captures the one warn line through a fmt subscriber.
+tracing-subscriber = { workspace = true }
