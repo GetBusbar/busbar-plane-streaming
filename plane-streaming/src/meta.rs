@@ -1,6 +1,4 @@
-//! What this plane declares about itself: its meter classes and its one operation class.
-
-use busbar_contract::ids::{MeterClassId, OpClassId};
+//! What this plane declares about itself: its billable classes.
 
 const MS_PER_SECOND: u64 = 1_000;
 
@@ -11,30 +9,30 @@ pub const fn audio_seconds_in(ms: u64) -> u64 {
 }
 
 /// The class key the audio a turn RECEIVED is counted under.
-pub const CLASS_AUDIO_TOKENS_IN: MeterClassId = MeterClassId::new("audio_tokens_in");
+pub const CLASS_AUDIO_TOKENS_IN: &str = "audio_tokens_in";
 
 /// The class key the audio a turn EMITTED is counted under.
-pub const CLASS_AUDIO_TOKENS_OUT: MeterClassId = MeterClassId::new("audio_tokens_out");
+pub const CLASS_AUDIO_TOKENS_OUT: &str = "audio_tokens_out";
 
 /// The class key the text that PROMPTED a turn is counted under.
-pub const CLASS_TEXT_TOKENS_IN: MeterClassId = MeterClassId::new("text_tokens_in");
+pub const CLASS_TEXT_TOKENS_IN: &str = "text_tokens_in";
 
 /// The class key the text a turn EMITTED is counted under.
-pub const CLASS_TEXT_TOKENS_OUT: MeterClassId = MeterClassId::new("text_tokens_out");
+pub const CLASS_TEXT_TOKENS_OUT: &str = "text_tokens_out";
 
 /// The class key the seconds of inbound audio a turn consumed are counted under.
-pub const CLASS_AUDIO_SECONDS_IN: MeterClassId = MeterClassId::new("audio_seconds_in");
+pub const CLASS_AUDIO_SECONDS_IN: &str = "audio_seconds_in";
 
 /// The class key the image input tokens of a turn are counted under (OpenAI Realtime's
 /// `input_token_details.image_tokens`, Gemini Live's IMAGE modality entries).
-pub const CLASS_IMAGE_TOKENS_IN: MeterClassId = MeterClassId::new("image_tokens_in");
+pub const CLASS_IMAGE_TOKENS_IN: &str = "image_tokens_in";
 
 /// The class key the video input tokens of a turn are counted under (Gemini Live's VIDEO
 /// modality entries).
-pub const CLASS_VIDEO_TOKENS_IN: MeterClassId = MeterClassId::new("video_tokens_in");
+pub const CLASS_VIDEO_TOKENS_IN: &str = "video_tokens_in";
 
 /// The class key a tool call is counted under.
-pub const CLASS_TOOL_CALLS: MeterClassId = MeterClassId::new("tool_calls");
+pub const CLASS_TOOL_CALLS: &str = "tool_calls";
 
-/// The operation class a session's opening unit is audited and priced under.
-pub const OP_SESSION_OPEN: OpClassId = OpClassId::new("streaming.session.open");
+/// The class key the per-session fee is counted under: one unit per live session.
+pub const CLASS_SESSION: &str = "session";

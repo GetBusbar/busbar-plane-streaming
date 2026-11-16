@@ -1,7 +1,0 @@
-{
-  "needs": [
-    "http",
-    "webrtc",
-    "ws"
-  ]
-}

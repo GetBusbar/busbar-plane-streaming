@@ -23,6 +23,16 @@
         },
         "providers": {
           "description": "Host provider catalogue used to resolve provider protocol."
+        },
+        "public_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": true,
@@ -245,6 +255,16 @@
               "required": [
                 "listen"
               ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "public_url": {
+          "anyOf": [
+            {
+              "type": "string"
             },
             {
               "type": "null"

@@ -1,6 +1,6 @@
-# busbar-plane-streaming: the streaming plane. Its door (`plane_door::door`) over the duplex
-# dialect codecs (the `codec` module); the cdylib twin `busbar-plane-streaming-plugin` exports the
-# same door.
+# busbar-plane-streaming: the streaming plane. Its plugin (`plane::Streaming`, header `PLUGIN`) over the
+# duplex dialect codecs (the `codec` module); the cdylib twin `busbar-plane-streaming-plugin` exports
+# the same header as its one symbol.
 [package]
 name = "busbar-plane-streaming"
 version = "1.6.0"
@@ -9,11 +9,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "The streaming plane for busbar: the plugin contract's plane kind for live duplex sessions over its openai-realtime, gemini-live and twilio-media-streams dialect codecs."
-# THE ROOT CELLS' ADDRESS: `build.rs` states `cells=<this crate>/tests/root/mod.rs` under this
-# `links` name, and the composition root's `build.rs` reads it as `DEP_BUSBAR_DOOR_CELLS_<CRATE>_CELLS`
-# (the same for a path dependency and a pinned one), so the root compiles this plane's own root cells
-# without naming this crate or resolving its checkout. Links no native library.
-links = "busbar-door-cells-busbar-plane-streaming"
 
 [lints]
 workspace = true
@@ -21,55 +16,35 @@ workspace = true
 [lib]
 name = "busbar_plane_streaming"
 path = "src/lib.rs"
+# rlib only: the logic and its `PLUGIN` header. A build that LINKS this crate registers `PLUGIN` as its
+# `streaming` row (no symbol is exported from here); the dropped-in cdylib is `busbar-plane-streaming-plugin`.
+crate-type = ["rlib"]
 
 # NO FEATURES, ON PURPOSE. A plane compiled two ways is two planes, and the kernel would have no way to
-# tell which one it registered. The contract crate holds itself to the same rule and asserts it.
+# tell which one it registered.
 
 [dependencies]
-# THE CONTRACT. The one busbar crate a plugin manifest may name without argument.
-busbar-contract = { workspace = true }
-# THE CODECS. Read-only from `plane.rs`/`session.rs`/etc.: this crate calls the plane-4 duplex/session
-# IR and both dialect readers/writers and edits none of them. Folded IN as the `codec` module (owner
-# ruling R7, 2026-09-27, THE DESIGN section 9/#39: no `busbar-*-codec` crate) rather than named as a separate
-# crate — the fold is a pure move, so the codecs' own dependencies (serde/serde_json/bytes) are now
-# this crate's own.
+# THE SDK. The one busbar crate this plugin names (IF 15 rule 1a), pinned to the rev in `.busbar-ref`.
+busbar-plugin-abi = { workspace = true }
+# THE CODECS. Folded IN as the `codec` module (owner ruling R7, 2026-09-27: no `busbar-*-codec` crate);
+# the codecs' own dependencies (serde/serde_json/bytes) are this crate's own.
 serde = { workspace = true }
-# The object notation the dialect wire (OpenAI Realtime, Gemini Live, Twilio) is written in. The adapter
-# hands values across the seam and never invents a second parser.
+# The object notation the dialect wire (OpenAI Realtime, Gemini Live, Twilio) is written in.
 serde_json = { workspace = true }
-# THE MEDIA-FRAME CARRIER. `IrAudioFrame::media` and the tool IR's opaque payloads are `bytes::Bytes`;
-# this crate reads and builds them at the same seam rather than converting through an owned `Vec<u8>`.
+# THE MEDIA-FRAME CARRIER. `IrAudioFrame::media` and the tool IR's opaque payloads are `bytes::Bytes`.
 bytes = { workspace = true }
-# THE DOOR'S ONE READING OF THE PUBLIC BASE URL (`plane_door::absolute`): the audience and the
-# metadata URL
-# replace the path of the deployment's public URL and drop its query and fragment, parsed once.
+# Standard base64 as the dialect wires carry audio (`media`).
+base64 = { workspace = true }
+# The dial path's query encoding (`plane::dial_target`).
 url = { workspace = true }
-# The one log line an unreadable usage report raises (`busbar_contract::diag_warn!`): the door's
-# call capture carries it to the plugin's host log, compiled in or dropped in.
+# The one log line an unreadable usage report raises.
 tracing = { workspace = true }
 # The request-path maps' hasher (the fleet's shared alias): no SipHash per lookup.
 foldhash = { workspace = true }
-# THE FRAME READ'S ARENA (`codec::ir::codec::peek::Arena`): a meter read lays a frame's objects,
-# arrays and escaped strings out in the reading thread's one bump arena, reset per read: no heap
-# allocation per frame once it is warm.
+# THE FRAME READ'S ARENA (`codec::ir::codec::peek::Arena`): a meter read lays a frame's objects, arrays and
+# escaped strings out in the reading thread's one bump arena, reset per read.
 bumpalo = { workspace = true, features = ["collections"] }
 
 [dev-dependencies]
+# The schema test validates the embedded settings schema against representative bags.
 jsonschema = { workspace = true }
-# The TEST-ONLY seal (#65). `busbar_contract::plugin::TestKernelSeal` is the one blessed
-# fixture implementor of the SEALED `KernelSeal` trait; this crate's test harnesses used to
-# forge their own. Dev-only and feature-gated, so it is absent from every release build.
-busbar-contract = { workspace = true, features = ["test-seal"] }
-tracing-subscriber = { workspace = true }
-# The plugin test facade (SDK-SAFE-TEST-HOST): the `frames` bench counts allocations with its one
-# reviewed allocator (`Watch`), so no test-reachable file here holds `unsafe`. Dev-only.
-busbar-plugin-test = { workspace = true }
-# THE DOOR, BOTH WAYS lives in the cdylib twin (`plane-streaming-plugin/tests/both_ways.rs`): the
-# loader is that crate's dev-dependency, never this one's, so the logic crate's one busbar edge is
-# the contract (the fleet's twin rule, as mcp, a2a and decisions hold it). The voice fixtures are exercised by ordinary tests
-# in the cdylib twin; no separate testkit crate is required.
-
-# The per-frame cost of a live session (allocations, bytes, time per relayed piece): see the file.
-[[bench]]
-name = "frames"
-harness = false

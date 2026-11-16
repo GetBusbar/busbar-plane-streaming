@@ -130,27 +130,9 @@ pub struct StreamsCfg {
     /// Output-token ceiling per response. Default 4096.
     #[serde(default = "default_max_output_tokens")]
     pub max_output_tokens: u32,
-    /// The wire model a session's provider dial names, when the catalog entry `session.model`
-    /// names sets an `upstream_model` (a model entry's override, else its name). Read from the
-    /// `models` section the host hands beside this one ([`crate::lifecycle::read_dealt`]), never a
-    /// key of `streams:`.
-    #[serde(skip)]
-    pub upstream_model: Option<String>,
-    /// The configured model's provider protocol, used to reject incompatible session doors.
-    #[serde(skip)]
-    pub provider_protocol: Option<String>,
-    /// The session model is an entry of the host's `models` catalogue handed beside this
-    /// section ([`crate::lifecycle::read_dealt`]): core folds it into the plane's routes and its
-    /// Approve judges a key's grant of it by the pool kind, so the mint door does not ask again.
-    #[serde(skip)]
-    pub catalogued: bool,
-    /// The browser media listener where the SDP door's media associations arrive.
-    /// Absent ⇒ no media is served, and the SDP door refuses every offer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub media: Option<MediaCfg>,
 }
 
-/// `streams.media`: the one datagram port busbar terminates the browser's media on.
+/// `streams.media` of a 1.5 settings bag: the one datagram port busbar terminated the browser's media on. It is core route config now (`routes.<id>.media`): `settings` hands it over once as `CORE_CFG(ROUTE_MEDIA)` and the section no longer holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaCfg {
@@ -160,22 +142,6 @@ pub struct MediaCfg {
 }
 
 impl StreamsCfg {
-    /// Whether this door can speak the configured provider's protocol; unknown catalog metadata
-    /// is left to the host's provider resolution.
-    pub fn supports(&self, door: crate::driven::Door) -> bool {
-        use crate::driven::Door;
-        matches!(
-            (door, self.provider_protocol.as_deref()),
-            (Door::Mint, _)
-                | (_, None)
-                | (Door::Gemini, Some("gemini"))
-                | (
-                    Door::Sdp | Door::Sideband | Door::Twilio | Door::Realtime,
-                    Some("openai")
-                )
-        )
-    }
-
     /// Why the section's two token ceilings cannot both hold, if they cannot: a per-response output
     /// cap at or above the context window leaves no room for the conversation (the locked session's
     /// context limit after its output, `context_window_tokens - max_output_tokens`, would be 0), so
@@ -206,23 +172,19 @@ impl Default for StreamsCfg {
             session_max_secs: None,
             context_window_tokens: default_context_window_tokens(),
             max_output_tokens: default_max_output_tokens(),
-            upstream_model: None,
-            provider_protocol: None,
-            catalogued: false,
-            media: None,
         }
     }
 }
 
 impl StreamsCfg {
     /// `session` as a provider is told it: a `model` that is the session model this section names
-    /// carries that model's provider wire name (`upstream_model`; a catalog alias never
+    /// carries the wire model core chose for the attempt (`Target.model`; a catalog alias never
     /// reaches a provider). Any other session is unchanged.
     #[must_use]
-    pub fn wire_session(&self, mut session: SessionConfig) -> SessionConfig {
-        if let (Some(wire), Some(model)) = (&self.upstream_model, &self.session.model) {
+    pub fn wire_session(&self, mut session: SessionConfig, wire: Option<&str>) -> SessionConfig {
+        if let (Some(wire), Some(model)) = (wire.filter(|w| !w.is_empty()), &self.session.model) {
             if session.model.as_ref() == Some(model) {
-                session.model = Some(wire.clone());
+                session.model = Some(wire.to_owned());
             }
         }
         session
