@@ -130,7 +130,7 @@ fn a_rendezvous_piece_leads_with_its_stream_id() {
 #[test]
 fn an_upstream_head_names_its_status_and_location() {
     let head = records(|r| {
-        r.put_pod(gt::H_STATUS, &U32Rec { value: 201 })?;
+        r.put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })?;
         r.put_pair(gt::PAIR, "content-type", b"application/sdp")?;
         r.put_pair(gt::PAIR, "Location", b"/v1/realtime/calls/rtc_abc")
     });
