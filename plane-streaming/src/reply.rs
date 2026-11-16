@@ -85,7 +85,7 @@ pub fn pool_resource(entry: &str) -> String {
 /// The OpenAI REST error envelope of type `kind`, `message` and `code` as given, its members in name
 /// order (`param` is always `null`).
 #[must_use]
-pub fn error_shape(kind: &str, message: &str, code: Option<&str>) -> Vec<u8> {
+fn error_shape(kind: &str, message: &str, code: Option<&str>) -> Vec<u8> {
     /// The envelope.
     #[derive(serde::Serialize)]
     struct Envelope<'a> {
@@ -113,7 +113,7 @@ pub fn error_shape(kind: &str, message: &str, code: Option<&str>) -> Vec<u8> {
 
 /// The OpenAI REST error envelope: `status` read as the error's type.
 #[must_use]
-pub fn error_envelope(status: u32, message: &str, code: Option<&str>) -> Vec<u8> {
+fn error_envelope(status: u32, message: &str, code: Option<&str>) -> Vec<u8> {
     let kind = match status {
         401 => "authentication_error",
         403 => "permission_error",
