@@ -17,7 +17,7 @@
 use crate::config::{MediaCfg, StreamsCfg};
 
 /// The key core writes its top-level `public_url` under (D_PUBLIC_URL_PATH is `/public_url`).
-pub const PUBLIC_URL_KEY: &str = "public_url";
+const PUBLIC_URL_KEY: &str = "public_url";
 
 /// The key a 1.5 section held the browser media listener under.
 const MEDIA_KEY: &str = "media";

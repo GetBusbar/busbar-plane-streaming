@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::io::Write as _;
 
 use crate::spans::{self, value_end};
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use serde::Serialize;
 
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
@@ -130,11 +130,26 @@ pub trait LockedKeys {
     /// The frame that tells the far end the session is locked to `locked`, in the shape its
     /// socket reads, for a caller-side envelope that configures nothing itself (the telephony
     /// carrier).
-    fn locked_frame(&self, locked: &SessionConfig) -> Option<Bytes>;
+    fn locked_frame_into(&self, locked: &SessionConfig, out: &mut BytesMut) -> Option<Bytes>;
+    /// The tests' owned reading of the locked frame.
+    #[cfg(test)]
+    fn locked_frame(&self, locked: &SessionConfig) -> Option<Bytes> {
+        self.locked_frame_into(locked, &mut BytesMut::new())
+    }
     /// The error frame that tells the caller the plane ends the session (`code`) because it
     /// reached its configured ceiling of `ceiling_secs`; `None` for a dialect with no in-band
     /// error.
-    fn ceiling_frame(&self, code: &str, ceiling_secs: u64) -> Option<Bytes>;
+    fn ceiling_frame_into(
+        &self,
+        code: &str,
+        ceiling_secs: u64,
+        out: &mut BytesMut,
+    ) -> Option<Bytes>;
+    /// The tests' owned reading of the ceiling frame.
+    #[cfg(test)]
+    fn ceiling_frame(&self, code: &str, ceiling_secs: u64) -> Option<Bytes> {
+        self.ceiling_frame_into(code, ceiling_secs, &mut BytesMut::new())
+    }
     /// Whether `frame` carries an item the caller may never author: a conversation item, or a
     /// per-response input item, in a role that instructs the model (`system`, `developer`). Such a
     /// frame goes nowhere. A frame whose bytes cannot be read here is answered `true`.
@@ -182,13 +197,21 @@ impl LockedKeys for OpenAiRealtimeCodec {
     }
 
     /// A GA `session.update` carrying the locked session ([`SessionConfig::ga_session`]).
-    fn locked_frame(&self, locked: &SessionConfig) -> Option<Bytes> {
-        config::realtime_locked_frame(locked)
+    fn locked_frame_into(&self, locked: &SessionConfig, out: &mut BytesMut) -> Option<Bytes> {
+        out.clear();
+        config::realtime_locked_frame_into(locked, (&mut *out).writer())?;
+        Some(out.split().freeze())
     }
 
     /// An `error` event naming `code` and the ceiling the session reached.
-    fn ceiling_frame(&self, code: &str, ceiling_secs: u64) -> Option<Bytes> {
-        crate::cold::json(&ErrorEvent {
+    fn ceiling_frame_into(
+        &self,
+        code: &str,
+        ceiling_secs: u64,
+        out: &mut BytesMut,
+    ) -> Option<Bytes> {
+        out.clear();
+        serde_json::to_writer((&mut *out).writer(), &ErrorEvent {
             error: ErrorBody {
                 code,
                 message: format_args!(
@@ -198,7 +221,8 @@ impl LockedKeys for OpenAiRealtimeCodec {
             },
             kind: "error",
         })
-        .map(Bytes::from)
+        .ok()?;
+        Some(out.split().freeze())
     }
 
     /// `conversation.item.create`'s `item`, and `response.create`'s `response.input` items,
@@ -424,12 +448,19 @@ impl LockedKeys for GeminiLiveCodec {
     }
 
     /// A `setup` carrying the locked session.
-    fn locked_frame(&self, locked: &SessionConfig) -> Option<Bytes> {
-        config::gemini_locked_frame(locked)
+    fn locked_frame_into(&self, locked: &SessionConfig, out: &mut BytesMut) -> Option<Bytes> {
+        out.clear();
+        config::gemini_locked_frame_into(locked, (&mut *out).writer())?;
+        Some(out.split().freeze())
     }
 
     /// Gemini Live has no in-band error message: it reports errors with the socket's close.
-    fn ceiling_frame(&self, _code: &str, _ceiling_secs: u64) -> Option<Bytes> {
+    fn ceiling_frame_into(
+        &self,
+        _code: &str,
+        _ceiling_secs: u64,
+        _out: &mut BytesMut,
+    ) -> Option<Bytes> {
         None
     }
 

@@ -19,10 +19,6 @@ pub const SDP_CONTENT_TYPE: &str = "application/sdp";
 /// The content type of a JSON body.
 pub const JSON_CONTENT_TYPE: &str = "application/json";
 
-/// The header busbar's call names its caller in, so the provider can attribute the browser's
-/// session.
-pub const SAFETY_IDENTIFIER_HEADER: &str = "OpenAI-Safety-Identifier";
-
 /// The boundary word, written once for both [`FORM_BOUNDARY`] and [`CALL_FORM_TYPE`].
 macro_rules! form_boundary {
     () => {
@@ -48,12 +44,6 @@ pub const MINT_NOT_GRANTED_STATUS: u32 = 403;
 /// The status an upstream call that failed is answered with.
 pub const CALL_FAILED_STATUS: u32 = 502;
 
-/// The status a sideband for a call the caller does not hold is refused with.
-pub const NO_CALL_STATUS: u32 = 404;
-
-/// The status of a request refused at the plane's own bound.
-pub const STATUS_CALLS_FULL: u32 = 429;
-
 /// The words a call, a session or an offer refused at the plane's bound is answered with.
 pub const CALLS_FULL_TEXT: &str =
     "busbar is holding as many realtime calls as it admits at once; retry once one has ended";
@@ -63,9 +53,6 @@ pub const TICKET_UNREAD_TEXT: &str = "the realtime call's ticket could not be re
 
 /// The audit action a mint the plane refuses is recorded under.
 pub const MINT_AUDIT_ACTION: &str = "realtime_ticket.mint";
-
-/// The audit action an SDP offer the plane refuses is recorded under.
-pub const OFFER_AUDIT_ACTION: &str = "realtime_call.offer";
 
 /// The message the realtime dialects answer a bad or missing credential with.
 pub const AUTH_FAILURE_MESSAGE: &str = "Incorrect API key provided.";
@@ -128,7 +115,7 @@ fn error_envelope(status: u32, message: &str, code: Option<&str>) -> Vec<u8> {
 /// A refusal in the realtime dialects' error shape: the status read as the error's type, its text
 /// as the message.
 #[must_use]
-pub fn refusal_body(status: u32, text: &str) -> Vec<u8> {
+fn refusal_body(status: u32, text: &str) -> Vec<u8> {
     error_envelope(status, text, None)
 }
 
@@ -181,16 +168,6 @@ pub fn call_failed(status: u32) -> Vec<u8> {
             "the provider did not accept the realtime call (status {status})"
         )),
         Some("call_failed"),
-    )
-}
-
-/// The refusal of a sideband for a call this caller does not hold.
-#[must_use]
-pub fn no_such_call() -> Vec<u8> {
-    error_shape(
-        "not_found_error",
-        "no such realtime call for this caller",
-        Some("call_not_found"),
     )
 }
 
