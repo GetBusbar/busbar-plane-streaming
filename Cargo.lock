@@ -299,6 +299,7 @@ version = "1.6.0"
 dependencies = [
  "base64 0.22.1",
  "bumpalo",
+ "busbar-contract",
  "busbar-plugin-abi",
  "bytes",
  "foldhash",
