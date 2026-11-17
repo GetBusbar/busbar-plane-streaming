@@ -697,3 +697,13 @@ fn audit_billing_parse_skips_payloads_and_bounds_nodes() {
         matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if u.floor)
     );
 }
+
+#[test]
+fn a_frame_with_invalid_utf8_inside_a_string_is_not_json_and_is_not_billed_a_floor() {
+    // DEP-3: the validity check reads every byte; a lax reader that skips a string unread would take this
+    // frame as JSON the meter merely cannot read whole, and bill the floor.
+    let mut frame = br#"{"usageMetadata":""#.to_vec();
+    frame.push(0xff);
+    frame.extend_from_slice(br#""}"#);
+    assert!(GeminiLiveCodec.meter_down(&frame).is_empty());
+}
