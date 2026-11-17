@@ -77,15 +77,6 @@ pub struct Plan {
     pub end: bool,
 }
 
-impl Plan {
-    /// Empty again, keeping the room its frame lists hold.
-    pub fn clear(&mut self) {
-        self.to_far_end.clear();
-        self.to_caller.clear();
-        self.end = false;
-    }
-}
-
 /// One frame a piece owes, as it lies: borrowed from the piece where the session relays it
 /// unchanged, owned where the session wrote it.
 #[derive(Debug, PartialEq, Eq)]
@@ -146,8 +137,6 @@ pub struct SessionUnit<C> {
     outbound: Outbound,
     /// The far end has been sent the locked session the telephony carrier's start called for.
     locked_told: bool,
-    /// The far end reported usage the reader could not read; not yet reported to the kernel.
-    unreadable: bool,
     /// A turn of the session billed the plane's floor (its output tokens): the far end's usage
     /// report could not be read.
     floored: bool,
@@ -188,7 +177,6 @@ where
             twilio: telephony.then(TwilioBridge::default),
             outbound: Outbound::default(),
             locked_told: false,
-            unreadable: false,
             floored: false,
             ended: false,
         }
@@ -309,7 +297,6 @@ where
             }
         }
         if self.outbound.usage_unreadable {
-            self.unreadable = true;
             self.floored = true;
         }
         // A turn sink that refuses to continue ends the session once the frame is relayed.
@@ -318,12 +305,6 @@ where
             return true;
         }
         false
-    }
-
-    /// Whether the far end sent a usage report the reader could not read and the kernel has not
-    /// been told; telling clears it, so it is reported once.
-    pub fn take_unreadable(&mut self) -> bool {
-        std::mem::take(&mut self.unreadable)
     }
 
     /// Whether a turn of the session billed the plane's floor: its output tokens are the floor's.
