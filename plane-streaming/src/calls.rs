@@ -10,7 +10,7 @@
 //! record and attach: no tick runs for it. Calls beyond [`MAX_CALLS_PER_SUBJECT`] are refused without
 //! evicting live work, and at [`MAX_BROKERED_CALLS`] unexpired rows a new offer is refused instead.
 
-use foldhash::{HashMap, HashMapExt};
+use foldhash::HashMap;
 
 /// The most live calls busbar has placed for its SDP door that an instance keeps the owner of.
 pub const MAX_BROKERED_CALLS: usize = 4096;
