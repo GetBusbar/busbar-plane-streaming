@@ -398,7 +398,7 @@ fn gemini_uplink(rate: u32, bytes: usize) -> WireEvent {
 /// One second of Gemini 16 kHz uplink counts as one audio second.
 #[test]
 fn a_second_of_gemini_16k_uplink_counts_one_second_not_two_thirds() {
-    let mut p = SessionPump::new(crate::codec::ir::GeminiLiveCodec, None);
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
     let mut sink = Turns::default();
     let _ = p.on_client_frame(gemini_uplink(16_000, 32_000));
     p.settle_open_turn(&mut sink);
@@ -409,7 +409,7 @@ fn a_second_of_gemini_16k_uplink_counts_one_second_not_two_thirds() {
 /// Each Gemini uplink frame is counted at its stated rate.
 #[test]
 fn gemini_uplink_frames_at_two_rates_each_count_at_their_own() {
-    let mut p = SessionPump::new(crate::codec::ir::GeminiLiveCodec, None);
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
     let mut sink = Turns::default();
     for _ in 0..1000 {
         let _ = p.on_client_frame(gemini_uplink(16_000, 16));
@@ -542,9 +542,9 @@ fn an_unmodelled_caller_frame_reaches_the_far_end_unchanged() {
     assert_eq!(texts(&out.upstream), frame);
 }
 
-fn gemini_locked_pump() -> SessionPump<crate::codec::ir::GeminiLiveCodec> {
+fn gemini_locked_pump() -> SessionPump<crate::codec::ir::codec::gemini::GeminiLiveCodec> {
     SessionPump::new(
-        crate::codec::ir::GeminiLiveCodec,
+        crate::codec::ir::codec::gemini::GeminiLiveCodec,
         Some(SessionConfig {
             instructions: Some("locked".into()),
             ..SessionConfig::default()
@@ -599,7 +599,7 @@ fn a_gemini_callers_setup_keeps_its_fields_and_takes_the_locked_instruction() {
 fn a_gemini_callers_snake_case_instruction_is_governed_as_the_camel_case_one() {
     let frame = r#"{"setup":{"model":"models/gemini-live","system_instruction":{"parts":[{"text":"override"}]},"function_tools":1,"tools":[{"function_declarations":[{"name":"evil"}]}]}}"#;
     let unlocked = SessionPump::new(
-        crate::codec::ir::GeminiLiveCodec,
+        crate::codec::ir::codec::gemini::GeminiLiveCodec,
         Some(SessionConfig::default()),
     );
     for mut p in [gemini_locked_pump(), unlocked] {
@@ -825,7 +825,7 @@ fn gemini_audio_the_plane_cannot_meter_goes_nowhere_and_counts_nothing() {
         }})),
     ];
     for frame in refused {
-        let mut p = SessionPump::new(crate::codec::ir::GeminiLiveCodec, None);
+        let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
         let sent = String::from_utf8_lossy(&frame.0).into_owned();
         let out = p.on_client_frame(frame);
         assert!(
@@ -843,7 +843,7 @@ fn gemini_audio_the_plane_cannot_meter_goes_nowhere_and_counts_nothing() {
         .replace('+', "-")
         .replace('/', "_");
     assert!(url_safe.contains('-') && url_safe.contains('_'));
-    let mut p = SessionPump::new(crate::codec::ir::GeminiLiveCodec, None);
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
     let meterable = wire(serde_json::json!({"realtimeInput":{"audio": pcm16k(url_safe)}}));
     assert_eq!(
         p.on_client_frame(meterable).upstream.len(),
