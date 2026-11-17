@@ -56,6 +56,5 @@ pub mod media;
 )]
 pub mod usage;
 
-pub use codec::gemini::GeminiLiveCodec;
 pub use media::AudioFormat;
 pub use usage::IrDuplexUsage;
