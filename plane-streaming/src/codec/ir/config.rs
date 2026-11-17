@@ -768,15 +768,20 @@ pub(crate) fn realtime_response_rule(locked: &SessionConfig) -> Rule {
 }
 
 /// A GA `session.update` carrying the locked session ([`SessionConfig::ga_session`]).
-pub(crate) fn realtime_locked_frame(locked: &SessionConfig) -> Option<bytes::Bytes> {
+pub(crate) fn realtime_locked_frame_into(
+    locked: &SessionConfig,
+    out: impl std::io::Write,
+) -> Option<()> {
     let mut session = locked.ga_session();
     session.remove("model");
-    serde_json::to_vec(&serde_json::json!({
-        "type": "session.update",
-        "session": serde_json::Value::Object(session),
-    }))
+    serde_json::to_writer(
+        out,
+        &serde_json::json!({
+            "type": "session.update",
+            "session": serde_json::Value::Object(session),
+        }),
+    )
     .ok()
-    .map(bytes::Bytes::from)
 }
 
 /// Gemini Live's `setup` rule, locked to `locked`.
@@ -812,10 +817,11 @@ pub(crate) fn gemini_configure_rule(locked: &SessionConfig) -> Rule {
 }
 
 /// A Gemini Live `setup` carrying the locked session.
-pub(crate) fn gemini_locked_frame(locked: &SessionConfig) -> Option<bytes::Bytes> {
-    serde_json::to_vec(&setup_from_session_config(locked))
-        .ok()
-        .map(bytes::Bytes::from)
+pub(crate) fn gemini_locked_frame_into(
+    locked: &SessionConfig,
+    out: impl std::io::Write,
+) -> Option<()> {
+    serde_json::to_writer(out, &setup_from_session_config(locked)).ok()
 }
 
 #[cfg(test)]

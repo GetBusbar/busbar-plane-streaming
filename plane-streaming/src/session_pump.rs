@@ -49,6 +49,8 @@ pub trait TurnSink {
 #[derive(Debug)]
 pub struct SessionPump<C> {
     codec: C,
+    /// Authored control frames are written here and frozen without an intermediate Vec copy.
+    authored: bytes::BytesMut,
     turn: TurnCounters,
     /// The locked `session` config: its keys are spliced over a caller's own.
     locked_config: Option<SessionConfig>,
@@ -88,6 +90,7 @@ where
         };
         SessionPump {
             codec,
+            authored: bytes::BytesMut::new(),
             configure,
             response,
             spliced: [Vec::new(), Vec::new()],
@@ -104,15 +107,17 @@ where
     /// its dialect; `None` when the dialect has no place to say so.
     pub fn ceiling_error(&mut self, ceiling_secs: u64) -> Option<WireEvent> {
         self.codec
-            .ceiling_frame(SESSION_CEILING_REASON, ceiling_secs)
+            .ceiling_frame_into(SESSION_CEILING_REASON, ceiling_secs, &mut self.authored)
             .map(WireEvent)
     }
 
     /// The locked session as a frame that configures the far end, in the shape its socket reads
-    /// ([`LockedKeys::locked_frame`]): what a caller-side envelope that configures nothing
+    /// ([`LockedKeys::locked_frame_into`]): what a caller-side envelope that configures nothing
     /// itself (the telephony carrier) is translated into.
     pub fn locked_update(&mut self) -> Option<WireEvent> {
-        let frame = self.codec.locked_frame(self.locked_config.as_ref()?)?;
+        let frame = self
+            .codec
+            .locked_frame_into(self.locked_config.as_ref()?, &mut self.authored)?;
         Some(WireEvent(frame))
     }
 
