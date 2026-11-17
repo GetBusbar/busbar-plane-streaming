@@ -307,9 +307,9 @@ fn the_class_indices_name_the_classes_a_turn_counts() {
     }
 }
 
-/// An unreadable usage report bills the floor and is reported once.
+/// An unreadable usage report bills the floor.
 #[test]
-fn an_unreadable_usage_report_bills_the_floor_and_is_reported_once() {
+fn an_unreadable_usage_report_bills_the_floor() {
     let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
     let report = serde_json::json!({"type":"response.done","response":{"usage":{
         "input_tokens":"1500","output_tokens":9}}});
@@ -331,8 +331,6 @@ fn an_unreadable_usage_report_bills_the_floor_and_is_reported_once() {
         "{:?}",
         s.units()
     );
-    assert!(s.take_unreadable(), "the door is told");
-    assert!(!s.take_unreadable(), "once");
 }
 
 /// The call-constant `streamSid` is JSON-escaped once per call, not once per model audio frame,

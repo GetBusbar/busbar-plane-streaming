@@ -71,7 +71,7 @@ fn the_borrowed_read_accepts_what_a_whole_frame_read_accepts_and_keeps_the_last_
         }
     }
     assert_eq!(
-        Head::read(br#"{"type":"a","delta":"QUJD","type":"b"}"#).and_then(|h| h.ty),
+        Head::read(br#"{"type":"a","delta":"QUJD","type":"b"}"#).and_then(|mut h| h.ty.take()),
         Some("b".into()),
         "the head names the last `type` written, as a whole-frame read does"
     );
