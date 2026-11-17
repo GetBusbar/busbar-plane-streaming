@@ -77,6 +77,8 @@ impl fmt::Display for Num {
 thread_local! {
     /// This thread's one frame-read arena, while no read holds it.
     static ARENA: Cell<Option<Bump>> = const { Cell::new(None) };
+    /// The escaped head type's buffer, returned when the head is dropped.
+    static HEAD_TEXT: Cell<Option<String>> = const { Cell::new(None) };
 }
 
 /// The arena one frame read lays its values out in: this thread's arena, lent for the read and
@@ -528,8 +530,8 @@ impl<'de> Visitor<'de> for SkimText<'_> {
 }
 
 /// One string read under a budget of values as [`LiteSeed`] reads a member name: borrowed from
-/// the frame where it holds no escape; one that does is copied (an escaped member name or `type`
-/// is no dialect's: the cold module's copy). Anything but a string is refused.
+/// the frame where it holds no escape; one that does is written into the reading thread's reused
+/// head-text buffer. Anything but a string is refused.
 #[derive(Clone, Copy)]
 struct Text<'b>(&'b Cell<usize>);
 
@@ -555,7 +557,10 @@ impl<'de> Visitor<'de> for Text<'_> {
 
     fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
         spend(self.0)?;
-        Ok(Cow::Owned(crate::cold::owned(v)))
+        let mut text = HEAD_TEXT.with(Cell::take).unwrap_or_default();
+        text.clear();
+        text.push_str(v);
+        Ok(Cow::Owned(text))
     }
 
     fn visit_string<E: Error>(self, v: String) -> Result<Self::Value, E> {
@@ -634,6 +639,19 @@ pub struct Head<'a> {
     pub named: bool,
     /// The `type` member, where the last one written is a string.
     pub ty: Option<Cow<'a, str>>,
+}
+
+impl Drop for Head<'_> {
+    fn drop(&mut self) {
+        recycle_head_text(self.ty.take());
+    }
+}
+
+/// Return a head's escaped type buffer for the next read, including a repeated `type` member.
+fn recycle_head_text(ty: Option<Cow<'_, str>>) {
+    if let Some(Cow::Owned(text)) = ty {
+        let _ = HEAD_TEXT.try_with(|slot| slot.set(Some(text)));
+    }
 }
 
 impl<'a> Head<'a> {
@@ -752,6 +770,7 @@ impl<'de, K: HeadKeys<'de>> Visitor<'de> for HeadVisitor<K> {
             keys: &mut head.keys,
         })? {
             if is_type {
+                recycle_head_text(head.ty.take());
                 head.ty = map.next_value_seed(TypeSeed(&Cell::new(MAX_LITE_NODES)))?;
             } else {
                 map.next_value::<IgnoredAny>()?;
