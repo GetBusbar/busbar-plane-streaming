@@ -107,6 +107,7 @@ impl Frame<'_> {
     }
 
     /// The frame as one of its own: a lent frame is copied once, where it must outlive its piece.
+    #[cfg(test)]
     #[must_use]
     pub fn into_owned(self) -> Bytes {
         match self {
@@ -125,6 +126,7 @@ pub trait Carry<'a> {
     fn caller(&mut self, frame: Frame<'a>);
 }
 
+#[cfg(test)]
 impl<'a> Carry<'a> for Plan {
     fn far_end(&mut self, frame: Frame<'a>) {
         self.to_far_end.push(frame.into_owned());

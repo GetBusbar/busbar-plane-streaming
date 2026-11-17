@@ -45,7 +45,7 @@ use crate::config::StreamsCfg;
 use crate::door::{sideband_call_id, Door, TWILIO_SIGNATURE_HEADER};
 use crate::meta;
 use crate::reply;
-use crate::session_unit::{Plan, SessionUnit, CLASSES, TEXT_TOKENS_OUT};
+use crate::session_unit::{Carry, Frame, Plan, SessionUnit, CLASSES, TEXT_TOKENS_OUT};
 use crate::settings;
 
 /// JSON Schema for the settings document, embedded in the describe answer. It covers every shape
@@ -402,6 +402,48 @@ fn write_plan(
         near(out, frame)?;
     }
     Ok(())
+}
+
+/// A piece's frames written straight into the ABI buffer while their bytes are borrowed. Keep the
+/// first output failure so the session finishes processing the piece before the driver returns it.
+struct PieceWriter<'a, 'b, F, N> {
+    out: &'a mut Out<'b>,
+    far: F,
+    near: N,
+    result: Result<(), Full>,
+}
+
+impl<'a, 'b, F, N> PieceWriter<'a, 'b, F, N>
+where
+    F: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
+    N: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
+{
+    fn new(out: &'a mut Out<'b>, far: F, near: N) -> Self {
+        Self {
+            out,
+            far,
+            near,
+            result: Ok(()),
+        }
+    }
+}
+
+impl<'frame, F, N> Carry<'frame> for PieceWriter<'_, '_, F, N>
+where
+    F: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
+    N: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
+{
+    fn far_end(&mut self, frame: Frame<'frame>) {
+        if self.result.is_ok() {
+            self.result = (self.far)(self.out, frame.bytes());
+        }
+    }
+
+    fn caller(&mut self, frame: Frame<'frame>) {
+        if self.result.is_ok() {
+            self.result = (self.near)(self.out, frame.bytes());
+        }
+    }
 }
 
 /// The first eight bytes of a rendezvous exchange's piece are the stream id (a `U64Rec`).
@@ -868,19 +910,17 @@ impl Streaming {
                 if flags & (p::P_TEXT | p::P_BINARY) != 0 {
                     if let Some((stream, frame)) = split_stream(bytes) {
                         call.client_stream.get_or_insert(stream);
-                        let mut plan = Plan::default();
-                        let ended =
-                            each!(&mut call.unit, |u| u.caller_piece_into(frame, &mut plan));
-                        plan.end = ended;
                         let far = call.far_stream.unwrap_or(stream);
-                        write_plan(
+                        let mut writer = PieceWriter::new(
                             out,
-                            &plan,
                             |o, f| on_exchange(o, RTC_EXCHANGE, far, f),
                             |o, f| on_exchange(o, CLIENT_EXCHANGE, stream, f),
-                        )?;
+                        );
+                        let ended =
+                            each!(&mut call.unit, |u| u.caller_piece_into(frame, &mut writer));
+                        writer.result?;
                         Self::call_usage(call, out)?;
-                        if plan.end {
+                        if ended {
                             call.ended = true;
                             finish(out)?;
                         }
@@ -896,19 +936,17 @@ impl Streaming {
                 if flags & (p::P_TEXT | p::P_BINARY) != 0 {
                     if let Some((stream, frame)) = split_stream(bytes) {
                         call.far_stream.get_or_insert(stream);
-                        let mut plan = Plan::default();
-                        let ended =
-                            each!(&mut call.unit, |u| u.far_end_piece_into(frame, &mut plan));
-                        plan.end = ended;
                         let near = call.client_stream.unwrap_or(stream);
-                        write_plan(
+                        let mut writer = PieceWriter::new(
                             out,
-                            &plan,
                             |o, f| on_exchange(o, RTC_EXCHANGE, stream, f),
                             |o, f| on_exchange(o, CLIENT_EXCHANGE, near, f),
-                        )?;
+                        );
+                        let ended =
+                            each!(&mut call.unit, |u| u.far_end_piece_into(frame, &mut writer));
+                        writer.result?;
                         Self::call_usage(call, out)?;
-                        if plan.end {
+                        if ended {
                             call.ended = true;
                             finish(out)?;
                         }
@@ -999,12 +1037,11 @@ impl Streaming {
                 let locked = live.locked.clone();
                 let door = live.door;
                 let unit = live.unit.get_or_insert_with(|| Unit::open(door, locked));
-                let mut plan = Plan::default();
-                let ended = each!(unit, |u| u.caller_piece_into(bytes, &mut plan));
-                plan.end = ended;
-                write_plan(out, &plan, to_far, to_client)?;
+                let mut writer = PieceWriter::new(out, to_far, to_client);
+                let ended = each!(unit, |u| u.caller_piece_into(bytes, &mut writer));
+                writer.result?;
                 Self::live_usage(live, out)?;
-                if plan.end {
+                if ended {
                     live.ended = true;
                     finish(out)?;
                 }
@@ -1074,12 +1111,11 @@ impl Streaming {
                 let Some(unit) = live.unit.as_mut() else {
                     return Ok(());
                 };
-                let mut plan = Plan::default();
-                let ended = each!(unit, |u| u.far_end_piece_into(bytes, &mut plan));
-                plan.end = ended;
-                write_plan(out, &plan, to_far, to_client)?;
+                let mut writer = PieceWriter::new(out, to_far, to_client);
+                let ended = each!(unit, |u| u.far_end_piece_into(bytes, &mut writer));
+                writer.result?;
                 Self::live_usage(live, out)?;
-                if plan.end {
+                if ended {
                     live.ended = true;
                     finish(out)?;
                 }
