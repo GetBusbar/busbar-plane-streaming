@@ -335,42 +335,6 @@ pub fn locked_by(record: &[u8]) -> Result<SessionConfig, &'static str> {
         .map_err(|_| "the ticket's record is not a session config")
 }
 
-/// The session-open params a committed hook rewrite produced, or why they cannot be used.
-pub fn committed_session_config(
-    locked: &SessionConfig,
-    rewrite: &[u8],
-) -> Result<SessionConfig, String> {
-    let patch: serde_json::Value =
-        serde_json::from_slice(rewrite).map_err(|e| format!("the output is not JSON: {e}"))?;
-    let serde_json::Value::Object(patch) = patch else {
-        return Err("the output is JSON but not a session-params object".to_string());
-    };
-    let Ok(serde_json::Value::Object(mut merged)) = serde_json::to_value(locked) else {
-        return Err(
-            "the plane's own locked session params did not project to an object".to_string(),
-        );
-    };
-    merged.extend(patch);
-    serde_json::from_value::<SessionConfig>(serde_json::Value::Object(merged))
-        .map_err(|e| format!("the output is not a session config: {e}"))
-}
-
-/// Whether `rewrite` is the kernel's rewrite crossing (`{"messages":[..],"tools":[..]}`, the one
-/// shape core's request-stage hooks hand a plane), and if so whether it names any message. A live
-/// session frames no conversation a rewrite's messages could replace, so such a rewrite is never
-/// merged into the session's params: one naming no message is no rewrite, and one naming messages
-/// does not apply to the session (`PROJECT_REWRITE_NOT_APPLICABLE`). `None`: any other shape, read
-/// as a session-params patch ([`committed_session_config`]).
-#[must_use]
-pub fn hook_crossing(rewrite: &[u8]) -> Option<bool> {
-    match serde_json::from_slice::<serde_json::Value>(rewrite).ok()? {
-        serde_json::Value::Object(crossing) => crossing
-            .get("messages")
-            .map(|m| m.as_array().is_none_or(|m| !m.is_empty())),
-        _ => None,
-    }
-}
-
 /// The `setup` members a session locked to `cfg` states, as the governed splice puts them over a caller setup.
 #[must_use]
 pub(crate) fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, serde_json::Value> {

@@ -16,13 +16,13 @@ pub const POST: u32 = 1 << 2;
 pub const TWILIO_SIGNATURE_HEADER: &str = "x-twilio-signature";
 
 /// The sideband door's path, before its `{call_id}` segment.
-pub const SIDEBAND_PREFIX: &str = "/v1/realtime/sideband/";
+const SIDEBAND_PREFIX: &str = "/v1/realtime/sideband/";
 
 /// The realtime socket an OpenAI Realtime session dials, under the member's base URL.
-pub const REALTIME_SOCKET_PATH: &str = "/v1/realtime";
+const REALTIME_SOCKET_PATH: &str = "/v1/realtime";
 
 /// The socket a Gemini Live session dials, under the member's base URL.
-pub const GEMINI_SOCKET_PATH: &str =
+const GEMINI_SOCKET_PATH: &str =
     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 /// The provider call path busbar places its own call on (the SDP door).
