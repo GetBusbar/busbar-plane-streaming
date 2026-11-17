@@ -274,7 +274,7 @@ impl DuplexReader for GeminiLiveCodec {
         let Some(top) = Lite::read_in(frame, &arena) else {
             // Valid JSON the meter will not read whole (more values than it reads) may carry a
             // usage report: it bills the floor. Bytes that are not JSON at all are said, once each.
-            if serde_json::from_slice::<serde::de::IgnoredAny>(frame).is_ok() {
+            if busbar_contract::json::parse::<serde::de::IgnoredAny>(frame).is_ok() {
                 out.push(Metered::Usage(usage_floor(
                     frame.len(),
                     "a Gemini frame holds more values than the meter reads",
