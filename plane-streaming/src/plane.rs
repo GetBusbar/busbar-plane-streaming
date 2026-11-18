@@ -1306,7 +1306,7 @@ impl Plane for Streaming {
     }
 }
 
-busbar_plugin_abi::plugin!(Plane, Streaming);
+busbar_plugin_abi::plugin!(Plane, Streaming, former_names: "streaming");
 
 #[cfg(test)]
 #[path = "tests/plane_tests.rs"]
