@@ -236,7 +236,7 @@ pub struct Session {
 
 #[derive(Debug)]
 enum State {
-    Mint(Mint),
+    Mint(Box<Mint>),
     Call(Box<Call>),
     Live(Box<Live>),
 }
@@ -524,9 +524,7 @@ fn dial_target(base_path: &str, door: Door, model: Option<&str>, attach: Option<
 
 impl Open for Streaming {
     async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let read = config
-            .with(|bytes| settings::read(bytes))
-            .map_err(config_refusal)?;
+        let read = config.with(settings::read).map_err(config_refusal)?;
         let media = read
             .media
             .as_ref()
@@ -668,7 +666,7 @@ impl Streaming {
             None => ask_mint(out, &locked)?,
         }
         Ok(Session {
-            state: State::Mint(Mint { locked, entry }),
+            state: State::Mint(Box::new(Mint { locked, entry })),
         })
     }
 
@@ -1308,7 +1306,7 @@ impl Plane for Streaming {
     }
 }
 
-busbar_plugin_abi::plugin!(Plane, Streaming);
+busbar_plugin_abi::plugin!(Plane, Streaming, former_names: "streaming");
 
 #[cfg(test)]
 #[path = "tests/plane_tests.rs"]
