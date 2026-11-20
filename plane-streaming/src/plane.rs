@@ -665,6 +665,20 @@ fn first<T: busbar_plugin_abi::records::Pod>(bytes: &[u8], tag: u16) -> Option<(
         .and_then(|rec| rec.pod_tail::<T>().ok())
 }
 
+/// `render(RENDER_REFUSAL)`: core's REFUSAL record in `arg` answered as one JSON refusal in the
+/// realtime dialects' terms.
+fn refusal_answer(out: &mut impl Writer, arg: &[u8]) -> Result<(), Fail> {
+    let (refusal, text) =
+        first::<p::RefusalRec>(arg, t::REFUSAL).ok_or_else(|| Fail::refused(refused::R_INVALID))?;
+    let text = std::str::from_utf8(text).unwrap_or_default();
+    respond_json(
+        out,
+        refusal.status,
+        &reply::refusal_render(refusal.status, refusal.code, text),
+    )?;
+    Ok(())
+}
+
 /// The failure of an `Out` that is full, or of a host that cannot draw randomness.
 fn internal() -> Fail {
     Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL)
@@ -1396,15 +1410,7 @@ impl Plane for Streaming {
         if what != p::RENDER_REFUSAL {
             return Err(Fail::unsupported());
         }
-        let (refusal, text) = first::<p::RefusalRec>(arg.get(), t::REFUSAL)
-            .ok_or_else(|| Fail::refused(refused::R_INVALID))?;
-        let text = std::str::from_utf8(text).unwrap_or_default();
-        respond_json(
-            out,
-            refusal.status,
-            &reply::refusal_render(refusal.status, refusal.code, text),
-        )?;
-        Ok(())
+        refusal_answer(out, arg.get())
     }
 }
 
