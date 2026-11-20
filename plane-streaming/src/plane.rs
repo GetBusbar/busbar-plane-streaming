@@ -1425,6 +1425,10 @@ mod tests;
 #[path = "tests/ticket_by_core.rs"]
 mod ticket_by_core;
 
+#[cfg(test)]
+#[path = "tests/own_members.rs"]
+mod own_members;
+
 /// The plane has one grant kind, its root term (ARCH-DECISIONS 7): the walk of its socket doors,
 /// the mint's grant ask, the refused mint's audit resource and the ticket's resource all name it.
 #[cfg(test)]
