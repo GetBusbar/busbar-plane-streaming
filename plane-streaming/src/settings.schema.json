@@ -242,6 +242,17 @@
           "default": 4096,
           "x-busbar-integer-token": "unsigned"
         },
+        "models": {
+          "description": "The plane's members (D_UPSTREAM_PATH /models/*): each entry is read by core with its member grammar and served on this plane alone.",
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "media": {
           "anyOf": [
             {
