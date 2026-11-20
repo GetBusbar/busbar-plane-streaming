@@ -5,7 +5,9 @@
 //! (MIN-3 round 31), keyed on the bag's own shape, on every load path.
 //!
 //! The canonical bag is the `streams:` section itself (the locked `session`, its ceilings), with core's
-//! `public_url` written at `/public_url` by core. Two older shapes are read and handed back through
+//! `public_url` written at `/public_url` by core, and the section's `models`: the plane's members at
+//! its declared member path ([`MEMBER_PATH`]), which core reads with its own member grammar and the
+//! plane passes over (they stay in the bag as written). Two older shapes are read and handed back through
 //! `Open::settled`:
 //!
 //! - the 1.5 wrapper `{"streams": {..}, "models": .., "providers": ..}`: the section is lifted out; the
@@ -26,8 +28,17 @@ const MEDIA_KEY: &str = "media";
 /// `streams:` block, opaque. It is also the key a 1.5 section wrapper held the section under.
 pub const ROOT_TERM: &str = "streams";
 
-/// The two sections a 1.5 settings blob carried beside the plane's own.
-const HOST_SECTIONS: [&str; 2] = ["models", "providers"];
+/// The key of the section's member map: core's, read at [`MEMBER_PATH`].
+const MEMBERS_KEY: &str = "models";
+
+/// Where this plane's members sit in its block (`D_UPSTREAM_PATH`, RFC 6901): every entry of the
+/// section's `models` map is one member, read by core with its member grammar and served on this
+/// plane alone (ROOT-TERM-CUT G4).
+pub const MEMBER_PATH: &str = "/models/*";
+
+/// The section a 1.5 settings blob carried beside the plane's own that a section never holds (its
+/// `models` beside it was core's catalogue; a section's own `models` is its member map).
+const HOST_PROVIDERS: &str = "providers";
 
 /// The plane's settings, read.
 #[derive(Debug)]
@@ -79,10 +90,10 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
             }
         }
         None => {
-            if let Some(name) = HOST_SECTIONS.iter().find(|name| bag.contains_key(**name)) {
+            if bag.contains_key(HOST_PROVIDERS) {
                 return Err(format!(
-                    "the settings name the `{name}` section the plane does not own, but no \
-                     `{ROOT_TERM}` section"
+                    "the settings name the `{HOST_PROVIDERS}` section the plane does not own, but \
+                     no `{ROOT_TERM}` section"
                 ));
             }
             serde_json::Value::Object(bag)
@@ -106,6 +117,17 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
     } else {
         None
     };
+    // The section's members are core's: it reads each with its member grammar (MEMBER_PATH), so the
+    // plane holds the map only to its shape and reads nothing of it.
+    if let serde_json::Value::Object(members) = &mut section {
+        if let Some(map) = members.remove(MEMBERS_KEY) {
+            if !(map.is_object() || map.is_null()) {
+                return Err(format!(
+                    "streams settings: `{ROOT_TERM}.{MEMBERS_KEY}` must be a map of members"
+                ));
+            }
+        }
+    }
     let cfg = serde_json::from_value::<StreamsCfg>(section).map_err(|e| e.to_string())?;
     if let Some(reason) = cfg.ceilings_conflict() {
         return Err(reason);

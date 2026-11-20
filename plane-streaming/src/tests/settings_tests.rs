@@ -93,6 +93,25 @@ fn the_media_listener_leaves_the_bag_for_core() {
     assert!(!canonical.contains("media"), "{canonical}");
 }
 
+/// The section's own `models` (its members at MEMBER_PATH, core's to read) stays in the bag as the
+/// operator wrote it: a canonical bag holding them converts nothing, and the session reads as written.
+#[test]
+fn the_sections_members_are_core_s_and_stay_in_the_bag() {
+    let read =
+        read(br#"{"models":{"realtime":{"provider":"openai"}},"session":{"model":"realtime"}}"#)
+            .expect("a section holding its members opens");
+    assert_eq!(read.canonical, None);
+    assert_eq!(read.cfg.session.model.as_deref(), Some("realtime"));
+    // Converted for its media listener, the section keeps its members in the bag handed back.
+    let read = super::read(
+        br#"{"models":{"realtime":{"provider":"openai"}},"media":{"listen":"203.0.113.5:4000"}}"#,
+    )
+    .expect("converted");
+    let canonical = read.canonical.expect("the media listener is converted");
+    assert!(canonical.contains(r#""models""#), "{canonical}");
+    assert!(!canonical.contains("media"), "{canonical}");
+}
+
 /// A section the plane does not own without the plane's own is refused, and so is a bag that is no
 /// object, and an unknown key is refused with the grammar's words.
 #[test]
@@ -121,6 +140,13 @@ fn the_schema_and_the_reader_agree() {
         ),
         (r#"{"streams":null}"#, true),
         (r#"{"media":{"listen":"203.0.113.5:4000"}}"#, true),
+        // The section's member map is core's: a map (or null) of any members, never a scalar.
+        (
+            r#"{"models":{"realtime":{"provider":"openai"}},"session":{"model":"realtime"}}"#,
+            true,
+        ),
+        (r#"{"models":null}"#, true),
+        (r#"{"models":5}"#, false),
         (r#"{"session_max_secs":0}"#, false),
         // The operator may shorten the plane's stated ceiling, never lift it past it.
         (r#"{"session_max_secs":3600}"#, true),

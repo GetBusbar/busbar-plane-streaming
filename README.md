@@ -29,9 +29,10 @@ is present in the handed settings, an incompatible door is refused before dialin
 ## Config
 
 Off unless the deployment writes a `streams:` section. The deployment also needs an absolute
-`public_url` for the plane to publish its doors; an absent or invalid URL is logged. The plane declares `streams:` and reads the
-`providers:` and `models:` sections beside it (the session model's provider and wire model); it
-owns no other section.
+`public_url` for the plane to publish its doors; an absent or invalid URL is logged. The plane declares `streams:`; its members
+are the section's `models` map (D_UPSTREAM_PATH `/models/*`), which core reads with its member grammar
+and resolves against `providers:` (the session model's provider and wire model); it owns no other
+section.
 
 - `session`: the locked session every live session opens with (the plane's flat session configuration:
   model, modalities, instructions, voice, audio formats, `turn_detection`, tools, `tool_choice`).

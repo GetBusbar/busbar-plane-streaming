@@ -594,6 +594,10 @@ impl Open for Streaming {
             d.item_text(t::D_DIALECT, dialect);
         }
         d.item_text(t::D_PROVIDER_SCHEMA, PROVIDER_SCHEMA);
+        // Where this plane's members sit in its block: every `streams.models` entry is one member,
+        // read by core with its member grammar and served on this plane alone (ROOT-TERM-CUT G4).
+        // A session dials the member its model names; with no member path no model reaches here.
+        d.upstream_path(settings::MEMBER_PATH);
         for (dialect, key_header) in DIALECT_AUTH {
             d.item_nested(t::D_DIALECT_AUTH, |n| {
                 n.put_text(gt::TEXT, dialect)?;

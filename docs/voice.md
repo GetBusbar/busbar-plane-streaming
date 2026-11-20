@@ -65,6 +65,7 @@ invalid one) the plane is not given a base to claim and mounts nothing. `streams
 
 | Key | Type | Default | What it is |
 |---|---|---|---|
+| `models` | map | none | The plane's members: each entry is one model (`provider`, optional `model` wire name and the rest of core's member grammar, as in `pools.models`), served on this plane only. `session.model` names one of them. |
 | `session` | object | the locked session defaults below | The session every live session opens with. It is the plane's flat session configuration with these keys only: `model`, `modalities`, `instructions`, `voice`, `input_audio_format`, `output_audio_format`, `turn_detection`, `tools`, `tool_choice`, `max_output_tokens`. The plane translates them into each provider's wire format. |
 | `session_max_secs` | integer (seconds) | none (unlimited) | Hard wall-clock ceiling of one session. Absent means no limit. `0` is refused. |
 | `context_window_tokens` | integer | `32768` | Context-window ceiling. |
@@ -81,8 +82,11 @@ than silently ignored).
 public_url: https://gateway.example.com
 
 streams:
+  models:
+    my-realtime-model:
+      provider: openai              # a provider that speaks the realtime dialect
   session:
-    model: my-realtime-model        # a model in `models:` whose provider speaks the realtime dialect
+    model: my-realtime-model        # a member of `streams.models`
     voice: marin
     instructions: You are a support agent for Acme. Be concise.
     turn_detection:
@@ -103,7 +107,7 @@ bounded diagnostic. OpenAI response limits are clamped to the provider's support
 tokens.
 
 `streams:` carries no credential field. The realtime provider's key is the one your deployment already
-declares for that provider: `streams.session.model` names a model, `models:` names that model's
+declares for that provider: `streams.session.model` names a member of `streams.models`, that member names its
 provider, and the `providers:` entry carries the `base_url` and its outbound credential binding
 (`auth`). How the key is presented upstream is that binding's, not the plane's: OpenAI Realtime takes a
 bearer, and a Gemini Live provider's binding names the `x-goog-api-key` header.
