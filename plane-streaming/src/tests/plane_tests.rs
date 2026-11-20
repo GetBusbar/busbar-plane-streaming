@@ -382,6 +382,34 @@ fn a_core_refusal_is_rendered_in_the_vendors_terms() {
     assert_eq!(other["error"]["param"], serde_json::Value::Null);
 }
 
+/// A spent budget is answered in the dialects' own contract (docs/migration-1.6.md: OpenAI's
+/// `insufficient_quota` and Gemini's `RESOURCE_EXHAUSTED` are both 429), whatever generic status
+/// core stated for it (402 where no dialect is stated); every other refusal keeps core's status.
+#[test]
+fn a_spent_budget_is_answered_with_the_dialects_status() {
+    let answer = |status: u32, code: u32| {
+        let arg =
+            records(|r| r.put_pod_tail(t::REFUSAL, &p::RefusalRec { status, code }, b"spent"));
+        let mut out = Reply::new();
+        assert!(refusal_answer(&mut out, arg.as_bytes()).is_ok());
+        let (respond, _) = first::<p::Respond>(out.as_bytes(), t::RESPOND).expect("an answer");
+        let body = Records::new(out.as_bytes())
+            .filter_map(Result::ok)
+            .find(|rec| rec.tag == t::BODY)
+            .expect("a body")
+            .body;
+        let body: serde_json::Value = serde_json::from_slice(body).expect("JSON");
+        (respond.status, body)
+    };
+    let (status, body) = answer(402, refused::R_BUDGET);
+    assert_eq!(status, 429, "a spent budget carries the dialect's status");
+    assert_eq!(body["error"]["type"], reply::QUOTA_EXHAUSTED_TYPE);
+    assert_eq!(body["error"]["code"], reply::QUOTA_EXHAUSTED_TYPE);
+    assert_eq!(answer(403, refused::R_POLICY).0, 403);
+    assert_eq!(answer(429, refused::R_RATE_LIMITED).0, 429);
+    assert_eq!(answer(401, refused::R_BAD_CREDENTIAL).0, 401);
+}
+
 /// The mint's answer is the ticket and its expiry, members in name order.
 #[test]
 fn the_mint_answers_expiry_then_value() {
