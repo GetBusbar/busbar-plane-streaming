@@ -14,7 +14,7 @@
 
 use busbar_plane_streaming::door::Door;
 use busbar_plane_streaming::PLUGIN;
-use busbar_plugin_abi::plane::tag::{D_DIALECT, D_PROVIDER_SCHEMA};
+use busbar_plugin_abi::plane::tag::{D_DIALECT, D_PROVIDER_SCHEMA, D_UPSTREAM_PATH};
 use busbar_plugin_abi::records::core_cfg::ROUTE_MEDIA;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::suites::harness::Harness;
@@ -152,6 +152,39 @@ fn the_admitted_images_describe_states_its_provider_schema_and_a_realtime_model_
     assert!(
         !dialects.contains(&"anthropic"),
         "a protocol the plane cannot speak is not declared, so core refuses it at resolve"
+    );
+}
+
+/// The plane's members sit in its own block (ROOT-TERM-CUT G4): core builds a plane's provider catalog
+/// only from the entries at the plane's declared member path, read with core's member grammar and
+/// served on that plane alone, so a plane that states none routes no configured model (every socket
+/// door's walk is a 404). The image states `/models/*`, and a `streams:` section holding the
+/// `models` core reads opens as it is, converting nothing.
+#[test]
+fn the_plane_states_its_members_at_models_and_a_section_holding_them_opens() {
+    let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
+        Ok(harness) => harness,
+        Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
+    };
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let paths: Vec<&str> = described.paths(D_UPSTREAM_PATH).collect();
+    assert_eq!(
+        paths,
+        ["/models/*"],
+        "every `streams.models` entry is one member of this plane"
+    );
+    suites::migrate(
+        &PLUGIN,
+        br#"{"public_url":"https://gw.example","models":{"realtime":{"provider":"openai"}},
+            "session":{"model":"realtime"}}"#,
+        FakeNeeds::new(),
+        MigrateExpect::Settled {
+            config: None,
+            core_cfg: &[],
+        },
     );
 }
 
