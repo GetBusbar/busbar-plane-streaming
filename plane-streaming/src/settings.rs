@@ -22,8 +22,9 @@ const PUBLIC_URL_KEY: &str = "public_url";
 /// The key a 1.5 section held the browser media listener under.
 const MEDIA_KEY: &str = "media";
 
-/// The 1.5 section wrapper's own key.
-const SECTION: &str = "streams";
+/// The one root config key this plane owns (`D_ROOT_TERM`): core hands the plane the whole
+/// `streams:` block, opaque. It is also the key a 1.5 section wrapper held the section under.
+pub const ROOT_TERM: &str = "streams";
 
 /// The two sections a 1.5 settings blob carried beside the plane's own.
 const HOST_SECTIONS: [&str; 2] = ["models", "providers"];
@@ -68,7 +69,7 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
         }
     }
     let mut converted = false;
-    let mut section = match bag.remove(SECTION) {
+    let mut section = match bag.remove(ROOT_TERM) {
         Some(section) => {
             converted = true;
             if section.is_null() {
@@ -81,7 +82,7 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
             if let Some(name) = HOST_SECTIONS.iter().find(|name| bag.contains_key(**name)) {
                 return Err(format!(
                     "the settings name the `{name}` section the plane does not own, but no \
-                     `{SECTION}` section"
+                     `{ROOT_TERM}` section"
                 ));
             }
             serde_json::Value::Object(bag)
@@ -100,15 +101,15 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
             }
         }
     }
-    let cfg = serde_json::from_value::<StreamsCfg>(section.clone()).map_err(|e| e.to_string())?;
-    if let Some(reason) = cfg.ceilings_conflict() {
-        return Err(reason);
-    }
     let canonical = if converted {
         Some(serde_json::to_string(&section).map_err(|e| e.to_string())?)
     } else {
         None
     };
+    let cfg = serde_json::from_value::<StreamsCfg>(section).map_err(|e| e.to_string())?;
+    if let Some(reason) = cfg.ceilings_conflict() {
+        return Err(reason);
+    }
     Ok(Read {
         cfg,
         canonical,

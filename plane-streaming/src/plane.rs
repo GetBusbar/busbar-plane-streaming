@@ -6,11 +6,14 @@
 //!
 //! ## What the plane states
 //!
-//! `describe` declares six doors (`D_ROUTE`, [`Door`]): the ticket mint, the SDP offer door, and four
-//! socket doors marked `ROUTE_UPGRADE` (sideband, Gemini Live, telephony, plain OpenAI Realtime); the
-//! realtime dialects and their typed outbound credential presentation (`D_DIALECT`,
-//! `D_DIALECT_AUTH`); the billable classes a session counts in (`D_USAGE_CLASS`); the telephony door's
-//! signature header (`D_ROUTE_CRED_HEADER`); core's `public_url` position (`D_PUBLIC_URL_PATH`).
+//! `describe` declares the one root config key it owns (`D_ROOT_TERM`, `streams`); six doors
+//! (`D_ROUTE`, [`Door`]): the ticket mint, the SDP offer door, and four socket doors marked
+//! `ROUTE_UPGRADE` (sideband, Gemini Live, telephony, plain OpenAI Realtime), each with its caller
+//! class (`D_ROUTE_CALLER`); the realtime dialects (`D_DIALECT`); the billable classes a session
+//! counts in (`D_USAGE_CLASS`); core's `public_url` position (`D_PUBLIC_URL_PATH`); each far-end
+//! dialect's native outbound credential presentation in core's generic fields (`D_DIALECT_AUTH`),
+//! the default core applies to a keyed provider that states no `auth:`. How a caller is verified,
+//! and any other outbound presentation, is core configuration.
 //!
 //! ## What a session is
 //!
@@ -21,9 +24,9 @@
 //!
 //! ## What the plane never does
 //!
-//! It never opens a socket, mints a ticket, signs, routes, retries, prices or authenticates. It
-//! states intents (`MINT`, `ENTITLE`, `RENDEZVOUS`, `UP_NEW`, `FORWARD`) and reports usage; core
-//! decides and runs them.
+//! It never opens a socket, issues a credential, signs, routes, retries, prices or authenticates.
+//! It states intents (`I_ISSUE_FOR_RESOURCE`, `ENTITLE`, `RENDEZVOUS`, `UP_NEW`, `FORWARD`) and
+//! reports usage; core decides and runs them.
 
 use std::sync::Mutex;
 
@@ -32,7 +35,7 @@ use busbar_plugin_abi::host::{level, Host, HostExt};
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plane::{self as p, tag as t};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{core_cfg, settled, tag as gt, Full, Out, Records, Reply, Writer};
+use busbar_plugin_abi::records::{core_cfg, settled, tag as gt, Full, Out, Records, Writer};
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
 
@@ -42,22 +45,15 @@ use crate::codec::ir::codec::OpenAiRealtimeCodec;
 use crate::codec::ir::config::{MaxOutputTokens, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
 use crate::config::StreamsCfg;
-use crate::door::{sideband_call_id, Door, TWILIO_SIGNATURE_HEADER};
+use crate::door::{sideband_call_id, Door};
 use crate::meta;
 use crate::reply;
-use crate::session_unit::{Carry, Frame, Plan, SessionUnit, CLASSES, TEXT_TOKENS_OUT};
+use crate::session_unit::{Carry, CumulativeUnits, SessionUnit, CLASSES, TEXT_TOKENS_OUT};
 use crate::settings;
 
 /// JSON Schema for the settings document, embedded in the describe answer. It covers every shape
 /// `check` accepts: the canonical section and the older ones `open` converts.
 const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
-
-/// The grant kind a session is admitted under, as the mint's ticket scope names it.
-const SCOPE: &str = "session";
-
-/// The scope kind a key's pool grant is judged under: the mint asks it over the entry its ticket's
-/// call will be routed to.
-const POOL_SCOPE: &str = "pool";
 
 /// The per-session fee unit: a count of 0 or 1, reported 1 once the far end first answers the session.
 pub const PER_SESSION: &str = meta::CLASS_SESSION;
@@ -73,8 +69,12 @@ pub const DIALECTS: [&str; 5] = [
     "gemini",
 ];
 
-/// The typed outbound credential presentation of each far-end dialect: OpenAI Realtime takes
-/// `Authorization: Bearer` (no header fields), Gemini Live its key in `x-goog-api-key`.
+/// The native outbound credential presentation of each far-end dialect (D_DIALECT_AUTH, stated in
+/// core's generic fields only): OpenAI Realtime and `openai` take the key as `Authorization: Bearer`
+/// (no key header), Gemini Live and `gemini` in `x-goog-api-key`. Core picks a keyed provider's
+/// outbound style from these rows when the provider states no `auth:` (a 1.5.5 provider is migrated,
+/// never refused); they stay until core's provider library states that default itself
+/// (additive first). The telephony dialect dials no keyed provider and states none.
 const DIALECT_AUTH: [(&str, Option<&str>); 4] = [
     (crate::provider::OPENAI_REALTIME, None),
     (crate::provider::GEMINI_LIVE, Some("x-goog-api-key")),
@@ -84,6 +84,15 @@ const DIALECT_AUTH: [(&str, Option<&str>); 4] = [
 
 /// The presentation word of a header-carried key (core's `PRESENT_HEADER`).
 const PRESENT_HEADER: &str = "header";
+
+/// The JSON Schema of the provider keys this plane owns in a resolved `providers:` entry
+/// (D_PROVIDER_SCHEMA, IF §8.6 provider keys): none. A session reads only what core hands every
+/// attempt in its own vocabulary (`Target.dialect`, `Target.model`, `Target.base_path`, from core's
+/// `protocol`, the model and `base_url`/`path`), so the closed empty object admits exactly the
+/// projection of a provider that names core's keys alone. Stating it is what makes core build this
+/// plane a provider catalog: the configured models it serves resolve only through that catalog.
+pub(crate) const PROVIDER_SCHEMA: &str =
+    r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
 
 /// The unit and name of each billable class a session may report.
 const USAGE_CLASSES: [(&str, u32); 9] = [
@@ -150,12 +159,11 @@ macro_rules! each {
 }
 
 impl Unit {
-    /// A session of `door` locked to `locked`.
+    /// A session of `door` locked to `locked` (the sideband's mirrors its call: `open_for`).
     fn open(door: Door, locked: SessionConfig) -> Unit {
         match door {
-            Door::Gemini => Unit::Gemini(SessionUnit::open(GeminiLiveCodec, locked, false)),
-            Door::Twilio => Unit::Realtime(SessionUnit::open(OpenAiRealtimeCodec, locked, true)),
-            _ => Unit::Realtime(SessionUnit::open(OpenAiRealtimeCodec, locked, false)),
+            Door::Gemini => Unit::Gemini(SessionUnit::open_for(GeminiLiveCodec, locked, door)),
+            _ => Unit::Realtime(SessionUnit::open_for(OpenAiRealtimeCodec, locked, door)),
         }
     }
 }
@@ -169,7 +177,8 @@ struct Live {
     unit: Option<Unit>,
     /// The provider's call a sideband attaches to.
     attach: Option<String>,
-    /// The far end accepted the session: its fee unit is incurred.
+    /// The far end accepted the session: its fee unit is incurred, where the session owes one (a
+    /// sideband's call already paid it: `SessionUnit::owes_session_fee`).
     accepted: bool,
     /// The client has its 101: the upgrade is committed and the session continues on the adopted
     /// socket. Until then every answer may still be an attempt verdict or the client's refusal.
@@ -179,6 +188,8 @@ struct Live {
     refused_attempt: bool,
     /// The session is over: no frame is relayed after it.
     ended: bool,
+    /// The usage core was last told.
+    told: Told,
 }
 
 /// The SDP door's call: busbar terminates the browser's media and places its own call.
@@ -206,6 +217,8 @@ struct Call {
     answered: bool,
     accepted: bool,
     ended: bool,
+    /// The usage core was last told.
+    told: Told,
 }
 
 impl std::fmt::Debug for Call {
@@ -224,7 +237,7 @@ impl Drop for Call {
 #[derive(Debug)]
 struct Mint {
     locked: SessionConfig,
-    /// The pool entry the ticket's call will be routed to, when the section names a model.
+    /// The member the ticket's call will be routed to, when the section names a model.
     entry: Option<String>,
 }
 
@@ -241,7 +254,7 @@ enum State {
     Live(Box<Live>),
 }
 
-/// The check id the plane's one `ENTITLE`, `MINT` or `RENDEZVOUS` intent carries.
+/// The check id the plane's one `ENTITLE`, `I_ISSUE_FOR_RESOURCE` or `RENDEZVOUS` intent carries.
 const CHECK: u32 = 1;
 
 /// The SDP door's client exchange (the browser's media session) and the RTC leg busbar dials.
@@ -286,7 +299,12 @@ fn subject_of(identity: Bytes<'_>) -> String {
 }
 
 /// One whole answer: status, content type and a body, then END.
-fn respond(out: &mut Out<'_>, status: u32, content_type: &str, body: &[u8]) -> Result<(), Full> {
+fn respond(
+    out: &mut impl Writer,
+    status: u32,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), Full> {
     out.put_pod(t::RESPOND, &p::Respond { status, flags: 0 })?;
     out.put_pair(gt::PAIR, "content-type", content_type.as_bytes())?;
     if !body.is_empty() {
@@ -296,7 +314,7 @@ fn respond(out: &mut Out<'_>, status: u32, content_type: &str, body: &[u8]) -> R
 }
 
 /// One JSON answer.
-fn respond_json(out: &mut Out<'_>, status: u32, body: &[u8]) -> Result<(), Full> {
+fn respond_json(out: &mut impl Writer, status: u32, body: &[u8]) -> Result<(), Full> {
     respond(out, status, reply::JSON_CONTENT_TYPE, body)
 }
 
@@ -345,15 +363,28 @@ fn finish(out: &mut Out<'_>) -> Result<(), Full> {
     out.put(t::FINISH, &[])
 }
 
-/// The session's cumulative units, as `USAGE` records: a later one replaces an earlier one for the
-/// same class, so every answer states the running total. The fee unit is 1 once the far end
-/// first answered the session.
-fn usage(
-    out: &mut Out<'_>,
-    units: crate::session_unit::CumulativeUnits,
+/// What a session last told core of its usage: its cumulative units, whether a turn billed the
+/// floor, and whether the fee unit is incurred.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Told {
+    units: CumulativeUnits,
     floored: bool,
     accepted: bool,
-) -> Result<(), Full> {
+}
+
+/// The session's cumulative units, as `USAGE` records. Core keeps the last amount stated for a
+/// class, so the running total is stated only when it moved from what the session last `told`: a
+/// frame that closes no turn, opens no tool call and completes no second of audio states nothing.
+/// The fee unit is 1 once the far end first answered the session.
+fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> {
+    if *told == now {
+        return Ok(());
+    }
+    let Told {
+        units,
+        floored,
+        accepted,
+    } = now;
     for (index, amount) in units.reported_counts() {
         let Some(class) = usize::try_from(index).ok().and_then(|i| CLASSES.get(i)) else {
             continue;
@@ -384,28 +415,13 @@ fn usage(
             PER_SESSION.as_bytes(),
         )?;
     }
+    *told = now;
     Ok(())
 }
 
-/// The frames a plan owes, as the session's `exchange`/`stream` carry them. `far` is how a frame
-/// bound for the far end is written, `near` how one bound for the client is.
-fn write_plan(
-    out: &mut Out<'_>,
-    plan: &Plan,
-    mut far: impl FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
-    mut near: impl FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
-) -> Result<(), Full> {
-    for frame in &plan.to_far_end {
-        far(out, frame)?;
-    }
-    for frame in &plan.to_caller {
-        near(out, frame)?;
-    }
-    Ok(())
-}
-
-/// A piece's frames written straight into the ABI buffer while their bytes are borrowed. Keep the
-/// first output failure so the session finishes processing the piece before the driver returns it.
+/// A piece's frames written straight into the ABI buffer as the session lends them: `far` is how a
+/// frame bound for the far end is written, `near` how one bound for the client is. Keep the first
+/// output failure so the session finishes processing the piece before the driver returns it.
 struct PieceWriter<'a, 'b, F, N> {
     out: &'a mut Out<'b>,
     far: F,
@@ -428,20 +444,20 @@ where
     }
 }
 
-impl<'frame, F, N> Carry<'frame> for PieceWriter<'_, '_, F, N>
+impl<F, N> Carry for PieceWriter<'_, '_, F, N>
 where
     F: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
     N: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
 {
-    fn far_end(&mut self, frame: Frame<'frame>) {
+    fn far_end(&mut self, frame: &[u8]) {
         if self.result.is_ok() {
-            self.result = (self.far)(self.out, frame.bytes());
+            self.result = (self.far)(self.out, frame);
         }
     }
 
-    fn caller(&mut self, frame: Frame<'frame>) {
+    fn caller(&mut self, frame: &[u8]) {
         if self.result.is_ok() {
-            self.result = (self.near)(self.out, frame.bytes());
+            self.result = (self.near)(self.out, frame);
         }
     }
 }
@@ -453,7 +469,7 @@ fn split_stream(bytes: &[u8]) -> Option<(u64, &[u8])> {
 }
 
 /// H_STATUS and the named fields of a FROM_UPSTREAM `P_HEAD`.
-fn read_head(bytes: &[u8]) -> (u32, Option<String>) {
+fn read_head(bytes: &[u8]) -> (u32, Option<&str>) {
     let mut status = 0;
     let mut location = None;
     for rec in Records::new(bytes).filter_map(Result::ok) {
@@ -464,7 +480,7 @@ fn read_head(bytes: &[u8]) -> (u32, Option<String>) {
         } else if rec.tag == gt::PAIR {
             if let Ok((name, value)) = rec.pair() {
                 if name.eq_ignore_ascii_case("location") {
-                    location = std::str::from_utf8(value).ok().map(crate::cold::owned);
+                    location = std::str::from_utf8(value).ok();
                 }
             }
         }
@@ -558,25 +574,26 @@ impl Open for Streaming {
         d.methods(p::REQUIRED | p::M_RENDER)
             .schema(SETTINGS_SCHEMA)
             .public_url_path("/public_url");
+        d.item_text(t::D_ROOT_TERM, settings::ROOT_TERM);
         for door in Door::ALL {
             d.item(
                 t::D_ROUTE,
-                &pod_tail(
-                    &[door.route(), door.methods(), door.flags(), door.auth()],
-                    door.pattern().as_bytes(),
-                ),
+                &pod_tail(&route_words(door), door.pattern().as_bytes()),
             );
         }
-        d.item(
-            t::D_ROUTE_CRED_HEADER,
-            &pod_tail(
-                &[Door::Twilio.route(), 0],
-                TWILIO_SIGNATURE_HEADER.as_bytes(),
-            ),
-        );
+        // Every door states its record, so none can be mounted unadmitted, and who it admits; how
+        // that caller is verified is core's binding of the route.
+        for door in Door::ALL {
+            d.item(
+                crate::route_record::D_ROUTE_ADMISSION,
+                &door.admission().item(door.route()),
+            );
+            d.item(t::D_ROUTE_CALLER, &caller_item(door));
+        }
         for dialect in DIALECTS {
             d.item_text(t::D_DIALECT, dialect);
         }
+        d.item_text(t::D_PROVIDER_SCHEMA, PROVIDER_SCHEMA);
         for (dialect, key_header) in DIALECT_AUTH {
             d.item_nested(t::D_DIALECT_AUTH, |n| {
                 n.put_text(gt::TEXT, dialect)?;
@@ -587,6 +604,7 @@ impl Open for Streaming {
                 }
             });
         }
+        d.item(D_SESSION_CEILING_S, &session_ceiling_item());
         for (class, unit) in USAGE_CLASSES {
             // No class states an expected amount: NaN leaves it out of candidate cost recipes.
             let mut body = pod_tail(&[unit, 0], &[]);
@@ -595,6 +613,34 @@ impl Open for Streaming {
             d.item(t::D_USAGE_CLASS, &body);
         }
     }
+}
+
+/// `D_SESSION_CEILING_S` (plane 2.0, additive, at most once): the plane's session ceiling, a `U64Rec`
+/// of whole seconds. The number is the contract's (`busbar-plugin-abi` `kinds/plane.rs` on the engine
+/// line, 0x019C); written here as the route record's tags are, so the plane states it against an
+/// engine copy that does not name it yet.
+const D_SESSION_CEILING_S: u16 = 0x019C;
+
+/// The body of the plane's `D_SESSION_CEILING_S` item: [`crate::config::SESSION_CEILING_SECS`] as
+/// one little-endian `u64`.
+fn session_ceiling_item() -> [u8; 8] {
+    u64::from(crate::config::SESSION_CEILING_SECS).to_le_bytes()
+}
+
+/// The words of `door`'s `RouteRec`: route, methods, flags, and the auth word (who may call is the
+/// door's `D_ROUTE_CALLER`; the word is 0 except where [`Door::ticket_mask`] states one).
+fn route_words(door: Door) -> [u32; 4] {
+    [
+        door.route(),
+        door.methods(),
+        door.flags(),
+        door.ticket_mask(),
+    ]
+}
+
+/// The body of `door`'s `D_ROUTE_CALLER` item: a `RouteCallerRec` (route, class), no tail.
+fn caller_item(door: Door) -> Vec<u8> {
+    pod_tail(&[door.route(), door.caller()], &[])
 }
 
 /// A pod of `u32` words (in the order its fields lie) followed by its tail: a record body.
@@ -620,28 +666,102 @@ fn internal() -> Fail {
     Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL)
 }
 
-/// The ticket mint intent for `locked`, or the answer to the caller when the mint cannot be asked.
-fn ask_mint(out: &mut Out<'_>, locked: &SessionConfig) -> Result<(), Full> {
+/// The intent that asks core to issue the browser's ticket: one single-use credential good only
+/// for `entry` (the member the ticket's call is routed to, under the root term: [`reply::entry_resource`]), with `locked`
+/// as the record core keeps with it and hands back once with the request that presents it. Core
+/// issues, seals, stores and verifies the credential; the plane names only the resource. Where it
+/// cannot be asked (no member to bind it to, a record that does not serialize or exceeds
+/// `MAX_ISSUED_RECORD`), the caller is answered instead.
+fn ask_issue(
+    out: &mut impl Writer,
+    locked: &SessionConfig,
+    entry: Option<&str>,
+) -> Result<(), Full> {
+    let Some(entry) = entry.filter(|entry| !entry.is_empty()) else {
+        return respond_json(
+            out,
+            reply::MINT_FAILED_STATUS,
+            &reply::mint_failed(reply::NO_SESSION_MEMBER_TEXT),
+        );
+    };
     let record = match reply::ticket_record(locked) {
-        Ok(record) => record,
+        Ok(record) if u64::try_from(record.len()).is_ok_and(|len| len <= p::MAX_ISSUED_RECORD) => {
+            record
+        }
+        Ok(_) => {
+            return respond_json(
+                out,
+                reply::MINT_FAILED_STATUS,
+                &reply::mint_failed(reply::RECORD_TOO_LARGE_TEXT),
+            );
+        }
         Err(reason) => {
             return respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(&reason));
         }
     };
-    let mut tail = Reply::new();
-    tail.put_text(t::MT_SCOPE, SCOPE)?;
-    tail.put_text(t::MT_AUDIENCE, "ticket")?;
-    tail.put_text(t::MT_PREFIX, reply::TICKET_PREFIX)?;
-    tail.put(t::MT_RECORD, &record)?;
-    out.put_pod_tail(
-        t::MINT,
-        &p::MintRec {
+    let resource = reply::entry_resource(entry);
+    out.put_pod_nested(
+        t::I_ISSUE_FOR_RESOURCE,
+        &p::IssueRec {
             check: CHECK,
-            flags: p::MINT_ONCE,
+            flags: p::ISSUE_ONCE,
             ttl_s: reply::TTL_SECS,
         },
-        tail.as_bytes(),
+        |n| {
+            n.put_text(t::IR_RESOURCE, &resource)?;
+            n.put(t::IR_RECORD, &record)
+        },
     )
+}
+
+/// The intent that asks core whether the presenting key is granted `entry`, the member the mint's
+/// ticket will be bound to, under the plane's one grant kind (its root term): the same grant the
+/// session the ticket sells is walked under.
+fn ask_entitle(out: &mut impl Writer, entry: &str) -> Result<(), Full> {
+    out.put_pod_tail(
+        t::ENTITLE,
+        &p::EntitleRec {
+            check: CHECK,
+            _r: 0,
+        },
+        reply::entry_resource(entry).as_bytes(),
+    )
+}
+
+/// Core's answer to the issue intent (`I_ISSUED`): the credential and its expiry as the dialect's
+/// ephemeral secret, or the dialect's mint failure when core refused or answered nothing readable.
+fn answer_issued(out: &mut impl Writer, locked: &SessionConfig, bytes: &[u8]) -> Result<(), Full> {
+    match first::<p::IssuedRec>(bytes, t::I_ISSUED) {
+        Some((issued, credential)) if issued.status == 0 => match std::str::from_utf8(credential) {
+            Ok(credential) => respond_json(
+                out,
+                200,
+                &reply::minted_body(credential, issued.expires_at_s, locked),
+            ),
+            Err(_) => respond_json(
+                out,
+                reply::MINT_FAILED_STATUS,
+                &reply::mint_failed("the issued ticket is not text"),
+            ),
+        },
+        _ => respond_json(
+            out,
+            reply::MINT_FAILED_STATUS,
+            &reply::mint_failed("the host refused the ticket"),
+        ),
+    }
+}
+
+/// The session the SDP door's call starts from: the record core handed back with the request (the
+/// one the mint door asked core to keep with the ticket) when there is one, else the section's
+/// session. The plane never asks how the caller was authenticated; a record that does not read as
+/// a session is a malformed request (R_INVALID), not a credential failure.
+fn session_base(record: &[u8], section: &SessionConfig) -> Result<SessionConfig, Fail> {
+    if record.is_empty() {
+        return Ok(section.clone());
+    }
+    reply::locked_by(record)
+        .map_err(|_| Fail::refused_because(refused::R_INVALID, reply::TICKET_UNREAD_TEXT))
 }
 
 impl Streaming {
@@ -655,15 +775,8 @@ impl Streaming {
         let entry = self.cfg.session.model.clone();
         match &entry {
             // The key's grant of the session's model, asked before the mint (a mint routes nowhere).
-            Some(entry) => out.put_pod_tail(
-                t::ENTITLE,
-                &p::EntitleRec {
-                    check: CHECK,
-                    _r: 0,
-                },
-                crate::cold::words(format_args!("{POOL_SCOPE}:{entry}")).as_bytes(),
-            )?,
-            None => ask_mint(out, &locked)?,
+            Some(entry) => ask_entitle(out, entry)?,
+            None => ask_issue(out, &locked, None)?,
         }
         Ok(Session {
             state: State::Mint(Box::new(Mint { locked, entry })),
@@ -678,20 +791,12 @@ impl Streaming {
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
         let subject = subject_of(req.identity);
-        let record = req.ticket_record.get();
-        let base = if req.auth == p::AUTH_TICKET && !record.is_empty() {
-            reply::locked_by(record).map_err(|why| {
-                h.log(
-                    level::WARN,
-                    &crate::cold::words(format_args!(
-                        "the realtime call's ticket could not be read: {why}"
-                    )),
-                );
-                Fail::refused_because(refused::R_BAD_CREDENTIAL, reply::TICKET_UNREAD_TEXT)
-            })?
-        } else {
-            self.cfg.session.clone()
-        };
+        let base = session_base(req.ticket_record.get(), &self.cfg.session).inspect_err(|_| {
+            h.log(
+                level::WARN,
+                "the realtime call's ticket could not be read: its record is not a session config",
+            );
+        })?;
         let locked = locked_for(Door::Sdp, &self.cfg, base, None);
         let offer = std::str::from_utf8(body.get())
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
@@ -727,6 +832,7 @@ impl Streaming {
                 answered: false,
                 accepted: false,
                 ended: false,
+                told: Told::default(),
             })),
         })
     }
@@ -782,20 +888,21 @@ impl Streaming {
                 committed: false,
                 refused_attempt: false,
                 ended: false,
+                told: Told::default(),
             })),
         })
     }
 
-    /// A mint door's piece from core: the grant answer, then the minted ticket.
+    /// A mint door's piece from core: the grant answer, then the ticket core issued.
     fn piece_mint(m: &Mint, flags: u32, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
         if flags & p::P_ENTITLE != 0 {
             let granted = first::<p::EntitleAns>(bytes, t::ENTITLE_ANS)
                 .is_some_and(|(ans, _)| ans.granted == 1);
             if granted {
-                ask_mint(out, &m.locked)?;
+                ask_issue(out, &m.locked, m.entry.as_deref())?;
             } else {
                 let entry = m.entry.as_deref().unwrap_or_default();
-                let resource = reply::pool_resource(entry);
+                let resource = reply::entry_resource(entry);
                 out.put_pod_tail(
                     t::AUDIT,
                     &p::AuditRec {
@@ -811,24 +918,8 @@ impl Streaming {
                     &reply::mint_not_granted(entry),
                 )?;
             }
-        } else if flags & p::P_MINTED != 0 {
-            match first::<p::MintedRec>(bytes, t::MINTED) {
-                Some((minted, ticket)) if minted.status == 0 => match std::str::from_utf8(ticket) {
-                    Ok(ticket) => {
-                        respond_json(out, 200, &reply::minted_body(ticket, minted.expires_at_s))?
-                    }
-                    Err(_) => respond_json(
-                        out,
-                        reply::MINT_FAILED_STATUS,
-                        &reply::mint_failed("the minted ticket is not text"),
-                    )?,
-                },
-                _ => respond_json(
-                    out,
-                    reply::MINT_FAILED_STATUS,
-                    &reply::mint_failed("the host refused the ticket"),
-                )?,
-            }
+        } else if flags & p::P_ISSUED != 0 {
+            answer_issued(out, &m.locked, bytes)?;
         }
         Ok(())
     }
@@ -892,7 +983,7 @@ impl Streaming {
                 if flags & p::P_HEAD != 0 {
                     let (status, location) = read_head(bytes);
                     call.status = status;
-                    call.provider_call = location.as_deref().and_then(reply::call_id_of);
+                    call.provider_call = location.and_then(reply::call_id_of);
                 }
                 if flags & p::P_BODY != 0 {
                     call.remote.extend_from_slice(bytes);
@@ -940,14 +1031,9 @@ impl Streaming {
                             |o, f| on_exchange(o, RTC_EXCHANGE, stream, f),
                             |o, f| on_exchange(o, CLIENT_EXCHANGE, near, f),
                         );
-                        let ended =
-                            each!(&mut call.unit, |u| u.far_end_piece_into(frame, &mut writer));
+                        each!(&mut call.unit, |u| u.far_end_piece_into(frame, &mut writer));
                         writer.result?;
                         Self::call_usage(call, out)?;
-                        if ended {
-                            call.ended = true;
-                            finish(out)?;
-                        }
                     }
                 } else if flags & (p::P_END | p::P_ERROR) != 0 {
                     call.ended = true;
@@ -977,7 +1063,7 @@ impl Streaming {
             out.put(t::FINISH, &[])?;
             return Ok(());
         }
-        let remote = String::from_utf8_lossy(&call.remote).into_owned();
+        let remote = String::from_utf8_lossy(&call.remote);
         out.put_pod_tail(
             t::RENDEZVOUS,
             &p::RendezvousRec {
@@ -1011,9 +1097,12 @@ impl Streaming {
     }
 
     fn call_usage(call: &mut Call, out: &mut Out<'_>) -> Result<(), Full> {
-        let units = each!(&call.unit, |u| u.units());
-        let floored = each!(&call.unit, |u| u.floored());
-        usage(out, units, floored, call.accepted)
+        let now = Told {
+            units: each!(&call.unit, |u| u.units()),
+            floored: each!(&call.unit, |u| u.floored()),
+            accepted: call.accepted,
+        };
+        usage(out, &mut call.told, now)
     }
 
     /// A socket door's piece.
@@ -1032,9 +1121,13 @@ impl Streaming {
         let message = flags & (p::P_TEXT | p::P_BINARY) != 0;
         match from {
             p::FROM_CLIENT if message => {
-                let locked = live.locked.clone();
-                let door = live.door;
-                let unit = live.unit.get_or_insert_with(|| Unit::open(door, locked));
+                // The locked session is copied only where no attempt has opened the unit yet.
+                if live.unit.is_none() {
+                    live.unit = Some(Unit::open(live.door, live.locked.clone()));
+                }
+                let Some(unit) = live.unit.as_mut() else {
+                    return Ok(());
+                };
                 let mut writer = PieceWriter::new(out, to_far, to_client);
                 let ended = each!(unit, |u| u.caller_piece_into(bytes, &mut writer));
                 writer.result?;
@@ -1084,13 +1177,15 @@ impl Streaming {
                     live.committed = true;
                 }
                 live.accepted = true;
-                // The native sockets are told the locked session as the far end accepts them; the
-                // telephony carrier's is told at its `start`, the sideband's call is already locked.
+                // The native sockets owe the far end the locked session from its acceptance: it
+                // rides the caller's own configuration where that is the caller's first frame, and
+                // goes ahead of any other (`SessionUnit::owe_lock`), so the far end sees one client
+                // configuration in the protocol's order and nothing of the caller's before the lock.
+                // The telephony carrier's is told at its `start`, the sideband's call is already
+                // locked.
                 if matches!(live.door, Door::Realtime | Door::Gemini) {
                     if let Some(unit) = live.unit.as_mut() {
-                        if let Some(lock) = each!(unit, |u| u.initial_lock()) {
-                            to_far(out, &lock)?;
-                        }
+                        each!(unit, |u| u.owe_lock());
                     }
                 }
                 if let Some(secs) = self.cfg.session_max_secs {
@@ -1110,20 +1205,16 @@ impl Streaming {
                     return Ok(());
                 };
                 let mut writer = PieceWriter::new(out, to_far, to_client);
-                let ended = each!(unit, |u| u.far_end_piece_into(bytes, &mut writer));
+                each!(unit, |u| u.far_end_piece_into(bytes, &mut writer));
                 writer.result?;
                 Self::live_usage(live, out)?;
-                if ended {
-                    live.ended = true;
-                    finish(out)?;
-                }
             }
             p::FROM_CORE if flags & p::P_TIMER != 0 => {
                 if let (Some(secs), Some(unit)) = (self.cfg.session_max_secs, live.unit.as_mut()) {
-                    let mut plan = Plan::default();
+                    let mut writer = PieceWriter::new(out, to_far, to_client);
                     each!(unit, |u| u
-                        .close_at_ceiling_into(u64::from(secs.get()), &mut plan));
-                    write_plan(out, &plan, to_far, to_client)?;
+                        .close_at_ceiling_into(u64::from(secs.get()), &mut writer));
+                    writer.result?;
                     Self::live_usage(live, out)?;
                     live.ended = true;
                     finish(out)?;
@@ -1160,13 +1251,17 @@ impl Streaming {
         Ok(())
     }
 
-    fn live_usage(live: &mut Live, out: &mut Out<'_>) -> Result<(), Full> {
+    fn live_usage(live: &mut Live, out: &mut impl Writer) -> Result<(), Full> {
         let Some(unit) = live.unit.as_ref() else {
             return Ok(());
         };
-        let units = each!(unit, |u| u.units());
-        let floored = each!(unit, |u| u.floored());
-        usage(out, units, floored, live.accepted)
+        let now = Told {
+            units: each!(unit, |u| u.units()),
+            floored: each!(unit, |u| u.floored()),
+            // A sideband's call already paid the session fee: one call, one fee.
+            accepted: live.accepted && each!(unit, |u| u.owes_session_fee()),
+        };
+        usage(out, &mut live.told, now)
     }
 }
 
@@ -1270,14 +1365,17 @@ impl Plane for Streaming {
     fn end(&self, _h: &Host, s: Session, out: &mut Out<'_>) -> Result<(), Fail> {
         match s.state {
             State::Mint(_) => Ok(()),
+            // The session's last word states its totals whole, whatever core was told before.
             State::Live(mut live) => {
                 if let Some(unit) = live.unit.as_mut() {
                     each!(unit, |u| u.end_session());
                 }
+                live.told = Told::default();
                 Self::live_usage(&mut live, out).map_err(Fail::from)
             }
             State::Call(mut call) => {
                 each!(&mut call.unit, |u| u.end_session());
+                call.told = Told::default();
                 Self::call_usage(&mut call, out).map_err(Fail::from)
             }
         }
@@ -1311,3 +1409,114 @@ busbar_plugin_abi::plugin!(Plane, Streaming, former_names: "streaming");
 #[cfg(test)]
 #[path = "tests/plane_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/ticket_by_core.rs"]
+mod ticket_by_core;
+
+/// The plane has one grant kind, its root term (ARCH-DECISIONS 7): the walk of its socket doors,
+/// the mint's grant ask, the refused mint's audit resource and the ticket's resource all name it.
+#[cfg(test)]
+mod root_term {
+    use super::*;
+    use busbar_plugin_abi::records::Reply;
+
+    /// The mint asks core one question, under the root term `describe` states and the member the
+    /// ticket will be bound to: never under another plane's kind.
+    #[test]
+    fn the_mint_asks_under_the_root_term() {
+        let mut out = Reply::new();
+        assert!(ask_entitle(&mut out, "voice-eu").is_ok());
+        let records: Vec<_> = Records::new(out.as_bytes())
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(records.len(), 1, "one ask and nothing else");
+        assert_eq!(records[0].tag, t::ENTITLE);
+        let (head, tail) = records[0].pod_tail::<p::EntitleRec>().expect("the head");
+        assert_eq!(head.check, CHECK);
+        assert_eq!(tail, format!("{}:voice-eu", settings::ROOT_TERM).as_bytes());
+        assert_eq!(tail, b"streams:voice-eu");
+    }
+
+    /// The refused mint's audit resource and the ticket's resource name the same grant the mint
+    /// asked under.
+    #[test]
+    fn the_audit_and_the_ticket_name_the_root_term() {
+        assert_eq!(reply::entry_resource("voice-eu"), "streams:voice-eu");
+        let mut cfg = StreamsCfg::default();
+        cfg.session.model = Some("voice-eu".to_owned());
+        let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
+        let mut out = Reply::new();
+        assert!(ask_issue(&mut out, &locked, Some("voice-eu")).is_ok());
+        let intent = Records::new(out.as_bytes())
+            .filter_map(Result::ok)
+            .find(|rec| rec.tag == t::I_ISSUE_FOR_RESOURCE)
+            .expect("the issue intent");
+        let (_, tail) = intent.pod_tail::<p::IssueRec>().expect("the head");
+        let resource = Records::new(tail)
+            .filter_map(Result::ok)
+            .find(|rec| rec.tag == t::IR_RESOURCE)
+            .and_then(|rec| rec.text().ok().map(str::to_owned))
+            .expect("the resource");
+        assert_eq!(resource, reply::entry_resource("voice-eu"));
+    }
+
+    /// The plane's non-codec source spells its grant kind once, as the root term; it names no
+    /// other plane's kind and writes no wire grant name (forming `allowed_<term>` is core's).
+    #[test]
+    fn the_root_term_is_the_one_kind_text_in_source() {
+        let sources = [
+            ("calls.rs", include_str!("calls.rs")),
+            ("cold.rs", include_str!("cold.rs")),
+            ("config.rs", include_str!("config.rs")),
+            ("counts.rs", include_str!("counts.rs")),
+            ("door.rs", include_str!("door.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+            ("media.rs", include_str!("media.rs")),
+            ("meta.rs", include_str!("meta.rs")),
+            ("plane.rs", include_str!("plane.rs")),
+            ("provider.rs", include_str!("provider.rs")),
+            ("reply.rs", include_str!("reply.rs")),
+            ("route_record.rs", include_str!("route_record.rs")),
+            ("session.rs", include_str!("session.rs")),
+            ("session_pump.rs", include_str!("session_pump.rs")),
+            ("session_unit.rs", include_str!("session_unit.rs")),
+            ("settings.rs", include_str!("settings.rs")),
+            ("spans.rs", include_str!("spans.rs")),
+            ("splice.rs", include_str!("splice.rs")),
+        ];
+        let term = format!("\"{}\"", settings::ROOT_TERM);
+        let foreign = [
+            concat!("\"po", "ol\""),
+            concat!("\"po", "ol:"),
+            concat!("\"strea", "ming:"),
+            concat!("KIND_", "STREAMING"),
+        ];
+        // A wire grant name starts a word (`disallowed_macros` is a lint, not a grant).
+        let grant = concat!("allo", "wed_");
+        let mut definitions = 0;
+        for (file, text) in sources {
+            for (at, line) in text.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with("//") {
+                    continue;
+                }
+                definitions += code.matches(term.as_str()).count();
+                for bad in foreign {
+                    assert!(!code.contains(bad), "{file}:{}: {bad}", at + 1);
+                }
+                for (start, _) in code.match_indices(grant) {
+                    let word_start = code[..start]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+                    assert!(!word_start, "{file}:{}: {grant}", at + 1);
+                }
+            }
+        }
+        assert_eq!(
+            definitions, 1,
+            "the kind text is defined once: settings::ROOT_TERM"
+        );
+    }
+}

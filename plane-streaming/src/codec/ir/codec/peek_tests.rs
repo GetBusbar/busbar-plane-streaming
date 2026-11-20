@@ -45,6 +45,65 @@ fn the_counted_length_is_the_decoded_length_and_refuses_what_the_decode_refuses(
     }
 }
 
+/// The walk the length counters ran before they read a byte's class from a table: the reference
+/// the table walk is held to, byte for byte.
+fn digits_len_reference(b64: &str, extra: &[u8]) -> Option<usize> {
+    let mut digits = 0_usize;
+    let mut padded = false;
+    for &b in b64.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            padded = true;
+            continue;
+        }
+        if padded || !(b.is_ascii_alphanumeric() || extra.contains(&b)) {
+            return None;
+        }
+        digits += 1;
+    }
+    (digits % 4 != 1).then_some(digits / 4 * 3 + (digits % 4).saturating_sub(1))
+}
+
+/// Both length counters answer what the reference walk answers: every one-byte and two-byte text
+/// (each byte of ASCII, so every class meets every class in either order), and every ASCII byte
+/// put at each place of texts that hold digits, whitespace and padding.
+#[test]
+fn the_length_counters_answer_what_the_reference_walk_answers() {
+    use super::peek::base64_len_any_alphabet;
+    let check = |text: &str| {
+        assert_eq!(
+            base64_len(text),
+            digits_len_reference(text, b"+/"),
+            "{text:?}"
+        );
+        assert_eq!(
+            base64_len_any_alphabet(text),
+            digits_len_reference(text, b"+/-_"),
+            "{text:?}"
+        );
+    };
+    check("");
+    for a in 0..=0x7f_u8 {
+        check(&char::from(a).to_string());
+        for b in 0..=0x7f_u8 {
+            check(&[char::from(a), char::from(b)].iter().collect::<String>());
+        }
+    }
+    for carrier in ["QUJD", "QUJDRA==", "QQ= =", " QU JD\n", "QU-_+/", "QUJDREU"] {
+        for at in 0..=carrier.len() {
+            for b in 0..=0x7f_u8 {
+                let mut text = carrier.to_owned();
+                text.insert(at, char::from(b));
+                check(&text);
+            }
+        }
+    }
+    check("QUJD\u{e9}");
+    check("\u{e9}QQ==");
+}
+
 #[test]
 fn the_borrowed_read_accepts_what_a_whole_frame_read_accepts_and_keeps_the_last_member() {
     let frames: [&[u8]; 9] = [
@@ -71,10 +130,28 @@ fn the_borrowed_read_accepts_what_a_whole_frame_read_accepts_and_keeps_the_last_
         }
     }
     assert_eq!(
-        Head::read(br#"{"type":"a","delta":"QUJD","type":"b"}"#).and_then(|mut h| h.ty.take()),
-        Some("b".into()),
+        Head::read(br#"{"type":"a","delta":"QUJD","type":"b"}"#).and_then(|h| h.ty),
+        Some("b"),
         "the head names the last `type` written, as a whole-frame read does"
     );
+    // A `type` written with an escape is read unescaped, laid out in the read's own arena, and
+    // an earlier escaped `type` is not the one named.
+    let arena = bumpalo::Bump::new();
+    let escaped = br#"{"type":"x\u002ey","type":"response\u002edone"}"#;
+    assert_eq!(
+        Head::read_naming_in(escaped, &[], &arena).and_then(|h| h.ty),
+        Some("response.done")
+    );
+    assert!(
+        arena.allocated_bytes() > 0,
+        "the escaped type is the arena's"
+    );
+    let plain = bumpalo::Bump::new();
+    assert_eq!(
+        Head::read_naming_in(br#"{"type":"response.done"}"#, &[], &plain).and_then(|h| h.ty),
+        Some("response.done")
+    );
+    assert_eq!(plain.allocated_bytes(), 0, "a plain head allocates nothing");
 }
 
 /// Frames the lean reads are judged on: valid and invalid JSON, duplicates, escaped names and
@@ -132,7 +209,8 @@ fn lean_read_frames() -> Vec<Vec<u8>> {
 fn the_lean_head_reads_answer_the_type_the_head_read_answers() {
     for frame in lean_read_frames() {
         let shown = String::from_utf8_lossy(&frame[..frame.len().min(80)]).into_owned();
-        let kept = head_of(&frame, Vec::<std::borrow::Cow<'_, str>>::new());
+        let arena = bumpalo::Bump::new();
+        let kept = head_of(&frame, Vec::<std::borrow::Cow<'_, str>>::new(), &arena);
         for names in [
             &[][..],
             &["delta"][..],

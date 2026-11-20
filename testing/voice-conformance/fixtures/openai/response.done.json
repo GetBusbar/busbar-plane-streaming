@@ -12,7 +12,7 @@
         "type": "message",
         "role": "assistant",
         "content": [
-          { "type": "audio", "transcript": "It's 18 degrees and partly cloudy in Paris." }
+          { "type": "output_audio", "transcript": "It's 18 degrees and partly cloudy in Paris." }
         ]
       }
     ],

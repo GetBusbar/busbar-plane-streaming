@@ -1028,9 +1028,9 @@
         "ordinary_test": "twilio_route_signature_principal_and_start_binding",
         "preserved": [
           "exact snapshot GET /twilio/{call_id} ws refusal dialect2",
-          "WS_TRANSPORT PrefixOneLevel /twilio webhook-signature only",
+          "WS_TRANSPORT PrefixOneLevel /twilio signed-sender caller class only",
           "four exact path dialect selectors",
-          "only Twilio signature route, inbound ws webhook-signature need",
+          "only Twilio signed-sender route, verified by the auth instances core config binds to it",
           "principal required, direct m-cap model and Twilio dialect",
           "connected/start lock no extra egress",
           "no media before start; exact media after; other streamSid suppressed",

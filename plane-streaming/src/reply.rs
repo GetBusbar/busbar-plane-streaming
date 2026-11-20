@@ -7,10 +7,7 @@
 
 use crate::codec::ir::config::SessionConfig;
 
-/// The prefix of every ticket the mint door asks core for (`MT_PREFIX`).
-pub const TICKET_PREFIX: &str = "ek_";
-
-/// The lifetime a minted ticket is asked for, in seconds.
+/// The lifetime the ticket core issues is asked for, in seconds (core may clamp it).
 pub const TTL_SECS: u64 = 600;
 
 /// The media type of a session description.
@@ -51,6 +48,15 @@ pub const CALLS_FULL_TEXT: &str =
 /// The words a realtime call whose ticket could not be read is refused with.
 pub const TICKET_UNREAD_TEXT: &str = "the realtime call's ticket could not be read";
 
+/// Why no ticket is asked for when the section names no session model: a ticket is good only for
+/// the member its call is routed to.
+pub const NO_SESSION_MEMBER_TEXT: &str =
+    "the streams section names no session model, so there is no member a ticket could be good for";
+
+/// Why no ticket is asked for when the locked session is larger than core keeps with a ticket.
+pub const RECORD_TOO_LARGE_TEXT: &str =
+    "the locked session is larger than core keeps with a ticket (MAX_ISSUED_RECORD)";
+
 /// The audit action a mint the plane refuses is recorded under.
 pub const MINT_AUDIT_ACTION: &str = "realtime_ticket.mint";
 
@@ -63,10 +69,13 @@ pub const AUTH_FAILURE_CODE: &str = "invalid_api_key";
 /// The error type (and code) a refusal for a spent budget is answered with.
 pub const QUOTA_EXHAUSTED_TYPE: &str = "insufficient_quota";
 
-/// The audit resource naming the pool of `entry` (the scope the grant is judged under).
+/// The resource naming member `entry` under the plane's one grant kind, its root term
+/// (`streams:<entry>`): what the mint asks the key's grant of, what its ticket is good for and what
+/// a refused mint is audited under.
 #[must_use]
-pub fn pool_resource(entry: &str) -> String {
-    crate::cold::words(format_args!("pool:{entry}"))
+pub fn entry_resource(entry: &str) -> String {
+    let kind = crate::settings::ROOT_TERM;
+    crate::cold::words(format_args!("{kind}:{entry}"))
 }
 
 /// The OpenAI REST error envelope of type `kind`, `message` and `code` as given, its members in name
@@ -112,13 +121,6 @@ fn error_envelope(status: u32, message: &str, code: Option<&str>) -> Vec<u8> {
     error_shape(kind, message, code)
 }
 
-/// A refusal in the realtime dialects' error shape: the status read as the error's type, its text
-/// as the message.
-#[must_use]
-fn refusal_body(status: u32, text: &str) -> Vec<u8> {
-    error_envelope(status, text, None)
-}
-
 /// A core refusal (`code` its generic R_* code) rendered in the dialects' own vendor terms: an
 /// authentication refusal reads as the vendor's, a spent budget as `insufficient_quota`, every other
 /// refusal as the status and text core chose.
@@ -130,7 +132,7 @@ pub fn refusal_render(status: u32, code: u32, text: &str) -> Vec<u8> {
             error_envelope(status, AUTH_FAILURE_MESSAGE, Some(AUTH_FAILURE_CODE))
         }
         refused::R_BUDGET => error_shape(QUOTA_EXHAUSTED_TYPE, text, Some(QUOTA_EXHAUSTED_TYPE)),
-        _ => refusal_body(status, text),
+        _ => error_envelope(status, text, None),
     }
 }
 
@@ -171,18 +173,34 @@ pub fn call_failed(status: u32) -> Vec<u8> {
     )
 }
 
-/// The caller's answer to a mint: the ticket and its expiry, members in name order.
+/// The prefix the OpenAI Realtime dialect presents a client secret under (`ek_...`, the
+/// vendor document's form, which browser SDKs check). Core's credential follows it unchanged, and
+/// core admits a short prefix before its own credential text, so the presented secret redeems.
+pub const EPHEMERAL_KEY_PREFIX: &str = "ek_";
+
+/// The caller's answer to a mint: core's credential presented as the dialect's ephemeral key and
+/// its expiry, members in name order: the secret, its expiry and the session it is bound to (the locked one,
+/// in the specification's `session` shape).
 #[must_use]
-pub fn minted_body(ticket: &str, expires_at: u64) -> Vec<u8> {
+pub fn minted_body(credential: &str, expires_at: u64, locked: &SessionConfig) -> Vec<u8> {
     /// The answer.
     #[derive(serde::Serialize)]
     struct Minted<'a> {
         expires_at: u64,
-        value: &'a str,
+        session: serde_json::Map<String, serde_json::Value>,
+        value: EphemeralKey<'a>,
+    }
+    /// Core's credential under the dialect's prefix, written as one JSON string with no copy.
+    struct EphemeralKey<'a>(&'a str);
+    impl serde::Serialize for EphemeralKey<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.collect_str(&format_args!("{EPHEMERAL_KEY_PREFIX}{}", self.0))
+        }
     }
     crate::cold::json(&Minted {
         expires_at,
-        value: ticket,
+        session: locked.ga_session(),
+        value: EphemeralKey(credential),
     })
     .unwrap_or_default()
 }

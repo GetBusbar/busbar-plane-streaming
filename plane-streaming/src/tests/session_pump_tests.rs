@@ -24,17 +24,15 @@ fn pump() -> SessionPump<OpenAiRealtimeCodec> {
     SessionPump::new(OpenAiRealtimeCodec, None)
 }
 
-/// Every closed turn, and the answer the next one gets.
+/// Every closed turn.
 #[derive(Default)]
 struct Turns {
     closed: Vec<(Option<IrDuplexUsage>, TurnCounters)>,
-    refuse: bool,
 }
 
 impl TurnSink for Turns {
-    fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters) -> bool {
+    fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters) {
         self.closed.push((usage.copied(), counters));
-        !self.refuse
     }
 }
 
@@ -69,8 +67,7 @@ fn a_usage_report_closes_the_turn_with_its_counters_and_the_session_continues() 
         "type":"input_audio_buffer.append","audio": b64
     })));
     assert_eq!(up.upstream.len(), 1, "uplink audio is written through");
-    let out = p.on_server_frame(usage_done(), &mut sink);
-    assert!(!out.close);
+    p.on_server_frame(usage_done(), &mut sink);
     assert_eq!(sink.closed.len(), 1);
     let (usage, counters) = sink.closed[0];
     let usage = usage.expect("the turn carries its usage");
@@ -79,18 +76,6 @@ fn a_usage_report_closes_the_turn_with_its_counters_and_the_session_continues() 
         counters.audio_ms_in, 1000,
         "48 000 bytes of pcm16 is one second"
     );
-}
-
-#[test]
-fn a_sink_that_refuses_closes_the_session_and_authors_nothing_upstream() {
-    let mut p = pump();
-    let mut sink = Turns {
-        refuse: true,
-        ..Turns::default()
-    };
-    let out = p.on_server_frame(usage_done(), &mut sink);
-    assert!(out.close);
-    assert!(out.upstream.is_empty(), "{}", texts(&out.upstream));
 }
 
 /// A tool call is relayed to the caller as part of the model response; the gateway authors no reply.
@@ -331,7 +316,7 @@ fn a_caller_frame_that_is_not_json_goes_nowhere_and_counts_nothing() {
     let mut p = pump();
     let mut sink = Turns::default();
     let bad = p.on_client_frame(WireEvent(Bytes::from_static(&[0xff, 0xfe, 0x00])));
-    assert!(bad.upstream.is_empty() && bad.downlink.is_empty() && !bad.close);
+    assert!(bad.upstream.is_empty() && bad.downlink.is_empty());
     let unclosed = p.on_client_frame(WireEvent(Bytes::from_static(
         br#"{"type":"session.update","session":{"instructions":"x"},}"#,
     )));
@@ -404,6 +389,32 @@ fn a_second_of_gemini_16k_uplink_counts_one_second_not_two_thirds() {
     p.settle_open_turn(&mut sink);
     assert_eq!(sink.closed.len(), 1);
     assert_eq!(sink.closed[0].1.audio_ms_in, 1000);
+}
+
+/// A Gemini blob's data is walked once: it is measured while it is judged, in each place the far
+/// end reads audio from (the GA `audio` blob, a legacy `mediaChunks` blob, a turn's `inlineData`).
+#[test]
+fn a_gemini_blobs_data_is_walked_once() {
+    use crate::counts::{get, BLOB_LENS};
+    let data = crate::media::base64_encode(&[0u8; 320]);
+    let blob = serde_json::json!({"mimeType": "audio/pcm;rate=16000", "data": data});
+    let frames = [
+        serde_json::json!({"realtimeInput": {"audio": blob}}),
+        serde_json::json!({"realtimeInput": {"mediaChunks": [blob]}}),
+        serde_json::json!({"clientContent": {"turns": [{"parts": [{"inlineData": blob}]}]}}),
+    ];
+    for frame in frames {
+        let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+        let before = get(&BLOB_LENS);
+        let sent = p.on_client_frame(wire(frame.clone()));
+        assert_eq!(sent.upstream.len(), 1, "relayed: {frame}");
+        assert_eq!(get(&BLOB_LENS) - before, 1, "{frame}");
+        assert_eq!(
+            p.open_turn().audio_ms_in,
+            10,
+            "320 bytes at 16 kHz: {frame}"
+        );
+    }
 }
 
 /// Each Gemini uplink frame is counted at its stated rate.
