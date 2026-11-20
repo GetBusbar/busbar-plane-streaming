@@ -671,10 +671,11 @@ fn refusal_answer(out: &mut impl Writer, arg: &[u8]) -> Result<(), Fail> {
     let (refusal, text) =
         first::<p::RefusalRec>(arg, t::REFUSAL).ok_or_else(|| Fail::refused(refused::R_INVALID))?;
     let text = std::str::from_utf8(text).unwrap_or_default();
+    let status = reply::refusal_status(refusal.status, refusal.code);
     respond_json(
         out,
-        refusal.status,
-        &reply::refusal_render(refusal.status, refusal.code, text),
+        status,
+        &reply::refusal_render(status, refusal.code, text),
     )?;
     Ok(())
 }
