@@ -8,11 +8,11 @@ use std::fmt;
 #[cfg(test)]
 use serde::Serialize;
 
-use crate::media::base64_decode;
-use crate::media::base64_encode;
+#[cfg(test)]
+use crate::media::{base64_decode, base64_encode};
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::codec::ir::codec::peek::{base64_len, member_in, Arena, Head, Lite};
+use crate::codec::ir::codec::peek::{base64_len, member_in, Head, Lite};
 use crate::codec::ir::codec::{wire, WireEvent};
 
 /// The most characters of a carrier-chosen string a log line repeats.
@@ -467,33 +467,10 @@ impl TwilioBridge {
     /// Read one caller frame. A start with no stream id, or in another media format, is refused; so is malformed media.
     #[allow(clippy::wrong_self_convention)]
     pub fn from_caller(&mut self, frame: &[u8]) -> CallerStep {
-        let arena = Arena::lend();
+        let arena = bumpalo::Bump::new();
         let Some(top) = Lite::read_in(frame, &arena) else {
             return refused(&TwilioError::Malformed);
         };
-        if top.str_at("event") == "media" {
-            let sid = top.str_at("streamSid");
-            let payload = top.get("media").and_then(|m| m.get("payload"));
-            let Some(Lite::Str(payload)) = payload else {
-                return refused(&TwilioError::Malformed);
-            };
-            let Some(audio_len) = base64_len(payload) else {
-                return refused(&TwilioError::BadPayload);
-            };
-            // A JSON-decoded payload may contain literal control characters (a
-            // source \n that base64_len skips as whitespace). Embedding them in
-            // the append frame below produces invalid JSON, so reject them.
-            if payload.bytes().any(|b| b < 0x20) {
-                return refused(&TwilioError::BadPayload);
-            }
-            if sid.is_empty() || self.stream_sid.as_deref() != Some(sid) {
-                return CallerStep::Nothing;
-            }
-            return CallerStep::Append {
-                frame: WireEvent(self.append(payload)),
-                audio_len,
-            };
-        }
         match read_event(&top) {
             Ok(Event::Start { .. }) if self.stream_sid.is_some() => CallerStep::Nothing,
             Ok(Event::Start {
@@ -520,17 +497,22 @@ impl TwilioBridge {
                 stream_sid,
                 payload,
             }) => {
-                let Some(payload) = base64_decode(payload) else {
+                // The payload is counted, never decoded: it is relayed as the carrier wrote it.
+                let Some(audio_len) = base64_len(payload) else {
                     return refused(&TwilioError::BadPayload);
                 };
+                // A JSON-decoded payload may contain literal control characters (a
+                // source \n that base64_len skips as whitespace). Embedding them in
+                // the append frame below produces invalid JSON, so reject them.
+                if payload.bytes().any(|b| b < 0x20) {
+                    return refused(&TwilioError::BadPayload);
+                }
                 if stream_sid.is_empty() || self.stream_sid.as_deref() != Some(stream_sid) {
                     return CallerStep::Nothing;
                 }
-                // Base64 holds no character a JSON string escapes, so the frame is written whole.
-                let audio = base64_encode(&payload);
                 CallerStep::Append {
-                    frame: WireEvent(self.append(&audio)),
-                    audio_len: payload.len(),
+                    frame: WireEvent(self.append(payload)),
+                    audio_len,
                 }
             }
             Ok(Event::Stop) => CallerStep::Stop,
@@ -599,7 +581,7 @@ impl TwilioBridge {
 
     /// [`Self::rewrite_for_caller`], written into `out` (the bridge's reused envelope buffer).
     fn write_to_caller(&self, head: &Head<'_>, frame: &[u8], out: &mut BytesMut) -> Option<Bytes> {
-        let kind = head.ty.as_deref()?;
+        let kind = head.ty?;
         // Function-call frames are not forwarded: the carrier speaks only media, mark and clear,
         // and relaying tool names or arguments would leak data to the telephony transport.
         if kind.starts_with(FUNCTION_CALL_ARGUMENTS) {
@@ -612,7 +594,7 @@ impl TwilioBridge {
         match kind {
             "response.output_audio.delta" | "response.audio.delta" => {
                 // The frame is read whole (as `Lite::read` reads it), keeping only its `delta`.
-                let arena = Arena::lend();
+                let arena = bumpalo::Bump::new();
                 let audio = match member_in(frame, "delta", &arena)? {
                     Some(Lite::Str(audio)) if base64_len(&audio).is_some() => Some(audio),
                     _ => None,

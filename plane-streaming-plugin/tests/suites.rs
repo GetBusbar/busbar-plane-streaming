@@ -14,8 +14,10 @@
 
 use busbar_plane_streaming::door::Door;
 use busbar_plane_streaming::PLUGIN;
+use busbar_plugin_abi::plane::tag::{D_DIALECT, D_PROVIDER_SCHEMA};
 use busbar_plugin_abi::records::core_cfg::ROUTE_MEDIA;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
+use busbar_plugin_test::suites::harness::Harness;
 use busbar_plugin_test::suites::{self, MigrateExpect, PlaneCase, PlaneIn};
 use busbar_plugin_test::FakeNeeds;
 
@@ -108,6 +110,87 @@ fn the_wrapper_and_the_media_listener_are_converted_by_open() {
             core_cfg: &[(ROUTE_MEDIA, "2", br#"{"listen":"203.0.113.5:4000"}"#)],
         },
     );
+}
+
+/// Core gives a plane its configured models only through the provider catalog, which it builds only
+/// for an admitted plane image that states D_PROVIDER_SCHEMA (IF §8.6 provider keys): the admitted
+/// image states exactly one, and a realtime model whose provider speaks `openai` or `openai_realtime`
+/// meets a dialect the same image declares, so the model has a walk to this plane. A provider
+/// `protocol` is core's key (never projected to a plane): a word outside the declared dialects is
+/// refused by core at resolve, so the describe states no word it cannot speak.
+#[test]
+fn the_admitted_images_describe_states_its_provider_schema_and_a_realtime_model_resolves() {
+    let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
+        Ok(harness) => harness,
+        Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
+    };
+    let identity = harness.identity();
+    let schemas: Vec<&str> = harness
+        .registry()
+        .provider_schemas()
+        .into_iter()
+        .filter(|(image, _)| *image == identity)
+        .map(|(_, schema)| schema)
+        .collect();
+    assert_eq!(
+        schemas.len(),
+        1,
+        "the plane states one D_PROVIDER_SCHEMA, so core builds it a provider catalog"
+    );
+    let described = harness
+        .registry()
+        .described(identity)
+        .expect("the admitted image has a describe");
+    assert_eq!(described.paths(D_PROVIDER_SCHEMA).count(), 1);
+    let dialects: Vec<&str> = described.paths(D_DIALECT).collect();
+    for protocol in ["openai", "openai_realtime", "gemini", "gemini_live"] {
+        assert!(
+            dialects.contains(&protocol),
+            "a model on a `{protocol}` provider resolves to this plane"
+        );
+    }
+    assert!(
+        !dialects.contains(&"anthropic"),
+        "a protocol the plane cannot speak is not declared, so core refuses it at resolve"
+    );
+}
+
+/// A 1.5.5 keyed provider whose `protocol` this plane declares and that states no `auth:` is migrated,
+/// never refused: core picks its outbound presentation from the admitted image's D_DIALECT_AUTH row
+/// for that dialect (core's auth bindings), so the image states one row per far-end dialect: OpenAI
+/// Realtime and `openai` present the key as `Authorization: Bearer` (no key header), Gemini Live and
+/// `gemini` in `x-goog-api-key`. The telephony dialect dials no keyed provider and states none.
+#[test]
+fn the_admitted_image_states_the_outbound_presentation_of_each_far_end_dialect() {
+    let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
+        Ok(harness) => harness,
+        Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
+    };
+    let identity = harness.identity();
+    let rows: Vec<(String, String)> = harness
+        .registry()
+        .dialect_auth()
+        .into_iter()
+        .filter(|(image, _)| *image == identity)
+        .flat_map(|(_, rows)| rows)
+        .map(|row| (row.dialect.to_string(), format!("{:?}", row.present)))
+        .collect();
+    let mut dialects: Vec<&str> = rows.iter().map(|(dialect, _)| dialect.as_str()).collect();
+    dialects.sort_unstable();
+    assert_eq!(
+        dialects,
+        ["gemini", "gemini_live", "openai", "openai_realtime"],
+        "one row per far-end dialect, none for the telephony dialect"
+    );
+    for (dialect, present) in &rows {
+        assert!(present.starts_with("Header"), "{dialect}: {present}");
+        let key_header = if dialect.starts_with("gemini") {
+            "key_header: Some(\"x-goog-api-key\")"
+        } else {
+            "key_header: None"
+        };
+        assert!(present.contains(key_header), "{dialect}: {present}");
+    }
 }
 
 /// A canonical bag is read as it is and written nowhere: no CONFIG, no CORE_CFG.

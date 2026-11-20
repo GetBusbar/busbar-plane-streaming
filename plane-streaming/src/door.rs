@@ -2,18 +2,18 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The six doors of the plane: each is one `D_ROUTE` the plane declares, in the order its id counts
-//! (`route` = position + 1), with the method, auth classes and dialect it speaks.
+//! (`route` = position + 1), with the method, caller class and dialect it speaks.
 
-use busbar_plugin_abi::plane::{AUTH_PRINCIPAL, AUTH_TICKET, ROUTE_UPGRADE};
+use busbar_plugin_abi::plane::{
+    AUTH_PRINCIPAL, AUTH_TICKET, CALLER_HOLDER, CALLER_SIGNED, ROUTE_UPGRADE,
+};
+
+use crate::route_record::Admission;
 
 /// `RouteRec.methods` bit of GET (the kept route encoding; the MIN-3 ABI names no method bits).
 pub const GET: u32 = 1;
 /// `RouteRec.methods` bit of POST.
 pub const POST: u32 = 1 << 2;
-
-/// The request header the telephony door's sender signs in: core runs the configured auth instances
-/// that read it on that route only (`D_ROUTE_CRED_HEADER`).
-pub const TWILIO_SIGNATURE_HEADER: &str = "x-twilio-signature";
 
 /// The sideband door's path, before its `{call_id}` segment.
 const SIDEBAND_PREFIX: &str = "/v1/realtime/sideband/";
@@ -100,14 +100,48 @@ impl Door {
         }
     }
 
-    /// The door's `RouteRec.auth` mask. The SDP door takes a key or the ticket the mint door minted
-    /// (core classifies per request); every other door takes a key; the telephony door's key is the
-    /// sender's signature (`TWILIO_SIGNATURE_HEADER`).
+    /// The door's caller class (`D_ROUTE_CALLER`): who the route admits, never how core verifies
+    /// them. The telephony door's caller is a signed sender: the carrier signs each request, and the
+    /// route is not served until core config binds it to the auth instances that verify it
+    /// (`streams.routes.<id>.auth_instances`). Every other door admits a credential holder, the
+    /// ticket core issued for the mint door included.
     #[must_use]
-    pub const fn auth(self) -> u32 {
+    pub const fn caller(self) -> u32 {
+        match self {
+            Door::Twilio => CALLER_SIGNED,
+            _ => CALLER_HOLDER,
+        }
+    }
+
+    /// The door's `RouteRec.auth` word. While core still reads the mask (the 1.6 growth, phase 1)
+    /// a holder class stands for a principal alone, so the SDP door, entered with the ticket the
+    /// mint door sold, states principal-or-ticket beside its class (the loader admits a mask
+    /// inside the class's bits); every other door states 0 and is admitted by its class alone.
+    #[must_use]
+    pub const fn ticket_mask(self) -> u32 {
         match self {
             Door::Sdp => AUTH_PRINCIPAL | AUTH_TICKET,
-            _ => AUTH_PRINCIPAL,
+            _ => 0,
+        }
+    }
+
+    /// The door's record (`route_record`): what the key is judged against, whether money moves,
+    /// whether the door keeps state per caller.
+    ///
+    /// The mint door answers one request from core's ticket book and dials nothing: scope none,
+    /// money none. The SDP door is entered with a key or with the ticket the mint door sold: scope
+    /// none (a ticket names its own session) and a unit. Each socket door opens a live session on
+    /// a member core's walk picks: the member's name is judged against the key under the plane's
+    /// one grant kind, its root term ([`crate::settings::ROOT_TERM`]: a key granted
+    /// `voice-eu` of it opens sessions on that member and no other), and the session is a unit.
+    #[must_use]
+    pub(crate) const fn admission(self) -> Admission {
+        match self {
+            Door::Mint => Admission::free(),
+            Door::Sdp => Admission::principal(),
+            Door::Sideband | Door::Gemini | Door::Twilio | Door::Realtime => {
+                Admission::walk(crate::settings::ROOT_TERM)
+            }
         }
     }
 
@@ -149,4 +183,57 @@ pub fn sideband_call_id(path: &str) -> Option<&str> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     well_formed.then_some(id)
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use crate::route_record::{Callers, Money, Scope};
+
+    /// Every door states a record that fits it: the mint door moves no money and judges nothing;
+    /// the SDP door (a credential holder) judges nothing and opens a unit; every socket door is a
+    /// GET upgrade route that walks the root term with a unit.
+    #[test]
+    fn every_door_states_a_record_that_fits_it() {
+        for door in Door::ALL {
+            let admission = door.admission();
+            assert_eq!(admission.callers, Callers::Shared, "{door:?}");
+            if door.flags() == ROUTE_UPGRADE {
+                assert_eq!(door.methods(), GET, "{door:?}");
+                assert_eq!(
+                    admission.scope,
+                    Scope::Walk(crate::settings::ROOT_TERM),
+                    "{door:?}"
+                );
+                assert_eq!(admission.money, Money::Unit, "{door:?}");
+            } else {
+                assert_eq!(admission.scope, Scope::None, "{door:?}");
+            }
+        }
+        assert_eq!(Door::Mint.admission().money, Money::None);
+        assert_eq!(Door::Sdp.admission().money, Money::Unit);
+        // The SDP door admits a credential holder, core's issued ticket included, and states scope
+        // none: a ticket names its own session.
+        assert_eq!(Door::Sdp.caller(), CALLER_HOLDER);
+        assert_eq!(Door::Sdp.admission().scope, Scope::None);
+        // The telephony door's sender signs; it opens a unit like every other socket door.
+        assert_eq!(Door::Twilio.caller(), CALLER_SIGNED);
+        assert_eq!(Door::Twilio.admission().money, Money::Unit);
+    }
+
+    /// The one grant kind a socket door walks is the plane's root term, the very constant
+    /// `describe` states as `D_ROOT_TERM`: a key reaches a member here only through its grant of
+    /// that kind, never through another plane's.
+    #[test]
+    fn every_socket_door_walks_the_root_term() {
+        for door in Door::ALL {
+            if door.flags() == ROUTE_UPGRADE {
+                assert_eq!(
+                    door.admission().scope,
+                    Scope::Walk(crate::settings::ROOT_TERM),
+                    "{door:?}"
+                );
+            }
+        }
+    }
 }

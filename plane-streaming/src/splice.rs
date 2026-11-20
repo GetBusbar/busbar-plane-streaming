@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::io::Write as _;
 
-use crate::spans::{self, value_end};
+use crate::spans::{self, past_ws, value_end};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::Serialize;
 
@@ -164,10 +164,13 @@ pub trait LockedKeys {
 /// The roles an item instructs the model in: never the caller's to author.
 const INSTRUCTING_ROLES: &[&str] = &["system", "developer"];
 
-/// The OpenAI Realtime `error` event, its members in name order.
+/// The OpenAI Realtime `error` event, its members in name order. The document requires an
+/// `event_id` of every server event; the plane writes one such event per session, so the id
+/// `evt_<code>` is unique within it.
 #[derive(Serialize)]
 struct ErrorEvent<'a> {
     error: ErrorBody<'a>,
+    event_id: std::fmt::Arguments<'a>,
     #[serde(rename = "type")]
     kind: &'static str,
 }
@@ -219,6 +222,7 @@ impl LockedKeys for OpenAiRealtimeCodec {
                 ),
                 kind: "invalid_request_error",
             },
+            event_id: format_args!("evt_{code}"),
             kind: "error",
         })
         .ok()?;
@@ -229,7 +233,7 @@ impl LockedKeys for OpenAiRealtimeCodec {
     /// read wherever they sit at the top level.
     fn authors_instructions(&self, frame: &[u8]) -> bool {
         let mut instructs_model = false;
-        let read = each_member(frame, ws(frame, 0), |key, m| {
+        let read = each_member(frame, past_ws(frame, 0), |key, m| {
             let verdict = match key {
                 "item" => instructs(frame, m.at),
                 "response" => input_instructs(frame, m.at),
@@ -245,7 +249,7 @@ impl LockedKeys for OpenAiRealtimeCodec {
     /// spelling of each the frame carries.
     fn uplink_format(&self, frame: &[u8]) -> Result<Option<AudioFormat>, Unmeterable> {
         let mut named = Named::default();
-        each_member(frame, ws(frame, 0), |key, session| {
+        each_member(frame, past_ws(frame, 0), |key, session| {
             if key != "session" || frame.get(session.at) != Some(&b'{') {
                 return Ok(());
             }
@@ -419,16 +423,16 @@ fn each_element<E>(
     if b.get(open) != Some(&b'[') {
         return Ok(());
     }
-    let mut i = ws(b, open + 1);
+    let mut i = past_ws(b, open + 1);
     if b.get(i) == Some(&b']') {
         return Ok(());
     }
     loop {
         let end = value_end(b, i).ok_or(None)?;
         f(i).map_err(Some)?;
-        let next = ws(b, end);
+        let next = past_ws(b, end);
         match b.get(next).ok_or(None)? {
-            b',' => i = ws(b, next + 1),
+            b',' => i = past_ws(b, next + 1),
             b']' => return Ok(()),
             _ => return Err(None),
         }
@@ -482,10 +486,10 @@ impl LockedKeys for GeminiLiveCodec {
 /// or names the governed object more than once, or the object cannot be read.
 #[must_use]
 pub fn splice_into(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Option<bool> {
-    let open = ws(frame, 0);
+    let open = past_ws(frame, 0);
     let mut governed = 0_usize;
     let mut at = None;
-    each_member(frame, open, |key, m| {
+    let (read, close) = members_to_close(frame, open, |key, m| {
         if key == rule.at {
             governed += 1;
             if frame.get(m.at) == Some(&b'{') {
@@ -493,10 +497,9 @@ pub fn splice_into(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Option<bool>
             }
         }
         Ok::<(), Unmeterable>(())
-    })?
-    .ok()?;
-    let (_, close) = spans::scan(frame, open, |_| {})?;
-    if ws(frame, close + 1) != frame.len() || governed > 1 {
+    })?;
+    read.ok()?;
+    if past_ws(frame, close + 1) != frame.len() || governed > 1 {
         return None;
     }
     let Some((start, end)) = at else {
@@ -673,14 +676,6 @@ fn names(b: &[u8], open: usize, key: &str, proto: bool) -> bool {
     found
 }
 
-/// The index of the first byte at or after `i` that is not JSON whitespace.
-fn ws(b: &[u8], mut i: usize) -> usize {
-    while matches!(b.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-        i += 1;
-    }
-    i
-}
-
 /// Where one member of an object sits: its key's opening quote, and its value's span.
 #[derive(Clone, Copy)]
 struct Member {
@@ -689,14 +684,33 @@ struct Member {
     end: usize,
 }
 
+/// Whether `frame` is one JSON object whose top-level member `key` holds an object.
+pub fn holds_object(frame: &[u8], key: &str) -> bool {
+    let mut found = false;
+    let read = each_member(frame, past_ws(frame, 0), |k, m| {
+        found |= k == key && frame.get(m.at) == Some(&b'{');
+        Ok::<(), ()>(())
+    });
+    matches!(read, Some(Ok(()))) && found
+}
+
 /// Each member of the object at `b[open]` (the contract's scanner, each key read as JSON), its
 /// key and where it sits handed to `f` in order until `f` answers `Err`. `None` when `b[open]` is
 /// not one object whose every key reads as JSON: nothing is handed `f` then.
 fn each_member<E>(
     b: &[u8],
     open: usize,
-    mut f: impl FnMut(&str, Member) -> Result<(), E>,
+    f: impl FnMut(&str, Member) -> Result<(), E>,
 ) -> Option<Result<(), E>> {
+    members_to_close(b, open, f).map(|(read, _)| read)
+}
+
+/// [`each_member`], answering with it where the object's closing brace sits.
+fn members_to_close<E>(
+    b: &[u8],
+    open: usize,
+    mut f: impl FnMut(&str, Member) -> Result<(), E>,
+) -> Option<(Result<(), E>, usize)> {
     if b.get(open) != Some(&b'{') {
         return None;
     }
@@ -706,7 +720,7 @@ fn each_member<E>(
         return None;
     }
     let mut read = Ok(());
-    spans::scan(b, open, |m| {
+    let (_, close) = spans::scan(b, open, |m| {
         if read.is_ok() {
             if let Some(key) = text_of(m.raw_key) {
                 read = f(
@@ -720,7 +734,7 @@ fn each_member<E>(
             }
         }
     })?;
-    Some(read)
+    Some((read, close))
 }
 
 #[cfg(test)]

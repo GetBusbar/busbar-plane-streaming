@@ -122,6 +122,9 @@ fn the_schema_and_the_reader_agree() {
         (r#"{"streams":null}"#, true),
         (r#"{"media":{"listen":"203.0.113.5:4000"}}"#, true),
         (r#"{"session_max_secs":0}"#, false),
+        // The operator may shorten the plane's stated ceiling, never lift it past it.
+        (r#"{"session_max_secs":3600}"#, true),
+        (r#"{"session_max_secs":3601}"#, false),
         (r#"{"nonsense":1}"#, false),
         (r#"{"public_url":5}"#, false),
         (r#"{"max_output_tokens":"many"}"#, false),

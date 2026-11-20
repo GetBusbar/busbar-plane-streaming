@@ -1,6 +1,6 @@
 {
   "event_id": "evt_server_0010",
-  "type": "response.audio.delta",
+  "type": "response.output_audio.delta",
   "response_id": "resp_001",
   "item_id": "item_asst_002",
   "output_index": 0,

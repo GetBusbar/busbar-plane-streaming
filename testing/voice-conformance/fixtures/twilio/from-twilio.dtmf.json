@@ -3,7 +3,7 @@
   "streamSid": "MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
   "sequenceNumber": "5",
   "dtmf": {
-    "track": "inbound_track",
+    "track": "inbound",
     "digit": "1"
   }
 }

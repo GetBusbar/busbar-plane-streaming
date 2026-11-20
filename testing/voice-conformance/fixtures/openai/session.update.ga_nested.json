@@ -25,7 +25,7 @@
     ],
     "audio": {
       "input": {
-        "format": "pcm16",
+        "format": { "type": "audio/pcm", "rate": 24000 },
         "transcription": { "model": "whisper-1" },
         "turn_detection": {
           "type": "server_vad",
@@ -35,10 +35,10 @@
           "create_response": true,
           "interrupt_response": true
         },
-        "noise_reduction": { "type": "static" }
+        "noise_reduction": { "type": "near_field" }
       },
       "output": {
-        "format": "pcm16",
+        "format": { "type": "audio/pcm", "rate": 24000 },
         "voice": "marin",
         "speed": 1.0
       }

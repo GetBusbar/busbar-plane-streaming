@@ -3,9 +3,9 @@
 
 //! A FRAME READ FOR THE METER, NOT FOR ITS PAYLOAD.
 //!
-//! A frame is read into an [`Arena`] lent from the reading thread's one bump arena: its objects,
-//! arrays and escaped strings are laid out there, and the arena is reset and kept when the read
-//! is dropped, so after the first frames a read allocates nothing.
+//! A frame is read into a bump arena its reader makes for that one read: the frame's objects,
+//! arrays and escaped strings are laid out there in one block, and the arena is released when
+//! the read is dropped. Nothing is kept from one frame to the next, on a thread or anywhere else.
 
 use bumpalo::Bump;
 use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -19,8 +19,8 @@ use std::fmt;
 pub const MAX_LITE_NODES: usize = 1 << 16;
 
 /// One JSON value, read as a whole-frame `serde_json::Value` read takes it, with its strings
-/// borrowed from the frame where they hold no escape and from the read's [`Arena`] where they
-/// do; its objects and arrays live in the arena. Nothing in it owns heap memory.
+/// borrowed from the frame where they hold no escape and from the read's arena where they do;
+/// its objects and arrays live in the arena. Nothing in it owns heap memory.
 #[derive(Debug)]
 pub enum Lite<'a> {
     /// A string.
@@ -71,41 +71,6 @@ impl fmt::Display for Num {
                 None => f.write_str("null"),
             },
         }
-    }
-}
-
-thread_local! {
-    /// This thread's one frame-read arena, while no read holds it.
-    static ARENA: Cell<Option<Bump>> = const { Cell::new(None) };
-    /// The escaped head type's buffer, returned when the head is dropped.
-    static HEAD_TEXT: Cell<Option<String>> = const { Cell::new(None) };
-}
-
-/// The arena one frame read lays its values out in: this thread's arena, lent for the read and
-/// reset and handed back when this drops, its memory kept for the next read. A read nested in
-/// another (never on dev) is lent a fresh arena of its own.
-pub struct Arena(Bump);
-
-impl Arena {
-    /// This thread's arena, lent.
-    #[must_use]
-    pub fn lend() -> Self {
-        Self(ARENA.with(Cell::take).unwrap_or_default())
-    }
-}
-
-impl std::ops::Deref for Arena {
-    type Target = Bump;
-    fn deref(&self) -> &Bump {
-        &self.0
-    }
-}
-
-impl Drop for Arena {
-    fn drop(&mut self) {
-        let mut bump = std::mem::take(&mut self.0);
-        bump.reset();
-        let _ = ARENA.try_with(|slot| slot.set(Some(bump)));
     }
 }
 
@@ -529,53 +494,14 @@ impl<'de> Visitor<'de> for SkimText<'_> {
     }
 }
 
-/// One string read under a budget of values as [`LiteSeed`] reads a member name: borrowed from
-/// the frame where it holds no escape; one that does is written into the reading thread's reused
-/// head-text buffer. Anything but a string is refused.
-#[derive(Clone, Copy)]
-struct Text<'b>(&'b Cell<usize>);
-
-impl<'de> DeserializeSeed<'de> for Text<'_> {
-    type Value = Cow<'de, str>;
-
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Text<'_> {
-    type Value = Cow<'de, str>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a string")
-    }
-
-    fn visit_borrowed_str<E: Error>(self, v: &'de str) -> Result<Self::Value, E> {
-        spend(self.0)?;
-        Ok(Cow::Borrowed(v))
-    }
-
-    fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
-        spend(self.0)?;
-        let mut text = HEAD_TEXT.with(Cell::take).unwrap_or_default();
-        text.clear();
-        text.push_str(v);
-        Ok(Cow::Owned(text))
-    }
-
-    fn visit_string<E: Error>(self, v: String) -> Result<Self::Value, E> {
-        spend(self.0)?;
-        Ok(Cow::Owned(v))
-    }
-}
-
 /// A head's `type` value, read under a budget of values as [`LiteSeed`] reads it: the string it
-/// is, or `None` for any other value (walked and kept nowhere).
+/// is (borrowed from the frame where it holds no escape, laid out in the read's arena where it
+/// does), or `None` for any other value (walked and kept nowhere).
 #[derive(Clone, Copy)]
-struct TypeSeed<'b>(&'b Cell<usize>);
+struct TypeSeed<'b, 'de>(&'b Cell<usize>, &'de Bump);
 
-impl<'de> DeserializeSeed<'de> for TypeSeed<'_> {
-    type Value = Option<Cow<'de, str>>;
+impl<'de> DeserializeSeed<'de> for TypeSeed<'_, 'de> {
+    type Value = Option<&'de str>;
 
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
         d.deserialize_any(self)
@@ -593,23 +519,21 @@ macro_rules! no_type {
     };
 }
 
-impl<'de> Visitor<'de> for TypeSeed<'_> {
-    type Value = Option<Cow<'de, str>>;
+impl<'de> Visitor<'de> for TypeSeed<'_, 'de> {
+    type Value = Option<&'de str>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON value")
     }
 
     fn visit_borrowed_str<E: Error>(self, v: &'de str) -> Result<Self::Value, E> {
-        Text(self.0).visit_borrowed_str(v).map(Some)
+        spend(self.0)?;
+        Ok(Some(v))
     }
 
     fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
-        Text(self.0).visit_str(v).map(Some)
-    }
-
-    fn visit_string<E: Error>(self, v: String) -> Result<Self::Value, E> {
-        Text(self.0).visit_string(v).map(Some)
+        spend(self.0)?;
+        Ok(Some(self.1.alloc_str(v)))
     }
 
     no_type! {
@@ -632,39 +556,20 @@ impl<'de> Visitor<'de> for TypeSeed<'_> {
 /// A frame's head, read leniently: its `type` (the last one written, where that is a string) and
 /// whether any top-level member is one of the names the read was asked after. What a far-end frame
 /// says it is before anything reads what it carries; the member names are matched as they are
-/// read, never kept, so a head is read without allocating.
+/// read, never kept, so a head whose `type` holds no escape is read without allocating.
 #[derive(Debug, Default)]
 pub struct Head<'a> {
     /// Whether a top-level member names one of the names the head was read for.
     pub named: bool,
     /// The `type` member, where the last one written is a string.
-    pub ty: Option<Cow<'a, str>>,
-}
-
-impl Drop for Head<'_> {
-    fn drop(&mut self) {
-        recycle_head_text(self.ty.take());
-    }
-}
-
-/// Return a head's escaped type buffer for the next read, including a repeated `type` member.
-fn recycle_head_text(ty: Option<Cow<'_, str>>) {
-    if let Some(Cow::Owned(text)) = ty {
-        let _ = HEAD_TEXT.try_with(|slot| slot.set(Some(text)));
-    }
+    pub ty: Option<&'a str>,
 }
 
 impl<'a> Head<'a> {
-    /// `frame`'s head, asked after no member name; `None` when it is not a JSON object.
-    #[must_use]
-    pub fn read(frame: &'a [u8]) -> Option<Self> {
-        Self::read_naming(frame, &[])
-    }
-
     /// `frame`'s head, [`Head::named`] answering whether a top-level member is one of `names`;
-    /// `None` when it is not a JSON object.
+    /// `None` when it is not a JSON object. A `type` that holds an escape is laid out in `arena`.
     #[must_use]
-    pub fn read_naming(frame: &'a [u8], names: &[&str]) -> Option<Self> {
+    pub fn read_naming_in(frame: &'a [u8], names: &[&str], arena: &'a Bump) -> Option<Self> {
         #[cfg(test)]
         crate::counts::bump(&crate::counts::HEAD_READS);
         head_of(
@@ -674,11 +579,27 @@ impl<'a> Head<'a> {
                 count: 0,
                 any: false,
             },
+            arena,
         )
         .map(|(keys, ty)| Head {
             named: keys.any,
             ty,
         })
+    }
+
+    /// [`Self::read_naming_in`] an arena of the read's own, kept for the test's life: the tests'
+    /// reading.
+    #[cfg(test)]
+    #[must_use]
+    pub fn read_naming(frame: &'a [u8], names: &[&str]) -> Option<Self> {
+        Self::read_naming_in(frame, names, Box::leak(Box::new(Bump::new())))
+    }
+
+    /// `frame`'s head, asked after no member name: the tests' reading.
+    #[cfg(test)]
+    #[must_use]
+    pub fn read(frame: &'a [u8]) -> Option<Self> {
+        Self::read_naming(frame, &[])
     }
 }
 
@@ -731,9 +652,10 @@ impl<'a> HeadKeys<'a> for Named<'_> {
 pub(crate) fn head_of<'a, K: HeadKeys<'a>>(
     frame: &'a [u8],
     keys: K,
-) -> Option<(K, Option<Cow<'a, str>>)> {
+    arena: &'a Bump,
+) -> Option<(K, Option<&'a str>)> {
     let mut de = serde_json::Deserializer::from_slice(frame);
-    let head = HeadVisitor(keys).deserialize(&mut de).ok()?;
+    let head = HeadVisitor(keys, arena).deserialize(&mut de).ok()?;
     de.end().ok()?;
     Some((head.keys, head.ty))
 }
@@ -741,10 +663,10 @@ pub(crate) fn head_of<'a, K: HeadKeys<'a>>(
 /// A head read whose member names go to `K`.
 struct HeadOf<'a, K> {
     keys: K,
-    ty: Option<Cow<'a, str>>,
+    ty: Option<&'a str>,
 }
 
-impl<'de, K: HeadKeys<'de>> DeserializeSeed<'de> for HeadVisitor<K> {
+impl<'de, K: HeadKeys<'de>> DeserializeSeed<'de> for HeadVisitor<'de, K> {
     type Value = HeadOf<'de, K>;
 
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
@@ -752,9 +674,9 @@ impl<'de, K: HeadKeys<'de>> DeserializeSeed<'de> for HeadVisitor<K> {
     }
 }
 
-struct HeadVisitor<K>(K);
+struct HeadVisitor<'a, K>(K, &'a Bump);
 
-impl<'de, K: HeadKeys<'de>> Visitor<'de> for HeadVisitor<K> {
+impl<'de, K: HeadKeys<'de>> Visitor<'de> for HeadVisitor<'de, K> {
     type Value = HeadOf<'de, K>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -770,8 +692,7 @@ impl<'de, K: HeadKeys<'de>> Visitor<'de> for HeadVisitor<K> {
             keys: &mut head.keys,
         })? {
             if is_type {
-                recycle_head_text(head.ty.take());
-                head.ty = map.next_value_seed(TypeSeed(&Cell::new(MAX_LITE_NODES)))?;
+                head.ty = map.next_value_seed(TypeSeed(&Cell::new(MAX_LITE_NODES), self.1))?;
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -942,36 +863,72 @@ impl<'de> Visitor<'de> for NameIs<'_, '_> {
     }
 }
 
-/// The length [`crate::media::base64_decode`] decodes `b64` to, counted without decoding or allocating the payload.
+/// The length standard base64 (padding optional, whitespace ignored) decodes `b64` to, counted
+/// without decoding or allocating the payload.
 #[must_use]
 pub fn base64_len(b64: &str) -> Option<usize> {
     #[cfg(test)]
     crate::counts::bump(&crate::counts::BASE64_LENS);
-    digits_len(b64, b"+/")
+    digits_len(b64, &STANDARD_DIGITS)
 }
 
 /// [`base64_len`] over either base64 alphabet, the standard one (`+`, `/`) and the URL-safe one (`-`, `_`).
 #[must_use]
 pub fn base64_len_any_alphabet(b64: &str) -> Option<usize> {
-    digits_len(b64, b"+/-_")
+    #[cfg(test)]
+    crate::counts::bump(&crate::counts::BLOB_LENS);
+    digits_len(b64, &ANY_DIGITS)
 }
 
-/// The decoded length of `b64` whose non-alphanumeric digits are `extra`.
-fn digits_len(b64: &str, extra: &[u8]) -> Option<usize> {
+/// How a byte reads in base64 text: a digit of the alphabet, whitespace (skipped), padding; any
+/// other byte reads as none of them (`0`).
+const DIGIT: u8 = 1;
+const SPACE: u8 = 2;
+const PAD: u8 = 3;
+
+/// Every byte's reading under the alphabet of the ASCII letters and digits and `extra`.
+const fn readings(extra: &[u8]) -> [u8; 256] {
+    let mut table = [0_u8; 256];
+    let mut b = 0_usize;
+    while b < table.len() {
+        let byte = b as u8;
+        if byte.is_ascii_alphanumeric() {
+            table[b] = DIGIT;
+        } else if byte.is_ascii_whitespace() {
+            table[b] = SPACE;
+        } else if byte == b'=' {
+            table[b] = PAD;
+        }
+        b += 1;
+    }
+    let mut i = 0;
+    while i < extra.len() {
+        table[extra[i] as usize] = DIGIT;
+        i += 1;
+    }
+    table
+}
+
+/// The standard alphabet's readings.
+const STANDARD_DIGITS: [u8; 256] = readings(b"+/");
+/// The readings under either alphabet, standard or URL-safe.
+const ANY_DIGITS: [u8; 256] = readings(b"+/-_");
+
+/// The decoded length of `b64` read under `readings`: its digits counted up to the first padding
+/// (whitespace skipped anywhere), after which only padding and whitespace may follow.
+fn digits_len(b64: &str, readings: &[u8; 256]) -> Option<usize> {
     let mut digits = 0_usize;
-    let mut padded = false;
-    for &b in b64.as_bytes() {
-        if b.is_ascii_whitespace() {
-            continue;
+    let mut rest = b64.as_bytes().iter();
+    for &b in rest.by_ref() {
+        match readings[usize::from(b)] {
+            DIGIT => digits += 1,
+            SPACE => {}
+            PAD => break,
+            _ => return None,
         }
-        if b == b'=' {
-            padded = true;
-            continue;
-        }
-        if padded || !(b.is_ascii_alphanumeric() || extra.contains(&b)) {
-            return None;
-        }
-        digits += 1;
+    }
+    if rest.any(|&b| !matches!(readings[usize::from(b)], PAD | SPACE)) {
+        return None;
     }
     (digits % 4 != 1).then_some(digits / 4 * 3 + (digits % 4).saturating_sub(1))
 }

@@ -1,9 +1,9 @@
-// SPDX-License-Identifier: Apac        let metered = head.is_none_or(|h| h.named);e-2.0
+// SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The second dialect, Google **Gemini Live** (`BidiGenerateContent`): what a session meters off each frame.
 
-use super::peek::{base64_len_any_alphabet, Arena, Head, Lite};
+use super::peek::{base64_len_any_alphabet, Head, Lite};
 use super::{usage_floor, usage_object, DuplexReader, Metered, Unreadable};
 use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
@@ -270,7 +270,7 @@ impl DuplexReader for GeminiLiveCodec {
         if !metered {
             return;
         }
-        let arena = Arena::lend();
+        let arena = bumpalo::Bump::new();
         let Some(top) = Lite::read_in(frame, &arena) else {
             // Valid JSON the meter will not read whole (more values than it reads) may carry a
             // usage report: it bills the floor. Bytes that are not JSON at all are said, once each.
@@ -336,36 +336,47 @@ fn realtime_audio(
     let Lite::Obj(members) = ri else {
         return Err(Unmeterable);
     };
-
+    // The blobs the far end reads: the chunk list and the `audio` blob written last.
+    let chunks = match proto_member(ri, &["mediaChunks", "media_chunks"])? {
+        Some((_, Lite::Arr(chunks))) => *chunks,
+        Some(_) => return Err(Unmeterable),
+        None => &[],
+    };
+    let audio = proto_member(ri, &["audio"])?.map(|(_, blob)| blob);
+    // Every blob written is judged, the ones a later alias replaces included. A blob the far end
+    // reads is judged where it is counted, so its data is walked once.
+    let mut audio_len = None;
     for (key, value) in members.iter() {
         match (key.as_ref(), value) {
             ("audio", Lite::Null) | ("mediaChunks" | "media_chunks", Lite::Null) => {}
-            ("audio", value) => validate_blob(value)?,
-            ("mediaChunks" | "media_chunks", Lite::Arr(chunks)) => {
-                for chunk in chunks.iter() {
-                    validate_blob(chunk)?;
+            ("audio", value) => {
+                let len = validate_blob(value)?;
+                if audio.is_some_and(|read| std::ptr::eq(read, value)) {
+                    audio_len = len;
+                }
+            }
+            ("mediaChunks" | "media_chunks", Lite::Arr(written)) => {
+                if !std::ptr::eq(*written, chunks) {
+                    for chunk in written.iter() {
+                        validate_blob(chunk)?;
+                    }
                 }
             }
             ("mediaChunks" | "media_chunks", _) => return Err(Unmeterable),
             _ => {}
         }
     }
-    let chunks = match proto_member(ri, &["mediaChunks", "media_chunks"])? {
-        Some((_, Lite::Arr(chunks))) => *chunks,
-        Some(_) => return Err(Unmeterable),
-        None => &[],
-    };
-    let audio = proto_member(ri, &["audio"])?;
     for chunk in chunks.iter() {
+        let len = validate_blob(chunk)?;
         if is_audio(chunk)? {
             if audio.is_some() {
                 return Err(Unmeterable);
             }
-            count_blob(chunk, admit)?;
+            count_blob(chunk, len, admit)?;
         }
     }
-    if let Some((_, audio)) = audio {
-        count_blob(audio, admit)?;
+    if let Some(audio) = audio {
+        count_blob(audio, audio_len, admit)?;
     }
     Ok(())
 }
@@ -380,21 +391,17 @@ fn is_audio(b: &Lite<'_>) -> Result<bool, crate::splice::Unmeterable> {
 }
 
 /// Count the audio Blob `b` at the format its mime type states: `Err` for a format the plane
-/// cannot meter or data that is not base64.
+/// cannot meter. `data_len` is what [`validate_blob`] answered for this blob: the decoded length
+/// of its data (`None`: it states none, which is no audio at all).
 fn count_blob(
     b: &Lite<'_>,
+    data_len: Option<usize>,
     admit: &mut dyn FnMut(Option<AudioFormat>, usize),
 ) -> Result<(), crate::splice::Unmeterable> {
-    match (
-        audio_format_from_mime(proto_text(b, &["mimeType", "mime_type"])?),
-        base64_len_any_alphabet(proto_text(b, &["data"])?),
-    ) {
-        (Some(format), Some(len)) => {
-            admit(Some(format), len);
-            Ok(())
-        }
-        _ => Err(crate::splice::Unmeterable),
-    }
+    let format = audio_format_from_mime(proto_text(b, &["mimeType", "mime_type"])?)
+        .ok_or(crate::splice::Unmeterable)?;
+    admit(Some(format), data_len.unwrap_or(0));
+    Ok(())
 }
 
 /// The audio a `clientContent` message carries in its turns: every part's `inlineData` Blob that
@@ -418,9 +425,9 @@ fn client_audio(
         };
         for part in parts {
             if let Some((_, blob)) = proto_member(part, &["inlineData", "inline_data"])? {
-                validate_blob(blob)?;
+                let len = validate_blob(blob)?;
                 if is_audio(blob)? {
-                    count_blob(blob, admit)?;
+                    count_blob(blob, len, admit)?;
                 }
             }
         }
@@ -464,24 +471,25 @@ fn oneof<'a, 'frame>(
     Ok(found)
 }
 
-/// A Blob's known scalar fields must be well-typed even when a later alias replaces them.
-fn validate_blob(blob: &Lite<'_>) -> Result<(), crate::splice::Unmeterable> {
+/// A Blob's known scalar fields must be well-typed even when a later alias replaces them: every
+/// `data` it writes is base64. Answers the decoded length of the `data` the far end reads (the
+/// one written last), `None` where it states none.
+fn validate_blob(blob: &Lite<'_>) -> Result<Option<usize>, crate::splice::Unmeterable> {
     use crate::splice::Unmeterable;
     proto_text(blob, &["mimeType", "mime_type"])?;
     proto_text(blob, &["data"])?;
     let Lite::Obj(members) = blob else {
         return Err(Unmeterable);
     };
+    let mut len = None;
     for (key, value) in members.iter() {
         if key == "data" {
             if let Lite::Str(data) = value {
-                if base64_len_any_alphabet(data).is_none() {
-                    return Err(Unmeterable);
-                }
+                len = Some(base64_len_any_alphabet(data).ok_or(Unmeterable)?);
             }
         }
     }
-    Ok(())
+    Ok(len)
 }
 
 /// A known field's value, resolved as [`proto_member`] resolves it; `Err` in the meter's words.

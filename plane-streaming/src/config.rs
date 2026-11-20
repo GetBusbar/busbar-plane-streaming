@@ -6,6 +6,15 @@
 use crate::codec::ir::config::{IrVad, MaxOutputTokens, SessionConfig};
 use serde::{Deserialize, Deserializer, Serialize};
 
+/// THE PLANE'S SESSION CEILING, in seconds: the longest a live session of this plane lives. The value
+/// is the provider's specification: OpenAI's Realtime guide, "Session lifecycle": "The maximum
+/// duration of a Realtime session is 60 minutes."
+/// (<https://developers.openai.com/api/docs/guides/realtime-conversations>, read 19 Nov 2026). Every
+/// socket door's far end speaks OpenAI Realtime except Gemini Live, whose own (shorter) limit its
+/// server enforces by ending the session itself; so 60 minutes is the longest any session the plane
+/// relays can live. The plane states it to the engine (`D_SESSION_CEILING_S`), which enforces it.
+pub const SESSION_CEILING_SECS: u32 = 3600;
+
 /// Context-window ceiling default — 32768 tokens.
 fn default_context_window_tokens() -> u32 {
     32_768
@@ -119,9 +128,11 @@ pub struct StreamsCfg {
     /// (server_vad, 500ms silence).
     #[serde(default = "default_session", deserialize_with = "strict_session")]
     pub session: SessionConfig,
-    /// Hard session wall-clock ceiling, in seconds. OPTIONAL, with no default: absent ⇒ no ceiling.
-    /// Zero is refused at parse (a ceiling that closes every session at its open is not a ceiling),
-    /// and so is a negative figure.
+    /// Hard session wall-clock ceiling, in seconds. OPTIONAL, with no default: absent ⇒ the plane's
+    /// own stated ceiling ([`SESSION_CEILING_SECS`]), which the engine enforces. Zero is refused at
+    /// parse (a ceiling that closes every session at its open is not a ceiling), and so is a
+    /// negative figure or one above [`SESSION_CEILING_SECS`] (the operator may shorten a session,
+    /// never lift it past what the provider allows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_max_secs: Option<std::num::NonZeroU32>,
     /// Context-window ceiling. Default 32768.
@@ -148,6 +159,15 @@ impl StreamsCfg {
     /// such a section is refused at load, naming both settings and their values.
     #[must_use]
     pub fn ceilings_conflict(&self) -> Option<String> {
+        if let Some(secs) = self
+            .session_max_secs
+            .filter(|s| s.get() > SESSION_CEILING_SECS)
+        {
+            return Some(format!(
+                "streams.session_max_secs: {secs} is above the plane's session ceiling of \
+                 {SESSION_CEILING_SECS} s (the longest session OpenAI Realtime allows)"
+            ));
+        }
         if self.max_output_tokens == 0 {
             return Some(
                 "streams.max_output_tokens: 0 is refused (a response capped at no token cannot \

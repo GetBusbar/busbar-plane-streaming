@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The browser ticket is core's credential (ARCH X05, BA-E8, PL-B-1, PL-I-5, PL-I-7): the mint door
+//! names only the resource the ticket is good for and the session record core keeps with it; core
+//! issues, seals, stores and verifies it. The SDP door reads the record core hands back with the
+//! request whatever the caller presented, and never branches on how the caller was authenticated.
+//! No door states an auth mask, a ticket class or a credential header: each states its caller class.
+
+use super::*;
+use busbar_plugin_abi::records::{Rec, Reply};
+
+/// The records of `answer`, in order.
+fn recs(answer: &Reply) -> Vec<Rec<'_>> {
+    Records::new(answer.as_bytes())
+        .filter_map(Result::ok)
+        .collect()
+}
+
+/// The section's session, as the mint door and the SDP door read it.
+fn section() -> StreamsCfg {
+    let mut cfg = StreamsCfg::default();
+    cfg.session.model = Some("voice-eu".to_owned());
+    cfg
+}
+
+/// The mint door asks core for one single-use credential good only for the member its call is
+/// routed to, carrying the locked session as the record core keeps with it, and asks for nothing
+/// else: no ticket of the plane's own, no prefix, scope or audience of its choosing.
+#[test]
+fn the_mint_asks_core_to_issue_a_single_use_credential_for_the_sessions_member() {
+    let cfg = section();
+    let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
+    let mut out = Reply::new();
+    assert!(ask_issue(&mut out, &locked, cfg.session.model.as_deref()).is_ok());
+    let records = recs(&out);
+    assert_eq!(records.len(), 1, "one intent and nothing else");
+    let intent = &records[0];
+    assert_eq!(intent.tag, t::I_ISSUE_FOR_RESOURCE);
+    let (head, tail) = intent.pod_tail::<p::IssueRec>().expect("the head");
+    assert_eq!(head.check, CHECK);
+    assert_eq!(head.flags, p::ISSUE_ONCE, "a ticket opens one call");
+    assert_eq!(head.ttl_s, reply::TTL_SECS);
+    let nested: Vec<Rec<'_>> = Records::new(tail).filter_map(Result::ok).collect();
+    let tags: Vec<u16> = nested.iter().map(|rec| rec.tag).collect();
+    assert_eq!(tags, [t::IR_RESOURCE, t::IR_RECORD]);
+    assert_eq!(
+        nested[0].text().expect("the resource is text"),
+        "streams:voice-eu",
+        "a resource of the kind this plane declares, naming the member"
+    );
+    assert_eq!(
+        nested[1].body,
+        reply::ticket_record(&locked)
+            .expect("serializes")
+            .as_slice(),
+        "the record is the locked session, as the SDP door reads it back"
+    );
+}
+
+/// Without a member there is nothing a resource-bound credential could be good for: the mint
+/// refuses in the dialect's terms and asks core for nothing.
+#[test]
+fn a_mint_with_no_session_member_asks_core_for_nothing() {
+    let cfg = StreamsCfg::default();
+    let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
+    for entry in [None, Some("")] {
+        let mut out = Reply::new();
+        assert!(ask_issue(&mut out, &locked, entry).is_ok());
+        let tags: Vec<u16> = recs(&out).iter().map(|rec| rec.tag).collect();
+        assert!(!tags.contains(&t::I_ISSUE_FOR_RESOURCE), "{entry:?}");
+        assert_eq!(tags.first(), Some(&t::RESPOND), "{entry:?}");
+    }
+}
+
+/// Core's answer is the credential and its expiry; a refused issue is the dialect's mint failure,
+/// never a credential of the plane's making.
+#[test]
+fn core_issued_credential_is_answered_as_the_dialects_ephemeral_secret() {
+    let issued = |status: u32, credential: &[u8]| {
+        let mut r = Reply::new();
+        assert!(r
+            .put_pod_tail(
+                t::I_ISSUED,
+                &p::IssuedRec {
+                    check: CHECK,
+                    status,
+                    expires_at_s: 1_800_000_000,
+                },
+                credential,
+            )
+            .is_ok());
+        r
+    };
+    let body_of = |out: &Reply| {
+        recs(out)
+            .iter()
+            .find(|rec| rec.tag == t::BODY)
+            .map(|rec| rec.body.to_vec())
+            .expect("a body")
+    };
+
+    let mut out = Reply::new();
+    assert!(answer_issued(
+        &mut out,
+        &SessionConfig::default(),
+        issued(0, b"bbt1.cred_abc").as_bytes(),
+    )
+    .is_ok());
+    let minted: serde_json::Value = serde_json::from_slice(&body_of(&out)).expect("JSON");
+    // OpenAI client secrets are `ek_...`: the dialect presents core's credential under its own
+    // prefix, unchanged after it, so the presented secret redeems as core issued it.
+    assert_eq!(minted["value"], "ek_bbt1.cred_abc");
+    assert_eq!(minted["expires_at"], 1_800_000_000);
+
+    let mut out = Reply::new();
+    assert!(answer_issued(
+        &mut out,
+        &SessionConfig::default(),
+        issued(refused::R_POLICY, b"").as_bytes(),
+    )
+    .is_ok());
+    let refused: serde_json::Value = serde_json::from_slice(&body_of(&out)).expect("JSON");
+    assert_eq!(refused["error"]["code"], "mint_failed");
+
+    let mut out = Reply::new();
+    assert!(answer_issued(&mut out, &SessionConfig::default(), &[]).is_ok());
+    let missing: serde_json::Value = serde_json::from_slice(&body_of(&out)).expect("JSON");
+    assert_eq!(missing["error"]["code"], "mint_failed");
+}
+
+/// The SDP door's session is the record core handed back with the request when there is one, and
+/// the section's otherwise: the plane never asks how the caller was authenticated (PL-B-1).
+#[test]
+fn the_sdp_door_reads_the_issued_record_whatever_the_caller_presented() {
+    let cfg = section();
+    let mut locked = cfg.session.clone();
+    locked.instructions = Some("issued for this call".to_owned());
+    let record = reply::ticket_record(&locked).expect("serializes");
+    assert_eq!(session_base(&record, &cfg.session).expect("read"), locked);
+    assert_eq!(session_base(&[], &cfg.session).expect("read"), cfg.session);
+}
+
+/// A record core handed back that does not read as a session is a malformed request, refused
+/// R_INVALID: it says nothing about the caller's credential.
+#[test]
+fn an_unreadable_issued_record_is_refused_invalid_not_as_a_credential_failure() {
+    let cfg = section();
+    let fail = session_base(b"not a session", &cfg.session).expect_err("refused");
+    assert_eq!(fail.code(), refused::R_INVALID);
+    assert_ne!(fail.code(), refused::R_BAD_CREDENTIAL);
+    assert_eq!(fail.text(), reply::TICKET_UNREAD_TEXT);
+}
+
+/// Each door states who it admits and nothing of how they are verified: the telephony door's
+/// caller is a signed sender (served once core config binds it), every other door a credential
+/// holder (core's issued ticket included). Only the SDP door's route word carries a mask: while
+/// core still reads the mask (the 1.6 growth, phase 1) a holder class stands for a principal
+/// alone, so the door the mint door sells tickets for states principal-or-ticket beside its
+/// class, as it did before the class existed; every other door's word is 0.
+#[test]
+fn every_door_states_its_caller_class_and_only_the_sdp_door_a_ticket_mask() {
+    for door in Door::ALL {
+        let expected = if door == Door::Twilio {
+            p::CALLER_SIGNED
+        } else {
+            p::CALLER_HOLDER
+        };
+        assert_eq!(door.caller(), expected, "{door:?}");
+        let mask = if door == Door::Sdp {
+            p::AUTH_PRINCIPAL | p::AUTH_TICKET
+        } else {
+            0
+        };
+        assert_eq!(route_words(door)[3], mask, "{door:?}: RouteRec.auth");
+        assert_eq!(
+            caller_item(door),
+            pod_tail(&[door.route(), expected], &[]),
+            "{door:?}"
+        );
+    }
+    assert_eq!(settings::ROOT_TERM, "streams");
+}
+
+/// The mint answers the dialect's client secret in its specification's shape: `value`, `expires_at`
+/// and the `session` the ticket is bound to, the locked one (the lane and settings core keeps with
+/// the ticket), never the credential beyond `value`.
+#[test]
+fn the_mint_answer_carries_the_session_the_ticket_is_bound_to() {
+    let mut cfg = section();
+    cfg.session.modalities = vec!["audio".to_owned()];
+    cfg.session.instructions = Some("be brief".to_owned());
+    let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
+    let mut r = Reply::new();
+    assert!(r
+        .put_pod_tail(
+            t::I_ISSUED,
+            &p::IssuedRec {
+                check: CHECK,
+                status: 0,
+                expires_at_s: 1_800_000_000,
+            },
+            b"bbt1.cred_abc",
+        )
+        .is_ok());
+    let mut out = Reply::new();
+    assert!(answer_issued(&mut out, &locked, r.as_bytes()).is_ok());
+    let body = recs(&out)
+        .iter()
+        .find(|rec| rec.tag == t::BODY)
+        .map(|rec| rec.body.to_vec())
+        .expect("a body");
+    let minted: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(minted["value"], "ek_bbt1.cred_abc");
+    assert_eq!(minted["expires_at"], 1_800_000_000);
+    let session = &minted["session"];
+    assert_eq!(session["type"], "realtime");
+    assert_eq!(session["model"], "voice-eu");
+    assert_eq!(session["output_modalities"], serde_json::json!(["audio"]));
+    assert_eq!(session["instructions"], "be brief");
+    // The session is the locked one, key for key.
+    assert_eq!(session, &serde_json::Value::Object(locked.ga_session()));
+    // Nothing of the credential outside `value`.
+    let rest = body.windows(13).filter(|w| *w == b"bbt1.cred_abc").count();
+    assert_eq!(rest, 1);
+}

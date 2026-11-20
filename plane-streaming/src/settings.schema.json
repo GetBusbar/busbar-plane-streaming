@@ -220,7 +220,7 @@
             {
               "type": "integer",
               "minimum": 1,
-              "maximum": 4294967295,
+              "maximum": 3600,
               "x-busbar-integer-token": "unsigned"
             },
             {

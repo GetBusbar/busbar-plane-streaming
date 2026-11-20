@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE CHECKER the streaming plane's vendor-document tests share: `tests/vendor_spec.rs` (the golden
+//! fixtures against the documents) and the plane's own `src/tests/vendor_spec.rs` (the frames the plane
+//! writes against the same documents) both include this file, so one reading of each document holds
+//! both. It reads only the pinned documents kept beside it; a case states what a document says and the
+//! plane is held to it, never the other way round.
+//!
+//! - OpenAI Realtime: the client and server event schemas, extracted unchanged from the openai-openapi
+//!   document plane-llm pins (`openai-realtime-schemas.json`, extraction in `openai-realtime-extraction.txt`).
+//!   An event is valid when it is an instance, under JSON Schema, of a schema documented for its `type`.
+//! - Gemini Live: the Live API WebSockets reference (`gemini-live-websockets-api.md`). Its data models
+//!   are tables of field names; a message is valid when every member it carries is a field the
+//!   document names for that message, down through every nested type the document itself defines.
+//! - Twilio Media Streams: the WebSocket messages reference
+//!   (`twilio-media-streams-websocket-messages.md`). Each message is a table of property paths; a frame
+//!   carries only documented paths, and a frame sent to Twilio carries exactly them.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+
+use serde_json::Value;
+
+/// openai-openapi `openapi.yaml` at 91cc0564f0e7ea0c53890061f1847162cf93cea7: the Realtime schema closure.
+pub const OPENAI_SCHEMAS: &[u8] = include_bytes!("openai-realtime-schemas.json");
+/// Its SHA-256 (the extraction's own digest, recorded in `openai-realtime-extraction.txt`).
+pub const OPENAI_SCHEMAS_SHA256: &str =
+    "f6a13a4f10e39d834753563fe50fe506cdc019fce56795cf3c9067d2aec7a27d";
+/// The openai-openapi document the closure was extracted from: the SHA-256 plane-llm pins for it.
+pub const OPENAI_SOURCE_SHA256: &str =
+    "5f2358ee412d4220e5673068c02fc34c36653cdc60e18f72bddc707caec587ae";
+/// The extraction record kept beside the closure.
+pub const OPENAI_EXTRACTION: &[u8] = include_bytes!("openai-realtime-extraction.txt");
+
+/// ai.google.dev/api/live, as served on 19 Nov 2026.
+pub const GEMINI_DOC: &[u8] = include_bytes!("gemini-live-websockets-api.md");
+/// Its SHA-256, taken when it was fetched.
+pub const GEMINI_DOC_SHA256: &str =
+    "9064b020b88a8aca0e435761ece7ab740bc9a12191570a8033949e62bcce7689";
+
+/// twilio.com/docs/voice/media-streams/websocket-messages, as served on 19 Nov 2026.
+pub const TWILIO_DOC: &[u8] = include_bytes!("twilio-media-streams-websocket-messages.md");
+/// Its SHA-256, taken when it was fetched.
+pub const TWILIO_DOC_SHA256: &str =
+    "d0a0e79629f3cebd1484558f22e5f872e392dea6a93d05e3587fe897c0e22b2c";
+
+/// The SHA-256 of `bytes`, in lower-case hex.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hex = String::new();
+    for b in ring::digest::digest(&ring::digest::SHA256, bytes).as_ref() {
+        write!(hex, "{b:02x}").expect("a String takes any text");
+    }
+    hex
+}
+
+/// A pinned document as UTF-8 text.
+pub fn text(document: &'static [u8]) -> &'static str {
+    core::str::from_utf8(document).expect("a pinned document is UTF-8")
+}
+
+/// Every pinned document is the one whose digest is recorded here, and the OpenAI extraction record
+/// states the digests of the source and of the closure it produced.
+pub fn assert_pinned() {
+    for (name, bytes, digest) in [
+        (
+            "openai-realtime-schemas.json",
+            OPENAI_SCHEMAS,
+            OPENAI_SCHEMAS_SHA256,
+        ),
+        (
+            "gemini-live-websockets-api.md",
+            GEMINI_DOC,
+            GEMINI_DOC_SHA256,
+        ),
+        (
+            "twilio-media-streams-websocket-messages.md",
+            TWILIO_DOC,
+            TWILIO_DOC_SHA256,
+        ),
+    ] {
+        assert_eq!(
+            sha256_hex(bytes),
+            digest,
+            "{name} is not the pinned document"
+        );
+    }
+    let record = text(OPENAI_EXTRACTION);
+    for digest in [OPENAI_SCHEMAS_SHA256, OPENAI_SOURCE_SHA256] {
+        assert!(
+            record.contains(digest),
+            "the extraction record states {digest}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// OpenAI Realtime
+// ---------------------------------------------------------------------------------------------
+
+/// Which way a Realtime event travels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// From the client to the server (the document's `RealtimeClientEvent*`).
+    Client,
+    /// From the server to the client (the document's `RealtimeServerEvent*`).
+    Server,
+}
+
+/// The OpenAI Realtime event schemas, with one compiled validator per schema used.
+pub struct OpenAi {
+    components: Value,
+    validators: RefCell<HashMap<String, jsonschema::Validator>>,
+}
+
+impl OpenAi {
+    pub fn new() -> Self {
+        let doc: Value = serde_json::from_slice(OPENAI_SCHEMAS).expect("the closure is JSON");
+        Self {
+            components: doc["components"].clone(),
+            validators: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn schemas(&self) -> &serde_json::Map<String, Value> {
+        self.components["schemas"]
+            .as_object()
+            .expect("the closure has components.schemas")
+    }
+
+    /// The documented event schemas of `side` whose `type` can be `event_type`. The `Translation`
+    /// events belong to the document's separate translation socket, not this plane's sessions.
+    pub fn candidates(&self, side: Side, event_type: &str) -> Vec<String> {
+        let marker = match side {
+            Side::Client => "ClientEvent",
+            Side::Server => "ServerEvent",
+        };
+        self.schemas()
+            .iter()
+            .filter(|(name, _)| name.contains(marker) && !name.contains("Translation"))
+            .filter(|(_, schema)| {
+                schema["properties"]["type"]["enum"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|n| n == event_type))
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The side the document gives `event_type` to; `None` when it documents it for neither or both.
+    pub fn side_of(&self, event_type: &str) -> Option<Side> {
+        let client = !self.candidates(Side::Client, event_type).is_empty();
+        let server = !self.candidates(Side::Server, event_type).is_empty();
+        match (client, server) {
+            (true, false) => Some(Side::Client),
+            (false, true) => Some(Side::Server),
+            _ => None,
+        }
+    }
+
+    fn valid_against(&self, schema: &str, event: &Value) -> Result<(), String> {
+        let mut cache = self.validators.borrow_mut();
+        if !cache.contains_key(schema) {
+            let root = serde_json::json!({
+                "$ref": format!("#/components/schemas/{schema}"),
+                "components": self.components,
+            });
+            let validator = jsonschema::validator_for(&root)
+                .unwrap_or_else(|e| panic!("the documented schema {schema} compiles: {e}"));
+            cache.insert(schema.to_owned(), validator);
+        }
+        let errors: Vec<String> = cache[schema]
+            .iter_errors(event)
+            .map(|e| e.to_string())
+            .take(3)
+            .collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// `Ok(schema name)` when `event` is an instance of a schema the document gives its `type` on
+    /// `side`; otherwise why it is not.
+    pub fn check(&self, side: Side, event: &Value) -> Result<String, String> {
+        let event_type = event["type"]
+            .as_str()
+            .ok_or_else(|| "the event has no string `type`".to_owned())?;
+        let candidates = self.candidates(side, event_type);
+        if candidates.is_empty() {
+            return Err(format!(
+                "the document has no {side:?} event with type `{event_type}`"
+            ));
+        }
+        let mut why = Vec::new();
+        for schema in &candidates {
+            match self.valid_against(schema, event) {
+                Ok(()) => return Ok(schema.clone()),
+                Err(e) => why.push(format!("{schema}: {e}")),
+            }
+        }
+        Err(why.join(" | "))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gemini Live
+// ---------------------------------------------------------------------------------------------
+
+/// The Live API data models: each `### Name {% id="Id" %}` section and the fields of its tables.
+/// A field maps to the id of the section defining its type when the document links one in the page
+/// itself, else to `None` (a scalar, or a type another page defines).
+pub struct GeminiDoc {
+    sections: BTreeMap<String, BTreeMap<String, Option<String>>>,
+}
+
+impl GeminiDoc {
+    /// The pinned Live API reference.
+    pub fn pinned() -> Self {
+        Self::parse(text(GEMINI_DOC))
+    }
+
+    fn parse(markdown: &str) -> Self {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Row {
+            Idle,
+            AfterRule,
+            AfterName,
+        }
+        let mut sections: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
+        let mut current: Option<String> = None;
+        let mut row = Row::Idle;
+        let mut name = String::new();
+        for line in markdown.lines() {
+            if let Some(rest) = line.strip_prefix("### ") {
+                let id = rest
+                    .split_once("id=\"")
+                    .and_then(|(_, after)| after.split_once('"'))
+                    .map(|(id, _)| id.to_owned());
+                if let Some(id) = &id {
+                    sections.entry(id.clone()).or_default();
+                }
+                current = id;
+                row = Row::Idle;
+                continue;
+            }
+            if line.starts_with("## ") {
+                current = None;
+                continue;
+            }
+            let Some(section) = &current else { continue };
+            if line.trim() == "---" {
+                row = Row::AfterRule;
+                continue;
+            }
+            match row {
+                Row::AfterRule => {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let field = line
+                        .trim_end()
+                        .strip_prefix("  * `")
+                        .and_then(|f| f.strip_suffix('`'))
+                        .map(|f| f.strip_suffix("[]").unwrap_or(f))
+                        .filter(|f| f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+                    row = match field {
+                        Some(f) => {
+                            f.clone_into(&mut name);
+                            Row::AfterName
+                        }
+                        None => Row::Idle,
+                    };
+                }
+                Row::AfterName => {
+                    if line.starts_with("  * ") {
+                        let linked = line
+                            .split_once("(/api-reference/live#")
+                            .and_then(|(_, after)| after.split_once(')'))
+                            .map(|(id, _)| id.to_owned());
+                        sections
+                            .get_mut(section)
+                            .expect("the section was opened")
+                            .insert(name.clone(), linked);
+                        row = Row::Idle;
+                    }
+                }
+                Row::Idle => {}
+            }
+        }
+        Self { sections }
+    }
+
+    /// The fields the document gives the data model `id`.
+    pub fn fields(&self, id: &str) -> Option<&BTreeMap<String, Option<String>>> {
+        self.sections.get(id)
+    }
+
+    /// The data model a client message member names: `setup` is `BidiGenerateContentSetup`, and so for
+    /// every `BidiGenerateContent<Name>` section that is a client message, the member being the name
+    /// with a lower-case first letter (the document's own convention: `setupComplete`, `serverContent`,
+    /// `toolCall` on the server side name `BidiGenerateContentSetupComplete`, `...ServerContent`,
+    /// `...ToolCall`).
+    pub fn client_messages(&self) -> BTreeMap<String, String> {
+        ["Setup", "ClientContent", "RealtimeInput", "ToolResponse"]
+            .into_iter()
+            .filter_map(|n| {
+                let id = format!("BidiGenerateContent{n}");
+                self.sections.contains_key(&id).then(|| {
+                    let mut member = n.to_owned();
+                    member[..1].make_ascii_lowercase();
+                    (member, id)
+                })
+            })
+            .collect()
+    }
+
+    /// The members a server message may carry: `BidiGenerateContentServerMessage`'s fields.
+    pub fn server_messages(&self) -> BTreeMap<String, Option<String>> {
+        self.fields("BidiGenerateContentServerMessage")
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Every member of `value` (an instance of the data model `id`) the document does not name, as
+    /// paths. Descends through each member whose type the document itself defines.
+    pub fn undocumented(&self, id: &str, value: &Value, path: &str, out: &mut Vec<String>) {
+        let Some(fields) = self.fields(id) else {
+            out.push(format!("{path}: the document has no data model {id}"));
+            return;
+        };
+        match value {
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    self.undocumented(id, item, &format!("{path}[{i}]"), out);
+                }
+            }
+            Value::Object(members) => {
+                for (key, member) in members {
+                    match fields.get(key) {
+                        None => out.push(format!("{path}.{key}: not a field of {id}")),
+                        Some(Some(linked)) => {
+                            self.undocumented(linked, member, &format!("{path}.{key}"), out);
+                        }
+                        Some(None) => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `Ok` when `message` is a Live API client or server message every member of which the document
+    /// names; `side` is the side it is sent from.
+    pub fn check(&self, side: Side, message: &Value) -> Result<(), String> {
+        let Some(top) = message.as_object() else {
+            return Err("a message is a JSON object".to_owned());
+        };
+        let mut out = Vec::new();
+        match side {
+            Side::Client => {
+                let known = self.client_messages();
+                if top.len() != 1 {
+                    return Err(
+                        "a client message carries exactly one of its message members".into(),
+                    );
+                }
+                for (key, value) in top {
+                    match known.get(key) {
+                        Some(id) => self.undocumented(id, value, key, &mut out),
+                        None => out.push(format!("{key}: not a client message")),
+                    }
+                }
+            }
+            Side::Server => {
+                let known = self.server_messages();
+                for (key, value) in top {
+                    match known.get(key) {
+                        Some(Some(id)) => self.undocumented(id, value, key, &mut out),
+                        Some(None) => {}
+                        None => out.push(format!("{key}: not a server message member")),
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            Ok(())
+        } else {
+            Err(out.join("; "))
+        }
+    }
+
+    /// The side a message is sent from: client when it carries only client message members.
+    pub fn side_of(&self, message: &Value) -> Side {
+        let known = self.client_messages();
+        match message.as_object() {
+            Some(top) if !top.is_empty() && top.keys().all(|k| known.contains_key(k)) => {
+                Side::Client
+            }
+            _ => Side::Server,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Twilio Media Streams
+// ---------------------------------------------------------------------------------------------
+
+/// The WebSocket messages reference: each `### Title` section's property paths.
+pub struct TwilioDoc {
+    messages: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// The one documented member whose children are the caller's own: the custom parameters set when the
+/// Stream is defined ("An object containing the custom parameters that were set when defining the Stream").
+const FREE_FORM: &str = "start.customParameters";
+
+impl TwilioDoc {
+    /// The pinned WebSocket messages reference.
+    pub fn pinned() -> Self {
+        Self::parse(text(TWILIO_DOC))
+    }
+
+    fn parse(markdown: &str) -> Self {
+        let mut messages: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut current: Option<String> = None;
+        for line in markdown.lines() {
+            if let Some(title) = line.strip_prefix("### ") {
+                current = Some(title.trim().to_owned());
+                messages.entry(title.trim().to_owned()).or_default();
+            } else if line.starts_with("## ") {
+                current = None;
+            } else if let (Some(title), Some(row)) = (&current, line.strip_prefix("| `")) {
+                if let Some((property, _)) = row.split_once('`') {
+                    messages
+                        .get_mut(title)
+                        .expect("the section was opened")
+                        .insert(property.to_owned());
+                }
+            }
+        }
+        Self { messages }
+    }
+
+    /// The property paths the document gives the message titled `title`.
+    pub fn properties(&self, title: &str) -> Option<&BTreeSet<String>> {
+        self.messages.get(title)
+    }
+
+    /// The section title of the message `event`, sent from Twilio (`from_twilio`) or to it.
+    pub fn title(from_twilio: bool, event: &str) -> Option<&'static str> {
+        Some(match (from_twilio, event) {
+            (true, "connected") => "Connected message",
+            (true, "start") => "Start message",
+            (true, "media") => "Media message",
+            (true, "dtmf") => "DTMF message",
+            (true, "mark") => "Mark message",
+            (true, "stop") => "Stop message",
+            (false, "media") => "Send a media message",
+            (false, "mark") => "Send a mark message",
+            (false, "clear") => "Send a clear message",
+            _ => return None,
+        })
+    }
+
+    /// `Ok` when `frame` carries only documented property paths; a frame sent to Twilio (`exact`)
+    /// carries every documented path too.
+    pub fn check(&self, from_twilio: bool, frame: &Value, exact: bool) -> Result<(), String> {
+        let event = frame["event"]
+            .as_str()
+            .ok_or_else(|| "the frame has no string `event`".to_owned())?;
+        let title = Self::title(from_twilio, event).ok_or_else(|| {
+            let way = if from_twilio { "from" } else { "to" };
+            format!("the document has no `{event}` message {way} Twilio")
+        })?;
+        let documented = self
+            .properties(title)
+            .ok_or_else(|| format!("the document has no section `{title}`"))?;
+        let mut carried = BTreeSet::new();
+        paths(frame, "", &mut carried);
+        let extra: Vec<&String> = carried
+            .iter()
+            .filter(|p| !documented.contains(*p) && !p.starts_with(&format!("{FREE_FORM}.")))
+            .collect();
+        if !extra.is_empty() {
+            return Err(format!("{title}: undocumented members {extra:?}"));
+        }
+        if exact {
+            let missing: Vec<&String> = documented.difference(&carried).collect();
+            if !missing.is_empty() {
+                return Err(format!("{title}: documented members absent {missing:?}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Every member path of an object: `media`, `media.payload`.
+fn paths(value: &Value, prefix: &str, out: &mut BTreeSet<String>) {
+    if let Value::Object(members) = value {
+        for (key, member) in members {
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            out.insert(path.clone());
+            paths(member, &path, out);
+        }
+    }
+}
