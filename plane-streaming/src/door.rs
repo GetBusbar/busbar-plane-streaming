@@ -125,8 +125,7 @@ impl Door {
         }
     }
 
-    /// The door's record (`route_record`): what the key is judged against, whether money moves,
-    /// whether the door keeps state per caller.
+    /// The door's record (`route_record`): what the key is judged against, and whether money moves.
     ///
     /// The mint door answers one request from core's ticket book and dials nothing: scope none,
     /// money none. The SDP door is entered with a key or with the ticket the mint door sold: scope
@@ -188,7 +187,7 @@ pub fn sideband_call_id(path: &str) -> Option<&str> {
 #[cfg(test)]
 mod record_tests {
     use super::*;
-    use crate::route_record::{Callers, Money, Scope};
+    use crate::route_record::{Money, Scope};
 
     /// Every door states a record that fits it: the mint door moves no money and judges nothing;
     /// the SDP door (a credential holder) judges nothing and opens a unit; every socket door is a
@@ -197,7 +196,6 @@ mod record_tests {
     fn every_door_states_a_record_that_fits_it() {
         for door in Door::ALL {
             let admission = door.admission();
-            assert_eq!(admission.callers, Callers::Shared, "{door:?}");
             if door.flags() == ROUTE_UPGRADE {
                 assert_eq!(door.methods(), GET, "{door:?}");
                 assert_eq!(
