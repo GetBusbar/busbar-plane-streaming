@@ -121,6 +121,18 @@ fn error_envelope(status: u32, message: &str, code: Option<&str>) -> Vec<u8> {
     error_shape(kind, message, code)
 }
 
+/// The status a core refusal is answered with in the realtime dialects: a spent budget carries the
+/// dialects' own quota status (docs/migration-1.6.md: OpenAI `insufficient_quota` and Gemini
+/// `RESOURCE_EXHAUSTED` are both 429) in place of core's generic 402; every other refusal keeps the
+/// status core chose. The status only: the refusal itself stands.
+#[must_use]
+pub const fn refusal_status(status: u32, code: u32) -> u32 {
+    match code {
+        busbar_plugin_abi::fail::refused::R_BUDGET => 429,
+        _ => status,
+    }
+}
+
 /// A core refusal (`code` its generic R_* code) rendered in the dialects' own vendor terms: an
 /// authentication refusal reads as the vendor's, a spent budget as `insufficient_quota`, every other
 /// refusal as the status and text core chose.
