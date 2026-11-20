@@ -9,6 +9,7 @@
 use super::*;
 use crate::provider::{GEMINI_LIVE, OPENAI_REALTIME, TWILIO_MEDIA_STREAMS};
 use crate::settings::read;
+use busbar_plugin_abi::records::{Rec, Reply};
 
 /// `session.model` resolves in the section's own `models` only: a bag whose session names one of its
 /// members opens, bare or wrapped, and the member the mint binds its ticket to is that member.
@@ -76,6 +77,15 @@ fn the_describe_lists_exactly_three_dialect_words() {
 /// own dialect is dialled, and the decline writes nothing for it.
 #[test]
 fn the_openai_doors_refuse_a_gemini_live_member_before_a_dial() {
+    let declined = |door: Door, dialect: &str| {
+        let mut out = Reply::new();
+        let declined = decline_foreign(door, dialect, &mut out).expect("the records fit");
+        let tags: Vec<u16> = Records::new(out.as_bytes())
+            .filter_map(Result::ok)
+            .map(|rec: Rec<'_>| rec.tag)
+            .collect();
+        (declined, tags, out)
+    };
     let cases = [
         (Door::Sdp, GEMINI_LIVE),
         (Door::Sideband, GEMINI_LIVE),
@@ -84,13 +94,18 @@ fn the_openai_doors_refuse_a_gemini_live_member_before_a_dial() {
         (Door::Gemini, OPENAI_REALTIME),
     ];
     for (door, foreign) in cases {
-        assert!(
-            !speaks(door, foreign),
-            "{door:?} declines a {foreign} member"
-        );
+        let (was, tags, out) = declined(door, foreign);
+        assert!(was, "{door:?} declines a {foreign} member");
+        assert_eq!(tags, [t::ATTEMPT], "{door:?}: one decline, nothing dialled");
+        let (attempt, _) = first::<p::AttemptRec>(out.as_bytes(), t::ATTEMPT).expect("ATTEMPT");
+        assert_eq!(attempt.verdict, p::ATT_DECLINE, "{door:?}");
         let own = door
             .provider()
             .expect("a door that dials states its dialect");
-        assert!(speaks(door, own), "{door:?} dials its own {own} member");
+        let (was, tags, _) = declined(door, own);
+        assert!(
+            !was && tags.is_empty(),
+            "{door:?} dials its own {own} member"
+        );
     }
 }
