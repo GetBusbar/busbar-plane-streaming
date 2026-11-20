@@ -4,7 +4,7 @@
 //! Tests for `crates/busbar-plane-streaming/src/session_unit.rs`.
 
 use super::*;
-use crate::codec::ir::codec::OpenAiRealtimeCodec;
+use crate::codec::ir::codec::{OpenAiRealtimeCodec, WireEvent};
 use crate::codec::ir::media::AudioFormat;
 use crate::session::class_counts;
 
@@ -450,4 +450,93 @@ fn known_append_counts_match_reread() {
             String::from_utf8_lossy(payload)
         );
     }
+}
+
+/// A plain OpenAI Realtime socket whose far end just accepted it, locked to an output ceiling of
+/// 100 tokens: the locked session is owed to the far end.
+fn accepted_realtime() -> SessionUnit<OpenAiRealtimeCodec> {
+    let locked = SessionConfig {
+        max_output_tokens: Some(crate::codec::ir::config::MaxOutputTokens::Limit(100)),
+        ..SessionConfig::default()
+    };
+    let mut s = SessionUnit::open(OpenAiRealtimeCodec, locked, false);
+    s.owe_lock();
+    s
+}
+
+fn kinds(frames: &[Bytes]) -> Vec<String> {
+    frames
+        .iter()
+        .map(|f| {
+            serde_json::from_slice::<serde_json::Value>(f).expect("a JSON frame")["type"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// The caller's own `session.update`, its first frame, reaches the far end ONCE, in its place, with
+/// the locked session spliced over it: the far end sees the protocol's order (one client
+/// configuration, then the turn), and the ceiling holds.
+#[test]
+fn the_callers_own_session_update_carries_the_lock_in_its_place() {
+    let mut s = accepted_realtime();
+    let update = json(serde_json::json!({"type":"session.update",
+        "session":{"type":"realtime","output_modalities":["text"],"instructions":"Answer in one word."}}));
+    let plan = s.from_caller(&update);
+    assert_eq!(kinds(&plan.to_far_end), ["session.update"], "{plan:?}");
+    let up: serde_json::Value = serde_json::from_slice(&plan.to_far_end[0]).unwrap();
+    assert_eq!(
+        up["session"]["output_modalities"],
+        serde_json::json!(["text"]),
+        "the caller's own ungoverned keys ride: {up}"
+    );
+    assert_eq!(
+        up["session"]["instructions"],
+        serde_json::Value::Null,
+        "the caller never authors the instructions the lock holds: {up}"
+    );
+    assert_eq!(
+        up["session"]["max_output_tokens"], 100,
+        "the lock rides the caller's own update: {up}"
+    );
+    let item = json(serde_json::json!({"type":"conversation.item.create",
+        "item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}));
+    assert_eq!(
+        kinds(&s.from_caller(&item).to_far_end),
+        ["conversation.item.create"],
+        "the lock is told once"
+    );
+}
+
+/// MONEY: a caller that never configures the session cannot reach the far end ahead of the lock:
+/// its first frame is preceded by the locked session, and the lock is not told again.
+#[test]
+fn a_caller_that_never_configures_the_session_is_preceded_by_the_lock() {
+    let mut s = accepted_realtime();
+    let create = json(serde_json::json!({"type":"response.create"}));
+    let plan = s.from_caller(&create);
+    assert_eq!(
+        kinds(&plan.to_far_end),
+        ["session.update", "response.create"],
+        "{plan:?}"
+    );
+    let lock: serde_json::Value = serde_json::from_slice(&plan.to_far_end[0]).unwrap();
+    assert_eq!(lock["session"]["max_output_tokens"], 100, "{lock}");
+    assert_eq!(
+        kinds(&s.from_caller(&create).to_far_end),
+        ["response.create"]
+    );
+}
+
+/// The lock owed to the far end goes nowhere until the caller speaks: the far end's own frames
+/// (its `session.created`) reach the caller and send nothing upstream.
+#[test]
+fn the_far_ends_frames_send_no_lock_upstream() {
+    let mut s = accepted_realtime();
+    let created = json(serde_json::json!({"type":"session.created","session":{"id":"sess"}}));
+    let plan = s.from_far_end(&created);
+    assert!(plan.to_far_end.is_empty(), "{plan:?}");
+    assert_eq!(kinds(&plan.to_caller), ["session.created"]);
 }

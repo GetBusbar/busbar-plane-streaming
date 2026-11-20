@@ -6,7 +6,8 @@
 //! is read as JSON by the caller. (The plugin owns this reader: a plane crate names no core crate for it.)
 
 /// `i` moved past the JSON whitespace (space, tab, line feed, carriage return) at it.
-fn past_ws(b: &[u8], mut i: usize) -> usize {
+#[must_use]
+pub fn past_ws(b: &[u8], mut i: usize) -> usize {
     while matches!(b.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
         i += 1;
     }

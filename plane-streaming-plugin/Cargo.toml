@@ -25,3 +25,8 @@ busbar-plugin-abi = { workspace = true }
 [dev-dependencies]
 # The one busbar dev-dependency (rule 1b): the safe test host, MemIo, FakeNeeds and the plane and migrate suites.
 busbar-plugin-test = { workspace = true }
+# The vendor-document suite (tests/vendor_spec.rs): the pinned documents' SHA-256 (ring, already in the lock),
+# the fixtures as JSON, and the OpenAI event schemas as JSON Schema.
+ring = { workspace = true }
+serde_json = { workspace = true }
+jsonschema = { workspace = true }

@@ -9,7 +9,7 @@ use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
 
 pub mod peek;
-use peek::{base64_len, Arena, Head, Lite, Spelled};
+use peek::{base64_len, Head, Lite, Spelled};
 
 /// The dialect wire `type` tokens the meter reads — named once here.
 pub(crate) mod wire {
@@ -165,16 +165,16 @@ impl DuplexReader for OpenAiRealtimeCodec {
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
         let metered = head.is_none_or(|h| {
             matches!(
-                h.ty.as_deref(),
+                h.ty,
                 Some(wire::RESPONSE_DONE | wire::ERROR | wire::OUTPUT_ITEM_ADDED)
             )
         });
         if !metered {
             return;
         }
-        let arena = Arena::lend();
+        let arena = bumpalo::Bump::new();
         let Some(v) = Lite::read_in(frame, &arena) else {
-            if head.is_some_and(|h| h.ty.as_deref() == Some(wire::RESPONSE_DONE)) {
+            if head.is_some_and(|h| h.ty == Some(wire::RESPONSE_DONE)) {
                 out.push(Metered::Usage(usage_floor(
                     frame.len(),
                     "the response exceeds the bounded JSON reader",

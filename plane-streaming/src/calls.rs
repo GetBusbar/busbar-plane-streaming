@@ -55,7 +55,7 @@ impl Calls {
 
     /// Whether a new call may be brokered for `subject` at `now_ms`: the instance holds fewer than
     /// [`MAX_BROKERED_CALLS`] unexpired rows and the subject fewer than [`MAX_CALLS_PER_SUBJECT`].
-    pub fn admits(&mut self, now_ms: u64, subject: &str) -> bool {
+    fn admits(&mut self, now_ms: u64, subject: &str) -> bool {
         if self.rows.len() >= MAX_BROKERED_CALLS {
             self.expire(now_ms);
         }
@@ -114,7 +114,8 @@ impl Calls {
             .and_then(|row| row.upstream.clone())
     }
 
-    /// Whether busbar's call `call` is held at all (any subject's).
+    /// Whether busbar's call `call` is held at all (any subject's): the tests' reading.
+    #[cfg(test)]
     #[must_use]
     pub fn holds(&self, call: &str) -> bool {
         self.rows.contains_key(call)
@@ -134,13 +135,15 @@ impl Calls {
         true
     }
 
-    /// How many calls are held.
+    /// How many calls are held: the tests' reading.
+    #[cfg(test)]
     #[must_use]
     pub fn len(&self) -> usize {
         self.rows.len()
     }
 
-    /// Whether no call is held.
+    /// Whether no call is held: the tests' reading.
+    #[cfg(test)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
