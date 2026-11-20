@@ -3,7 +3,7 @@
 
 //! The session pump: what one live session does with each frame, in both directions, sans I/O.
 
-use crate::codec::ir::codec::peek::{Arena, Head, Lite};
+use crate::codec::ir::codec::peek::{Head, Lite};
 use crate::codec::ir::codec::{DuplexReader, Metered, WireEvent};
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::media::AudioFormat;
@@ -14,35 +14,21 @@ use crate::splice::{splice_into, LockedKeys, Rule};
 /// The reason code of the error frame a session past its configured ceiling is closed with.
 pub const SESSION_CEILING_REASON: &str = "session_expired";
 
-/// ONE FRAME'S PLAN: what the caller carries to each side, and whether the session ends.
+/// One frame's plan, each frame kept: the tests' reading of [`SessionPump::client_frame`] and
+/// [`SessionPump::server_frame`].
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct Outbound {
-    /// Frames bound for the far end (the tests' reading of [`SessionPump::client_frame`]).
-    #[cfg(test)]
+    /// Frames bound for the far end.
     pub upstream: Vec<WireEvent>,
     /// Frames bound for the caller.
     pub downlink: Vec<WireEvent>,
-    /// The session must close: its turn sink answered that it may not continue.
-    pub close: bool,
-    /// The far end reported usage the reader could not read: the turn bills the plane's floor.
-    pub usage_unreadable: bool,
-}
-
-impl Outbound {
-    /// Empty again, keeping the room its frame lists hold.
-    pub fn clear(&mut self) {
-        #[cfg(test)]
-        self.upstream.clear();
-        self.downlink.clear();
-        self.close = false;
-        self.usage_unreadable = false;
-    }
 }
 
 /// Where a closed turn goes: its usage and its counters.
 pub trait TurnSink {
     /// One turn closed.
-    fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters) -> bool;
+    fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters);
 }
 
 /// The session pump over the session's codec `C`.
@@ -121,34 +107,45 @@ where
         Some(WireEvent(frame))
     }
 
+    /// Whether `frame` is the caller's own configuration of the session: it holds the object the
+    /// lock's configure rule governs (`session.update`'s `session`, Gemini's `setup`), so, relayed,
+    /// it carries the locked session spliced over it.
+    pub fn configures(&self, frame: &[u8]) -> bool {
+        self.configure
+            .as_ref()
+            .is_some_and(|rule| crate::splice::holds_object(frame, rule.at))
+    }
+
     /// A frame from the far end whose head the caller already read as `head` (`None`: it is not
-    /// a JSON object), what it meters settled into `out`: the frame's one head read, shared with
+    /// a JSON object), what it meters settled into `sink`: the frame's one head read, shared with
     /// whatever envelope it is relayed in. The frame itself, when it is not empty, is relayed to
-    /// the caller unchanged: the caller of this writes it, borrowed or owned, in that envelope.
+    /// the caller unchanged: the caller of this writes it in that envelope. Answers whether the
+    /// far end reported usage the reader could not read (the turn bills the plane's floor).
     pub fn server_frame(
         &mut self,
         head: Option<&Head<'_>>,
         frame: &[u8],
         sink: &mut dyn TurnSink,
-        out: &mut Outbound,
-    ) {
+    ) -> bool {
         if frame.is_empty() {
-            return;
+            return false;
         }
+        let mut unreadable = false;
         let mut metered = std::mem::take(&mut self.metered);
         metered.clear();
         self.codec.meter_head(head, frame, &mut metered);
         for m in metered.drain(..) {
             match m {
                 Metered::Usage(u) => {
-                    out.usage_unreadable |= u.floor;
-                    self.settle_turn(sink, Some(&u), out);
+                    unreadable |= u.floor;
+                    sink.turn_closed(Some(&u), self.turn.close());
                 }
-                Metered::Error => self.settle_turn(sink, None, out),
+                Metered::Error => sink.turn_closed(None, self.turn.close()),
                 Metered::ToolOpen => self.turn.open_tool_call(),
             }
         }
         self.metered = metered;
+        unreadable
     }
 
     /// A FRAME FROM THE CALLER: what the far end is sent for it. `None`: it is not relayed;
@@ -159,7 +156,7 @@ where
 
         // A frame the meter cannot read (not JSON, or more values than it reads) is never
         // relayed: whatever audio it carries could not be counted.
-        let arena = Arena::lend();
+        let arena = bumpalo::Bump::new();
         let Some(read) = Lite::read_in(frame, &arena) else {
             self.dropped("it is not a JSON frame the meter reads");
             return None;
@@ -270,7 +267,6 @@ where
             Head::read_naming(&frame.0, C::METERED_MEMBERS).as_ref(),
             &frame.0,
             sink,
-            &mut out,
         );
         if !frame.0.is_empty() {
             out.downlink.push(frame);
@@ -299,20 +295,6 @@ where
             tracing::warn!(
                 "a caller frame is not relayed: {why}; no later frame this session drops is said"
             );
-        }
-    }
-
-    /// Close the open turn: its usage and counters go to `sink`; a sink that refuses to
-    /// continue closes the session.
-    fn settle_turn(
-        &mut self,
-        sink: &mut dyn TurnSink,
-        usage: Option<&IrDuplexUsage>,
-        out: &mut Outbound,
-    ) {
-        let counters = self.turn.close();
-        if !sink.turn_closed(usage, counters) {
-            out.close = true;
         }
     }
 

@@ -7,7 +7,7 @@
 //! (`plane-streaming-plugin/tests/suites.rs`).
 
 use super::*;
-use busbar_plugin_abi::records::U32Rec;
+use busbar_plugin_abi::records::{Reply, U32Rec};
 
 /// The records of one answer, built the way core builds them.
 fn records(build: impl FnOnce(&mut Reply) -> Result<(), Full>) -> Reply {
@@ -24,6 +24,16 @@ fn a_pod_is_its_words_in_field_order_then_its_tail() {
         [1, 0, 0, 0, 4, 3, 2, 1, b'a', b'b']
     );
     assert!(pod_tail(&[], &[]).is_empty());
+}
+
+/// The plane states its session ceiling as OpenAI Realtime's specification states the longest
+/// session (60 minutes): one whole-seconds `U64Rec`, the item the engine bounds every upgraded
+/// session by.
+#[test]
+fn the_plane_states_the_providers_session_ceiling() {
+    assert_eq!(crate::config::SESSION_CEILING_SECS, 3600);
+    assert_eq!(D_SESSION_CEILING_S, 0x019C);
+    assert_eq!(session_ceiling_item(), 3600u64.to_le_bytes());
 }
 
 /// Every door dials its own socket under the member's base path: the model rides the query of the
@@ -138,7 +148,7 @@ fn an_upstream_head_names_its_status_and_location() {
     });
     assert_eq!(
         read_head(head.as_bytes()),
-        (201, Some("/v1/realtime/calls/rtc_abc".to_owned()))
+        (201, Some("/v1/realtime/calls/rtc_abc"))
     );
     assert_eq!(read_head(&[]), (0, None));
     assert!(accepted_status(101) && accepted_status(201));
@@ -162,8 +172,8 @@ fn the_subject_is_the_identitys_first_subject() {
 fn a_record_is_found_by_tag_with_its_tail() {
     let answer = records(|r| {
         r.put_pod_tail(
-            t::MINTED,
-            &p::MintedRec {
+            t::I_ISSUED,
+            &p::IssuedRec {
                 check: 1,
                 status: 0,
                 expires_at_s: 99,
@@ -171,13 +181,140 @@ fn a_record_is_found_by_tag_with_its_tail() {
             b"ek_ticket",
         )
     });
-    let (minted, tail) = first::<p::MintedRec>(answer.as_bytes(), t::MINTED).expect("found");
+    let (issued, tail) = first::<p::IssuedRec>(answer.as_bytes(), t::I_ISSUED).expect("found");
     assert_eq!(
-        (minted.check, minted.status, minted.expires_at_s),
+        (issued.check, issued.status, issued.expires_at_s),
         (1, 0, 99)
     );
     assert_eq!(tail, b"ek_ticket");
-    assert!(first::<p::MintedRec>(answer.as_bytes(), t::SIGNED).is_none());
+    assert!(first::<p::IssuedRec>(answer.as_bytes(), t::SIGNED).is_none());
+}
+
+/// The running totals are stated when they moved from what core was last told, whole (core keeps
+/// the last amount per class), and not again until they move: an answer whose usage is unchanged
+/// carries no USAGE record.
+#[test]
+fn usage_is_stated_only_when_it_moved() {
+    let stated = |r: &Reply| {
+        Records::new(r.as_bytes())
+            .filter_map(Result::ok)
+            .filter(|rec| rec.tag == t::USAGE)
+            .count()
+    };
+    let mut told = Told::default();
+    let mut out = Reply::new();
+    assert!(usage(&mut out, &mut told, Told::default()).is_ok());
+    assert_eq!(stated(&out), 0, "nothing counted, nothing stated");
+
+    let mut units = CumulativeUnits::default();
+    units.0[0] = 7;
+    let first = Told {
+        units,
+        floored: false,
+        accepted: true,
+    };
+    assert!(usage(&mut out, &mut told, first).is_ok());
+    assert_eq!(stated(&out), 2, "the class that moved and the fee unit");
+    assert_eq!(told, first);
+    assert!(usage(&mut out, &mut told, first).is_ok());
+    assert_eq!(stated(&out), 2, "the same totals are not stated again");
+
+    units.0[TEXT_TOKENS_OUT as usize] = 3;
+    let moved = Told { units, ..first };
+    assert!(usage(&mut out, &mut told, moved).is_ok());
+    assert_eq!(stated(&out), 5, "one class moved: every total is restated");
+    let floored = Told {
+        floored: true,
+        ..moved
+    };
+    assert!(usage(&mut out, &mut told, floored).is_ok());
+    assert_eq!(stated(&out), 8, "the floor's source is a move of its own");
+    let (last_text_out, _) = Records::new(out.as_bytes())
+        .filter_map(Result::ok)
+        .filter(|rec| rec.tag == t::USAGE)
+        .filter_map(|rec| rec.pod_tail::<p::UsageRec>().ok())
+        .filter(|(_, class)| *class == meta::CLASS_TEXT_TOKENS_OUT.as_bytes())
+        .last()
+        .expect("the output text class is stated");
+    assert_eq!(
+        (last_text_out.amount, last_text_out.source),
+        (3, p::SRC_FLOOR)
+    );
+}
+
+/// A socket door's session whose far end accepted it and whose client has its 101, as `upstream`
+/// opens it for the attempt (a sideband attached to busbar's call `rtc_abc`).
+fn accepted_live(door: Door) -> Live {
+    let cfg = StreamsCfg::default();
+    let locked = locked_for(door, &cfg, cfg.session.clone(), None);
+    Live {
+        door,
+        unit: Some(Unit::open(door, locked.clone())),
+        locked,
+        attach: (door == Door::Sideband).then(|| "rtc_abc".to_owned()),
+        accepted: true,
+        committed: true,
+        refused_attempt: false,
+        ended: false,
+        told: Told::default(),
+    }
+}
+
+/// Every `USAGE` record of an answer, as (class, amount), in the order stated.
+fn usage_stated(r: &Reply) -> Vec<(String, u64)> {
+    Records::new(r.as_bytes())
+        .filter_map(Result::ok)
+        .filter(|rec| rec.tag == t::USAGE)
+        .filter_map(|rec| rec.pod_tail::<p::UsageRec>().ok())
+        .map(|(rec, class)| (String::from_utf8_lossy(class).into_owned(), rec.amount))
+        .collect()
+}
+
+/// MONEY, one call one session fee (DECISIONS-LOG 19 Nov 20:25, card SIDEBAND-FEE; docs/voice.md,
+/// the sideband door): a plain socket session the far end accepted states the fee unit once
+/// (session = 1). A sideband the far end accepted attaches to busbar's browser call, which already
+/// paid that call's fee: it states no second one, while the two seconds of audio its own caller
+/// injects still bill as ingress seconds (2) and the provider's mirrored usage report adds nothing.
+#[test]
+fn an_accepted_sideband_bills_no_second_session_fee_but_its_own_audio() {
+    let mut plain = accepted_live(Door::Realtime);
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut plain, &mut out).is_ok());
+    assert_eq!(
+        usage_stated(&out),
+        vec![(PER_SESSION.to_owned(), 1)],
+        "an accepted session pays its one fee"
+    );
+
+    let mut sideband = accepted_live(Door::Sideband);
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut sideband, &mut out).is_ok());
+    assert_eq!(
+        usage_stated(&out),
+        Vec::<(String, u64)>::new(),
+        "the call it attaches to already paid the session fee"
+    );
+
+    let Some(Unit::Realtime(unit)) = sideband.unit.as_mut() else {
+        unreachable!("the sideband speaks OpenAI Realtime")
+    };
+    // Two seconds of 24 kHz PCM16 uplink (48 bytes a millisecond), then the provider's mirror of
+    // the call's usage report.
+    let pcm = crate::media::base64_encode(&vec![0u8; 96_000]);
+    let append = serde_json::json!({"type":"input_audio_buffer.append","audio":pcm});
+    let _ = unit.from_caller(&serde_json::to_vec(&append).expect("json"));
+    let mirrored = serde_json::json!({"type":"response.done","response":{"usage":{
+        "input_token_details":{"audio_tokens":10,"text_tokens":3},
+        "output_token_details":{"audio_tokens":20,"text_tokens":4}}}});
+    let _ = unit.from_far_end(&serde_json::to_vec(&mirrored).expect("json"));
+    let _ = unit.end();
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut sideband, &mut out).is_ok());
+    assert_eq!(
+        usage_stated(&out),
+        vec![(meta::CLASS_AUDIO_SECONDS_IN.to_owned(), 2)],
+        "its own injected audio, and no second session fee"
+    );
 }
 
 /// Cumulative units are reported by class name, the floor only on the output text class.
@@ -212,6 +349,21 @@ fn every_dialect_auth_row_names_a_declared_dialect() {
     }
 }
 
+/// The provider schema is the closed object IF §8.6 provider keys require and owns no key: the
+/// projection core validates for a configured realtime provider (core's keys removed, so empty) is
+/// admitted, and a key no image owns is refused, never handed to the plane.
+#[test]
+fn the_provider_schema_admits_a_configured_providers_projection_and_owns_no_key() {
+    let schema: serde_json::Value =
+        serde_json::from_str(PROVIDER_SCHEMA).expect("provider schema JSON");
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"], serde_json::json!({}));
+    let validator = jsonschema::validator_for(&schema).expect("a valid provider schema");
+    assert!(validator.is_valid(&serde_json::json!({})));
+    assert!(!validator.is_valid(&serde_json::json!({"error_map": {}})));
+}
+
 /// The refusals a client is answered with are in the realtime dialects' vendor terms.
 #[test]
 fn a_core_refusal_is_rendered_in_the_vendors_terms() {
@@ -234,8 +386,8 @@ fn a_core_refusal_is_rendered_in_the_vendors_terms() {
 #[test]
 fn the_mint_answers_expiry_then_value() {
     assert_eq!(
-        reply::minted_body("ek_abc", 1_800_000_000),
-        br#"{"expires_at":1800000000,"value":"ek_abc"}"#
+        reply::minted_body("abc", 1_800_000_000, &SessionConfig::default()),
+        br#"{"expires_at":1800000000,"session":{"type":"realtime"},"value":"ek_abc"}"#
     );
 }
 

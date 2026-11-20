@@ -20,8 +20,11 @@
 //!
 //! ## The dependency seam, stated honestly
 //!
-//! This crate's one busbar edge is `busbar-plugin-abi` (IF 15 rule 1a). The codecs are this crate's
-//! own `codec` module, and no async runtime (`tokio`, `futures`, `hyper`) is reachable from here.
+//! This crate names two busbar crates: `busbar-plugin-abi`, the SDK (IF 15 rule 1a), and
+//! `busbar-contract`, for one call of its JSON facade (DEP-3: the Gemini frame's whole-value
+//! validity read). The facade is reachable only through `busbar-contract`, so that one call puts
+//! the whole contract crate and what it depends on (`futures` among them) in this crate's graph;
+//! nothing here calls any of it. The codecs are this crate's own `codec` module.
 //!
 //! ## What it holds across calls
 //!
@@ -39,6 +42,8 @@ mod config;
 // Once-per-failure, -refusal or -open allocations: the sanctioned cold module, unmarked.
 mod cold;
 pub mod door;
+// The tests' base64 codec: the plane counts a payload's length, it never decodes or encodes one.
+#[cfg(test)]
 mod media;
 mod meta;
 pub mod plane;
@@ -60,6 +65,7 @@ pub mod plane;
 )]
 mod provider;
 pub mod reply;
+mod route_record;
 // busbar:request-path
 #[cfg_attr(
     not(test),

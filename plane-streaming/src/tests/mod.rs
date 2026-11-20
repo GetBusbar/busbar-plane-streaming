@@ -3,7 +3,7 @@
 /// What a request path matches: the doors the plane declares.
 mod doors {
     use crate::door::{sideband_call_id, Door, GET, POST};
-    use busbar_plugin_abi::plane::{AUTH_PRINCIPAL, AUTH_TICKET, ROUTE_UPGRADE};
+    use busbar_plugin_abi::plane::{CALLER_HOLDER, CALLER_SIGNED, ROUTE_UPGRADE};
 
     /// Route ids count from 1 in declaration order, and round-trip through `of_route`.
     #[test]
@@ -27,21 +27,21 @@ mod doors {
     }
 
     /// The four socket doors are upgrade routes with GET; the mint and the SDP offer are POSTs
-    /// that are not; the SDP door takes a key or a ticket and every other door a key.
+    /// that are not; the telephony door admits a signed sender and every other door a credential
+    /// holder (the SDP door's caller may present the ticket core issued).
     #[test]
-    fn the_socket_doors_upgrade_and_the_sdp_door_takes_a_key_or_a_ticket() {
+    fn the_socket_doors_upgrade_and_only_the_telephony_door_admits_a_signed_sender() {
         for door in Door::ALL {
             let socket = !matches!(door, Door::Mint | Door::Sdp);
             assert_eq!(door.flags() == ROUTE_UPGRADE, socket, "{door:?}");
             assert_eq!(door.methods(), if socket { GET } else { POST }, "{door:?}");
             assert_eq!(door.is_session(), door != Door::Mint);
-            let both = AUTH_PRINCIPAL | AUTH_TICKET;
             assert_eq!(
-                door.auth(),
-                if door == Door::Sdp {
-                    both
+                door.caller(),
+                if door == Door::Twilio {
+                    CALLER_SIGNED
                 } else {
-                    AUTH_PRINCIPAL
+                    CALLER_HOLDER
                 }
             );
         }
@@ -65,3 +65,9 @@ mod doors {
 mod twilio_render_tests;
 
 mod voice_twilio_fixtures;
+
+/// The frames the plane writes, against the vendors' documents.
+mod vendor_spec;
+
+/// The website's promises of the plane (C41 the session lock, C55 the meter), each proven.
+mod promised;

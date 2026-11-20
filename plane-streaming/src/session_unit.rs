@@ -8,13 +8,14 @@
 use bytes::Bytes;
 
 use crate::codec::ir::codec::peek::Head;
-use crate::codec::ir::codec::{DuplexReader, WireEvent};
+use crate::codec::ir::codec::DuplexReader;
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::usage::IrDuplexUsage;
 use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
+use crate::door::Door;
 use crate::meta;
 use crate::session::{class_amounts, TurnCounters};
-use crate::session_pump::{Outbound, SessionPump, TurnSink};
+use crate::session_pump::{SessionPump, TurnSink};
 use crate::splice::LockedKeys;
 
 /// The billable classes a session reports, in the tail's order (their index is the class a unit
@@ -55,18 +56,28 @@ impl CumulativeUnits {
 }
 
 impl TurnSink for CumulativeUnits {
-    fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters) -> bool {
+    fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters) {
         for (total, n) in self.0.iter_mut().zip(class_amounts(usage, counters)) {
             *total = total.saturating_add(n);
         }
-        true
     }
 }
 
-/// What one piece asks the driver to carry. Every frame a session emits, to either side, is one
-/// TEXT message (the door sets the text bit on each): the realtime dialects and the telephony envelope are JSON
-/// events. What arrives may be either: Gemini Live's server sends its JSON in binary frames, and a
-/// frame is read by its bytes, not its opcode.
+/// Where the frames one piece owes go, in the order they are owed. Every frame a session emits,
+/// to either side, is one TEXT message (the door sets the text bit on each): the realtime dialects
+/// and the telephony envelope are JSON events. What arrives may be either: Gemini Live's server
+/// sends its JSON in binary frames, and a frame is read by its bytes, not its opcode. A frame is
+/// lent for the call only (the piece's own bytes where it is relayed unchanged, the session's
+/// where the session wrote it): whoever carries it writes it out before returning.
+pub trait Carry {
+    /// A frame bound for the far end.
+    fn far_end(&mut self, frame: &[u8]);
+    /// A frame bound for the caller.
+    fn caller(&mut self, frame: &[u8]);
+}
+
+/// What one piece asked the driver to carry, each frame kept: the tests' reading.
+#[cfg(test)]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     /// Frames bound for the far end, in order.
@@ -77,53 +88,13 @@ pub struct Plan {
     pub end: bool,
 }
 
-/// One frame a piece owes, as it lies: borrowed from the piece where the session relays it
-/// unchanged, owned where the session wrote it.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Frame<'a> {
-    /// The piece's own bytes, relayed as they came.
-    Lent(&'a [u8]),
-    /// A frame the session wrote.
-    Owned(Bytes),
-}
-
-impl Frame<'_> {
-    /// The frame's bytes.
-    #[must_use]
-    pub fn bytes(&self) -> &[u8] {
-        match *self {
-            Frame::Lent(bytes) => bytes,
-            Frame::Owned(ref bytes) => &bytes[..],
-        }
-    }
-
-    /// The frame as one of its own: a lent frame is copied once, where it must outlive its piece.
-    #[cfg(test)]
-    #[must_use]
-    pub fn into_owned(self) -> Bytes {
-        match self {
-            Frame::Lent(bytes) => Bytes::copy_from_slice(bytes),
-            Frame::Owned(bytes) => bytes,
-        }
-    }
-}
-
-/// Where the frames one piece owes go, in the order they are owed: each borrowed from the piece
-/// where it is relayed unchanged ([`Frame::Lent`]), owned where the session wrote it.
-pub trait Carry<'a> {
-    /// A frame bound for the far end.
-    fn far_end(&mut self, frame: Frame<'a>);
-    /// A frame bound for the caller.
-    fn caller(&mut self, frame: Frame<'a>);
-}
-
 #[cfg(test)]
-impl<'a> Carry<'a> for Plan {
-    fn far_end(&mut self, frame: Frame<'a>) {
-        self.to_far_end.push(frame.into_owned());
+impl Carry for Plan {
+    fn far_end(&mut self, frame: &[u8]) {
+        self.to_far_end.push(Bytes::copy_from_slice(frame));
     }
-    fn caller(&mut self, frame: Frame<'a>) {
-        self.to_caller.push(frame.into_owned());
+    fn caller(&mut self, frame: &[u8]) {
+        self.to_caller.push(Bytes::copy_from_slice(frame));
     }
 }
 
@@ -133,35 +104,32 @@ pub struct SessionUnit<C> {
     pump: SessionPump<C>,
     units: CumulativeUnits,
     twilio: Option<TwilioBridge>,
-    /// What the pump's frame plans, reused frame to frame.
-    outbound: Outbound,
-    /// The far end has been sent the locked session the telephony carrier's start called for.
+    /// The far end has been sent the locked session the telephony carrier's start called for, or
+    /// a native socket's caller's first frame settled the lock it owed ([`Self::owe_lock`]).
     locked_told: bool,
+    /// A native socket's far end accepted it and has not yet been told the locked session.
+    lock_owed: bool,
     /// A turn of the session billed the plane's floor (its output tokens): the far end's usage
     /// report could not be read.
     floored: bool,
+    /// The far end's frames mirror a call another session already meters (the browser sideband):
+    /// they are relayed and bill nothing. What the session's own caller sends is still metered.
+    mirrored: bool,
     ended: bool,
 }
 
-/// The frames the pump bound for the caller, `frames`, as the caller's side carries them (the
-/// telephony carrier's envelope, where the session has one), pushed onto `to`.
-fn relay(
-    twilio: &mut Option<TwilioBridge>,
-    head: Option<Option<&Head<'_>>>,
-    frames: &mut Vec<WireEvent>,
-    to: &mut Vec<Bytes>,
-) {
-    for w in frames.drain(..) {
-        let frame = match twilio.as_mut() {
-            Some(bridge) => match head {
-                Some(Some(head)) => bridge.rewrite_for_caller(head, &w.0),
-                Some(None) => None,
-                None => Head::read(&w.0).and_then(|head| bridge.rewrite_for_caller(&head, &w.0)),
-            },
-            None => Some(w.0),
-        };
-        to.extend(frame);
+/// A caller frame as the pump relays it to the far end: itself, its governed splice, or nothing.
+/// Answers whether it was relayed.
+fn relay_caller<C>(pump: &mut SessionPump<C>, frame: &[u8], to: &mut dyn Carry) -> bool
+where
+    C: DuplexReader + LockedKeys,
+{
+    match pump.client_frame(frame) {
+        None => return false,
+        Some(None) => to.far_end(frame),
+        Some(Some(edited)) => to.far_end(edited),
     }
+    true
 }
 
 impl<C> SessionUnit<C>
@@ -175,11 +143,22 @@ where
             pump: SessionPump::new(codec, Some(locked)),
             units: CumulativeUnits::default(),
             twilio: telephony.then(TwilioBridge::default),
-            outbound: Outbound::default(),
             locked_told: false,
+            lock_owed: false,
             floored: false,
+            mirrored: false,
             ended: false,
         }
+    }
+
+    /// The session `door` serves over `codec`, locked to `locked`: the telephony door puts the
+    /// carrier's envelope on the caller's side, and the sideband's far end mirrors the browser
+    /// call busbar placed, whose own session already meters the provider's events (a mirrored
+    /// usage report or tool call is never billed twice; docs/voice.md, the sideband door).
+    pub fn open_for(codec: C, locked: SessionConfig, door: Door) -> Self {
+        let mut session = Self::open(codec, locked, door == Door::Twilio);
+        session.mirrored = door == Door::Sideband;
+        session
     }
     /// The session's cumulative units, per class in [`CLASSES`] order: every closed turn's, and
     /// the open turn's running counts (its uplink audio and the tool calls it opened so far).
@@ -193,118 +172,108 @@ where
         units
     }
 
-    /// The locked session, once, for a native socket's initial upstream request.
-    pub fn initial_lock(&mut self) -> Option<Bytes> {
-        if std::mem::replace(&mut self.locked_told, true) {
-            return None;
+    /// The far end accepted a native socket: it is owed the locked session. The caller's first
+    /// relayed frame settles the debt: where that frame is the caller's own configuration of the
+    /// session it carries the lock spliced over it, in its place; any other frame is preceded by
+    /// the lock. So the far end reads one client configuration in the protocol's order, and nothing
+    /// of the caller's reaches it unlocked.
+    pub fn owe_lock(&mut self) {
+        if !self.locked_told {
+            self.lock_owed = true;
         }
-        self.pump.locked_update().map(|w| w.0)
     }
 
-    #[cfg(test)]
-    /// A piece from the caller.
-    #[allow(clippy::wrong_self_convention)]
-    pub fn from_caller(&mut self, bytes: &[u8]) -> Plan {
-        let mut plan = Plan::default();
-        plan.end = self.caller_piece_into(bytes, &mut plan);
-        plan
+    /// A native socket's caller frame, the owed lock settled first.
+    fn relay_native(&mut self, bytes: &[u8], to: &mut dyn Carry) {
+        let configures = self.pump.configures(bytes);
+        if self.lock_owed && !configures {
+            self.lock_owed = false;
+            self.locked_told = true;
+            if let Some(w) = self.pump.locked_update() {
+                to.far_end(&w.0);
+            }
+        }
+        if relay_caller(&mut self.pump, bytes, to) && configures {
+            self.lock_owed = false;
+            self.locked_told = true;
+        }
     }
 
-    /// A piece from the caller: what it owes the far end goes to `to`, the frame itself borrowed
-    /// where it is relayed unchanged. Answers whether the session ended.
-    pub fn caller_piece_into<'a>(&mut self, bytes: &'a [u8], to: &mut dyn Carry<'a>) -> bool {
+    /// A piece from the caller: what it owes the far end goes to `to`. Answers whether the
+    /// session ended.
+    pub fn caller_piece_into(&mut self, bytes: &[u8], to: &mut dyn Carry) -> bool {
         if self.ended {
             return false;
         }
-        let frame = match self.twilio.as_mut() {
-            None => Some((Frame::Lent(bytes), None)),
-            Some(bridge) => {
-                let step = bridge.from_caller(bytes);
-                let started = bridge.started();
-                let frame = match step {
-                    CallerStep::Append { frame, audio_len } => {
-                        Some((Frame::Owned(frame.0), Some(audio_len)))
-                    }
-                    CallerStep::Stop | CallerStep::Refused => {
-                        self.end_session();
-                        return true;
-                    }
-                    CallerStep::Nothing => None,
-                };
-                if started && !self.locked_told {
-                    self.locked_told = true;
-                    if let Some(w) = self.pump.locked_update() {
-                        to.far_end(Frame::Owned(w.0));
-                    }
-                }
-                frame
-            }
+        let Some(bridge) = self.twilio.as_mut() else {
+            self.relay_native(bytes, to);
+            return false;
         };
-        if let Some((frame, audio_len)) = frame {
+        let step = bridge.from_caller(bytes);
+        let started = bridge.started();
+        let append = match step {
+            CallerStep::Append { frame, audio_len } => Some((frame.0, audio_len)),
+            CallerStep::Stop | CallerStep::Refused => {
+                self.end_session();
+                return true;
+            }
+            CallerStep::Nothing => None,
+        };
+        if started && !self.locked_told {
+            self.locked_told = true;
+            if let Some(w) = self.pump.locked_update() {
+                to.far_end(&w.0);
+            }
+        }
+        if let Some((frame, audio_len)) = append {
             // The carrier's append was counted as it was written: the pump does not read it again
             // where the far end's dialect is the one the append is written in.
-            let relayed = match audio_len {
-                Some(audio_len) if C::KNOWN_APPEND => {
-                    self.pump.client_append(audio_len);
-                    Some(None)
-                }
-                _ => self.pump.client_frame(frame.bytes()),
-            };
-            match relayed {
-                None => {}
-                Some(None) => to.far_end(frame),
-                Some(Some(edited)) => to.far_end(Frame::Owned(Bytes::copy_from_slice(edited))),
+            if C::KNOWN_APPEND {
+                self.pump.client_append(audio_len);
+                to.far_end(&frame);
+            } else {
+                relay_caller(&mut self.pump, &frame, to);
             }
         }
         false
     }
 
-    #[cfg(test)]
-    /// A piece from the far end.
-    #[allow(clippy::wrong_self_convention)]
-    pub fn from_far_end(&mut self, bytes: &[u8]) -> Plan {
-        let mut plan = Plan::default();
-        plan.end = self.far_end_piece_into(bytes, &mut plan);
-        plan
+    /// A piece from the far end: what it owes the caller goes to `to`. The session always
+    /// continues after it (the kernel owns the cut).
+    pub fn far_end_piece_into(&mut self, bytes: &[u8], to: &mut dyn Carry) {
+        if self.ended || bytes.is_empty() {
+            return;
+        }
+        // The frame's head is read once: the meter and the carrier's envelope both read it. Its
+        // arena is this piece's own, and holds nothing unless the head's `type` holds an escape.
+        let arena = bumpalo::Bump::new();
+        let head = Head::read_naming_in(bytes, C::METERED_MEMBERS, &arena);
+        // A mirrored frame is the provider's copy of what the call it mirrors already metered: it
+        // closes no turn, opens no tool call and floors nothing here.
+        if !self.mirrored {
+            self.floored |= self
+                .pump
+                .server_frame(head.as_ref(), bytes, &mut self.units);
+        }
+        match self.twilio.as_mut() {
+            Some(bridge) => {
+                if let Some(frame) = head
+                    .as_ref()
+                    .and_then(|h| bridge.rewrite_for_caller(h, bytes))
+                {
+                    to.caller(&frame);
+                }
+            }
+            None => to.caller(bytes),
+        }
     }
 
-    /// A piece from the far end: what it owes the caller goes to `to`, the frame itself borrowed
-    /// where it is relayed unchanged. Answers whether the session ends after it.
-    pub fn far_end_piece_into<'a>(&mut self, bytes: &'a [u8], to: &mut dyn Carry<'a>) -> bool {
-        if self.ended {
-            return false;
-        }
-        // The frame's head is read once: the meter and the carrier's envelope both read it.
-        let head = if bytes.is_empty() {
-            None
-        } else {
-            Head::read_naming(bytes, C::METERED_MEMBERS)
-        };
-        self.outbound.clear();
-        self.pump
-            .server_frame(head.as_ref(), bytes, &mut self.units, &mut self.outbound);
-        if !bytes.is_empty() {
-            match self.twilio.as_mut() {
-                Some(bridge) => {
-                    if let Some(frame) = head
-                        .as_ref()
-                        .and_then(|h| bridge.rewrite_for_caller(h, bytes))
-                    {
-                        to.caller(Frame::Owned(frame));
-                    }
-                }
-                None => to.caller(Frame::Lent(bytes)),
-            }
-        }
-        if self.outbound.usage_unreadable {
-            self.floored = true;
-        }
-        // A turn sink that refuses to continue ends the session once the frame is relayed.
-        if self.outbound.close {
-            self.end_session();
-            return true;
-        }
-        false
+    /// Whether the session owes the per-session fee once its far end accepts it. One call bills one
+    /// session fee: a mirrored session (the browser sideband) attaches to a call busbar placed,
+    /// which already paid it, so it owes none; the units its own caller sends are still its own.
+    #[must_use]
+    pub fn owes_session_fee(&self) -> bool {
+        !self.mirrored
     }
 
     /// Whether a turn of the session billed the plane's floor: its output tokens are the floor's.
@@ -314,22 +283,18 @@ where
     }
 
     /// The session reached the wall-clock ceiling of `ceiling_secs` its host measured: it is
-    /// told why, in its dialect, and ends; its frames pushed onto `plan`.
-    pub fn close_at_ceiling_into(&mut self, ceiling_secs: u64, plan: &mut Plan) {
+    /// told why, in its dialect, and ends; the frame that tells it goes to `to`.
+    pub fn close_at_ceiling_into(&mut self, ceiling_secs: u64, to: &mut dyn Carry) {
         if self.ended {
             return;
         }
         let told = self.pump.ceiling_error(ceiling_secs);
         self.end_session();
-        plan.end = true;
-        self.outbound.clear();
-        self.outbound.downlink.extend(told);
-        relay(
-            &mut self.twilio,
-            None,
-            &mut self.outbound.downlink,
-            &mut plan.to_caller,
-        );
+        // The telephony carrier's envelope has no frame for an error: its caller is told by the
+        // close alone.
+        if let (Some(told), None) = (told, &self.twilio) {
+            to.caller(&told.0);
+        }
     }
 
     /// The session ends: its open turn settles once.
@@ -347,9 +312,28 @@ impl<C> SessionUnit<C>
 where
     C: DuplexReader + LockedKeys,
 {
+    /// A piece from the caller.
+    #[allow(clippy::wrong_self_convention)]
+    pub fn from_caller(&mut self, bytes: &[u8]) -> Plan {
+        let mut plan = Plan::default();
+        plan.end = self.caller_piece_into(bytes, &mut plan);
+        plan
+    }
+
+    /// A piece from the far end.
+    #[allow(clippy::wrong_self_convention)]
+    pub fn from_far_end(&mut self, bytes: &[u8]) -> Plan {
+        let mut plan = Plan::default();
+        self.far_end_piece_into(bytes, &mut plan);
+        plan
+    }
+
     /// The session reached its wall-clock ceiling.
     pub fn close_at_ceiling(&mut self, ceiling_secs: u64) -> Plan {
-        let mut plan = Plan::default();
+        let mut plan = Plan {
+            end: !self.ended,
+            ..Plan::default()
+        };
         self.close_at_ceiling_into(ceiling_secs, &mut plan);
         plan
     }

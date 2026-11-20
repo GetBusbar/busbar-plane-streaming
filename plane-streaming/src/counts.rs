@@ -13,6 +13,8 @@ thread_local! {
     pub(crate) static LITE_READS: Cell<usize> = const { Cell::new(0) };
     /// [`crate::codec::ir::codec::peek::base64_len`] calls.
     pub(crate) static BASE64_LENS: Cell<usize> = const { Cell::new(0) };
+    /// [`crate::codec::ir::codec::peek::base64_len_any_alphabet`] calls (a Gemini blob's data walked).
+    pub(crate) static BLOB_LENS: Cell<usize> = const { Cell::new(0) };
     /// JSON escapes of the Twilio `streamSid`.
     pub(crate) static SID_ESCAPES: Cell<usize> = const { Cell::new(0) };
     /// A mint's entry read again off the unit's config, where core lends the entry it resolved.
