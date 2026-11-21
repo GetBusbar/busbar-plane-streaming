@@ -208,6 +208,15 @@ and mirrored events; audio injected directly on the sideband still contributes i
 sideband exposes no new session parameters and cannot rewrite the existing call; ownership is checked
 when attaching.
 
+**Telephony.** The telephony door carries the carrier's envelope to and from OpenAI Realtime events, and
+only a member whose provider speaks OpenAI Realtime serves it (a Gemini Live member is declined).
+What crosses, in each direction:
+
+- The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.
+- A `media` frame's `streamSid` names the call and is read by the plane; only its `media.payload` is sent to the provider.
+- Model audio reaches the carrier as `media`, and the provider's `input_audio_buffer.speech_started` as `clear`.
+- A tool call the model makes on a telephony session is filtered, not relayed: the carrier speaks only media, mark and clear.
+
 ### Every door runs the governed open
 
 Before any provider is dialed or any ticket issued, core runs the plane's stated intent through the
