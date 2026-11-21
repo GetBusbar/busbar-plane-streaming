@@ -188,7 +188,7 @@ pub fn call_failed(status: u32) -> Vec<u8> {
 /// The prefix the OpenAI Realtime dialect presents a client secret under (`ek_...`, the
 /// vendor document's form, which browser SDKs check). Core's credential follows it unchanged, and
 /// core admits a short prefix before its own credential text, so the presented secret redeems.
-pub const EPHEMERAL_KEY_PREFIX: &str = "ek_";
+const EPHEMERAL_KEY_PREFIX: &str = "ek_";
 
 /// The caller's answer to a mint: core's credential presented as the dialect's ephemeral key and
 /// its expiry, members in name order: the secret, its expiry and the session it is bound to (the locked one,
