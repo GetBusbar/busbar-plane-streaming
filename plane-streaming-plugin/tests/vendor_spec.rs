@@ -400,9 +400,7 @@ mod vendor_spec {
                 document.contains(sentence),
                 "the reference says: {sentence}"
             );
-            let found = path
-                .split('.')
-                .fold(Some(frame), |v, key| v.and_then(|v| v.get(key)));
+            let found = path.split('.').try_fold(frame, |v, key| v.get(key));
             if found.and_then(Value::as_str).is_some_and(|v| v != *value) {
                 return Err(format!(
                     "{path} is {found:?}; the reference says {sentence}"
@@ -414,9 +412,7 @@ mod vendor_spec {
                 ("start.mediaFormat.sampleRate", 8000),
                 ("start.mediaFormat.channels", 1),
             ] {
-                let found = path
-                    .split('.')
-                    .fold(Some(frame), |v, key| v.and_then(|v| v.get(key)));
+                let found = path.split('.').try_fold(frame, |v, key| v.get(key));
                 assert!(
                     document.contains(&format!("Value is always `{number}`")),
                     "the reference says: Value is always `{number}`"

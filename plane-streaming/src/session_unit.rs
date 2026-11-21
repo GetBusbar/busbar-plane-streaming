@@ -5,6 +5,7 @@
 //! carrier's envelope where the session came in over the telephony door, the session's
 //! cumulative units and its wall-clock ceiling.
 
+#[cfg(test)]
 use bytes::Bytes;
 
 use crate::codec::ir::codec::peek::Head;
