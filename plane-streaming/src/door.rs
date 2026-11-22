@@ -160,13 +160,14 @@ impl Door {
         }
     }
 
-    /// The provider protocol a member must speak for this door, `None` where any will do.
+    /// The realtime dialect a member's provider must speak for this door (its `protocol`, one of
+    /// the plane's own far-end words), `None` where any will do.
     #[must_use]
     pub const fn provider(self) -> Option<&'static str> {
         match self {
             Door::Mint => None,
-            Door::Gemini => Some("gemini"),
-            _ => Some("openai"),
+            Door::Gemini => Some(crate::provider::GEMINI_LIVE),
+            _ => Some(crate::provider::OPENAI_REALTIME),
         }
     }
 }
