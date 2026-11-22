@@ -1,8 +1,8 @@
-# busbar-plane-streaming: the streaming plane. Its plugin (`plane::Streaming`, header `PLUGIN`) over the
-# duplex dialect codecs (the `codec` module); the cdylib twin `busbar-plane-streaming-plugin` exports
+# busbar-plane-streams: the streaming plane. Its plugin (`plane::Streaming`, header `PLUGIN`) over the
+# duplex dialect codecs (the `codec` module); the cdylib twin `busbar-plane-streams-plugin` exports
 # the same header as its one symbol.
 [package]
-name = "busbar-plane-streaming"
+name = "busbar-plane-streams"
 version = "1.6.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -14,10 +14,10 @@ description = "The streaming plane for busbar: the plugin contract's plane kind 
 workspace = true
 
 [lib]
-name = "busbar_plane_streaming"
+name = "busbar_plane_streams"
 path = "src/lib.rs"
 # rlib only: the logic and its `PLUGIN` header. A build that LINKS this crate registers `PLUGIN` as its
-# `streaming` row (no symbol is exported from here); the dropped-in cdylib is `busbar-plane-streaming-plugin`.
+# `streaming` row (no symbol is exported from here); the dropped-in cdylib is `busbar-plane-streams-plugin`.
 crate-type = ["rlib"]
 
 # NO FEATURES, ON PURPOSE. A plane compiled two ways is two planes, and the kernel would have no way to

@@ -12,8 +12,8 @@
 //! splice, the settings, the door table). The per-frame allocation count they made with a counting
 //! allocator is the suite's C-ALLOC, which runs for every plugin.
 
-use busbar_plane_streaming::door::Door;
-use busbar_plane_streaming::PLUGIN;
+use busbar_plane_streams::door::Door;
+use busbar_plane_streams::PLUGIN;
 use busbar_plugin_abi::plane::tag::{D_DIALECT, D_PROVIDER_SCHEMA, D_UPSTREAM_PATH};
 use busbar_plugin_abi::records::core_cfg::ROUTE_MEDIA;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
@@ -43,7 +43,7 @@ fn case<'a>(
             route: door.route(),
             flags: 0,
             auth: 1,
-            method: if door.methods() == busbar_plane_streaming::door::POST {
+            method: if door.methods() == busbar_plane_streams::door::POST {
                 "POST"
             } else {
                 "GET"
@@ -151,10 +151,11 @@ fn the_admitted_images_describe_states_its_provider_schema_and_a_realtime_model_
     let dialects: Vec<&str> = described.paths(D_DIALECT).collect();
     assert_eq!(
         dialects,
-        ["openai_realtime", "gemini_live", "twilio_media_streams"],
+        ["openai_realtime", "gemini_live"],
         "a model on an `openai_realtime` or `gemini_live` provider resolves to this plane"
     );
-    for word in ["openai", "gemini", "anthropic"] {
+    // The telephony caller word is an ingress dialect, never dialled: no provider protocol.
+    for word in ["openai", "gemini", "anthropic", "twilio_media_streams"] {
         assert!(
             !dialects.contains(&word),
             "`{word}` is not this plane's, so core refuses it here at resolve"

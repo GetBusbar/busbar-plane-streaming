@@ -18,7 +18,7 @@
 //!   Every fixture carries only documented members; a frame sent to Twilio carries exactly them.
 //!
 //! The frames the plane itself writes are held to the same documents (and the same checker) by the
-//! plane's own `vendor_spec` tests in `plane-streaming/src/tests/vendor_spec.rs`: the codec is not
+//! plane's own `vendor_spec` tests in `plane-streams/src/tests/vendor_spec.rs`: the codec is not
 //! reachable from here.
 
 #[path = "vendor_spec/check.rs"]
