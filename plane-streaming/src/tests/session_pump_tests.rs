@@ -226,16 +226,19 @@ fn a_session_past_its_ceiling_is_told_why_in_its_dialect() {
 }
 
 #[test]
-fn an_error_is_relayed_and_closes_no_turn() {
-    // A GA `error` names no response: a turn closes on its `response.done`, never on an error.
+fn an_error_is_relayed_and_the_turn_closes_on_its_response_done() {
+    // A GA `error` names no response: the turn closes on its `response.done`, never on an error.
     let mut p = pump();
     let mut sink = Turns::default();
     let out = p.on_server_frame(
         wire(serde_json::json!({"type":"error","error":{"code":"x","message":"y"}})),
         &mut sink,
     );
-    assert!(sink.closed.is_empty(), "an error closes no turn");
     assert!(texts(&out.downlink).contains("error"));
+    assert!(sink.closed.is_empty(), "an error closes no turn");
+    let _ = p.on_server_frame(usage_done(), &mut sink);
+    assert_eq!(sink.closed.len(), 1);
+    assert!(sink.closed[0].0.is_some(), "it closes with its usage");
 }
 
 #[test]
@@ -266,7 +269,7 @@ fn uplink_ms(ms: usize) -> WireEvent {
 }
 
 #[test]
-fn an_upstream_error_still_meters_the_turn_on_the_response_done_that_closes_it() {
+fn an_upstream_error_loses_none_of_the_open_turns_metering() {
     let mut p = pump();
     let mut sink = Turns::default();
     let _ = p.on_client_frame(uplink_ms(40_000));
