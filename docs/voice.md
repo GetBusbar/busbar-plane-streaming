@@ -228,6 +228,14 @@ spend appears on the key's usage and the admin usage series exactly like a model
 priced against the plane's `streams.rate_card`; a class with no rate is unpriced rather than free
 (see [per-plane rate cards](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#per-plane-rate-cards-toolsrate_card-agentsrate_card-streamsrate_card-decisionsrate_card)).
 
+A turn's usage is the provider's own report. On OpenAI Realtime, each `response.done` usage closes its
+turn. On Gemini Live, a turn bills its last `usageMetadata` report once, when `serverContent.turnComplete`
+ends it (a report that comes right after `turnComplete` belongs to that turn, and a session that ends
+mid-turn bills its open turn's last report). Gemini does not document whether `usageMetadata` covers one
+turn, a running total within the turn, or the whole session so far, and no recorded session has shown it
+yet. If it covers the whole session, this rule over-bills. A turn with no report, followed by a turn that
+reports running totals, is also billed that next turn's first report.
+
 The session's ceiling is the tightest remaining budget across the key's own bucket and every ancestor
 group. A caller with nothing capped opens an uncapped session; a caller whose tightest bucket is
 already spent is denied at the reserve; a caller with budget opens, and its session is hard-closed
