@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Tests for `crates/busbar-plane-streaming/src/splice.rs`: only the governed object is
+//! Tests for `crates/busbar-plane-streams/src/splice.rs`: only the governed object is
 //! rebuilt, the caller's members keep their bytes, keys are read as the far end reads them.
 
 use super::*;

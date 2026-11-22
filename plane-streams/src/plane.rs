@@ -1420,7 +1420,9 @@ impl Plane for Streaming {
     }
 }
 
-busbar_plugin_abi::plugin!(Plane, Streaming, former_names: "streaming");
+// Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
+// plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
+busbar_plugin_abi::plugin!(Plane, Streaming, former_names: "streams,streaming,busbar-plane-streaming");
 
 #[cfg(test)]
 #[path = "tests/plane_tests.rs"]

@@ -1,5 +1,5 @@
 # Where each frame is defined (busbar_plugin_test::spec, shapes.tsv). One op, `session`: `request` is a frame the caller sends
-# (a client event), `event` is a frame the caller reads (a server event). The three documents are the ones plane-streaming-plugin/
+# (a client event), `event` is a frame the caller reads (a server event). The three documents are the ones plane-streams-plugin/
 # tests/vendor_spec/ already pins for CM-13 (their SHA-256 are the ones check.rs and vendor_spec.rs record).
 #
 # openai_realtime: the Realtime client and server event unions of the pinned schema closure (openai-openapi at 91cc0564f0e7).

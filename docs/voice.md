@@ -246,7 +246,7 @@ wall-clock ceiling.
 ## Observability
 
 The plane's front door counts on the shared per-plane request family
-(`busbar_plane_requests_total` / `busbar_plane_request_duration_seconds`) with `plane="streaming"`.
+(`busbar_plane_requests_total` / `busbar_plane_request_duration_seconds`) with `plane="streams"`.
 The outbound provider dial counts on the shared `busbar_upstream_attempts_total` /
 `busbar_upstream_failures_total` families and runs under the same circuit breaker as every other
 plane's egress. See [Observability](/docs/observability/) for the shared metric families.

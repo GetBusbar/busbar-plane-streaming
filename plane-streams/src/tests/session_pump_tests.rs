@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Tests for `crates/busbar-plane-streaming/src/session_pump.rs`.
+//! Tests for `crates/busbar-plane-streams/src/session_pump.rs`.
 
 use bytes::Bytes;
 
