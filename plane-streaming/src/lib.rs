@@ -1,4 +1,4 @@
-//! The streaming plane: what bytes mean, for duplex/live sessions. Voice is one dialect inside this
+//! The streams plane: what bytes mean, for duplex/live sessions. Voice is one dialect inside this
 //! plane, never the plane's name.
 //!
 //! ## What this crate is
