@@ -42,7 +42,7 @@ use busbar_plugin_abi::Plane;
 use crate::calls::Calls;
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 use crate::codec::ir::codec::OpenAiRealtimeCodec;
-use crate::codec::ir::config::{MaxOutputTokens, SessionConfig};
+use crate::codec::ir::config::{gemini_dropped_vad, MaxOutputTokens, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
 use crate::config::StreamsCfg;
 use crate::door::{sideband_call_id, Door};
@@ -1196,6 +1196,9 @@ impl Streaming {
                     live.committed = true;
                 }
                 live.accepted = true;
+                if live.door == Door::Gemini {
+                    Self::gemini_degraded(h, &live.locked, out)?;
+                }
                 // The native sockets owe the far end the locked session from its acceptance: it
                 // rides the caller's own configuration where that is the caller's first frame, and
                 // goes ahead of any other (`SessionUnit::owe_lock`), so the far end sees one client
@@ -1267,6 +1270,36 @@ impl Streaming {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// A Gemini Live session whose locked voice detection sets knobs the far end's `setup` cannot
+    /// carry is served without them: say so in the log and on the audit chain (outcome `degraded`).
+    fn gemini_degraded(h: &Host, locked: &SessionConfig, out: &mut Out<'_>) -> Result<(), Fail> {
+        let dropped = gemini_dropped_vad(locked);
+        if dropped.is_empty() {
+            return Ok(());
+        }
+        let resource = dropped.join(",");
+        h.log(
+            level::WARN,
+            &crate::cold::words(format_args!(
+                "Gemini Live cannot carry the locked voice-detection knobs {resource}: the session runs without them"
+            )),
+        );
+        out.put_pod_tail(
+            t::AUDIT,
+            &p::AuditRec {
+                verdict: p::AUDIT_DEGRADED,
+                action_len: u32::try_from(reply::GEMINI_VAD_DEGRADED_ACTION.len())
+                    .map_err(|_| internal())?,
+            },
+            &[
+                reply::GEMINI_VAD_DEGRADED_ACTION.as_bytes(),
+                resource.as_bytes(),
+            ]
+            .concat(),
+        )?;
         Ok(())
     }
 
