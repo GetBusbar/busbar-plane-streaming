@@ -3,7 +3,7 @@
 
 //! The frames the plane WRITES, against the vendors' documents (card CM-13; our own tests, no
 //! third-party suite exists for the realtime dialects). The documents are the ones
-//! `plane-streaming-plugin/tests/vendor_spec.rs` pins by SHA-256 and holds the golden fixtures to,
+//! `plane-streams-plugin/tests/vendor_spec.rs` pins by SHA-256 and holds the golden fixtures to,
 //! read by the same checker: what the plane renders is held to what the vendors publish, never the
 //! other way round.
 //!
@@ -14,7 +14,7 @@
 //!   documented members, and `connected`, `start` and the rest the plane reads are the documented
 //!   frames' shape.
 
-#[path = "../../../plane-streaming-plugin/tests/vendor_spec/check.rs"]
+#[path = "../../../plane-streams-plugin/tests/vendor_spec/check.rs"]
 mod check;
 
 use serde_json::{json, Value};

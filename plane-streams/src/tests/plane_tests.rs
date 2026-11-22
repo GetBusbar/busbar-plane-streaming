@@ -4,7 +4,7 @@
 //! The plane's pure helpers: what its describe states in bytes, how a session is locked and dialled,
 //! and how the records it reads are taken apart. The plane methods themselves (describe, open, request,
 //! piece, end) run through the SDK's plane and migrate suites, which own the host
-//! (`plane-streaming-plugin/tests/suites.rs`).
+//! (`plane-streams-plugin/tests/suites.rs`).
 
 use super::*;
 use busbar_plugin_abi::records::{Reply, U32Rec};
