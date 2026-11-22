@@ -9,11 +9,12 @@
 //! `describe` declares the one root config key it owns (`D_ROOT_TERM`, `streams`); six doors
 //! (`D_ROUTE`, [`Door`]): the ticket mint, the SDP offer door, and four socket doors marked
 //! `ROUTE_UPGRADE` (sideband, Gemini Live, telephony, plain OpenAI Realtime), each with its caller
-//! class (`D_ROUTE_CALLER`); the realtime dialects (`D_DIALECT`); the billable classes a session
-//! counts in (`D_USAGE_CLASS`); core's `public_url` position (`D_PUBLIC_URL_PATH`); each far-end
-//! dialect's native outbound credential presentation in core's generic fields (`D_DIALECT_AUTH`),
-//! the default core applies to a keyed provider that states no `auth:`. How a caller is verified,
-//! and any other outbound presentation, is core configuration.
+//! class (`D_ROUTE_CALLER`); the realtime far-end dialects it dials (`D_DIALECT`, the provider
+//! words; the telephony caller dialect is never dialled and is not one); the billable classes a
+//! session counts in (`D_USAGE_CLASS`); core's `public_url` position (`D_PUBLIC_URL_PATH`); each
+//! far-end dialect's native outbound credential presentation in core's generic fields
+//! (`D_DIALECT_AUTH`), the default core applies to a keyed provider that states no `auth:`. How a
+//! caller is verified, and any other outbound presentation, is core configuration.
 //!
 //! ## What a session is
 //!
@@ -58,14 +59,15 @@ const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 /// The per-session fee unit: a count of 0 or 1, reported 1 once the far end first answers the session.
 pub const PER_SESSION: &str = meta::CLASS_SESSION;
 
-/// The dialects the plane speaks, in the order D_DIALECT lists them: the two realtime far-end
-/// dialects, which are also the `protocol` words a realtime provider entry states (its own
-/// `providers:` entry, owned by this plane), then the telephony caller dialect. The model plane's
-/// words (`openai`, `gemini`) are not this plane's: one word is claimed by one plane.
-pub const DIALECTS: [&str; 3] = [
+/// The upstream dialects the plane dials, in the order D_DIALECT lists them: the two realtime
+/// far-end dialects, which are the `protocol` words a realtime provider entry states (its own
+/// `providers:` entry, owned by this plane). The telephony caller dialect (`twilio_media_streams`)
+/// is an ingress dialect, never dialled, so it is no provider word and core refuses an entry
+/// stating it. The model plane's words (`openai`, `gemini`) are not this plane's: one word is
+/// claimed by one plane.
+pub const DIALECTS: [&str; 2] = [
     crate::provider::OPENAI_REALTIME,
     crate::provider::GEMINI_LIVE,
-    crate::provider::TWILIO_MEDIA_STREAMS,
 ];
 
 /// The native outbound credential presentation of each far-end dialect (D_DIALECT_AUTH, stated in
@@ -1433,7 +1435,9 @@ impl Plane for Streaming {
     }
 }
 
-busbar_plugin_abi::plugin!(Plane, Streaming, former_names: "streaming");
+// Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
+// plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
+busbar_plugin_abi::plugin!(Plane, Streaming, former_names: "streams,streaming,busbar-plane-streaming");
 
 #[cfg(test)]
 #[path = "tests/plane_tests.rs"]
