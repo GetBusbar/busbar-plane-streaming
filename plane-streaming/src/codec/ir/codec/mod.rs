@@ -15,6 +15,7 @@ use peek::{base64_len, Head, Lite, Spelled};
 pub(crate) mod wire {
     pub const INPUT_AUDIO_APPEND: &str = "input_audio_buffer.append";
     pub(crate) const ITEM_CREATE: &str = "conversation.item.create";
+    pub(crate) const ITEM_TRUNCATE: &str = "conversation.item.truncate";
     pub(crate) const RESPONSE_CREATE: &str = "response.create";
     pub(crate) const INPUT_AUDIO_PART: &str = "input_audio";
     pub const OUTPUT_ITEM_ADDED: &str = "response.output_item.added";

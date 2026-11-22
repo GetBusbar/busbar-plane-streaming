@@ -14,6 +14,7 @@ use crate::codec::ir::usage::IrDuplexUsage;
 use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
 use crate::door::Door;
 use crate::meta;
+use crate::playback::Playback;
 use crate::session::{class_amounts, TurnCounters};
 use crate::session_pump::{SessionPump, TurnSink};
 use crate::splice::LockedKeys;
@@ -104,6 +105,9 @@ pub struct SessionUnit<C> {
     pump: SessionPump<C>,
     units: CumulativeUnits,
     twilio: Option<TwilioBridge>,
+    /// How much of the model's audio the telephony caller heard, by the carrier's echoed marks:
+    /// the call's own state, whatever envelope reads and writes the carrier's frames.
+    playback: Playback,
     /// The far end has been sent the locked session the telephony carrier's start called for, or
     /// a native socket's caller's first frame settled the lock it owed ([`Self::owe_lock`]).
     locked_told: bool,
@@ -143,6 +147,7 @@ where
             pump: SessionPump::new(codec, Some(locked)),
             units: CumulativeUnits::default(),
             twilio: telephony.then(TwilioBridge::default),
+            playback: Playback::default(),
             locked_told: false,
             lock_owed: false,
             floored: false,
@@ -217,6 +222,10 @@ where
                 self.end_session();
                 return true;
             }
+            CallerStep::Played(mark) => {
+                self.playback.echoed(mark);
+                None
+            }
             CallerStep::Nothing => None,
         };
         if started && !self.locked_told {
@@ -263,11 +272,17 @@ where
         }
         match self.twilio.as_mut() {
             Some(bridge) => {
-                if let Some(frame) = head
-                    .as_ref()
-                    .and_then(|h| bridge.rewrite_for_caller(h, bytes))
-                {
-                    to.caller(&frame);
+                let Some(h) = head.as_ref() else {
+                    return;
+                };
+                // The item the caller spoke over is cut, in the far end's dialect, at what they
+                // heard; a dialect with no such frame cuts its own turn.
+                if bridge.rewrite_for_caller(h, bytes, &mut self.playback, to) {
+                    if let Some(cut) = self.playback.barge_in(TwilioBridge::AUDIO) {
+                        if let Some(w) = self.pump.truncate(cut.item_id, cut.audio_end_ms) {
+                            to.far_end(&w.0);
+                        }
+                    }
                 }
             }
             None => to.caller(bytes),

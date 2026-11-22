@@ -11,7 +11,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::Serialize;
 
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
-use crate::codec::ir::codec::OpenAiRealtimeCodec;
+use crate::codec::ir::codec::{wire, OpenAiRealtimeCodec};
 use crate::codec::ir::config::{self, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
 
@@ -150,6 +150,15 @@ pub trait LockedKeys {
     fn ceiling_frame(&self, code: &str, ceiling_secs: u64) -> Option<Bytes> {
         self.ceiling_frame_into(code, ceiling_secs, &mut BytesMut::new())
     }
+    /// The frame that tells the far end the caller heard only the first `audio_end_ms` of the
+    /// model audio item `item_id` before speaking over it, so its conversation keeps only what was
+    /// heard; `None` for a dialect with no such frame (the cut is then the far end's to make).
+    fn truncate_frame_into(
+        &self,
+        item_id: &str,
+        audio_end_ms: u64,
+        out: &mut BytesMut,
+    ) -> Option<Bytes>;
     /// Whether `frame` carries an item the caller may never author: a conversation item, or a
     /// per-response input item, in a role that instructs the model (`system`, `developer`). Such a
     /// frame goes nowhere. A frame whose bytes cannot be read here is answered `true`.
@@ -182,6 +191,16 @@ struct ErrorBody<'a> {
     message: std::fmt::Arguments<'a>,
     #[serde(rename = "type")]
     kind: &'static str,
+}
+
+/// The OpenAI Realtime `conversation.item.truncate` client event.
+#[derive(Serialize)]
+struct TruncateEvent<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    item_id: &'a str,
+    content_index: u32,
+    audio_end_ms: u64,
 }
 
 impl LockedKeys for OpenAiRealtimeCodec {
@@ -225,6 +244,28 @@ impl LockedKeys for OpenAiRealtimeCodec {
             event_id: format_args!("evt_{code}"),
             kind: "error",
         })
+        .ok()?;
+        Some(out.split().freeze())
+    }
+
+    /// A `conversation.item.truncate` of the item's first content part (the audio) at
+    /// `audio_end_ms`.
+    fn truncate_frame_into(
+        &self,
+        item_id: &str,
+        audio_end_ms: u64,
+        out: &mut BytesMut,
+    ) -> Option<Bytes> {
+        out.clear();
+        serde_json::to_writer(
+            (&mut *out).writer(),
+            &TruncateEvent {
+                kind: wire::ITEM_TRUNCATE,
+                item_id,
+                content_index: 0,
+                audio_end_ms,
+            },
+        )
         .ok()?;
         Some(out.split().freeze())
     }
@@ -469,6 +510,17 @@ impl LockedKeys for GeminiLiveCodec {
         out.clear();
         out.extend_from_slice(br#"{"goAway":{"timeLeft":"0s"}}"#);
         Some(out.split().freeze())
+    }
+
+    /// Gemini Live's client messages have no way to cut a model turn at the audio the caller
+    /// heard: the server cuts its own turn when its activity detection hears the caller.
+    fn truncate_frame_into(
+        &self,
+        _item_id: &str,
+        _audio_end_ms: u64,
+        _out: &mut BytesMut,
+    ) -> Option<Bytes> {
+        None
     }
 
     /// Gemini Live's conversation turns are `user` and `model`: no item instructs the model.
