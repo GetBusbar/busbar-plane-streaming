@@ -248,6 +248,12 @@ where
         // arena is this piece's own, and holds nothing unless the head's `type` holds an escape.
         let arena = bumpalo::Bump::new();
         let head = Head::read_naming_in(bytes, C::METERED_MEMBERS, &arena);
+        // The far end's own organisation limits are not the caller's to read: the frame is not relayed.
+        if head.as_ref().and_then(|h| h.ty)
+            == Some(crate::codec::ir::codec::wire::RATE_LIMITS_UPDATED)
+        {
+            return;
+        }
         // A mirrored frame is the provider's copy of what the call it mirrors already metered: it
         // closes no turn, opens no tool call and floors nothing here.
         if !self.mirrored {
