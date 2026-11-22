@@ -127,3 +127,16 @@ fn the_vad_knobs_gemini_cannot_carry_are_named() {
         ["eagerness", "create_response"]
     );
 }
+
+#[test]
+fn the_gemini_drop_is_declared_and_audited_under_the_seam_action() {
+    use crate::reply;
+    assert_eq!(
+        reply::REQUEST_UNREPRESENTABLE_ACTION,
+        "streams.request_unrepresentable"
+    );
+    assert_eq!(reply::GEMINI_EGRESS, "gemini_live");
+    assert!(reply::ERRORS.contains(&reply::FIELD_DROPPED));
+    assert!(include_str!("../../../../docs/diagnostics.json")
+        .contains(&format!("\"number\": {}", reply::FIELD_DROPPED)));
+}
