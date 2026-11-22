@@ -1,0 +1,6 @@
+{"dir":"meta","t_ms":0,"note":"SYNTHETIC (hand-written, not a capture): schema example. WebSocket connect ws://127.0.0.1:0/v1/realtime"}
+{"dir":"server","t_ms":20,"event":{"type":"session.created","event_id":"evt_s_01","session":{"type":"realtime"}}}
+{"dir":"client","t_ms":30,"event":{"type":"session.update","session":{"type":"realtime"}}}
+{"dir":"server","t_ms":60,"event":{"type":"session.updated","event_id":"evt_s_02","session":{"type":"realtime"}}}
+{"dir":"client","t_ms":80,"event":{"type":"response.create"}}
+{"dir":"server","t_ms":500,"event":{"type":"response.done","event_id":"evt_s_03","response":{"status":"completed"}}}
