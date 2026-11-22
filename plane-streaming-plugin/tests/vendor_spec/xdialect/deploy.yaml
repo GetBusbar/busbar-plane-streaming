@@ -37,10 +37,10 @@ config: |
     models:
       openai_realtime:
         provider: openai_realtime
-        model: gpt-realtime-test
+        upstream_model: gpt-realtime-test
       gemini_live:
         provider: gemini_live
-        model: gemini-live-test
+        upstream_model: gemini-live-test
     session:
       model: openai_realtime
       modalities: [audio]
