@@ -4,6 +4,7 @@
 //! The Twilio Media Streams envelope for the telephony topology.
 
 use std::fmt;
+use std::fmt::Write as _;
 
 #[cfg(test)]
 use serde::Serialize;
@@ -12,8 +13,11 @@ use serde::Serialize;
 use crate::media::{base64_decode, base64_encode};
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::codec::ir::codec::peek::{base64_len, member_in, Head, Lite};
+use crate::codec::ir::codec::peek::{base64_len, Head, Lite};
 use crate::codec::ir::codec::{wire, WireEvent};
+use crate::codec::ir::media::AudioFormat;
+use crate::playback::{Mark, Playback};
+use crate::session_unit::Carry;
 
 /// The most characters of a carrier-chosen string a log line repeats.
 const LOGGED_CHARS: usize = 64;
@@ -132,7 +136,8 @@ pub enum TwilioEvent {
         /// The base64-decoded raw µ-law audio bytes.
         payload: Vec<u8>,
     },
-    /// A playback-position ack — corroborates the session's own barge-in clock, never load-bearing.
+    /// A playback-position ack: the carrier played (or, at a `clear`, discarded) the audio sent
+    /// before the mark of this name. The bridge measures an item's played audio by these echoes.
     Mark {
         /// The connection's `streamSid`.
         stream_sid: String,
@@ -170,9 +175,7 @@ enum Event<'l> {
         payload: &'l str,
     },
     Mark {
-        #[cfg(test)]
         stream_sid: &'l str,
-        #[cfg(test)]
         name: &'l str,
     },
     Dtmf {
@@ -229,9 +232,7 @@ fn read_event<'l>(v: &'l Lite<'_>) -> Result<Event<'l>, Option<&'l str>> {
                 .ok_or(None)?,
         }),
         "mark" => Ok(Event::Mark {
-            #[cfg(test)]
             stream_sid: text(v, "streamSid").unwrap_or_default(),
-            #[cfg(test)]
             name: v
                 .get("mark")
                 .and_then(|m| text(m, "name"))
@@ -446,8 +447,11 @@ pub enum CallerStep {
     /// The call is refused (no stream id, another media format, a frame not in Twilio's shape, a
     /// payload that is not clean base64): the session ends.
     Refused,
-    /// Nothing for the far end (the handshake, a start, a mark, a keypress, an event this reader
-    /// does not model, or media for another stream).
+    /// The carrier echoed a mark the bridge sent after model audio: it played (or, at a `clear`,
+    /// discarded) the audio sent before it. Nothing for the far end.
+    Played(Mark),
+    /// Nothing for the far end (the handshake, a start, a mark the bridge never sent, a keypress,
+    /// an event this reader does not model, or media for another stream).
     Nothing,
 }
 
@@ -458,6 +462,10 @@ fn refused(why: &TwilioError) -> CallerStep {
 }
 
 impl TwilioBridge {
+    /// The audio the carrier plays: a call is admitted only in 8 kHz mono µ-law
+    /// ([`is_g711_ulaw`]), and the model's audio passes through to it unchanged.
+    pub const AUDIO: AudioFormat = AudioFormat::G711Ulaw;
+
     /// Whether the carrier has stated its stream: its `start` was read and admitted.
     #[must_use]
     pub fn started(&self) -> bool {
@@ -516,9 +524,15 @@ impl TwilioBridge {
                 }
             }
             Ok(Event::Stop) => CallerStep::Stop,
-            Ok(Event::Connected | Event::Mark { .. } | Event::Dtmf { .. }) | Err(Some(_)) => {
-                CallerStep::Nothing
-            }
+            Ok(Event::Mark { stream_sid, name }) => match Mark::read(name) {
+                Some(mark)
+                    if !stream_sid.is_empty() && self.stream_sid.as_deref() == Some(stream_sid) =>
+                {
+                    CallerStep::Played(mark)
+                }
+                _ => CallerStep::Nothing,
+            },
+            Ok(Event::Connected | Event::Dtmf { .. }) | Err(Some(_)) => CallerStep::Nothing,
             Err(None) => refused(&TwilioError::Malformed),
         }
     }
@@ -555,65 +569,123 @@ impl TwilioBridge {
         self.out.put_slice(&media_prefix[sid_at..sid_end]);
         self.out.put_slice(b"}");
         let clear = self.out.split().freeze();
+        self.out.put_slice(br#"{"event":"mark","streamSid":"#);
+        self.out.put_slice(&media_prefix[sid_at..sid_end]);
+        self.out.put_slice(br#","mark":{"name":""#);
+        let mark_prefix = self.out.split().freeze();
         Some(Envelope {
             media_prefix,
             clear,
+            mark_prefix,
         })
     }
 
-    /// Rewrite one frame bound for the caller into the carrier's envelope: model audio becomes a Twilio media event.
+    /// The frames the bridge writes the caller for one far-end frame, `playback` a fresh
+    /// measure: the tests' reading.
     #[cfg(test)]
     #[must_use]
-    pub fn to_caller(&self, frame: &[u8]) -> Option<Bytes> {
+    pub fn carry(&mut self, frame: &[u8]) -> crate::session_unit::Plan {
+        let mut plan = crate::session_unit::Plan::default();
         // The frame's type is read first, borrowing it: only a frame the carrier is told of is
         // read whole.
-        self.write_to_caller(&Head::read(frame)?, frame, &mut BytesMut::new())
+        if let Some(head) = Head::read(frame) {
+            self.rewrite_for_caller(&head, frame, &mut Playback::default(), &mut plan);
+        }
+        plan
     }
 
-    /// [`Self::to_caller`] of `frame` whose head the caller already read as `head`.
+    /// The one frame the bridge writes the caller for `frame`, where it writes at most one (model
+    /// audio of no item, so no mark; a barge-in): the tests' reading.
+    #[cfg(test)]
     #[must_use]
-    pub fn rewrite_for_caller(&mut self, head: &Head<'_>, frame: &[u8]) -> Option<Bytes> {
-        let mut out = std::mem::take(&mut self.out);
-        let written = self.write_to_caller(head, frame, &mut out);
-        self.out = out;
-        written
+    pub fn to_caller(&mut self, frame: &[u8]) -> Option<Bytes> {
+        let mut plan = self.carry(frame);
+        assert!(plan.to_far_end.is_empty(), "{plan:?}");
+        assert!(plan.to_caller.len() <= 1, "{plan:?}");
+        plan.to_caller.pop()
     }
 
-    /// [`Self::rewrite_for_caller`], written into `out` (the bridge's reused envelope buffer).
-    fn write_to_caller(&self, head: &Head<'_>, frame: &[u8], out: &mut BytesMut) -> Option<Bytes> {
-        let kind = head.ty?;
+    /// One far-end frame whose head the caller already read as `head`, rewritten into the
+    /// carrier's envelope and written to `to` as the caller's: model audio becomes a Twilio media
+    /// event and the mark `playback` names for it, and the far end's barge-in clears the carrier.
+    /// Answers whether the frame was the far end's barge-in, so the session cuts the item playing
+    /// at what `playback` says was heard.
+    pub fn rewrite_for_caller(
+        &mut self,
+        head: &Head<'_>,
+        frame: &[u8],
+        playback: &mut Playback,
+        to: &mut dyn Carry,
+    ) -> bool {
+        let Some(kind) = head.ty else {
+            return false;
+        };
         // Function-call frames are not forwarded: the carrier speaks only media, mark and clear,
         // and relaying tool names or arguments would leak data to the telephony transport.
-        if kind.starts_with(FUNCTION_CALL_ARGUMENTS) {
-            return None;
+        if kind.starts_with(FUNCTION_CALL_ARGUMENTS) || ITEM_EVENTS.contains(&kind) {
+            return false;
         }
-        if ITEM_EVENTS.contains(&kind) {
-            return None;
-        }
-        let envelope = self.envelope.as_ref()?;
         match kind {
             "response.output_audio.delta" | "response.audio.delta" => {
-                // The frame is read whole (as `Lite::read` reads it), keeping only its `delta`.
-                let arena = bumpalo::Bump::new();
-                let audio = match member_in(frame, "delta", &arena)? {
-                    Some(Lite::Str(audio)) if base64_len(&audio).is_some() => Some(audio),
-                    _ => None,
-                };
-                if audio.is_none() && !self.told_unreadable.replace(true) {
-                    tracing::warn!(
-                        "the far end sent model audio that is not base64; the carrier hears a \
-                         gap, and no later such frame on this call is said"
-                    );
-                }
-                let audio = audio?;
-                out.reserve(envelope.media_prefix.len() + audio.len() + MEDIA_SUFFIX.len());
-                out.put_slice(&envelope.media_prefix);
-                out.put_slice(audio.as_bytes());
-                out.put_slice(MEDIA_SUFFIX);
-                Some(out.split().freeze())
+                self.relay_audio(frame, playback, to);
+                false
             }
-            "input_audio_buffer.speech_started" => Some(envelope.clear.clone()),
+            "input_audio_buffer.speech_started" => {
+                if let Some(envelope) = self.envelope.as_ref() {
+                    to.caller(&envelope.clear);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Model audio relayed to the carrier as a media event; where the far end names the item it
+    /// belongs to, the mark `playback` names for it follows, so the carrier's echo of the mark
+    /// says how much the caller heard. The audio of an item cut at a barge-in is not relayed.
+    fn relay_audio(&mut self, frame: &[u8], playback: &mut Playback, to: &mut dyn Carry) {
+        let Some(envelope) = self.envelope.as_ref() else {
+            return;
+        };
+        // The frame is read whole (as `Lite::read` reads it), for its `delta` and `item_id`.
+        let arena = bumpalo::Bump::new();
+        let Some(top) = Lite::read_in(frame, &arena) else {
+            return;
+        };
+        let audio = match top.get("delta") {
+            Some(Lite::Str(audio)) => base64_len(audio).map(|len| (audio, len)),
             _ => None,
+        };
+        let Some((audio, len)) = audio else {
+            if !self.told_unreadable.replace(true) {
+                tracing::warn!(
+                    "the far end sent model audio that is not base64; the carrier hears a \
+                     gap, and no later such frame on this call is said"
+                );
+            }
+            return;
+        };
+        let mark = match text(&top, "item_id") {
+            Some(item_id) => match playback.relay(item_id, len) {
+                Some(mark) => Some(mark),
+                None => return,
+            },
+            None => None,
+        };
+        self.out
+            .reserve(envelope.media_prefix.len() + audio.len() + MEDIA_SUFFIX.len());
+        self.out.put_slice(&envelope.media_prefix);
+        self.out.put_slice(audio.as_bytes());
+        self.out.put_slice(MEDIA_SUFFIX);
+        to.caller(&self.out);
+        self.out.clear();
+        if let Some(mark) = mark {
+            self.out.put_slice(&envelope.mark_prefix);
+            if write!(self.out, "{mark}").is_ok() {
+                self.out.put_slice(MARK_SUFFIX);
+                to.caller(&self.out);
+            }
+            self.out.clear();
         }
     }
 }
@@ -626,10 +698,15 @@ struct Envelope {
     media_prefix: Bytes,
     /// The whole `clear` frame.
     clear: Bytes,
+    /// `{"event":"mark","streamSid":<sid>,"mark":{"name":"`: a mark frame up to its name.
+    mark_prefix: Bytes,
 }
 
 /// The tail a media frame closes its payload, `media` object and frame with.
 const MEDIA_SUFFIX: &[u8] = br#""}}"#;
+
+/// The tail a mark frame closes its name, `mark` object and frame with.
+const MARK_SUFFIX: &[u8] = br#""}}"#;
 
 /// The far end's events streaming a tool call's arguments, by their type's prefix.
 const FUNCTION_CALL_ARGUMENTS: &str = "response.function_call_arguments.";

@@ -7,10 +7,11 @@
 //! read by the same checker: what the plane renders is held to what the vendors publish, never the
 //! other way round.
 //!
-//! - OpenAI Realtime: the locked `session.update`, the uplink `input_audio_buffer.append` and the
-//!   session-ceiling `error` event, each an instance of its documented event schema.
+//! - OpenAI Realtime: the locked `session.update`, the uplink `input_audio_buffer.append`, the
+//!   barge-in `conversation.item.truncate` and the session-ceiling `error` event, each an instance
+//!   of its documented event schema.
 //! - Gemini Live: the locked `setup`, naming only what the Live API reference names.
-//! - Twilio Media Streams: the `media` and `clear` frames sent to Twilio carry exactly the
+//! - Twilio Media Streams: the `media`, `mark` and `clear` frames sent to Twilio carry exactly the
 //!   documented members, and `connected`, `start` and the rest the plane reads are the documented
 //!   frames' shape.
 
@@ -186,7 +187,7 @@ fn the_locked_gemini_setup_names_only_what_the_reference_names() {
 #[test]
 fn the_frames_sent_to_twilio_carry_exactly_the_documented_members() {
     let doc = TwilioDoc::pinned();
-    let bridge = started_bridge();
+    let mut bridge = started_bridge();
     let mut sent = vec![(
         "media from the model",
         bridge
