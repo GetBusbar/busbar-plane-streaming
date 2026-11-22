@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Tests for `crates/busbar-plane-streaming/src/session_unit.rs`.
+//! Tests for `crates/busbar-plane-streams/src/session_unit.rs`.
 
 use super::*;
 use crate::codec::ir::codec::{OpenAiRealtimeCodec, WireEvent};

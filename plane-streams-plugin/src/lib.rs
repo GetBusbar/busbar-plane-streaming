@@ -9,4 +9,4 @@
 
 #![deny(missing_docs)]
 
-busbar_plugin_abi::export!(busbar_plane_streaming::PLUGIN);
+busbar_plugin_abi::export!(busbar_plane_streams::PLUGIN);
