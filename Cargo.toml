@@ -8,7 +8,7 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: plane` plugin
-# (crate `busbar-plane-streaming-plugin`). Its only runtime busbar dependency is busbar-plugin-abi (IF 15 rule 1a); busbar-plugin-test
+# (crate `busbar-plane-streams-plugin`). Its only runtime busbar dependency is busbar-plugin-abi (IF 15 rule 1a); busbar-plugin-test
 # is dev-only (rule 1b: the safe test host, MemIo, FakeNeeds and the plane suite). All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
@@ -23,8 +23,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "plane-streaming",
-    "plane-streaming-plugin",
+    "plane-streams",
+    "plane-streams-plugin",
 ]
 
 [workspace.package]
