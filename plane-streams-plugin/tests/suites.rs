@@ -12,8 +12,8 @@
 //! splice, the settings, the door table). The per-frame allocation count they made with a counting
 //! allocator is the suite's C-ALLOC, which runs for every plugin.
 
-use busbar_plane_streaming::door::Door;
-use busbar_plane_streaming::PLUGIN;
+use busbar_plane_streams::door::Door;
+use busbar_plane_streams::PLUGIN;
 use busbar_plugin_abi::plane::tag::{D_DIALECT, D_PROVIDER_SCHEMA, D_UPSTREAM_PATH};
 use busbar_plugin_abi::records::core_cfg::ROUTE_MEDIA;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
@@ -41,7 +41,7 @@ fn case<'a>(
             route: door.route(),
             flags: 0,
             auth: 1,
-            method: if door.methods() == busbar_plane_streaming::door::POST {
+            method: if door.methods() == busbar_plane_streams::door::POST {
                 "POST"
             } else {
                 "GET"
