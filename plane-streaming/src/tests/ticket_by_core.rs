@@ -224,3 +224,41 @@ fn the_mint_answer_carries_the_session_the_ticket_is_bound_to() {
     let rest = body.windows(13).filter(|w| *w == b"bbt1.cred_abc").count();
     assert_eq!(rest, 1);
 }
+
+/// The mint honours the lifetime its body asks for (`expires_after.seconds`) under the plane's
+/// ceiling of [`reply::TTL_SECS`]: shorter is kept, longer is cut to the ceiling, none is the ceiling.
+#[test]
+fn the_mint_honours_its_bodys_lifetime_under_the_ceiling() {
+    let cfg = section();
+    let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
+    let ttl = |body: &str| reply::mint_ttl(body.as_bytes(), &locked);
+    assert_eq!(ttl(""), Ok(reply::TTL_SECS));
+    assert_eq!(ttl("{}"), Ok(reply::TTL_SECS));
+    assert_eq!(
+        ttl(r#"{"expires_after":{"anchor":"created_at","seconds":120}}"#),
+        Ok(120)
+    );
+    assert_eq!(
+        ttl(r#"{"expires_after":{"anchor":"created_at","seconds":7200}}"#),
+        Ok(reply::TTL_SECS)
+    );
+    assert!(ttl(r#"{"expires_after":{"seconds":0}}"#).is_err());
+    assert!(ttl("not json").is_err());
+}
+
+/// A body `session` the locked session agrees with is accepted; one naming anything the locked
+/// session does not say (another model, another voice, a member it does not set) is refused, not
+/// silently dropped: the ticket only ever sells the locked session.
+#[test]
+fn the_mint_refuses_a_body_session_that_conflicts_with_the_lock() {
+    let cfg = section();
+    let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
+    let ttl = |body: &str| reply::mint_ttl(body.as_bytes(), &locked);
+    assert_eq!(
+        ttl(r#"{"session":{"type":"realtime","model":"voice-eu"}}"#),
+        Ok(reply::TTL_SECS)
+    );
+    assert!(ttl(r#"{"session":{"type":"realtime","model":"another-model"}}"#).is_err());
+    assert!(ttl(r#"{"session":{"type":"realtime","instructions":"be someone else"}}"#).is_err());
+    assert!(ttl(r#"{"session":{"audio":{"output":{"voice":"marin"}}}}"#).is_err());
+}

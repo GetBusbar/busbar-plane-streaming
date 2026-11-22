@@ -10,6 +10,16 @@ use crate::codec::ir::config::SessionConfig;
 /// The lifetime the ticket core issues is asked for, in seconds (core may clamp it).
 pub const TTL_SECS: u64 = 600;
 
+/// The lifetime the mint asks core for, read from the mint's request `body` against the `locked`
+/// session the ticket sells.
+///
+/// # Errors
+/// The reason the mint refuses the body.
+pub fn mint_ttl(body: &[u8], locked: &SessionConfig) -> Result<u64, &'static str> {
+    let _ = (body, locked);
+    Ok(TTL_SECS)
+}
+
 /// The media type of a session description.
 pub const SDP_CONTENT_TYPE: &str = "application/sdp";
 

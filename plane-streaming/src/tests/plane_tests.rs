@@ -110,6 +110,22 @@ fn a_session_locks_under_the_ceilings_and_the_telephony_carriers_format() {
     );
 }
 
+/// The telephony carrier speaks only media, mark and clear: it can never answer a tool call, so the
+/// lock it sends the far end names no tool (the call's turn would wait on an answer that never
+/// comes), while every other door keeps the section's tools.
+#[test]
+fn the_telephony_lock_names_no_tool_the_carrier_cannot_answer() {
+    let mut cfg = StreamsCfg::default();
+    cfg.session.tools = vec![serde_json::json!({ "type": "function", "name": "lookup" })];
+    cfg.session.tool_choice = Some(serde_json::json!("required"));
+    let twilio = locked_for(Door::Twilio, &cfg, cfg.session.clone(), None);
+    assert!(twilio.tools.is_empty(), "{:?}", twilio.tools);
+    assert_eq!(twilio.tool_choice, None);
+    let plain = locked_for(Door::Realtime, &cfg, cfg.session.clone(), None);
+    assert_eq!(plain.tools, cfg.session.tools);
+    assert_eq!(plain.tool_choice, cfg.session.tool_choice);
+}
+
 /// An output cap the session states below the section's ceiling stays; one above is cut to it.
 #[test]
 fn the_sessions_own_output_cap_is_kept_only_below_the_ceiling() {
