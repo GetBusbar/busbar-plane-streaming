@@ -57,9 +57,18 @@ pub const NO_SESSION_MEMBER_TEXT: &str =
 pub const RECORD_TOO_LARGE_TEXT: &str =
     "the locked session is larger than core keeps with a ticket (MAX_ISSUED_RECORD)";
 
-/// The audit action a Gemini Live session served with voice-detection knobs its `setup` cannot
-/// carry is recorded under (outcome `degraded`; the resource names the knobs).
-pub const GEMINI_VAD_DEGRADED_ACTION: &str = "streams.gemini_vad_degraded";
+/// The audit action a request member the far dialect cannot carry is recorded under (outcome
+/// `degraded`; the resource reads `<knob> on <egress>`).
+pub const REQUEST_UNREPRESENTABLE_ACTION: &str = "streams.request_unrepresentable";
+
+/// The egress a Gemini Live session's dropped knobs are named against.
+pub const GEMINI_EGRESS: &str = "gemini_live";
+
+/// Diagnostic 7110: a field was dropped or approximated at the seam (declared in `ERRORS`).
+pub const FIELD_DROPPED: u16 = 7110;
+
+/// The diagnostics this plane declares (`Describe::errors`); text in `docs/diagnostics.json`.
+pub const ERRORS: &[u16] = &[FIELD_DROPPED];
 
 /// The audit action a mint the plane refuses is recorded under.
 pub const MINT_AUDIT_ACTION: &str = "realtime_ticket.mint";

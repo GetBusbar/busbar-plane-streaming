@@ -575,6 +575,7 @@ impl Open for Streaming {
             .schema(SETTINGS_SCHEMA)
             .public_url_path("/public_url");
         d.item_text(t::D_ROOT_TERM, settings::ROOT_TERM);
+        d.errors(reply::ERRORS);
         for door in Door::ALL {
             d.item(
                 t::D_ROUTE,
@@ -1274,32 +1275,26 @@ impl Streaming {
     }
 
     /// A Gemini Live session whose locked voice detection sets knobs the far end's `setup` cannot
-    /// carry is served without them: say so in the log and on the audit chain (outcome `degraded`).
+    /// carry is served without them: say so in the log (diagnostic 7110) and on the audit chain,
+    /// one `degraded` row per knob (`<knob> on gemini_live`), never for a knob left at its default.
     fn gemini_degraded(h: &Host, locked: &SessionConfig, out: &mut Out<'_>) -> Result<(), Fail> {
-        let dropped = gemini_dropped_vad(locked);
-        if dropped.is_empty() {
-            return Ok(());
+        for knob in gemini_dropped_vad(locked) {
+            let text = crate::cold::words(format_args!("{knob} on {}", reply::GEMINI_EGRESS));
+            h.log_error(level::WARN, reply::FIELD_DROPPED, &text);
+            out.put_pod_tail(
+                t::AUDIT,
+                &p::AuditRec {
+                    verdict: p::AUDIT_DEGRADED,
+                    action_len: u32::try_from(reply::REQUEST_UNREPRESENTABLE_ACTION.len())
+                        .map_err(|_| internal())?,
+                },
+                &[
+                    reply::REQUEST_UNREPRESENTABLE_ACTION.as_bytes(),
+                    text.as_bytes(),
+                ]
+                .concat(),
+            )?;
         }
-        let resource = dropped.join(",");
-        h.log(
-            level::WARN,
-            &crate::cold::words(format_args!(
-                "Gemini Live cannot carry the locked voice-detection knobs {resource}: the session runs without them"
-            )),
-        );
-        out.put_pod_tail(
-            t::AUDIT,
-            &p::AuditRec {
-                verdict: p::AUDIT_DEGRADED,
-                action_len: u32::try_from(reply::GEMINI_VAD_DEGRADED_ACTION.len())
-                    .map_err(|_| internal())?,
-            },
-            &[
-                reply::GEMINI_VAD_DEGRADED_ACTION.as_bytes(),
-                resource.as_bytes(),
-            ]
-            .concat(),
-        )?;
         Ok(())
     }
 
