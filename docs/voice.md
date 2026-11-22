@@ -67,7 +67,7 @@ invalid one) the plane is not given a base to claim and mounts nothing. `streams
 |---|---|---|---|
 | `models` | map | none | The plane's members: each entry is one model (`provider`, optional `model` wire name and the rest of core's member grammar, as in `pools.models`), served on this plane only. `session.model` names one of them. |
 | `session` | object | the locked session defaults below | The session every live session opens with. It is the plane's flat session configuration with these keys only: `model`, `modalities`, `instructions`, `voice`, `input_audio_format`, `output_audio_format`, `turn_detection`, `tools`, `tool_choice`, `max_output_tokens`. The plane translates them into each provider's wire format. |
-| `session_max_secs` | integer (seconds) | none (unlimited) | Hard wall-clock ceiling of one session. Absent means no limit. `0` is refused. |
+| `session_max_secs` | integer (seconds) | 3600 (the plane ceiling) | Hard wall-clock ceiling of one session. Absent means the plane's own ceiling of 3600 s (`D_SESSION_CEILING_S`, the longest session OpenAI Realtime allows), which the engine enforces. A larger value, a negative one and `0` are refused. |
 | `context_window_tokens` | integer | `32768` | Context-window ceiling. |
 | `max_output_tokens` | integer | `4096` | Per-response output ceiling. Must be **below** `context_window_tokens`; `0` is refused. |
 
