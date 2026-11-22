@@ -38,6 +38,12 @@ pub struct SessionPump<C> {
     /// Authored control frames are written here and frozen without an intermediate Vec copy.
     authored: bytes::BytesMut,
     turn: TurnCounters,
+    /// The open turn's last usage report, where the dialect's report does not close its turn
+    /// ([`DuplexReader::REPORT_ENDS_TURN`]): a later report replaces it, and the turn's end settles it.
+    report: Option<IrDuplexUsage>,
+    /// The far end ended a turn before it reported the turn's usage: the next report is that
+    /// turn's, and settles as it comes.
+    report_owed: bool,
     /// The locked `session` config: its keys are spliced over a caller's own.
     locked_config: Option<SessionConfig>,
     /// The format uplink audio is counted in when a frame's wire states none: the locked config's
@@ -82,6 +88,8 @@ where
             spliced: [Vec::new(), Vec::new()],
             metered: Vec::new(),
             turn: TurnCounters::default(),
+            report: None,
+            report_owed: false,
             locked_config,
             audio_in,
             told_unmeterable: false,
@@ -138,9 +146,21 @@ where
             match m {
                 Metered::Usage(u) => {
                     unreadable |= u.floor;
-                    sink.turn_closed(Some(&u), self.turn.close());
+                    // A report that follows the end it belongs to (`report_owed`) is that turn's.
+                    if C::REPORT_ENDS_TURN || std::mem::take(&mut self.report_owed) {
+                        sink.turn_closed(Some(&u), self.turn.close());
+                    } else {
+                        self.report = Some(u);
+                    }
                 }
-                Metered::Error => sink.turn_closed(None, self.turn.close()),
+                Metered::TurnEnd => match self.report.take() {
+                    Some(u) => sink.turn_closed(Some(&u), self.turn.close()),
+                    None => self.report_owed = true,
+                },
+                Metered::Error => {
+                    self.report_owed = false;
+                    sink.turn_closed(self.report.take().as_ref(), self.turn.close());
+                }
                 Metered::ToolOpen => self.turn.open_tool_call(),
             }
         }
@@ -304,13 +324,16 @@ where
         self.turn
     }
 
-    /// The session ends with a turn open: the turn's counters settle, once.
+    /// The session ends with a turn open: the turn's counters and its last usage report settle,
+    /// once.
     pub fn settle_open_turn(&mut self, sink: &mut dyn TurnSink) {
-        if self.turn.is_empty() {
+        self.report_owed = false;
+        let report = self.report.take();
+        if self.turn.is_empty() && report.is_none() {
             return;
         }
         let counters = self.turn.close();
-        sink.turn_closed(None, counters);
+        sink.turn_closed(report.as_ref(), counters);
     }
 }
 

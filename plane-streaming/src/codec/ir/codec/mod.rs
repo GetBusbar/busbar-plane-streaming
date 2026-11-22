@@ -31,8 +31,13 @@ pub struct WireEvent(pub bytes::Bytes);
 /// WHAT A FAR-END FRAME SAYS THAT A SESSION METERS, in the order the frame says it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Metered {
-    /// A usage report: the turn closes with it.
+    /// A usage report. Where the dialect's report closes its turn
+    /// ([`DuplexReader::REPORT_ENDS_TURN`]) the turn closes with it; else it is the open turn's
+    /// usage as reported so far, a later report of the same turn replaces it, and the turn's end
+    /// ([`Metered::TurnEnd`]) settles the last one.
     Usage(IrDuplexUsage),
+    /// The far end ended its turn: the turn closes with its last usage report.
+    TurnEnd,
     /// An error: the turn closes.
     Error,
     /// The far end opened a tool call.
@@ -120,6 +125,11 @@ pub trait DuplexReader {
     /// The top-level member names a far-end frame's head is read for ([`Head::read_naming`]):
     /// a frame that names one is one [`Self::meter_head`] may meter.
     const METERED_MEMBERS: &'static [&'static str] = &[];
+
+    /// Whether a usage report closes its turn (OpenAI's `response.done` reports one response,
+    /// once). `false`: a report states the open turn's usage so far, and the turn closes on the
+    /// far end's [`Metered::TurnEnd`], billing the turn's last report.
+    const REPORT_ENDS_TURN: bool = true;
 
     /// What a far-end frame whose head the caller already read as `head` (`None`: it is not a
     /// JSON object) says that a session meters, pushed onto `out` in the order the frame says

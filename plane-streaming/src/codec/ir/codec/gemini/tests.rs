@@ -169,6 +169,27 @@ fn transcription_audio_and_unknown_frames_meter_nothing() {
     assert!(GeminiLiveCodec.meter_down(b"not json").is_empty());
 }
 
+/// Only a `serverContent` that states `turnComplete: true` (in either spelling) ends the turn:
+/// `generationComplete` and `interrupted` are followed by it, so neither ends the turn itself.
+#[test]
+fn only_turn_complete_ends_the_turn() {
+    for src in [
+        json!({ "serverContent": { "turnComplete": true } }),
+        json!({ "server_content": { "turn_complete": true } }),
+        json!({ "serverContent": { "turnComplete": true, "generationComplete": true } }),
+    ] {
+        assert_eq!(down(&src), vec![Metered::TurnEnd], "{src}");
+    }
+    for src in [
+        json!({ "serverContent": { "turnComplete": false } }),
+        json!({ "serverContent": { "generationComplete": true } }),
+        json!({ "serverContent": { "interrupted": true } }),
+        json!({ "toolCallCancellation": { "ids": ["fc_1"], "turnComplete": true } }),
+    ] {
+        assert!(down(&src).is_empty(), "{src}");
+    }
+}
+
 #[test]
 fn usage_metadata_extracts_split_token_classes() {
     let src = json!({
@@ -218,7 +239,8 @@ fn usage_metadata_riding_on_a_content_frame_is_billed() {
             "usageMetadata": usage
         }),
     ];
-    for (src, opened) in frames.into_iter().zip([0, 1]) {
+    // The frame that ends the turn says so after its report: the report is that turn's last.
+    for (src, (opened, ended)) in frames.into_iter().zip([(0, 1), (1, 0)]) {
         let ir = down(&src);
         let usages: Vec<&IrDuplexUsage> = ir
             .iter()
@@ -234,8 +256,13 @@ fn usage_metadata_riding_on_a_content_frame_is_billed() {
             (80, 15, 40, 10)
         );
 
-        assert_eq!(ir.len(), opened + 1, "{ir:?}");
-        assert!(matches!(ir.last(), Some(Metered::Usage(_))), "{ir:?}");
+        assert_eq!(ir.len(), opened + 1 + ended, "{ir:?}");
+        assert!(matches!(ir[opened], Metered::Usage(_)), "{ir:?}");
+        assert_eq!(
+            ir[opened + 1..],
+            vec![Metered::TurnEnd; ended][..],
+            "{ir:?}"
+        );
     }
 }
 
