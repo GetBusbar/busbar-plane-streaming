@@ -7,9 +7,13 @@
 //! door declines a member whose provider speaks the other realtime dialect before anything is dialled.
 
 use super::*;
-use crate::provider::{GEMINI_LIVE, OPENAI_REALTIME, TWILIO_MEDIA_STREAMS};
+use crate::provider::{GEMINI_LIVE, OPENAI_REALTIME};
 use crate::settings::read;
 use busbar_plugin_abi::records::{Rec, Reply};
+
+/// The telephony caller dialect: an ingress word the plane reads on its telephony door, never a
+/// provider word, so the plane states it nowhere core reads provider words.
+const TWILIO_MEDIA_STREAMS: &str = "twilio_media_streams";
 
 /// `session.model` resolves in the section's own `models` only: a bag whose session names one of its
 /// members opens, bare or wrapped, and the member the mint binds its ticket to is that member.
@@ -53,16 +57,20 @@ fn a_model_present_only_under_pools_models_is_refused_naming_streams_models() {
     }
 }
 
-/// The describe lists exactly three dialect words: the two realtime far-end words a realtime
-/// provider entry states as its `protocol`, then the telephony caller word. The model plane's
-/// `openai` and `gemini` are not claimed, and every outbound presentation row names a claimed
-/// far-end word.
+/// The describe lists exactly two dialect words (D_DIALECT: the upstream dialects, each a word a
+/// provider entry states as its `protocol`): the two realtime far-end words. The telephony caller
+/// word is an ingress dialect, never dialled, so it is no provider word and core refuses an entry
+/// stating it. The model plane's `openai` and `gemini` are not claimed, and every outbound
+/// presentation row names a claimed far-end word.
 #[test]
-fn the_describe_lists_exactly_three_dialect_words() {
-    assert_eq!(
-        DIALECTS.as_slice(),
-        [OPENAI_REALTIME, GEMINI_LIVE, TWILIO_MEDIA_STREAMS]
-    );
+fn the_describe_lists_exactly_the_two_far_end_dialect_words() {
+    assert_eq!(DIALECTS.as_slice(), [OPENAI_REALTIME, GEMINI_LIVE]);
+    for word in [TWILIO_MEDIA_STREAMS, "openai", "gemini"] {
+        assert!(
+            !DIALECTS.contains(&word),
+            "`{word}` is not a provider word of this plane"
+        );
+    }
     assert_eq!(
         [OPENAI_REALTIME, GEMINI_LIVE, TWILIO_MEDIA_STREAMS],
         ["openai_realtime", "gemini_live", "twilio_media_streams"]
