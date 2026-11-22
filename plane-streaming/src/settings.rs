@@ -11,7 +11,9 @@
 //! `Open::settled`:
 //!
 //! - the 1.5 wrapper `{"streams": {..}, "models": .., "providers": ..}`: the section is lifted out; the
-//!   `models` and `providers` sections are core's own and are dropped here;
+//!   `models` and `providers` sections are not the plane's and are dropped here, so a wrapped
+//!   `session.model` that named one of those outer models (not a member of the section's own
+//!   `models`) is refused naming `streams.models` (streaming is new in 1.6.0: nothing migrates);
 //! - a `media` key in the section (`{"listen": "ip:port"}`): the browser media listener is core route
 //!   config now (`routes.<id>.media`), handed over once as `CORE_CFG(ROUTE_MEDIA)` for the SDP door's
 //!   route and removed from the bag.
@@ -118,13 +120,18 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
         None
     };
     // The section's members are core's: it reads each with its member grammar (MEMBER_PATH), so the
-    // plane holds the map only to its shape and reads nothing of it.
-    if let serde_json::Value::Object(members) = &mut section {
-        if let Some(map) = members.remove(MEMBERS_KEY) {
-            if !(map.is_object() || map.is_null()) {
-                return Err(format!(
-                    "streams settings: `{ROOT_TERM}.{MEMBERS_KEY}` must be a map of members"
-                ));
+    // plane holds the map only to its shape and reads only which names it holds.
+    let mut members = None;
+    if let serde_json::Value::Object(keys) = &mut section {
+        if let Some(map) = keys.remove(MEMBERS_KEY) {
+            match map {
+                serde_json::Value::Object(map) => members = Some(map),
+                serde_json::Value::Null => {}
+                _ => {
+                    return Err(format!(
+                        "streams settings: `{ROOT_TERM}.{MEMBERS_KEY}` must be a map of members"
+                    ));
+                }
             }
         }
     }
@@ -132,11 +139,27 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
     if let Some(reason) = cfg.ceilings_conflict() {
         return Err(reason);
     }
+    if let Some(model) = &cfg.session.model {
+        if !members.as_ref().is_some_and(|map| map.contains_key(model)) {
+            return Err(foreign_session_model(model));
+        }
+    }
     Ok(Read {
         cfg,
         canonical,
         media,
     })
+}
+
+/// The refusal of a `session.model` that names no member of the section's own `models`: the plane's
+/// members are its own (a model of another plane's block is not one of them), and streaming is new in
+/// 1.6.0, so there is no older lane to carry over.
+fn foreign_session_model(model: &str) -> String {
+    format!(
+        "streams.session.model: `{model}` is not a member of `{ROOT_TERM}.{MEMBERS_KEY}`: the \
+         session's model must be one of the plane's own members, declared under \
+         `{ROOT_TERM}.{MEMBERS_KEY}` (a model declared in another plane's block is not this plane's)"
+    )
 }
 
 #[cfg(test)]
