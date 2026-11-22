@@ -57,6 +57,10 @@ pub const NO_SESSION_MEMBER_TEXT: &str =
 pub const RECORD_TOO_LARGE_TEXT: &str =
     "the locked session is larger than core keeps with a ticket (MAX_ISSUED_RECORD)";
 
+/// The audit action a Gemini Live session served with voice-detection knobs its `setup` cannot
+/// carry is recorded under (outcome `degraded`; the resource names the knobs).
+pub const GEMINI_VAD_DEGRADED_ACTION: &str = "streams.gemini_vad_degraded";
+
 /// The audit action a mint the plane refuses is recorded under.
 pub const MINT_AUDIT_ACTION: &str = "realtime_ticket.mint";
 

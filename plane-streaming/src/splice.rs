@@ -331,6 +331,7 @@ fn ga_format(b: &[u8], at: usize) -> Result<Option<AudioFormat>, Unmeterable> {
         match token.as_ref() {
             "audio/pcm" => pcm = true,
             "audio/pcmu" => named.add(Some(AudioFormat::G711Ulaw))?,
+            "audio/pcma" => named.add(Some(AudioFormat::G711Alaw))?,
             _ => return Err(Unmeterable),
         }
         Ok(())

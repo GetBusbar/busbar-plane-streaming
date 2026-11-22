@@ -45,6 +45,7 @@ fn the_locked_setup_is_told_in_gemini_shape() {
             silence_duration_ms: 200,
             create_response: true,
             interrupt_response: true,
+            idle_timeout_ms: None,
         })),
         tools: vec![json!({ "functionDeclarations": [ { "name": "lookup" } ] })],
         max_output_tokens: Some(MaxOutputTokens::Limit(2048)),
@@ -445,6 +446,7 @@ fn a_lock_that_turns_barge_in_off_is_told_to_gemini() {
             silence_duration_ms: 500,
             create_response: true,
             interrupt_response,
+            idle_timeout_ms: None,
         })),
         ..SessionConfig::default()
     };
