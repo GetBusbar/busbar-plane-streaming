@@ -58,28 +58,24 @@ const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 /// The per-session fee unit: a count of 0 or 1, reported 1 once the far end first answers the session.
 pub const PER_SESSION: &str = meta::CLASS_SESSION;
 
-/// The dialects the plane can encode, in the order D_DIALECT lists them: the three realtime wire
-/// dialects, then the provider protocols a member's provider states, as the far-end spellings of
-/// the two realtime dialects (`openai` is spoken as OpenAI Realtime, `gemini` as Gemini Live).
-pub const DIALECTS: [&str; 5] = [
+/// The dialects the plane speaks, in the order D_DIALECT lists them: the two realtime far-end
+/// dialects, which are also the `protocol` words a realtime provider entry states (its own
+/// `providers:` entry, owned by this plane), then the telephony caller dialect. The model plane's
+/// words (`openai`, `gemini`) are not this plane's: one word is claimed by one plane.
+pub const DIALECTS: [&str; 3] = [
     crate::provider::OPENAI_REALTIME,
     crate::provider::GEMINI_LIVE,
     crate::provider::TWILIO_MEDIA_STREAMS,
-    "openai",
-    "gemini",
 ];
 
 /// The native outbound credential presentation of each far-end dialect (D_DIALECT_AUTH, stated in
-/// core's generic fields only): OpenAI Realtime and `openai` take the key as `Authorization: Bearer`
-/// (no key header), Gemini Live and `gemini` in `x-goog-api-key`. Core picks a keyed provider's
-/// outbound style from these rows when the provider states no `auth:` (a 1.5.5 provider is migrated,
-/// never refused); they stay until core's provider library states that default itself
-/// (additive first). The telephony dialect dials no keyed provider and states none.
-const DIALECT_AUTH: [(&str, Option<&str>); 4] = [
+/// core's generic fields only): OpenAI Realtime takes the key as `Authorization: Bearer` (no key
+/// header), Gemini Live in `x-goog-api-key`. Core picks a keyed provider's outbound style from these
+/// rows when the provider states no `auth:`; they stay until core's provider library states that
+/// default itself (additive first). The telephony dialect dials no keyed provider and states none.
+const DIALECT_AUTH: [(&str, Option<&str>); 2] = [
     (crate::provider::OPENAI_REALTIME, None),
     (crate::provider::GEMINI_LIVE, Some("x-goog-api-key")),
-    ("openai", None),
-    ("gemini", Some("x-goog-api-key")),
 ];
 
 /// The presentation word of a header-carried key (core's `PRESENT_HEADER`).
@@ -514,17 +510,30 @@ fn attempt_verdict(status: u32) -> (u32, u32) {
     }
 }
 
-/// A dialect word that names `door`'s provider protocol (or the realtime dialect it is spoken as).
+/// A dialect word core states for a member that `door` can dial: the door's own realtime dialect,
+/// or none stated.
 fn speaks(door: Door, dialect: &str) -> bool {
-    match door.provider() {
-        None => true,
-        Some(provider) => {
-            dialect.is_empty()
-                || dialect == provider
-                || (provider == "openai" && dialect == crate::provider::OPENAI_REALTIME)
-                || (provider == "gemini" && dialect == crate::provider::GEMINI_LIVE)
-        }
+    door.provider()
+        .is_none_or(|provider| dialect.is_empty() || dialect == provider)
+}
+
+/// Decline the attempt, before any dial, when the member core chose speaks a dialect `door` cannot
+/// dial (a Gemini Live member on an OpenAI Realtime door, or the reverse): core moves to the next
+/// member. `true` when declined.
+fn decline_foreign(door: Door, dialect: &str, out: &mut impl Writer) -> Result<bool, Full> {
+    if speaks(door, dialect) {
+        return Ok(false);
     }
+    out.put_pod_tail(
+        t::ATTEMPT,
+        &p::AttemptRec {
+            verdict: p::ATT_DECLINE,
+            class: p::FC_NONE,
+            retry_after_s: 0,
+        },
+        b"the member does not speak this door's provider protocol",
+    )?;
+    Ok(true)
 }
 
 /// The path a session dials upstream: the member's base path, the door's socket and its query.
@@ -1322,20 +1331,16 @@ impl Plane for Streaming {
         target: &p::Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        let door = match &s.state {
+            State::Live(live) => live.door,
+            State::Call(_) => Door::Sdp,
+            State::Mint(_) => return Err(Fail::unsupported()),
+        };
+        if decline_foreign(door, target.dialect.get(), out)? {
+            return Ok(());
+        }
         match &mut s.state {
             State::Live(live) => {
-                if !speaks(live.door, target.dialect.get()) {
-                    out.put_pod_tail(
-                        t::ATTEMPT,
-                        &p::AttemptRec {
-                            verdict: p::ATT_DECLINE,
-                            class: p::FC_NONE,
-                            retry_after_s: 0,
-                        },
-                        b"the member does not speak this door's provider protocol",
-                    )?;
-                    return Ok(());
-                }
                 let wire = Some(target.model.get()).filter(|m| !m.is_empty());
                 let locked = self.cfg.wire_session(live.locked.clone(), wire);
                 live.unit = Some(Unit::open(live.door, locked));
@@ -1437,6 +1442,10 @@ mod tests;
 #[cfg(test)]
 #[path = "tests/ticket_by_core.rs"]
 mod ticket_by_core;
+
+#[cfg(test)]
+#[path = "tests/own_members.rs"]
+mod own_members;
 
 /// The plane has one grant kind, its root term (ARCH-DECISIONS 7): the walk of its socket doors,
 /// the mint's grant ask, the refused mint's audit resource and the ticket's resource all name it.
