@@ -124,6 +124,8 @@ pub fn with_ceilings(mut locked: SessionConfig, cfg: &StreamsCfg) -> SessionConf
 /// The session `door` locks under `cfg`: the section's session, with the carrier's 8 kHz µ-law both
 /// ways on the telephony door (so it passes straight through with no resample; the format is
 /// physical, so it is asserted again after any later edit), under the section's two ceilings.
+/// The telephony lock names no tool: the carrier speaks only media, mark and clear, so a tool call
+/// would hang the turn on an answer nobody can give.
 #[must_use]
 pub fn locked_for(
     door: Door,
@@ -135,6 +137,8 @@ pub fn locked_for(
     if door == Door::Twilio {
         base.input_audio_format = Some(AudioFormat::G711Ulaw);
         base.output_audio_format = Some(AudioFormat::G711Ulaw);
+        base.tools = Vec::new();
+        base.tool_choice = None;
     }
     with_ceilings(base, cfg)
 }
@@ -239,6 +243,8 @@ struct Mint {
     locked: SessionConfig,
     /// The member the ticket's call will be routed to, when the section names a model.
     entry: Option<String>,
+    /// The lifetime the ticket is asked for: the body's, under the ceiling ([`reply::mint_ttl`]).
+    ttl_s: u64,
 }
 
 /// One request's protocol state (IF §6.5: owned by the shim slots).
@@ -695,6 +701,7 @@ fn ask_issue(
     out: &mut impl Writer,
     locked: &SessionConfig,
     entry: Option<&str>,
+    ttl_s: u64,
 ) -> Result<(), Full> {
     let Some(entry) = entry.filter(|entry| !entry.is_empty()) else {
         return respond_json(
@@ -724,7 +731,7 @@ fn ask_issue(
         &p::IssueRec {
             check: CHECK,
             flags: p::ISSUE_ONCE,
-            ttl_s: reply::TTL_SECS,
+            ttl_s,
         },
         |n| {
             n.put_text(t::IR_RESOURCE, &resource)?;
@@ -789,16 +796,22 @@ impl Streaming {
         h.mono_ns() / 1_000_000
     }
 
-    fn open_mint(&self, out: &mut Out<'_>) -> Result<Session, Fail> {
+    fn open_mint(&self, body: &[u8], out: &mut Out<'_>) -> Result<Session, Fail> {
         let locked = locked_for(Door::Mint, &self.cfg, self.cfg.session.clone(), None);
+        let ttl_s = reply::mint_ttl(body, &locked)
+            .map_err(|reason| Fail::refused_because(refused::R_INVALID, reason))?;
         let entry = self.cfg.session.model.clone();
         match &entry {
             // The key's grant of the session's model, asked before the mint (a mint routes nowhere).
             Some(entry) => ask_entitle(out, entry)?,
-            None => ask_issue(out, &locked, None)?,
+            None => ask_issue(out, &locked, None, ttl_s)?,
         }
         Ok(Session {
-            state: State::Mint(Box::new(Mint { locked, entry })),
+            state: State::Mint(Box::new(Mint {
+                locked,
+                entry,
+                ttl_s,
+            })),
         })
     }
 
@@ -918,7 +931,7 @@ impl Streaming {
             let granted = first::<p::EntitleAns>(bytes, t::ENTITLE_ANS)
                 .is_some_and(|(ans, _)| ans.granted == 1);
             if granted {
-                ask_issue(out, &m.locked, m.entry.as_deref())?;
+                ask_issue(out, &m.locked, m.entry.as_deref(), m.ttl_s)?;
             } else {
                 let entry = m.entry.as_deref().unwrap_or_default();
                 let resource = reply::entry_resource(entry);
@@ -1296,7 +1309,7 @@ impl Plane for Streaming {
     ) -> Result<Session, Fail> {
         let door = Door::of_route(req.route).ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
         match door {
-            Door::Mint => self.open_mint(out),
+            Door::Mint => self.open_mint(body.get(), out),
             Door::Sdp => self.open_call(h, req, body, out),
             _ => self.open_live(h, door, req, out),
         }
@@ -1458,7 +1471,7 @@ mod root_term {
         cfg.session.model = Some("voice-eu".to_owned());
         let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
         let mut out = Reply::new();
-        assert!(ask_issue(&mut out, &locked, Some("voice-eu")).is_ok());
+        assert!(ask_issue(&mut out, &locked, Some("voice-eu"), reply::TTL_SECS).is_ok());
         let intent = Records::new(out.as_bytes())
             .filter_map(Result::ok)
             .find(|rec| rec.tag == t::I_ISSUE_FOR_RESOURCE)

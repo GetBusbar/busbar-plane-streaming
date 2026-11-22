@@ -10,14 +10,70 @@ use crate::codec::ir::config::SessionConfig;
 /// The lifetime the ticket core issues is asked for, in seconds (core may clamp it).
 pub const TTL_SECS: u64 = 600;
 
+/// The mint's refusal of a body that is not the client-secrets request.
+pub const MINT_BODY_UNREAD_TEXT: &str =
+    "the client secret request body is not a JSON object with expires_after and session";
+
+/// The mint's refusal of a lifetime of no time at all.
+pub const MINT_NO_LIFETIME_TEXT: &str = "expires_after.seconds must be greater than 0";
+
+/// The mint's refusal of a body session the locked session does not say.
+pub const MINT_SESSION_CONFLICT_TEXT: &str =
+    "the requested session conflicts with the session this endpoint is locked to";
+
+/// The client-secrets request body: the ticket's lifetime and the session it should sell.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct MintAsk {
+    expires_after: Option<ExpiresAfter>,
+    session: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// The lifetime the body asks for, counted from the mint (its `anchor` is the creation time, the
+/// only one the specification names).
+#[derive(serde::Deserialize)]
+struct ExpiresAfter {
+    seconds: u64,
+}
+
 /// The lifetime the mint asks core for, read from the mint's request `body` against the `locked`
-/// session the ticket sells.
+/// session the ticket sells: the body's `expires_after.seconds` under the [`TTL_SECS`] ceiling (the
+/// ceiling when the body names none). A body `session` is accepted only when the locked session
+/// says every member it names, with the same value: the ticket sells the locked session and
+/// nothing else, so any other is refused rather than dropped.
 ///
 /// # Errors
 /// The reason the mint refuses the body.
 pub fn mint_ttl(body: &[u8], locked: &SessionConfig) -> Result<u64, &'static str> {
-    let _ = (body, locked);
-    Ok(TTL_SECS)
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(TTL_SECS);
+    }
+    let ask: MintAsk = serde_json::from_slice(body).map_err(|_| MINT_BODY_UNREAD_TEXT)?;
+    if let Some(session) = &ask.session {
+        if !said_by(session, &locked.ga_session()) {
+            return Err(MINT_SESSION_CONFLICT_TEXT);
+        }
+    }
+    match ask.expires_after {
+        None => Ok(TTL_SECS),
+        Some(ExpiresAfter { seconds: 0 }) => Err(MINT_NO_LIFETIME_TEXT),
+        Some(ExpiresAfter { seconds }) => Ok(seconds.min(TTL_SECS)),
+    }
+}
+
+/// Whether `locked` says every member of `asked`, with the same value (objects member by member).
+fn said_by(
+    asked: &serde_json::Map<String, serde_json::Value>,
+    locked: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    asked.iter().all(|(key, value)| {
+        locked.get(key).is_some_and(|held| match (value, held) {
+            (serde_json::Value::Object(asked), serde_json::Value::Object(held)) => {
+                said_by(asked, held)
+            }
+            _ => value == held,
+        })
+    })
 }
 
 /// The media type of a session description.

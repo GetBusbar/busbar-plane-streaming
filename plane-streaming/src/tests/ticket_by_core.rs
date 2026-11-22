@@ -32,7 +32,13 @@ fn the_mint_asks_core_to_issue_a_single_use_credential_for_the_sessions_member()
     let cfg = section();
     let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
     let mut out = Reply::new();
-    assert!(ask_issue(&mut out, &locked, cfg.session.model.as_deref()).is_ok());
+    assert!(ask_issue(
+        &mut out,
+        &locked,
+        cfg.session.model.as_deref(),
+        reply::TTL_SECS
+    )
+    .is_ok());
     let records = recs(&out);
     assert_eq!(records.len(), 1, "one intent and nothing else");
     let intent = &records[0];
@@ -66,7 +72,7 @@ fn a_mint_with_no_session_member_asks_core_for_nothing() {
     let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
     for entry in [None, Some("")] {
         let mut out = Reply::new();
-        assert!(ask_issue(&mut out, &locked, entry).is_ok());
+        assert!(ask_issue(&mut out, &locked, entry, reply::TTL_SECS).is_ok());
         let tags: Vec<u16> = recs(&out).iter().map(|rec| rec.tag).collect();
         assert!(!tags.contains(&t::I_ISSUE_FOR_RESOURCE), "{entry:?}");
         assert_eq!(tags.first(), Some(&t::RESPOND), "{entry:?}");
