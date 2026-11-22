@@ -151,10 +151,11 @@ fn the_admitted_images_describe_states_its_provider_schema_and_a_realtime_model_
     let dialects: Vec<&str> = described.paths(D_DIALECT).collect();
     assert_eq!(
         dialects,
-        ["openai_realtime", "gemini_live", "twilio_media_streams"],
+        ["openai_realtime", "gemini_live"],
         "a model on an `openai_realtime` or `gemini_live` provider resolves to this plane"
     );
-    for word in ["openai", "gemini", "anthropic"] {
+    // The telephony caller word is an ingress dialect, never dialled: no provider protocol.
+    for word in ["openai", "gemini", "anthropic", "twilio_media_streams"] {
         assert!(
             !dialects.contains(&word),
             "`{word}` is not this plane's, so core refuses it here at resolve"
