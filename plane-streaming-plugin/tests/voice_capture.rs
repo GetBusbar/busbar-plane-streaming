@@ -7,7 +7,7 @@
 //!
 //! The capture itself is a manual tool and needs keys, so nothing here talks to a provider. What runs on every build:
 //!
-//! - every required scenario script exists and is well formed (one op per step, the ops the driver knows);
+//! - every required scenario script exists and is well formed (one op per step, the ops the kit defines);
 //! - every `transcript.jsonl` under `testing/voice-capture/transcripts/` parses under the schema, so a capture (or an
 //!   Agents-SDK client transcript) dropped into its slot but not parseable fails the build;
 //! - the checked-in synthetic transcripts exist for both dialects, so the schema is exercised before any key is used;
@@ -28,7 +28,7 @@ fn kit() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../testing/voice-capture")
 }
 
-/// The scenarios the driver must ship, per dialect directory: the design's four Gemini behaviours (STREAMS-P3-DESIGN
+/// The scenarios the kit must ship, per dialect directory: the design's four Gemini behaviours (STREAMS-P3-DESIGN
 /// s3: tools, cancel mid-response, greet-first, 2+ turns with a barge-in) and the OpenAI GA session through busbar.
 const REQUIRED: [(&str, &[&str]); 2] = [
     ("gemini", &["tools", "cancel", "greet-first", "barge-in"]),
