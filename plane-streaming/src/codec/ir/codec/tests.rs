@@ -79,10 +79,10 @@ fn an_added_function_call_item_opens_a_tool_call_and_no_other_item_does() {
 }
 
 #[test]
-fn error_event_closes_the_turn() {
-    assert_eq!(
-        down(&json!({ "type": "error", "error": { "code": "x", "message": "boom" } })),
-        vec![Metered::Error]
+fn an_error_event_does_not_close_the_turn() {
+    // A GA `error` names no response: a turn closes on its `response.done`, never on an error.
+    assert!(
+        down(&json!({ "type": "error", "error": { "code": "x", "message": "boom" } })).is_empty()
     );
 }
 
