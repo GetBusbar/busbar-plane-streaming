@@ -1,17 +1,17 @@
 <!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
-# busbar-plane-streaming
+# busbar-plane-streams
 
 First-party signed kind:plane plugin cdylib: the streaming plane, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/.
 
 | kind | alias | crate | busbar | license |
 |---|---|---|---|---|
-| `plane` | `streaming` | `busbar-plane-streaming-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
+| `plane` | `streaming` | `busbar-plane-streams-plugin` | 1.6.0 (pinned in `.busbar-ref`) | Apache-2.0 |
 
 <!-- fleet:header:end -->
 
 ## What it is for
 
-`busbar-plane-streaming` is busbar's streaming plane: live, two-way voice and realtime sessions,
+`busbar-plane-streams` is busbar's streaming plane: live, two-way voice and realtime sessions,
 each turn governed and metered as busbar meters a request. It speaks three caller dialects:
 
 - `openai-realtime`: OpenAI Realtime over a WebSocket (`GET /v1/realtime`), the browser's ephemeral
@@ -69,7 +69,7 @@ the plane raises only core-owned codes.
 ## Build
 
 ```bash
-cargo build --release -p busbar-plane-streaming-plugin
+cargo build --release -p busbar-plane-streams-plugin
 ```
 
 ## Tests

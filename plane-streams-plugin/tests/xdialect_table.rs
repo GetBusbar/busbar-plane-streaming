@@ -23,7 +23,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use busbar_plane_streaming::door::Door;
+use busbar_plane_streams::door::Door;
 use busbar_plugin_test::spec::{self, Expect, Mode, Table};
 
 /// The doors whose session is the caller's own dialect, with the caller dialect each speaks.

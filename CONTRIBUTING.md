@@ -1,6 +1,6 @@
-# Contributing to busbar-plane-streaming
+# Contributing to busbar-plane-streams
 
-Thanks for your interest in improving `busbar-plane-streaming`.
+Thanks for your interest in improving `busbar-plane-streams`.
 
 ## Ground rules
 
@@ -12,7 +12,7 @@ Thanks for your interest in improving `busbar-plane-streaming`.
 
 ## Layout
 
-Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `plane-streaming/` holds the plugin's logic and `plane-streaming-plugin/` is the thin `cdylib` that packages it as a droppable `kind: plane` plugin. busbar itself is a git dependency
+Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `plane-streams/` holds the plugin's logic and `plane-streams-plugin/` is the thin `cdylib` that packages it as a droppable `kind: plane` plugin. busbar itself is a git dependency
 pinned to the commit in `.busbar-ref`. The CI, release, dependency and lint configuration
 are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
 `template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
@@ -39,8 +39,8 @@ this does not make the two complete dependency graphs or every resolved version 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked -p busbar-plane-streaming-plugin --lib
-BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_plane_streaming_plugin.so" cargo test --release --workspace --locked
+cargo build --release --locked -p busbar-plane-streams-plugin --lib
+BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_plane_streams_plugin.so" cargo test --release --workspace --locked
 ```
 
 The README's Tests section names any live backend the full suite needs. Add or update
