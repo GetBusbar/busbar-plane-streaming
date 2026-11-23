@@ -5,6 +5,8 @@
 //! member's key and value sit in the frame, without building a tree. It reads positions only; every key
 //! is read as JSON by the caller. (The plugin owns this reader: a plane crate names no core crate for it.)
 
+use std::borrow::Cow;
+
 /// `i` moved past the JSON whitespace (space, tab, line feed, carriage return) at it.
 #[must_use]
 pub fn past_ws(b: &[u8], mut i: usize) -> usize {
@@ -127,6 +129,42 @@ pub fn scan<'a>(
         match comma {
             Some(c) => i = past_ws(b, c + 1),
             None => return Some((open, i)),
+        }
+    }
+}
+
+/// The JSON string `raw` (quotes included), unescaped: borrowed from the frame where it holds no
+/// escape; `None` when it is no JSON string.
+pub(crate) fn text_of(raw: &[u8]) -> Option<Cow<'_, str>> {
+    match serde_json::from_slice::<&str>(raw) {
+        Ok(text) => Some(Cow::Borrowed(text)),
+        Err(_) => serde_json::from_slice::<String>(raw).ok().map(Cow::Owned),
+    }
+}
+
+/// Each element of the array at `b[open]`, where it starts, handed to `f` in order until `f`
+/// answers `Err(e)` (answered `Err(Some(e))`); nothing when `b[open]` is not an array, and
+/// `Err(None)` when it is one that cannot be read.
+pub(crate) fn each_element<E>(
+    b: &[u8],
+    open: usize,
+    mut f: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), Option<E>> {
+    if b.get(open) != Some(&b'[') {
+        return Ok(());
+    }
+    let mut i = past_ws(b, open + 1);
+    if b.get(i) == Some(&b']') {
+        return Ok(());
+    }
+    loop {
+        let end = value_end(b, i).ok_or(None)?;
+        f(i).map_err(Some)?;
+        let next = past_ws(b, end);
+        match b.get(next).ok_or(None)? {
+            b',' => i = past_ws(b, next + 1),
+            b']' => return Ok(()),
+            _ => return Err(None),
         }
     }
 }
