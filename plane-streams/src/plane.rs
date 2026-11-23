@@ -1216,11 +1216,10 @@ impl Streaming {
                 reply::TICKET_UNREAD_TEXT,
             ));
         }
-        let mut locked = admit_lock(Door::Sdp, &self.cfg, base)?;
+        let locked = admit_lock(Door::Sdp, &self.cfg, base)?;
         if let Some(grant) = &mut grant {
             restore_ticket_member(grant, req.identity.get())?;
         }
-        locked.output_transcription = req.flags & RQ_OUTPUT != 0;
         let offer = std::str::from_utf8(body.get())
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
         let random = h.random::<16>().map_err(|_| internal())?;
@@ -2000,11 +1999,7 @@ impl Plane for Streaming {
                 return Ok(());
             }
         }
-        let gated = match &s.state {
-            State::Live(live) => live.locked.output_transcription,
-            State::Call(call) => call.locked.output_transcription,
-            State::Mint(_) => false,
-        };
+        let gated = matches!(&s.state, State::Live(live) if live.locked.output_transcription);
         // An unstated dialect establishes no transcription capability. Both supported
         // dialects supply output transcripts: OpenAI intrinsically, Gemini by the forced
         // setup setting. A provider unable to honor that setup must refuse the session.
