@@ -123,6 +123,9 @@ mod opt_audio_fmt {
 /// THREE wire states rather than two, because GA gives `null` its own meaning: see the field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SessionConfig {
+    /// Session keys explicitly locked by the operator.
+    #[serde(skip)]
+    pub written: Vec<&'static str>,
     /// Operator-authored VAD members; absent for a programmatically constructed IR.
     #[serde(skip)]
     pub authored_vad: Option<Vec<&'static str>>,

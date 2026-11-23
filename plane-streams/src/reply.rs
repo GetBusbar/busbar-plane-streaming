@@ -141,8 +141,21 @@ pub const FIELD_DROPPED: u16 = 7110;
 /// PLANE_NEST_CROSS_CLAIM, is a different namespace and stays unchanged).
 pub const SESSION_END_RENDERED: u16 = 7113;
 
+/// The provider refused or closed the translated session before readiness.
+pub const BRIDGE_UNAVAILABLE: u16 = 7111;
+/// The provider announced its session limit and closed.
+pub const BACKEND_SESSION_LIMIT: u16 = 7112;
+/// A session exhausted a configured bridge bound.
+pub const BRIDGE_OVERFLOW: u16 = 7117;
+
 /// The diagnostics this plane declares (`Describe::errors`); text in `docs/diagnostics.json`.
-pub const ERRORS: &[u16] = &[FIELD_DROPPED, SESSION_END_RENDERED];
+pub const ERRORS: &[u16] = &[
+    FIELD_DROPPED,
+    BRIDGE_UNAVAILABLE,
+    BACKEND_SESSION_LIMIT,
+    SESSION_END_RENDERED,
+    BRIDGE_OVERFLOW,
+];
 
 /// The audit action a mint the plane refuses is recorded under.
 pub const MINT_AUDIT_ACTION: &str = "realtime_ticket.mint";

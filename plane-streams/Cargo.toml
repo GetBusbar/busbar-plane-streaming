@@ -32,7 +32,7 @@ busbar-contract = { workspace = true }
 # the codecs' own dependencies (serde/serde_json/bytes) are this crate's own.
 serde = { workspace = true }
 # The object notation the dialect wire (OpenAI Realtime, Gemini Live, Twilio) is written in.
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 # THE MEDIA-FRAME CARRIER. `IrAudioFrame::media` and the tool IR's opaque payloads are `bytes::Bytes`.
 bytes = { workspace = true }
 # The dial path's query encoding (`plane::dial_target`).
@@ -45,10 +45,9 @@ foldhash = { workspace = true }
 # escaped strings out in one bump arena made for that read and released with it.
 bumpalo = { workspace = true, features = ["collections"] }
 
-[dev-dependencies]
-# Standard base64 as the dialect wires carry audio: the tests' codec (`media`). The plane itself
-# counts a payload's decoded length and never decodes or encodes one.
 base64 = { workspace = true }
+
+[dev-dependencies]
 # The schema test validates the embedded settings schema against representative bags.
 jsonschema = { workspace = true }
 # The SHA-256 of the pinned vendor documents (tests/vendor_spec): ring, already in the lock.
