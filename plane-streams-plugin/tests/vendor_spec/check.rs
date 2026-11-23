@@ -127,16 +127,16 @@ impl OpenAi {
             .expect("the closure has components.schemas")
     }
 
-    /// The documented event schemas of `side` whose `type` can be `event_type`. The `Translation`
-    /// events belong to the document's separate translation socket, not this plane's sessions.
+    /// The GA Realtime event schemas of `side` whose `type` can be `event_type`. The pinned
+    /// document gives beta and translation events their own schema prefixes.
     pub fn candidates(&self, side: Side, event_type: &str) -> Vec<String> {
-        let marker = match side {
-            Side::Client => "ClientEvent",
-            Side::Server => "ServerEvent",
+        let prefix = match side {
+            Side::Client => "RealtimeClientEvent",
+            Side::Server => "RealtimeServerEvent",
         };
         self.schemas()
             .iter()
-            .filter(|(name, _)| name.contains(marker) && !name.contains("Translation"))
+            .filter(|(name, _)| name.starts_with(prefix))
             .filter(|(_, schema)| {
                 schema["properties"]["type"]["enum"]
                     .as_array()

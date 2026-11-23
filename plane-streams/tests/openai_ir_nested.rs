@@ -52,46 +52,79 @@ fn openai_nested_events_reconstruct_from_facts_and_match_vendor_schemas() {
         serde_json::from_str(include_str!("fixtures/openai_ir_nested.json")).expect("fixtures");
     for case in cases.as_array().expect("cases") {
         let input = &case["event"];
+        let name = case["schema"].as_str().expect("schema name");
         let mut schema = document["components"]["schemas"]
-            [case["schema"].as_str().expect("schema name")]
-        .clone();
+            .get(name)
+            .unwrap_or_else(|| panic!("missing vendor schema {name}"))
+            .clone();
+        let event_type = input["type"].as_str().expect("event type");
+        assert!(name.starts_with("RealtimeServerEvent"), "{name}");
+        assert_eq!(
+            schema["properties"]["type"]["enum"],
+            json!([event_type]),
+            "{name}"
+        );
         schema["components"] = document["components"].clone();
         jsonschema::validator_for(&schema)
             .expect("schema compiles")
             .validate(input)
             .unwrap_or_else(|e| panic!("{input}: {e}"));
-        let frame = serde_json::to_vec(input).expect("JSON");
-        let arena = Bump::new();
-        let mut event = openai::read::down(&frame, &arena, format())
-            .unwrap_or_else(|| panic!("modeled event: {input}"));
-        match (&event.kind, input["type"].as_str().expect("type")) {
-            (
-                Down::Error {
-                    class,
-                    code,
-                    message,
-                    client_event_id,
-                },
-                "error",
-            ) => {
-                assert_eq!(*class, input["error"]["type"].as_str());
-                assert_eq!(*code, input["error"]["code"].as_str());
-                assert_eq!(
-                    *message,
-                    input["error"]["message"].as_str().expect("message")
-                );
-                assert_eq!(*client_event_id, input["error"]["event_id"].as_str());
-            }
-            (Down::RespStart { id }, "response.created") => {
-                assert_eq!(*id, input["response"]["id"].as_str());
-            }
-            _ => panic!("inventory variant mismatch"),
-        }
-        event.origin.bytes = &[];
-        let mut out = BytesMut::new();
-        openai::write::down(&event, &mut out).expect("reconstruction");
-        assert_eq!(serde_json::from_slice::<Value>(&out).expect("JSON"), *input);
+        assert_nested_round_trip(input);
     }
+}
+
+// The pinned vendor example sends null before usage is available.
+#[test]
+fn openai_response_created_preserves_null_usage_from_the_vendor_example() {
+    let input = json!({
+        "type": "response.created",
+        "event_id": "evt_start",
+        "response": {
+            "object": "realtime.response",
+            "id": "resp_1",
+            "status": "in_progress",
+            "output": [],
+            "usage": null,
+            "metadata": null,
+            "output_modalities": ["audio"],
+            "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "marin"}}
+        }
+    });
+    assert_nested_round_trip(&input);
+}
+
+fn assert_nested_round_trip(input: &Value) {
+    let frame = serde_json::to_vec(input).expect("JSON");
+    let arena = Bump::new();
+    let mut event = openai::read::down(&frame, &arena, format())
+        .unwrap_or_else(|| panic!("modeled event: {input}"));
+    match (&event.kind, input["type"].as_str().expect("type")) {
+        (
+            Down::Error {
+                class,
+                code,
+                message,
+                client_event_id,
+            },
+            "error",
+        ) => {
+            assert_eq!(*class, input["error"]["type"].as_str());
+            assert_eq!(*code, input["error"]["code"].as_str());
+            assert_eq!(
+                *message,
+                input["error"]["message"].as_str().expect("message")
+            );
+            assert_eq!(*client_event_id, input["error"]["event_id"].as_str());
+        }
+        (Down::RespStart { id }, "response.created") => {
+            assert_eq!(*id, input["response"]["id"].as_str());
+        }
+        _ => panic!("inventory variant mismatch"),
+    }
+    event.origin.bytes = &[];
+    let mut out = BytesMut::new();
+    openai::write::down(&event, &mut out).expect("reconstruction");
+    assert_eq!(serde_json::from_slice::<Value>(&out).expect("JSON"), *input);
 }
 
 #[test]
