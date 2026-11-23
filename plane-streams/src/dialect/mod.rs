@@ -46,3 +46,11 @@ pub(crate) fn note_locked(
     }
     Ok(())
 }
+
+pub(crate) mod gemini_live;
+#[path = "gemini_live/output.rs"]
+mod live_output;
+pub(crate) mod openai_realtime;
+pub(crate) mod output;
+#[path = "openai_realtime/output.rs"]
+mod realtime_output;

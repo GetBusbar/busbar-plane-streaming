@@ -206,7 +206,11 @@ pub fn down<'f>(
 // A completed item is authoritative: never rebuild its tool arguments from a
 // possibly missing delta. Unsupported or ambiguous content is unreadable, so a
 // gated caller must refuse it rather than project only the readable subset.
-fn output_item<'f>(value: &'f Lite<'f>, arena: &'f Bump, done: bool) -> Option<Item<'f>> {
+pub(crate) fn output_item<'f>(
+    value: &'f Lite<'f>,
+    arena: &'f Bump,
+    done: bool,
+) -> Option<Item<'f>> {
     let Lite::Obj(members) = value else {
         return None;
     };

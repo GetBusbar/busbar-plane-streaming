@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::gemini_live::read::{function, model_item, root, Node};
+use super::output::{fields, unique, Delivery, Document, LIMIT};
+use crate::codec::ir::codec::peek::{base64_len, Lite};
+use crate::ir::event::{Part, Payload};
+use bumpalo::Bump;
+
+#[derive(Debug, Default)]
+pub(crate) struct Turn {
+    requested: bool,
+    audio: bool,
+    transcript: String,
+    text: String,
+    held: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+// Re-envelope a borrowed member only where a coalesced message needs different
+// delivery times. The selected value is the reader's exact source span.
+fn envelope(prefix: &[u8], raw: &[u8], suffix: &[u8]) -> Vec<u8> {
+    [prefix, raw, suffix].concat()
+}
+
+fn object(node: Node<'_>) -> Option<()> {
+    matches!(node.value, Lite::Obj(_)).then_some(())
+}
+
+fn structured_call(node: Node<'_>, facts: &mut Document, arena: &Bump) -> Option<()> {
+    fields(node.value, &["id", "name", "args"])?;
+    object(node.get("args")?)?;
+    facts.call(&function(node, arena)?)
+}
+
+impl Turn {
+    pub(crate) fn setup(&mut self, bytes: &[u8]) {
+        let arena = Bump::new();
+        if let Some(setup) = Lite::read_in(bytes, &arena)
+            .as_ref()
+            .and_then(|top| top.get("setup"))
+        {
+            self.requested = ["outputAudioTranscription", "output_audio_transcription"]
+                .iter()
+                .any(|k| matches!(setup.get(k), Some(Lite::Obj(_))));
+        }
+    }
+
+    pub(crate) fn incomplete(&self) -> bool {
+        self.audio || !self.transcript.is_empty() || !self.held.is_empty()
+    }
+
+    fn account(&mut self, size: usize) -> Option<()> {
+        self.bytes = self.bytes.checked_add(size)?;
+        (self.bytes <= LIMIT).then_some(())
+    }
+
+    fn model(&mut self, node: Node<'_>, arena: &Bump, out: &mut Delivery) -> Option<()> {
+        fields(node.value, &["parts", "role"])?;
+        if node
+            .get("role")
+            .is_some_and(|n| n.string() != Some("model"))
+        {
+            return None;
+        }
+        let parts = node.get("parts")?;
+        if !matches!(parts.value, Lite::Arr(_)) {
+            return None;
+        }
+        let item = model_item(node, arena)?;
+        let mut facts = item.parts.iter();
+        for (_, part) in parts.children() {
+            // A Part's data is a union. The optional thought boolean is metadata on text.
+            let mut thought = false;
+            let mut content = None;
+            for (key, field) in part.children() {
+                let fact = facts.next()?;
+                if *key == "thought" {
+                    let Lite::Bool(value) = field.value else {
+                        return None;
+                    };
+                    thought = *value;
+                } else if content.replace((fact, *field)).is_some() {
+                    return None;
+                }
+            }
+            let (fact, field) = content?;
+            let prefix = if node.get("role").is_some() {
+                br#"{"serverContent":{"modelTurn":{"role":"model","parts":["#.as_slice()
+            } else {
+                br#"{"serverContent":{"modelTurn":{"parts":["#
+            };
+            let frame = envelope(prefix, part.raw, b"]}}}");
+            match fact {
+                Part::Text { text, .. } => {
+                    self.account(frame.len())?;
+                    self.text.push_str(text);
+                    self.held.push(frame);
+                }
+                Part::Audio { chunk, .. } if !thought => {
+                    fields(field.value, &["mimeType", "data"])?;
+                    let Payload::Base64(audio) = chunk.payload else {
+                        return None;
+                    };
+                    base64_len(audio)?;
+                    self.audio = true;
+                    out.unread = true;
+                    out.frames.push(frame);
+                }
+                Part::ToolCall(call) if !thought => {
+                    fields(field.value, &["id", "name", "args"])?;
+                    object(field.get("args")?)?;
+                    out.facts.call(call)?;
+                    out.frames.push(frame);
+                }
+                _ => return None,
+            }
+        }
+        facts.next().is_none().then_some(())
+    }
+
+    fn finish(&mut self, out: &mut Delivery) -> Option<()> {
+        if self.audio && self.transcript.trim().is_empty() {
+            return None;
+        }
+        if !self.text.is_empty() {
+            out.facts.text("text", &self.text)?;
+        }
+        if !self.transcript.is_empty() {
+            out.facts.text("transcript", &self.transcript)?;
+        }
+        out.frames.append(&mut self.held);
+        *self = Self {
+            requested: self.requested,
+            ..Self::default()
+        };
+        Some(())
+    }
+
+    pub(crate) fn read(&mut self, bytes: &[u8]) -> Option<Delivery> {
+        let arena = Bump::new();
+        let top = root(bytes, &arena)?;
+        if !unique(top.value) || top.children().is_empty() {
+            return None;
+        }
+        let mut out = Delivery::default();
+        let mut boundary = None;
+        for (key, node) in top.children() {
+            match *key {
+                "serverContent" => {
+                    object(*node)?;
+                    for (key, field) in node.children() {
+                        match *key {
+                            "modelTurn" => self.model(*field, &arena, &mut out)?,
+                            "outputTranscription" => {
+                                fields(field.value, &["text", "finished"])?;
+                                let text =
+                                    field.get("text").map(|n| n.string()).unwrap_or(Some(""))?;
+                                if let Some(flag) = field.get("finished") {
+                                    if !matches!(flag.value, Lite::Bool(_)) {
+                                        return None;
+                                    }
+                                }
+                                self.account(field.raw.len())?;
+                                self.transcript.push_str(text);
+                                if self.requested {
+                                    let frame = envelope(
+                                        br#"{"serverContent":{"outputTranscription":"#,
+                                        field.raw,
+                                        b"}}",
+                                    );
+                                    self.account(frame.len())?;
+                                    self.held.push(frame);
+                                }
+                            }
+                            "turnComplete" | "interrupted"
+                                if matches!(field.value, Lite::Bool(true)) =>
+                            {
+                                // A boundary can precede the transcript in the same object.
+                                boundary = Some(if *key == "turnComplete" {
+                                    br#"{"serverContent":{"turnComplete":true}}"#.as_slice()
+                                } else {
+                                    br#"{"serverContent":{"interrupted":true}}"#
+                                });
+                            }
+                            "inputTranscription" | "interimInputTranscription" => {
+                                fields(field.value, &["text", "finished"])?;
+                                out.facts
+                                    .text("input_transcript", field.get("text")?.string()?)?;
+                                out.frames.push(member("serverContent", key, field.raw));
+                            }
+                            "generationComplete" | "waitingForInput"
+                                if matches!(field.value, Lite::Bool(_)) =>
+                            {
+                                out.facts.text("control", key)?;
+                                out.frames.push(member("serverContent", key, field.raw));
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                "toolCall" => {
+                    fields(node.value, &["functionCalls"])?;
+                    let calls = node.get("functionCalls")?;
+                    if !matches!(calls.value, Lite::Arr(_)) || calls.children().is_empty() {
+                        return None;
+                    }
+                    for (_, call) in calls.children() {
+                        structured_call(*call, &mut out.facts, &arena)?;
+                    }
+                    out.frames.push(member("", key, node.raw));
+                }
+                "setupComplete" if node.children().is_empty() => {
+                    object(*node)?;
+                    out.facts.text("control", key)?;
+                    out.frames.push(member("", key, node.raw));
+                }
+                "goAway" => {
+                    fields(node.value, &["timeLeft"])?;
+                    out.facts.text("go_away", node.get("timeLeft")?.string()?)?;
+                    out.frames.push(member("", key, node.raw));
+                }
+                "usageMetadata"
+                | "voiceActivity"
+                | "sessionResumptionUpdate"
+                | "toolCallCancellation" => {
+                    object(*node)?;
+                    super::output::control_text(node.value, &mut out.facts)?;
+                    out.facts.text("control", key)?;
+                    out.frames.push(member("", key, node.raw));
+                }
+                _ => return None,
+            }
+        }
+        if let Some(frame) = boundary {
+            self.finish(&mut out)?;
+            out.frames.push(frame.to_vec());
+            out.facts.text("control", "turn_end")?;
+        }
+        Some(out)
+    }
+}
+
+// Both keys are selected from the protocol literals above.
+fn member(parent: &str, key: &str, raw: &[u8]) -> Vec<u8> {
+    let field = [b"{\"".as_slice(), key.as_bytes(), b"\":", raw, b"}"].concat();
+    if parent.is_empty() {
+        field
+    } else {
+        [b"{\"".as_slice(), parent.as_bytes(), b"\":", &field, b"}"].concat()
+    }
+}

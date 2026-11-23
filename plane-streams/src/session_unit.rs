@@ -112,7 +112,7 @@ pub struct SessionUnit<C> {
     pump: SessionPump<C>,
     caller: Option<Door>,
     units: CumulativeUnits,
-    twilio: Option<TwilioBridge>,
+    carrier: Option<TwilioBridge>,
     /// How much of the model's audio the telephony caller heard, by the carrier's echoed marks:
     /// the call's own state, whatever envelope reads and writes the carrier's frames.
     playback: Playback,
@@ -155,7 +155,7 @@ where
             pump: SessionPump::new(codec, Some(locked)),
             caller: None,
             units: CumulativeUnits::default(),
-            twilio: telephony.then(TwilioBridge::default),
+            carrier: telephony.then(TwilioBridge::default),
             playback: Playback::default(),
             locked_told: false,
             lock_owed: false,
@@ -220,7 +220,7 @@ where
         if self.ended {
             return false;
         }
-        let Some(bridge) = self.twilio.as_mut() else {
+        let Some(bridge) = self.carrier.as_mut() else {
             self.relay_native(bytes, to);
             return false;
         };
@@ -277,16 +277,40 @@ where
         {
             return;
         }
+        self.meter(head.as_ref(), bytes);
+        self.deliver(head.as_ref(), bytes, to);
+    }
+
+    pub(crate) fn meter_output(&mut self, bytes: &[u8]) {
+        let arena = bumpalo::Bump::new();
+        let head = Head::read_naming_in(bytes, C::METERED_MEMBERS, &arena);
+        self.meter(head.as_ref(), bytes);
+    }
+
+    fn meter(&mut self, head: Option<&Head<'_>>, bytes: &[u8]) {
         // A mirrored frame is the provider's copy of what the call it mirrors already metered: it
         // closes no turn, opens no tool call and floors nothing here.
         if !self.mirrored {
-            self.floored |= self
-                .pump
-                .server_frame(head.as_ref(), bytes, &mut self.units);
+            self.floored |= self.pump.server_frame(head, bytes, &mut self.units);
         }
-        match self.twilio.as_mut() {
+    }
+
+    pub(crate) fn deliver_output(&mut self, frame: &[u8], to: &mut dyn Carry) {
+        let arena = bumpalo::Bump::new();
+        let head = Head::read_naming_in(frame, C::METERED_MEMBERS, &arena);
+        self.deliver(head.as_ref(), frame, to);
+    }
+
+    pub(crate) fn output_mark(&mut self, to: &mut dyn Carry) {
+        if let Some(bridge) = &mut self.carrier {
+            bridge.output_mark(to);
+        }
+    }
+
+    fn deliver(&mut self, head: Option<&Head<'_>>, bytes: &[u8], to: &mut dyn Carry) {
+        match self.carrier.as_mut() {
             Some(bridge) => {
-                let Some(h) = head.as_ref() else {
+                let Some(h) = head else {
                     return;
                 };
                 // The item the caller spoke over is cut, in the far end's dialect, at what they
@@ -341,7 +365,7 @@ where
         };
         // The telephony carrier's envelope has no frame for an error: its caller is told by the
         // close alone.
-        if let (Some(told), None) = (told, &self.twilio) {
+        if let (Some(told), None) = (told, &self.carrier) {
             to.caller(&told.0);
         }
     }

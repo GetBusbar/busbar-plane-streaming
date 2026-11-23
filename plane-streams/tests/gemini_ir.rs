@@ -95,7 +95,7 @@ fn gemini_coexisting_fields_and_parts_are_ordered_borrowed_facts() {
     assert!(matches!(
         &events[1],
         Down::TranscriptDelta {
-            text: "heard",
+            text: Some("heard"),
             input: true,
             ..
         }
@@ -103,7 +103,7 @@ fn gemini_coexisting_fields_and_parts_are_ordered_borrowed_facts() {
     assert!(matches!(
         &events[2],
         Down::TranscriptDelta {
-            text: "said",
+            text: Some("said"),
             input: false,
             ..
         }
