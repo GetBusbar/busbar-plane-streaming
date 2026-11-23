@@ -26,7 +26,7 @@ Cross-references: [Circuit breaker](/docs/circuit-breaker/) · [Configuration](/
 | --- | --- |
 | Browser WebRTC media | The browser connects to Busbar. Busbar places a separate call to the provider and bridges media between the two calls. |
 | Browser call sideband | The application connects to Busbar’s sideband socket to exchange control messages for the existing provider call. |
-| Native WebSocket session | The caller and provider each connect to Busbar. Busbar relays messages, including audio, in both directions. |
+| Native WebSocket session | The caller connects to Busbar. Busbar opens a WebSocket to the provider and relays messages, including audio, in both directions. |
 
 Each door below describes its session settings, metering and reconnection behavior.
 
