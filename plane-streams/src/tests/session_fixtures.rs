@@ -24,6 +24,7 @@ fn accepted(door: Door, cfg: &StreamsCfg, model: Option<&str>) -> Unit {
     let mut audit = Reply::new();
     crate::dialect::note_locked(
         door,
+        door.provider().unwrap(),
         &cfg.session,
         &locked,
         &mut Default::default(),
