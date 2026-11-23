@@ -193,13 +193,17 @@ fn run(args: &[String]) -> Result<(), String> {
                     )
                 }
             };
-            let mut setup = scenario["setup"].clone();
-            setup["model"] = Value::String(env(model_env)?);
+            let mut setup = scenario
+                .get("setup")
+                .and_then(Value::as_object)
+                .ok_or("a gemini scenario needs a setup object")?
+                .clone();
+            setup.insert("model".to_owned(), Value::String(env(model_env)?));
             (
                 GEMINI_URL.to_owned(),
                 "x-goog-api-key",
                 env("GEMINI_API_KEY")?,
-                Some(setup),
+                Some(Value::Object(setup)),
             )
         }
         "openai" => (
