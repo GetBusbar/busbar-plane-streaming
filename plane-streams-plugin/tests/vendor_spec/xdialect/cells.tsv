@@ -10,15 +10,13 @@
 # MODE: every row is `whole`. A session is the whole exchange, frames both ways; the runner holds a WebSocket session as a whole
 # row (its events are its frames) and refuses `stream` for a ws caller or far end.
 # `# ...` lines are what the code is expected to do, read from the code. Only the XDIALECT lines of a real run say PASS or FAIL.
-# The refusal's status 502 and kind server_error are read from the plane's own failure answer (reply::CALL_FAILED_STATUS and
-# reply::error_envelope); the refusal on an all-declined walk is core's (RefusalRec), so the status is read off the first run.
 caller	upstream	op	mode	case	expect	refusal	audit
 # openai_realtime door: RELAYED to an OpenAI Realtime member, REFUSED for a Gemini Live member
 openai_realtime	openai_realtime	session	whole	session	served	-	-
-openai_realtime	gemini_live	session	whole	session	refused	502 server_error the member does not speak this door's provider protocol	-
+openai_realtime	gemini_live	session	whole	session	refused	400 invalid_request_error unknown model for this door	-
 # gemini_live door: RELAYED to a Gemini Live member, REFUSED for an OpenAI Realtime member
 gemini_live	gemini_live	session	whole	session	served	-	-
-gemini_live	openai_realtime	session	whole	session	refused	502 server_error the member does not speak this door's provider protocol	-
-# The carrier keeps 8 kHz µ-law on its socket with either provider.
+gemini_live	openai_realtime	session	whole	session	refused	403 PERMISSION_DENIED Your API key does not have permission to access this resource.	-
+# The carrier keeps 8 kHz mono µ-law with either provider.
 twilio_media_streams	openai_realtime	session	whole	session	served	-	-
 twilio_media_streams	gemini_live	session	whole	carrier_live	served	-	-

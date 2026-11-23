@@ -41,7 +41,6 @@ fn default_session() -> SessionConfig {
 
 /// The flat session keys the plane models and translates into provider wire settings.
 pub(crate) const SESSION_KEYS: &[&str] = &[
-    "model",
     "modalities",
     "instructions",
     "voice",
@@ -243,15 +242,11 @@ impl Default for StreamsCfg {
 }
 
 impl StreamsCfg {
-    /// `session` as a provider is told it: a `model` that is the session model this section names
-    /// carries the wire model core chose for the attempt (`Target.model`; a catalog alias never
-    /// reaches a provider). Any other session is unchanged.
+    /// Apply the wire model supplied by core for this provider attempt.
     #[must_use]
     pub fn wire_session(&self, mut session: SessionConfig, wire: Option<&str>) -> SessionConfig {
-        if let (Some(wire), Some(model)) = (wire.filter(|w| !w.is_empty()), &self.session.model) {
-            if session.model.as_ref() == Some(model) {
-                session.model = Some(wire.to_owned());
-            }
+        if let Some(wire) = wire.filter(|wire| !wire.is_empty()) {
+            session.model = Some(wire.to_owned());
         }
         session
     }

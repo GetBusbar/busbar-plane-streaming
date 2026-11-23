@@ -87,6 +87,7 @@ mod playback;
 mod provider;
 pub mod reply;
 mod route_record;
+mod selection;
 // busbar:request-path
 #[cfg_attr(
     not(test),

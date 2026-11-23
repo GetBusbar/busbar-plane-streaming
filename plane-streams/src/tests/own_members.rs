@@ -9,7 +9,6 @@
 use super::*;
 use crate::provider::{GEMINI_LIVE, OPENAI_REALTIME};
 use crate::settings::read;
-use busbar_plugin_abi::records::{Rec, Reply};
 
 /// The telephony caller dialect: an ingress word the plane reads on its telephony door, never a
 /// provider word, so the plane states it nowhere core reads provider words.
@@ -26,7 +25,7 @@ fn the_session_model_resolves_in_streams_models_only() {
     ] {
         let read =
             read(bag).unwrap_or_else(|refused| panic!("a member of streams.models: {refused}"));
-        assert_eq!(read.cfg.session.model.as_deref(), Some("voice-eu"));
+        assert_eq!(read.selection.default_entry(Door::Mint), Some("voice-eu"));
     }
     // A section with no session model names no member and opens (the mint then has nothing to bind).
     assert!(read(br#"{"models":{"voice-eu":{"provider":"rt"}}}"#).is_ok());
@@ -79,48 +78,24 @@ fn the_describe_lists_exactly_the_two_far_end_dialect_words() {
     assert_eq!(rows, [OPENAI_REALTIME, GEMINI_LIVE]);
 }
 
-/// The OpenAI doors (the SDP offer, the sideband, the telephony and the plain realtime socket) decline
-/// a member whose provider speaks Gemini Live, and the Gemini door one that speaks OpenAI Realtime:
-/// one ATTEMPT decline and nothing dialled (no carrier, no method, no path). A member of the door's
-/// own dialect is dialled, and the decline writes nothing for it.
+/// A foreign protocol fails selection before a carrier is opened.
 #[test]
 fn the_openai_doors_refuse_a_gemini_live_member_before_a_dial() {
-    let declined = |door: Door, dialect: &str| {
-        let mut out = Reply::new();
-        let declined = decline_foreign(door, dialect, &mut out).expect("the records fit");
-        let tags: Vec<u16> = Records::new(out.as_bytes())
-            .filter_map(Result::ok)
-            .map(|rec: Rec<'_>| rec.tag)
-            .collect();
-        (declined, tags, out)
-    };
-    let cases = [
+    for (door, foreign) in [
         (Door::Sdp, GEMINI_LIVE),
+        (Door::Mint, GEMINI_LIVE),
         (Door::Sideband, GEMINI_LIVE),
         (Door::Gemini, OPENAI_REALTIME),
-    ];
-    for (door, foreign) in cases {
-        let (was, tags, out) = declined(door, foreign);
-        assert!(was, "{door:?} declines a {foreign} member");
-        assert_eq!(tags, [t::ATTEMPT], "{door:?}: one decline, nothing dialled");
-        let (attempt, _) = first::<p::AttemptRec>(out.as_bytes(), t::ATTEMPT).expect("ATTEMPT");
-        assert_eq!(attempt.verdict, p::ATT_DECLINE, "{door:?}");
-        let own = door
-            .provider()
-            .expect("a door that dials states its dialect");
-        let (was, tags, _) = declined(door, own);
-        assert!(
-            !was && tags.is_empty(),
-            "{door:?} dials its own {own} member"
-        );
+    ] {
+        let failure = require_protocol(door, foreign).expect_err("foreign model");
+        assert_eq!(failure.code(), refused::R_INVALID);
+        assert!(require_protocol(door, door.provider().unwrap()).is_ok());
     }
 }
 
 #[test]
 fn telephony_can_dial_both_audio_providers() {
     for protocol in [OPENAI_REALTIME, GEMINI_LIVE] {
-        let mut out = Reply::new();
-        assert!(!decline_foreign(Door::Twilio, protocol, &mut out).unwrap());
-        assert!(out.as_bytes().is_empty());
+        assert!(require_protocol(Door::Twilio, protocol).is_ok());
     }
 }

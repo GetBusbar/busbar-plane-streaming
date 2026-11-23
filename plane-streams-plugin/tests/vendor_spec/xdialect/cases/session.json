@@ -19,7 +19,7 @@
     },
     "gemini_live": {
       "transport": "ws",
-      "error": {"kind": "/error/type", "words": "/error/message"},
+      "error": {"kind": "/error/status", "words": "/error/message"},
       "whole": {
         "path": "/v1/realtime/gemini/call-1",
         "session": [
