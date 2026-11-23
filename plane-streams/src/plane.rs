@@ -29,7 +29,7 @@
 //! It states intents (`I_ISSUE_FOR_RESOURCE`, `ENTITLE`, `RENDEZVOUS`, `UP_NEW`, `FORWARD`) and
 //! reports usage; core decides and runs them.
 
-use std::sync::Mutex;
+use std::{borrow::Cow, sync::Mutex};
 
 use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::host::{level, Host, HostExt};
@@ -232,6 +232,7 @@ fn core_ending(bytes: &[u8]) -> Option<(&'static str, u64)> {
 /// One live duplex session on a socket door.
 #[derive(Debug)]
 struct Live {
+    messages: DuplexMessages,
     drops: crate::ir::seam::Drops,
     door: Door,
     /// The session params, locked at the open (the unit is built per attempt, over the wire model).
@@ -256,6 +257,7 @@ struct Live {
 
 /// The SDP door's call: busbar terminates the browser's media and places its own call.
 struct Call {
+    messages: DuplexMessages,
     locked: SessionConfig,
     /// Core-redeemed provider credential, presented only on the matching provider leg.
     grant: Option<reply::ProviderGrant>,
@@ -434,10 +436,96 @@ fn forward_call(out: &mut impl Writer, member: Option<&str>) -> Result<(), Full>
     Ok(())
 }
 
-/// The native relay emits JSON events as text. Binary transport messages can carry that
-/// same UTF-8 JSON, but arbitrary binary data cannot be written as a text message.
-fn provider_text(flags: u32, frame: &[u8]) -> bool {
-    flags & p::P_BINARY == 0 || std::str::from_utf8(frame).is_ok()
+/// Enough space in a default 32 MiB plane answer for one unchanged message, including the
+/// 8-byte record header and the largest message prefix (16-byte EX_MSG). An answer that
+/// grows during rewriting or includes additional records is still subject to the host limit.
+const MESSAGE_BYTES: usize = (32 << 20) - 24;
+/// WebSockets use just stream zero. RTC normally supplies complete messages. Bound metadata
+/// as well as payloads if several RTC streams have unfinished messages in one direction.
+const PARTIAL_STREAMS: usize = 8;
+
+#[derive(Default)]
+struct DuplexMessages {
+    caller: MessageParts,
+    provider: MessageParts,
+}
+
+impl DuplexMessages {
+    fn replace_provider(&mut self) {
+        self.provider = MessageParts::default();
+    }
+}
+
+impl std::fmt::Debug for DuplexMessages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DuplexMessages").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct MessageParts {
+    streams: Vec<PartialMessage>,
+}
+
+struct PartialMessage {
+    stream: u64,
+    kind: u32,
+    bytes: Vec<u8>,
+}
+
+impl MessageParts {
+    /// Buffer through FIN. A complete unfragmented event borrows the incoming bytes.
+    /// Full cancels the session at the pinned host, so no discarded prefix can ever be
+    /// mistaken for a complete event. Invalid complete binary text is skipped on its own.
+    fn receive<'a>(
+        &mut self,
+        stream: u64,
+        flags: u32,
+        piece: &'a [u8],
+    ) -> Result<Option<Cow<'a, [u8]>>, Fail> {
+        let kind = flags & (p::P_BINARY | p::P_TEXT);
+        let fin = flags & p::P_FIN != 0;
+        if piece.len() > MESSAGE_BYTES {
+            return Err(Full.into());
+        }
+        let position = self.streams.iter().position(|part| part.stream == stream);
+        let frame = match position {
+            None if fin => Cow::Borrowed(piece),
+            _ => {
+                let mut part = if let Some(index) = position {
+                    self.streams.swap_remove(index)
+                } else {
+                    if self.streams.len() == PARTIAL_STREAMS {
+                        return Err(Full.into());
+                    }
+                    self.streams.try_reserve(1).map_err(|_| Full)?;
+                    PartialMessage {
+                        stream,
+                        kind,
+                        bytes: Vec::new(),
+                    }
+                };
+                if part.kind != kind {
+                    return Err(Fail::refused_because(
+                        refused::R_INVALID,
+                        "message kind changed before FIN",
+                    ));
+                }
+                let available = self.streams.iter().fold(MESSAGE_BYTES, |remaining, other| {
+                    remaining.saturating_sub(other.bytes.capacity())
+                });
+                if !append_bounded(&mut part.bytes, piece, available) {
+                    return Err(Full.into());
+                }
+                if !fin {
+                    self.streams.push(part);
+                    return Ok(None);
+                }
+                Cow::Owned(part.bytes)
+            }
+        };
+        Ok((kind & p::P_BINARY == 0 || std::str::from_utf8(&frame).is_ok()).then_some(frame))
+    }
 }
 
 /// One whole answer: status, content type and a body, then END.
@@ -654,10 +742,10 @@ fn sdp_accepted(status: u32) -> bool {
 }
 
 /// Maximum aggregate size of a provider mint envelope or SDP answer. Matches the host's
-/// default HTTP body allowance; the plane only buffers these two control responses.
+/// default HTTP body allowance.
 const CONTROL_BODY_MAX: usize = 32 * 1024 * 1024;
 
-fn append_control_body(buffer: &mut Vec<u8>, piece: &[u8], limit: usize) -> bool {
+fn append_bounded(buffer: &mut Vec<u8>, piece: &[u8], limit: usize) -> bool {
     if piece.len() > limit.saturating_sub(buffer.len()) {
         return false;
     }
@@ -1149,6 +1237,7 @@ impl Streaming {
         // The session owns the reservation before the fallible rendezvous write.
         let session = Session {
             state: State::Call(Box::new(Call {
+                messages: DuplexMessages::default(),
                 unit: Unit::open(Door::Sdp, locked.clone()),
                 locked,
                 grant,
@@ -1222,6 +1311,7 @@ impl Streaming {
         out.put_fact(p::W_STREAM, 1)?;
         Ok(Session {
             state: State::Live(Box::new(Live {
+                messages: DuplexMessages::default(),
                 drops: crate::ir::seam::Drops::default(),
                 door,
                 locked,
@@ -1291,7 +1381,7 @@ impl Streaming {
             }
             if flags & p::P_BODY != 0
                 && (200..300).contains(&m.status)
-                && !append_control_body(&mut m.remote, bytes, CONTROL_BODY_MAX)
+                && !append_bounded(&mut m.remote, bytes, CONTROL_BODY_MAX)
             {
                 m.remote = Vec::new();
                 m.stage = MintStage::Done;
@@ -1453,7 +1543,7 @@ impl Streaming {
                 }
                 if flags & p::P_BODY != 0
                     && sdp_accepted(call.status)
-                    && !append_control_body(&mut call.remote, bytes, CONTROL_BODY_MAX)
+                    && !append_bounded(&mut call.remote, bytes, CONTROL_BODY_MAX)
                 {
                     call.remote = Vec::new();
                     return Self::fail_call(call, 0, out);
@@ -1467,7 +1557,11 @@ impl Streaming {
             }
             p::FROM_CLIENT if exchange == CLIENT_EXCHANGE => {
                 if flags & (p::P_TEXT | p::P_BINARY) != 0 {
-                    if let Some((stream, frame)) = split_stream(bytes) {
+                    if let Some((stream, piece)) = split_stream(bytes) {
+                        let Some(frame) = call.messages.caller.receive(stream, flags, piece)?
+                        else {
+                            return Ok(());
+                        };
                         call.client_stream.get_or_insert(stream);
                         let far = call.far_stream.unwrap_or(stream);
                         let mut writer = PieceWriter::new(
@@ -1476,7 +1570,7 @@ impl Streaming {
                             |o, f| on_exchange(o, CLIENT_EXCHANGE, stream, f),
                         );
                         let ended =
-                            each!(&mut call.unit, |u| u.caller_piece_into(frame, &mut writer));
+                            each!(&mut call.unit, |u| u.caller_piece_into(&frame, &mut writer));
                         writer.result?;
                         Self::call_usage(call, out)?;
                         if ended {
@@ -1493,9 +1587,11 @@ impl Streaming {
             }
             p::FROM_UPSTREAM if exchange == RTC_EXCHANGE => {
                 if flags & (p::P_TEXT | p::P_BINARY) != 0 {
-                    if let Some((stream, frame)) =
-                        split_stream(bytes).filter(|(_, frame)| provider_text(flags, frame))
-                    {
+                    if let Some((stream, piece)) = split_stream(bytes) {
+                        let Some(frame) = call.messages.provider.receive(stream, flags, piece)?
+                        else {
+                            return Ok(());
+                        };
                         call.far_stream.get_or_insert(stream);
                         let near = call.client_stream.unwrap_or(stream);
                         let mut writer = PieceWriter::new(
@@ -1503,7 +1599,8 @@ impl Streaming {
                             |o, f| on_exchange(o, RTC_EXCHANGE, stream, f),
                             |o, f| on_exchange(o, CLIENT_EXCHANGE, near, f),
                         );
-                        each!(&mut call.unit, |u| u.far_end_piece_into(frame, &mut writer));
+                        each!(&mut call.unit, |u| u
+                            .far_end_piece_into(&frame, &mut writer));
                         writer.result?;
                         Self::call_usage(call, out)?;
                     }
@@ -1690,6 +1787,9 @@ impl Streaming {
             // duplicate core's audit, metric and export observations on this notice.
             p::FROM_CORE if flags & p::P_LOW_BALANCE != 0 => {}
             p::FROM_CLIENT if message => {
+                let Some(frame) = live.messages.caller.receive(0, flags, bytes)? else {
+                    return Ok(());
+                };
                 // The locked session is copied only where no attempt has opened the unit yet.
                 if live.unit.is_none() {
                     live.unit = Some(Unit::open(live.door, live.locked.clone()));
@@ -1698,7 +1798,7 @@ impl Streaming {
                     return Ok(());
                 };
                 let mut writer = PieceWriter::new(out, to_far, to_client);
-                let ended = each!(unit, |u| u.caller_piece_into(bytes, &mut writer));
+                let ended = each!(unit, |u| u.caller_piece_into(&frame, &mut writer));
                 writer.result?;
                 Self::live_usage(live, out)?;
                 if ended {
@@ -1718,6 +1818,7 @@ impl Streaming {
                     // Before the commit a refusal is this attempt's, not the client's: core dials the
                     // next member or answers P_EXHAUSTED, and nothing reaches the client until then.
                     live.refused_attempt = true;
+                    live.messages.replace_provider();
                     let (verdict, class) = attempt_verdict(status);
                     out.put_pod_tail(
                         t::ATTEMPT,
@@ -1768,14 +1869,14 @@ impl Streaming {
                 Self::live_usage(live, out)?;
             }
             p::FROM_UPSTREAM if message => {
-                if !provider_text(flags, bytes) {
+                let Some(frame) = live.messages.provider.receive(0, flags, bytes)? else {
                     return Ok(());
-                }
+                };
                 let Some(unit) = live.unit.as_mut() else {
                     return Ok(());
                 };
                 let mut writer = PieceWriter::new(out, to_far, to_client);
-                each!(unit, |u| u.far_end_piece_into(bytes, &mut writer));
+                each!(unit, |u| u.far_end_piece_into(&frame, &mut writer));
                 writer.result?;
                 Self::live_usage(live, out)?;
             }
@@ -1889,6 +1990,9 @@ impl Plane for Streaming {
                 } else {
                     self.cfg.wire_session(live.locked.clone(), wire)
                 };
+                // The caller socket survives an upstream retry. Only the replaced provider
+                // leg loses its unfinished message.
+                live.messages.replace_provider();
                 live.unit = Some(Unit::open(live.door, locked));
                 live.accepted = false;
                 live.refused_attempt = false;
@@ -1922,6 +2026,8 @@ impl Plane for Streaming {
                     }
                 }
                 // A member can fail partway through placement before the browser sees any reply.
+                call.messages.replace_provider();
+                call.far_stream = None;
                 call.remote.clear();
                 call.status = 0;
                 call.provider_call = None;
@@ -2008,9 +2114,24 @@ impl Plane for Streaming {
                         reply::TICKET_UNREAD_TEXT,
                     ));
                 }
-                self.piece_call(h, call, (from, exchange), flags, bytes, out)
+                let result = self.piece_call(h, call, (from, exchange), flags, bytes, out);
+                if call.ended || result.is_err() {
+                    call.messages = DuplexMessages::default();
+                }
+                result
             }
-            State::Live(live) => self.piece_live(h, live, from, flags, bytes, out),
+            State::Live(live) => {
+                // The socket relay has only exchange zero. Other exchanges cannot contribute
+                // fragments to either direction of this WebSocket.
+                if exchange != 0 && flags & (p::P_TEXT | p::P_BINARY) != 0 {
+                    return Ok(());
+                }
+                let result = self.piece_live(h, live, from, flags, bytes, out);
+                if live.ended || result.is_err() {
+                    live.messages = DuplexMessages::default();
+                }
+                result
+            }
         })
     }
 

@@ -346,7 +346,7 @@ fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin(
         &mut sideband,
         p::FROM_CLIENT,
         0,
-        p::P_TEXT,
+        p::P_TEXT | p::P_FIN,
         br#"{"type":"response.create","response":{"max_output_tokens":500}}"#,
         &mut |out| {
             if let PlaneOut::UpMsg { bytes, .. } = out {
@@ -476,7 +476,7 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
                     &mut session,
                     p::FROM_CLIENT,
                     CLIENT_EXCHANGE,
-                    p::P_TEXT,
+                    p::P_TEXT | p::P_FIN,
                     &frame,
                     &mut |_| {},
                 )
@@ -724,16 +724,16 @@ fn gemini_frames(settings: &[u8], flags: u32, messages: &[&[u8]]) -> Vec<serde_j
     gemini_messages(
         settings,
         flags,
-        p::FROM_CLIENT,
-        messages.iter().map(|frame| (p::P_TEXT, *frame)),
+        messages
+            .iter()
+            .map(|frame| (p::FROM_CLIENT, p::P_TEXT | p::P_FIN, *frame)),
     )
 }
 
 fn gemini_messages<'a>(
     settings: &[u8],
     flags: u32,
-    from: u32,
-    messages: impl IntoIterator<Item = (u32, &'a [u8])>,
+    messages: impl IntoIterator<Item = (u32, u32, &'a [u8])>,
 ) -> Vec<serde_json::Value> {
     use busbar_plugin_abi::plane as p;
     use busbar_plugin_test::{PlaneOut, TargetIn};
@@ -762,51 +762,66 @@ fn gemini_messages<'a>(
     let mut head = Reply::new();
     head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
         .expect("status");
-    let mut frames = Vec::new();
-    let mut observe = |out: PlaneOut<'_>| match out {
-        PlaneOut::UpMsg { bytes, .. } if from == p::FROM_CLIENT => {
-            frames.push(serde_json::from_slice(bytes).expect("upstream JSON"));
-        }
-        PlaneOut::Msg { flags, bytes } if from == p::FROM_UPSTREAM => {
-            assert_eq!(flags, p::MSG_TEXT | p::MSG_FIN);
-            frames.push(serde_json::from_slice(bytes).expect("caller JSON"));
-        }
-        _ => {}
-    };
     port.piece(
         &mut session,
         p::FROM_UPSTREAM,
         0,
         p::P_HEAD,
         head.as_bytes(),
-        &mut observe,
+        &mut |_| {},
     )
     .expect("accepted socket");
 
-    for (piece_flags, message) in messages {
-        port.piece(&mut session, from, 0, piece_flags, message, &mut observe)
-            .expect("session frame");
+    let mut frames = Vec::new();
+    for (from, flags, message) in messages {
+        port.piece(&mut session, from, 0, flags, message, &mut |out| {
+            assert_ne!(flags & p::P_FIN, 0, "an unfinished message produced output");
+            match out {
+                PlaneOut::UpMsg { flags, bytes } if from == p::FROM_CLIENT => {
+                    assert_eq!(flags, p::MSG_TEXT | p::MSG_FIN);
+                    frames.push(serde_json::from_slice(bytes).expect("upstream JSON"));
+                }
+                PlaneOut::Msg { flags, bytes } if from == p::FROM_UPSTREAM => {
+                    assert_eq!(flags, p::MSG_TEXT | p::MSG_FIN);
+                    frames.push(serde_json::from_slice(bytes).expect("caller JSON"));
+                }
+                _ => {}
+            }
+        })
+        .expect("session frame");
     }
     port.end(session, &mut |_| {}).expect("release session");
     frames
 }
 
 #[test]
-fn gemini_text_and_binary_json_relay_as_text_and_non_text_binary_is_skipped() {
+fn gemini_reassembles_both_directions_before_relaying_text_or_binary_json() {
     use busbar_plugin_abi::plane as p;
-    let event = br#"{"usageMetadata":{"promptTokenCount":3,"responseTokenCount":2}}"#;
+    let provider = r#"{"usageMetadata":{"promptTokenCount":3},"label":"café"}"#.as_bytes();
+    let caller = r#"{"setup":{"model":"models/café"}}"#.as_bytes();
+    let split = |frame: &[u8]| frame.iter().position(|byte| *byte == 0xc3).unwrap() + 1;
+    let (provider_start, provider_end) = provider.split_at(split(provider));
+    let (caller_start, caller_end) = caller.split_at(split(caller));
     let frames = gemini_messages(
         SETTINGS,
         0,
-        p::FROM_UPSTREAM,
         [
-            (p::P_TEXT, event.as_slice()),
-            (p::P_BINARY, &[0xff][..]),
-            (p::P_BINARY, event.as_slice()),
+            (p::FROM_UPSTREAM, p::P_BINARY, provider_start),
+            (p::FROM_CLIENT, p::P_TEXT, caller_start),
+            (p::FROM_UPSTREAM, p::P_BINARY | p::P_FIN, provider_end),
+            (p::FROM_CLIENT, p::P_TEXT | p::P_FIN, caller_end),
+            (p::FROM_UPSTREAM, p::P_BINARY, b"{".as_slice()),
+            (p::FROM_UPSTREAM, p::P_BINARY | p::P_FIN, &[0xff][..]),
+            (p::FROM_UPSTREAM, p::P_TEXT | p::P_FIN, provider),
+            (p::FROM_UPSTREAM, p::P_BINARY | p::P_FIN, provider),
         ],
     );
-    let expected: serde_json::Value = serde_json::from_slice(event).unwrap();
-    assert_eq!(frames, [expected.clone(), expected]);
+    let expected: serde_json::Value = serde_json::from_slice(provider).unwrap();
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[0], expected);
+    assert_eq!(frames[1]["setup"]["model"], "models/gemini-live");
+    assert_eq!(frames[2], expected);
+    assert_eq!(frames[3], expected);
 }
 
 #[test]
@@ -1101,7 +1116,7 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     &mut session,
                     p::FROM_CLIENT,
                     0,
-                    p::P_TEXT,
+                    p::P_TEXT | p::P_FIN,
                     start,
                     &mut |_| {},
                 )
@@ -1110,13 +1125,30 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
 
         let mut open_seconds = Vec::new();
         for _ in 0..2 {
+            let tail = if door == Door::Sdp {
+                // Each RTC data-channel delivery from this transport is a whole message.
+                frame.as_slice()
+            } else {
+                let (prefix, tail) = frame.split_at(frame.len() / 2);
+                plane
+                    .piece(
+                        &mut session,
+                        p::FROM_CLIENT,
+                        exchange,
+                        p::P_TEXT,
+                        prefix,
+                        &mut |_| panic!("unfinished audio produced an output"),
+                    )
+                    .expect("first half of audio");
+                tail
+            };
             plane
                 .piece(
                     &mut session,
                     p::FROM_CLIENT,
                     exchange,
-                    p::P_TEXT,
-                    &frame,
+                    p::P_TEXT | p::P_FIN,
+                    tail,
                     &mut |out| {
                         if let PlaneOut::Usage {
                             class: "audio_seconds_in",
@@ -1139,7 +1171,7 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     &mut session,
                     p::FROM_UPSTREAM,
                     0,
-                    p::P_TEXT,
+                    p::P_TEXT | p::P_FIN,
                     br#"{"usageMetadata":{"responseTokenCount":7,"totalTokenCount":7}}"#,
                     &mut |out| assert!(!matches!(out, PlaneOut::Usage { .. })),
                 )
@@ -1176,7 +1208,7 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 &mut session,
                 p::FROM_CLIENT,
                 exchange,
-                p::P_TEXT,
+                p::P_TEXT | p::P_FIN,
                 &frame,
                 &mut |out| match out {
                     PlaneOut::UpMsg { .. } | PlaneOut::ExMsg { .. } => relayed += 1,
