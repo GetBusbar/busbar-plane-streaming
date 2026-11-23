@@ -156,7 +156,7 @@ pub fn locked_for(
 
 /// The session over its door's codec.
 #[derive(Debug)]
-enum Unit {
+pub(crate) enum Unit {
     Translated(Box<crate::dialect::Duplex>),
     /// The OpenAI Realtime far end (the sideband, telephony and plain realtime sockets, and the
     /// browser's call busbar terminates, its events on the call's data channel).
@@ -175,13 +175,24 @@ macro_rules! each {
     };
 }
 
+/// The screened facts of a delivery whose frames reached the client.
+fn state_output(
+    delivery: &crate::dialect::output::Delivery,
+    out: &mut Out<'_>,
+) -> Result<(), Full> {
+    if !delivery.facts.bytes().is_empty() {
+        out.put(t::OUTPUT, delivery.facts.bytes())?;
+    }
+    if delivery.unread {
+        out.put(t::OUTPUT_UNREAD, &[])?;
+    }
+    Ok(())
+}
+
 impl Unit {
     /// A session of `door` locked to `locked` (the sideband's mirrors its call: `open_for`).
     fn open(door: Door, locked: SessionConfig) -> Unit {
-        match door {
-            Door::Gemini => Unit::Gemini(SessionUnit::open_for(GeminiLiveCodec, locked, door)),
-            _ => Unit::Realtime(SessionUnit::open_for(OpenAiRealtimeCodec, locked, door)),
-        }
+        Self::for_provider(door, door, locked, Default::default())
     }
 }
 
@@ -226,6 +237,7 @@ struct Live {
     entry: String,
     drops: crate::ir::seam::Drops,
     door: Door,
+    far: Door,
     /// The session params, locked at the open (the unit is built per attempt, over the wire model).
     locked: SessionConfig,
     unit: Option<Unit>,
@@ -1114,6 +1126,7 @@ impl Streaming {
                 entry: crate::cold::owned(entry),
                 drops: crate::ir::seam::Drops::default(),
                 door,
+                far: door,
                 locked,
                 unit: None,
                 attach: attach.map(|(call, _)| call),
@@ -1496,9 +1509,22 @@ impl Streaming {
                 let Some(unit) = live.unit.as_mut() else {
                     return Ok(());
                 };
+                // A gated caller frame is screened whole: its fragments are held until the last.
+                let gated;
+                let frame: &[u8] = match &mut live.output {
+                    Some(output) => match output.caller_message(bytes, flags & p::P_FIN != 0) {
+                        Some(Some(frame)) => {
+                            gated = frame;
+                            &*gated
+                        }
+                        Some(None) => return Ok(()),
+                        None => return Self::end_live(h, live, Some(("policy_blocked", 0)), out),
+                    },
+                    None => bytes,
+                };
                 if let Err(reason) = crate::dialect::check_selection(
                     live.door,
-                    bytes,
+                    frame,
                     &live.entry,
                     live.locked.model.as_deref().unwrap_or(&live.entry),
                 ) {
@@ -1514,33 +1540,22 @@ impl Streaming {
                     live.ended = true;
                     return finish(out).map_err(Fail::from);
                 }
-                let ended = if let Some(output) = &mut live.output {
-                    let frame = match output.caller_message(bytes, flags & p::P_FIN != 0) {
-                        Some(Some(frame)) => frame,
-                        Some(None) => return Ok(()),
-                        None => return Self::end_live(h, live, Some(("policy_blocked", 0)), out),
-                    };
-                    let mut sent = false;
-                    let mut writer = PieceWriter::new(
-                        out,
-                        |o, frame: &[u8]| {
-                            sent = true;
-                            to_far(o, frame)
-                        },
-                        to_client,
-                    );
-                    let ended = each!(unit, |u| u.caller_piece_into(&frame, &mut writer));
-                    writer.result?;
-                    if sent {
-                        output.gate.caller(&frame);
+                let mut sent = false;
+                let mut writer = PieceWriter::new(
+                    out,
+                    |o, frame: &[u8]| {
+                        sent = true;
+                        to_far(o, frame)
+                    },
+                    to_client,
+                );
+                let ended = each!(unit, |u| u.caller_piece_into(frame, &mut writer));
+                writer.result?;
+                if sent {
+                    if let Some(output) = &mut live.output {
+                        output.gate.caller(frame);
                     }
-                    ended
-                } else {
-                    let mut writer = PieceWriter::new(out, to_far, to_client);
-                    let ended = each!(unit, |u| u.caller_piece_into(bytes, &mut writer));
-                    writer.result?;
-                    ended
-                };
+                }
                 if live.configure_at.is_some()
                     && matches!(unit,Unit::Translated(b) if !b.needs_configure())
                 {
@@ -1603,6 +1618,7 @@ impl Streaming {
                 live.accepted = true;
                 crate::dialect::note_locked(
                     live.door,
+                    live.far.provider().expect("a socket has a provider"),
                     &self.cfg.session,
                     &live.locked,
                     &mut live.drops,
@@ -1632,6 +1648,14 @@ impl Streaming {
                     Self::end_live(h, live, Some(("policy_blocked", 0)), out)?;
                 } else {
                     Self::live_usage(live, out)?;
+                    if live
+                        .unit
+                        .as_ref()
+                        .is_some_and(|unit| each!(unit, |u| u.closed()))
+                    {
+                        live.ended = true;
+                        finish(out)?;
+                    }
                 }
             }
             p::FROM_UPSTREAM if message => {
@@ -1641,7 +1665,7 @@ impl Streaming {
                 let mut writer = PieceWriter::new(out, to_far, to_client);
                 each!(unit, |u| u.far_end_piece_into(bytes, &mut writer));
                 writer.result?;
-                let ended = matches!(unit,Unit::Translated(b) if b.closed());
+                let ended = each!(unit, |u| u.closed());
                 Self::live_usage(live, out)?;
                 if ended {
                     live.ended = true;
@@ -1742,7 +1766,30 @@ impl Streaming {
         let Some(frame) = message else {
             return Ok(true);
         };
-        each!(unit, |u| u.meter_output(&frame));
+        if let Unit::Translated(bridge) = unit {
+            // The bridge meters the far end's frame on arrival; the gate screens what it
+            // renders for the caller, in the caller's dialect, before any of it is sent.
+            let mut rendered = Vec::new();
+            let mut writer = PieceWriter::new(out, to_far, |_: &mut Out<'_>, frame: &[u8]| {
+                rendered.push(frame.to_vec());
+                Ok(())
+            });
+            bridge.far_end_piece_into(&frame, &mut writer);
+            writer.result?;
+            for frame in &rendered {
+                let Some(delivery) = output.gate.read(frame) else {
+                    return Ok(false);
+                };
+                for frame in &delivery.frames {
+                    to_client(out, frame)?;
+                }
+                if !delivery.frames.is_empty() {
+                    state_output(&delivery, out)?;
+                }
+            }
+            return Ok(true);
+        }
+        unit.meter_output(&frame);
         let Some(delivery) = output.gate.read(&frame) else {
             return Ok(false);
         };
@@ -1753,7 +1800,7 @@ impl Streaming {
                 to_client(o, frame)
             });
             for frame in &delivery.frames {
-                each!(unit, |u| u.deliver_output(frame, &mut writer));
+                unit.deliver_output(frame, &mut writer);
             }
             writer.result?;
         }
@@ -1764,19 +1811,14 @@ impl Streaming {
                 sent = true;
                 to_client(o, frame)
             });
-            each!(unit, |u| u.output_mark(&mut writer));
+            unit.output_mark(&mut writer);
             writer.result?;
             if !sent {
                 return Ok(false);
             }
         }
         if sent {
-            if !delivery.facts.bytes().is_empty() {
-                out.put(t::OUTPUT, delivery.facts.bytes())?;
-            }
-            if delivery.unread {
-                out.put(t::OUTPUT_UNREAD, &[])?;
-            }
+            state_output(&delivery, out)?;
         }
         Ok(true)
     }
@@ -1883,7 +1925,9 @@ impl Plane for Streaming {
         }
         // The output gate screens the far end's frames in the caller's own dialect, so a gated
         // session is never bridged to a far end of another dialect.
-        if session_lock.output_transcription && door.provider() != Some(target.dialect.get()) {
+        if session_lock.output_transcription
+            && crate::dialect::translated(door, target.dialect.get())
+        {
             return Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 GATED_TRANSLATION_TEXT,
@@ -1905,18 +1949,22 @@ impl Plane for Streaming {
         match &mut s.state {
             State::Live(live) => {
                 let far = crate::dialect::far_door(live.door, target.dialect.get());
+                live.far = far;
                 let mut lock = live.locked.clone();
                 lock.voice = self.selection.voice(far).map(crate::cold::owned);
-                // A retried attempt starts a fresh output window, as the first attempt did.
-                if live.locked.output_transcription && live.unit.is_some() {
-                    live.output = Some(Box::new(SocketOutput::new(live.door)));
-                }
-                live.unit = Some(if far != live.door {
+                if far != live.door {
                     crate::dialect::project_lock(&mut lock)?;
-                    Unit::Translated(Box::new(crate::dialect::Duplex::new(lock, self.cfg.bridge)))
-                } else {
-                    Unit::open(live.door, lock)
-                });
+                }
+                live.unit = Some(Unit::for_provider(live.door, far, lock, self.cfg.bridge));
+                // Each attempt screens its own far end's output: a translated unit hands the
+                // gate frames already in the caller's dialect, any other its far end's own.
+                if live.locked.output_transcription {
+                    let screened = match &live.unit {
+                        Some(Unit::Translated(_)) => live.door,
+                        _ => far,
+                    };
+                    live.output = Some(Box::new(SocketOutput::new(screened)));
+                }
                 live.accepted = false;
                 live.refused_attempt = false;
                 let model = live.locked.model.as_deref();

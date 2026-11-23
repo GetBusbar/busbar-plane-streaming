@@ -45,6 +45,7 @@ foldhash = { workspace = true }
 # escaped strings out in one bump arena made for that read and released with it.
 bumpalo = { workspace = true, features = ["collections"] }
 
+# The bridge decodes and re-encodes audio when the two rates differ.
 base64 = { workspace = true }
 
 [dev-dependencies]

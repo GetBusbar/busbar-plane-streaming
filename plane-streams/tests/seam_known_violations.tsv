@@ -16,11 +16,9 @@ door.rs	assert_eq!(Door::Twilio.caller(), CALLER_SIGNED);
 door.rs	const GEMINI_SOCKET_PATH: &str =
 plane.rs	(crate::provider::GEMINI_LIVE, Some("x-goog-api-key")),
 plane.rs	(crate::provider::OPENAI_REALTIME, None),
-plane.rs	Door::Gemini => Unit::Gemini(SessionUnit::open_for(GeminiLiveCodec, locked, door)),
 plane.rs	Gemini(SessionUnit<GeminiLiveCodec>),
 plane.rs	Realtime(SessionUnit<OpenAiRealtimeCodec>),
 plane.rs	Unit::Gemini($u) => $body,
-plane.rs	_ => Unit::Realtime(SessionUnit::open_for(OpenAiRealtimeCodec, locked, door)),
 plane.rs	crate::provider::GEMINI_LIVE,
 plane.rs	crate::provider::OPENAI_REALTIME,
 plane.rs	if door == Door::Gemini {
@@ -31,7 +29,6 @@ plane.rs	use crate::codec::ir::codec::OpenAiRealtimeCodec;
 plane.rs	use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 plane.rs	} else if door != Door::Gemini {
 reply.rs	pub const GEMINI_EGRESS: &str = "gemini_live";
-session_unit.rs	let mut session = Self::open(codec, locked, door == Door::Twilio);
 splice.rs	config::gemini_configure_rule(locked)
 splice.rs	config::gemini_locked_frame_into(locked, (&mut *out).writer())?;
 splice.rs	impl LockedKeys for GeminiLiveCodec {

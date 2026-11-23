@@ -203,7 +203,7 @@ pub fn down<'f>(
             &["item"],
         ),
         "response.output_text.delta" | "response.output_text.done" => text_or_call(value, kind)?,
-        "response.output_audio.delta" => (
+        "response.output_audio.delta" | "response.audio.delta" => (
             Down::AudioDelta {
                 position,
                 chunk: Chunk {

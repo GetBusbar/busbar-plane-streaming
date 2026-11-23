@@ -1,6 +1,7 @@
 //! Twilio media rendering preserves the serializer's wire bytes.
 
-use crate::codec::topology::twilio::TwilioEnvelope;
+use crate::dialect::twilio_media_streams::{write::Envelope, FORMAT};
+use crate::ir::event::{Chunk, Payload};
 
 /// The identifier a `start` event binds, in the shape this dialect mints them.
 const SID: &str = "MZ18ad3ab5a668481ce02b83e7395059f0";
@@ -70,25 +71,18 @@ fn the_rendered_envelope_is_the_one_the_serializer_produced() {
     ];
     for sid in [SID, "", "a\"b\\c", "sid with spaces", "sid-ünïcode"] {
         for payload in &payloads {
-            let mut out = Vec::new();
-            TwilioEnvelope::encode_media_into(&mut out, sid, payload);
-            assert_eq!(
-                out,
-                reference(sid, payload),
-                "the envelope for {sid:?} with {} payload bytes moved",
-                payload.len()
-            );
-            assert_eq!(
-                TwilioEnvelope::encode_media(sid, payload),
-                out,
-                "the owning form and the rendering form disagree for {sid:?}"
-            );
-            let expected = out.clone();
-            TwilioEnvelope::encode_media_into(&mut out, sid, payload);
-            assert_eq!(
-                out, expected,
-                "a reused buffer renders the same bytes a fresh one does"
-            );
+            let mut out = bytes::BytesMut::new();
+            let envelope = Envelope::new(sid, &mut out);
+            let data = crate::media::base64_encode(payload);
+            let chunk = Chunk {
+                format: FORMAT,
+                payload: Payload::Base64(&data),
+            };
+            for _ in 0..2 {
+                out.clear();
+                assert_eq!(envelope.media(chunk, &mut out), Some(payload.len()));
+                assert_eq!(&out[..], reference(sid, payload), "wire bytes for {sid:?}");
+            }
         }
     }
 }

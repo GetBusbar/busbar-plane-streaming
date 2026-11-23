@@ -1,0 +1,82 @@
+{
+  "id": "carrier_live",
+  "op": "session",
+  "caller": {
+    "twilio_media_streams": {
+      "transport": "ws",
+      "error": {
+        "kind": "/error/type",
+        "words": "/error/message"
+      },
+      "whole": {
+        "path": "/twilio/call-1",
+        "headers": {
+          "X-Twilio-Signature": "{twilio_signature}"
+        },
+        "session": [
+          {"send":{"event":"connected","protocol":"Call","version":"1.0.0"}},
+          {"send":{"event":"start","sequenceNumber":"1","start":{"accountSid":"ACXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","callSid":"CAXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","tracks":["inbound"],"mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}},"streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"}},
+          {"send":{"event":"mark","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","mark":{"name":"played"}}},
+          {"send":{"event":"dtmf","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","dtmf":{"digit":"5"}}},
+          {"send":{"event":"media","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","media":{"payload":"//////////8="}}},
+          {"await":{"pointer":"/mark/name","value":"1:8"}},
+          {"await":{"pointer":"/event","value":"clear"}}
+        ]
+      }
+    }
+  },
+  "upstream": {
+    "gemini_live": {
+      "transport": "ws",
+      "whole": {
+        "route": "GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        "session": [
+          {"await":{"pointer":"/setup/model","value":"models/gemini-live-test"}},
+          {"send":{"setupComplete":{}}},
+          {"await":{"pointer":"/realtimeInput/audio/mimeType","value":"audio/pcm;rate=16000"}},
+          {"send":{"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}]}}}},
+          {"send":{"toolCall":{"functionCalls":[{"id":"function-call-14582213604383","name":"get_weather","args":{"city":"Paris"}}]}}},
+          {"send":{"usageMetadata":{"promptTokenCount":140,"responseTokenCount":80,"totalTokenCount":220,"promptTokensDetails":[{"modality":"TEXT","tokenCount":40},{"modality":"AUDIO","tokenCount":100}],"responseTokensDetails":[{"modality":"AUDIO","tokenCount":80}]}}},
+          {"send":{"serverContent":{"interrupted":true}}}
+        ]
+      }
+    }
+  },
+  "facts": [
+    {"id":"mark","on":"request","at":{"twilio_media_streams":"/frames/2"}},
+    {"id":"dtmf","on":"request","at":{"twilio_media_streams":"/frames/3"}},
+    {"id":"connected","on":"request","at":{"twilio_media_streams":"/frames/0"}},
+    {"id":"start","on":"request","at":{"twilio_media_streams":"/frames/1"}},
+    {"id":"media.streamSid","on":"request","at":{"twilio_media_streams":"/frames/4/streamSid"}},
+    {"id":"audio_in_event","on":"request","at":{"twilio_media_streams":"/frames/4/event","gemini_live":"/frames/1/realtimeInput/audio/mimeType"},"value":{"gemini_live":"audio/pcm;rate=16000"}},
+    {"id":"audio_in","on":"request","at":{"gemini_live":"/frames/1/realtimeInput/audio/data","twilio_media_streams":"/frames/4/media/payload"},"value":{"gemini_live":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}},
+    {"id":"audio_out","on":"answer","at":{"gemini_live":"/frames/1/serverContent/modelTurn/parts/0/inlineData/data","twilio_media_streams":"/frames/0/media/payload"},"value":{"twilio_media_streams":"//////////8="}},
+    {"id":"function_call","on":"answer","at":{"gemini_live":"/frames/2/toolCall/functionCalls/0/name"}},
+    {"id":"truncate","on":"answer","at":{"gemini_live":"/frames/4/serverContent/interrupted"}},
+    {"id":"barge_in","on":"answer","at":{"gemini_live":"/frames/4/serverContent/interrupted","twilio_media_streams":"/frames/2/event"},"value":{"gemini_live":true,"twilio_media_streams":"clear"}}
+  ],
+  "set": {
+    "gemini_live": [
+      {
+        "at": "/frames/0",
+        "why": "Twilio start triggers the provider setup with the member model and the operator’s session lock (docs/voice.md, Telephony)"
+      }
+    ]
+  },
+  "dropped": [
+    {"fact":"truncate","caller":"twilio_media_streams","upstream":"gemini_live","doc":"docs/voice.md","says":"Unplayed audio stays in Gemini’s conversation context.","audit":"streams.request_unrepresentable"},
+    {"fact":"mark","caller":"twilio_media_streams","upstream":"gemini_live","doc":"docs/voice.md","says":"On Gemini Live, an unrecognized carrier mark emits one `mark on gemini_live` degraded audit row per session.","audit":"streams.request_unrepresentable"},
+    {"fact":"dtmf","caller":"twilio_media_streams","upstream":"gemini_live","doc":"docs/voice.md","says":"A carrier keypress emits one `dtmf on gemini_live` degraded audit row per session.","audit":"streams.request_unrepresentable"},
+    {"fact":"connected","caller":"twilio_media_streams","upstream":"gemini_live","doc":"docs/voice.md","says":"The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.","audit":"streams.request_unrepresentable"},
+    {"fact":"start","caller":"twilio_media_streams","upstream":"gemini_live","doc":"docs/voice.md","says":"The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.","audit":"streams.request_unrepresentable"},
+    {"fact":"media.streamSid","caller":"twilio_media_streams","upstream":"gemini_live","doc":"docs/voice.md","says":"A `media` frame's `streamSid` names the call and is read by the plane; only its `media.payload` is sent to the provider.","audit":"streams.request_unrepresentable"},
+    {"fact":"function_call","caller":"twilio_media_streams","upstream":"gemini_live","doc":"docs/voice.md","says":"An unsolicited Gemini tool call is metered and emits one `function_call from gemini_live` degraded audit row. The carrier receives no tool payload.","audit":"streams.response_unrepresentable"}
+  ],
+  "units": {
+    "audio_tokens_in": 100,
+    "audio_tokens_out": 80,
+    "text_tokens_in": 40,
+    "audio_seconds_in": 1,
+    "tool_calls": 1
+  }
+}

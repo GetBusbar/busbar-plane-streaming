@@ -330,6 +330,9 @@ impl Turn {
             self.finish(&mut out)?;
             out.frames.append(&mut boundaries);
             out.facts.text("control", "turn_end")?;
+            // A media-only caller renders no frame of the boundary: its transcript is screened
+            // at a playback checkpoint instead.
+            out.checkpoint = true;
         }
         Some(out)
     }

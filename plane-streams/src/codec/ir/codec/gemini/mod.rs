@@ -305,6 +305,7 @@ fn read_server<'l, 'a>(
 }
 
 impl DuplexReader for GeminiLiveCodec {
+    const DIALECT: &'static str = crate::provider::GEMINI_LIVE;
     /// A frame that names usage, a tool call or server content (which may end the turn) is the
     /// one read whole.
     const METERED_MEMBERS: &'static [&'static str] = &[

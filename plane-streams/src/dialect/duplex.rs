@@ -84,10 +84,7 @@ impl Duplex {
         }
     }
     fn loss(&mut self, path: &'static str, direction: Direction, to: &mut dyn Carry) {
-        let (ingress, egress) = match direction {
-            Direction::Request => (OPENAI_REALTIME, GEMINI_LIVE),
-            Direction::Response => (GEMINI_LIVE, OPENAI_REALTIME),
-        };
+        let (ingress, egress) = (OPENAI_REALTIME, GEMINI_LIVE);
         if let Some(d) = self
             .drops
             .scope(Seam {
