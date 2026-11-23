@@ -694,7 +694,14 @@ impl TwilioBridge {
         self.out
             .reserve(envelope.media_prefix.len() + audio.len() + MEDIA_SUFFIX.len());
         self.out.put_slice(&envelope.media_prefix);
-        self.out.put_slice(audio.as_bytes());
+        // The base64 reader accepts folded data. The carrier payload is plain base64.
+        if audio.bytes().any(|b| b.is_ascii_whitespace()) {
+            for digit in audio.bytes().filter(|b| !b.is_ascii_whitespace()) {
+                self.out.put_u8(digit);
+            }
+        } else {
+            self.out.put_slice(audio.as_bytes());
+        }
         self.out.put_slice(MEDIA_SUFFIX);
         to.caller(&self.out);
         self.out.clear();
