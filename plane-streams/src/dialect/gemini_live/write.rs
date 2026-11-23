@@ -3,7 +3,7 @@
 
 //! Reconstruct Live frames into the session's reusable output buffer.
 
-use super::{Fact, Frame, Piece};
+use super::{Fact, Frame, Piece, SourceMime};
 use crate::ir::event::*;
 use bytes::{BufMut, BytesMut};
 
@@ -13,10 +13,15 @@ pub struct Unrepresentable;
 
 enum Value<'f> {
     String(&'f str),
+    PcmRate { original: &'f str, rate: u32 },
     Raw(&'f [u8]),
 }
 
-fn payload<'f>(chunk: Chunk<'f>, up: bool) -> Result<Value<'f>, Unrepresentable> {
+fn audio_value<'f>(
+    chunk: Chunk<'f>,
+    up: bool,
+    source_mime: Option<SourceMime<'f>>,
+) -> Result<Value<'f>, Unrepresentable> {
     let rate = if up {
         matches!(chunk.format.rate, 16000 | 24000)
     } else {
@@ -25,12 +30,44 @@ fn payload<'f>(chunk: Chunk<'f>, up: bool) -> Result<Value<'f>, Unrepresentable>
     if chunk.format.encoding != "pcm_s16le" || chunk.format.channels != 1 || !rate {
         return Err(Unrepresentable);
     }
+    if let Some(source) = source_mime {
+        if !source.has_data && !matches!(chunk.payload, Payload::Base64("")) {
+            return Err(Unrepresentable);
+        }
+        return Ok(if source.rate == chunk.format.rate {
+            Value::String(source.text)
+        } else {
+            Value::PcmRate {
+                original: source.text,
+                rate: chunk.format.rate,
+            }
+        });
+    }
     match chunk.payload {
         Payload::Base64(text) => Ok(Value::String(text)),
         Payload::Raw(_) => Err(Unrepresentable),
     }
 }
-fn part<'f>(item: &'f Item<'f>, field: Fact, up: bool) -> Result<Value<'f>, Unrepresentable> {
+fn media_value<'f>(
+    blob: &Blob<'f>,
+    source_has_data: Option<bool>,
+) -> Result<Value<'f>, Unrepresentable> {
+    if super::is_audio(blob.mime_type) || blob.uri.is_some() {
+        return Err(Unrepresentable);
+    }
+    if let Some(had_data) = source_has_data {
+        if had_data != blob.payload.is_some() {
+            return Err(Unrepresentable);
+        }
+        Ok(Value::String(blob.mime_type))
+    } else {
+        match blob.payload {
+            Some(Payload::Base64(data)) => Ok(Value::String(data)),
+            _ => Err(Unrepresentable),
+        }
+    }
+}
+fn part<'f>(item: &'f Item<'f>, field: Fact<'f>, up: bool) -> Result<Value<'f>, Unrepresentable> {
     match field {
         Fact::Role => item.role.map(Value::String).ok_or(Unrepresentable),
         Fact::PartId(i) => match item.parts.get(i) {
@@ -54,8 +91,25 @@ fn part<'f>(item: &'f Item<'f>, field: Fact, up: bool) -> Result<Value<'f>, Unre
             Some(Part::Text { text, .. }) => Ok(Value::String(text)),
             _ => Err(Unrepresentable),
         },
-        Fact::PartAudio(i) => match item.parts.get(i) {
-            Some(Part::Audio { chunk, .. }) => payload(*chunk, up),
+        Fact::PartAudio(i) | Fact::PartAudioMime(i, _) => match item.parts.get(i) {
+            Some(Part::Audio { chunk, .. }) => audio_value(
+                *chunk,
+                up,
+                match field {
+                    Fact::PartAudioMime(_, rate) => Some(rate),
+                    _ => None,
+                },
+            ),
+            _ => Err(Unrepresentable),
+        },
+        Fact::PartMedia(i) | Fact::PartMediaMime(i, _) => match item.parts.get(i) {
+            Some(Part::Media(blob)) => media_value(
+                blob,
+                match field {
+                    Fact::PartMediaMime(_, has_data) => Some(has_data),
+                    _ => None,
+                },
+            ),
             _ => Err(Unrepresentable),
         },
         Fact::PartName(i) => match item.parts.get(i) {
@@ -72,7 +126,7 @@ fn part<'f>(item: &'f Item<'f>, field: Fact, up: bool) -> Result<Value<'f>, Unre
         _ => Err(Unrepresentable),
     }
 }
-fn patch<'f>(patch: &'f SessionPatch<'f>, field: Fact) -> Result<Value<'f>, Unrepresentable> {
+fn patch<'f>(patch: &'f SessionPatch<'f>, field: Fact<'f>) -> Result<Value<'f>, Unrepresentable> {
     let text = match field {
         Fact::Model => patch.model,
         Fact::Instructions => patch.instructions,
@@ -115,7 +169,7 @@ fn patch<'f>(patch: &'f SessionPatch<'f>, field: Fact) -> Result<Value<'f>, Unre
         _ => Err(Unrepresentable),
     }
 }
-fn call<'f>(call: &'f ToolCall<'f>, field: Fact) -> Result<Value<'f>, Unrepresentable> {
+fn call<'f>(call: &'f ToolCall<'f>, field: Fact<'f>) -> Result<Value<'f>, Unrepresentable> {
     match field {
         Fact::CallId => call.call_id.map(Value::String).ok_or(Unrepresentable),
         Fact::CallName => call.name.map(Value::String).ok_or(Unrepresentable),
@@ -126,7 +180,7 @@ fn call<'f>(call: &'f ToolCall<'f>, field: Fact) -> Result<Value<'f>, Unrepresen
         _ => Err(Unrepresentable),
     }
 }
-fn result<'f>(result: &'f ToolResult<'f>, field: Fact) -> Result<Value<'f>, Unrepresentable> {
+fn result<'f>(result: &'f ToolResult<'f>, field: Fact<'f>) -> Result<Value<'f>, Unrepresentable> {
     match field {
         Fact::ResultId => Ok(Value::String(result.call_id)),
         Fact::ResultName => result.name.map(Value::String).ok_or(Unrepresentable),
@@ -137,15 +191,24 @@ fn result<'f>(result: &'f ToolResult<'f>, field: Fact) -> Result<Value<'f>, Unre
         _ => Err(Unrepresentable),
     }
 }
-fn up_value<'f>(kind: &'f Up<'f>, index: usize, field: Fact) -> Result<Value<'f>, Unrepresentable> {
+fn up_value<'f>(
+    kind: &'f Up<'f>,
+    index: usize,
+    field: Fact<'f>,
+) -> Result<Value<'f>, Unrepresentable> {
     let Up::Batch(events) = kind else {
         return Err(Unrepresentable);
     };
     match events.get(index).ok_or(Unrepresentable)? {
         Up::Text(text) if matches!(field, Fact::Text) => Ok(Value::String(text)),
-        Up::Audio(chunk) if matches!(field, Fact::Audio) => payload(*chunk, true),
-        Up::Video(blob) if matches!(field, Fact::Video) => match blob.payload {
-            Some(Payload::Base64(text)) => Ok(Value::String(text)),
+        Up::Audio(chunk) => match field {
+            Fact::Audio => audio_value(*chunk, true, None),
+            Fact::AudioMime(rate) => audio_value(*chunk, true, Some(rate)),
+            _ => Err(Unrepresentable),
+        },
+        Up::Video(blob) => match field {
+            Fact::Video => media_value(blob, None),
+            Fact::VideoMime { has_data } => media_value(blob, Some(has_data)),
             _ => Err(Unrepresentable),
         },
         Up::AudioStreamEnd | Up::Respond(_) if matches!(field, Fact::Flag) => {
@@ -160,7 +223,7 @@ fn up_value<'f>(kind: &'f Up<'f>, index: usize, field: Fact) -> Result<Value<'f>
 fn down_value<'f>(
     kind: &'f Down<'f>,
     index: usize,
-    field: Fact,
+    field: Fact<'f>,
 ) -> Result<Value<'f>, Unrepresentable> {
     let Down::Batch(events) = kind else {
         return Err(Unrepresentable);
@@ -197,7 +260,7 @@ fn down_value<'f>(
 fn render<'f>(
     pieces: &'f [Piece<'f>],
     output: &mut BytesMut,
-    mut fact: impl FnMut(usize, Fact) -> Result<Value<'f>, Unrepresentable>,
+    mut fact: impl FnMut(usize, Fact<'f>) -> Result<Value<'f>, Unrepresentable>,
 ) -> Result<(), Unrepresentable> {
     // Validate before writing: refusal leaves the reused output untouched.
     for piece in pieces {
@@ -212,6 +275,29 @@ fn render<'f>(
                 Value::String(text) => serde_json::to_writer((&mut *output).writer(), text)
                     .map_err(|_| Unrepresentable)?,
                 Value::Raw(raw) => output.extend_from_slice(raw),
+                Value::PcmRate { original, rate } => {
+                    // Keep unrelated MIME parameters when the session changes the rate.
+                    let mut parts = crate::codec::ir::media::mime_parts(original);
+                    let mut mime =
+                        String::from(parts.next().and_then(Result::ok).ok_or(Unrepresentable)?);
+                    for parameter in parts {
+                        let parameter = parameter.map_err(|()| Unrepresentable)?;
+                        if !parameter
+                            .split_once('=')
+                            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("rate"))
+                        {
+                            mime.push(';');
+                            mime.push_str(parameter);
+                        }
+                    }
+                    mime.push_str(if rate == 16000 {
+                        ";rate=16000"
+                    } else {
+                        ";rate=24000"
+                    });
+                    serde_json::to_writer((&mut *output).writer(), &mime)
+                        .map_err(|_| Unrepresentable)?;
+                }
             },
         }
     }

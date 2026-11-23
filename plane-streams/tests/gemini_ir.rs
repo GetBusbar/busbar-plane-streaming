@@ -15,13 +15,15 @@ pub mod counts {
         counter.with(|value| value.set(value.get() + 1));
     }
 }
+#[path = "../src/codec/ir/media.rs"]
+pub mod media;
 #[path = "../src/codec/ir/codec/peek.rs"]
 pub mod peek;
 #[path = "../src/codec/ir/usage.rs"]
 pub mod usage;
 pub mod codec {
     pub mod ir {
-        pub use crate::usage;
+        pub use crate::{media, usage};
         pub mod codec {
             pub use crate::peek;
         }
@@ -209,5 +211,134 @@ fn gemini_reference_messages_reconstruct() {
         json!({"setupComplete":{}}),
     ] {
         roundtrip(&value, false);
+    }
+}
+
+#[test]
+fn gemini_pcm_rate_uses_mime_parameters_and_tracks_converted_audio() {
+    let arena = Bump::new();
+    let mime = r#"Audio/PCM; profile="voice;rate=48000;with\"quote"; RATE = "24000";rate=24000"#;
+    let source = json!({"realtimeInput":{"audio":{"mimeType":mime,"data":"AA=="}}});
+    roundtrip(&source, true);
+    let bytes = serde_json::to_vec(&source).unwrap();
+    let mut frame = gemini_live::read::up(&bytes, &arena).unwrap();
+    let Up::Batch([Up::Audio(original)]) = &frame.event.kind else {
+        panic!("expected one PCM chunk");
+    };
+    assert_eq!(original.format.rate, 24000);
+    let mut converted = *original;
+    converted.format.rate = 16000;
+    converted.payload = event::Payload::Base64("AQ==");
+    frame.event.kind = Up::Batch(arena.alloc_slice_fill_iter([Up::Audio(converted)]));
+    frame.event.origin.bytes = &[];
+    let mut output = bytes::BytesMut::new();
+    gemini_live::write::up(&frame, &mut output).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output).unwrap(),
+        json!({"realtimeInput":{"audio":{"mimeType":r#"Audio/PCM; profile="voice;rate=48000;with\"quote";rate=16000"#,"data":"AQ=="}}})
+    );
+
+    for mime in [
+        r#"audio/pcm;profile="unterminated;rate=24000"#,
+        "audio/pcm;rate=16000;RATE=24000",
+        "audio/opus",
+        "audio/pcm;rate=0",
+    ] {
+        let blob = json!({"mimeType":mime,"data":"AA=="});
+        for frame in [
+            json!({"realtimeInput":{"mediaChunks":[&blob]}}),
+            json!({"clientContent":{"turns":[{"parts":[{"inlineData":&blob}]}]}}),
+        ] {
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            assert!(gemini_live::read::up(&bytes, &arena).is_none(), "{mime}");
+        }
+    }
+}
+
+#[test]
+fn gemini_non_audio_blobs_write_the_modeled_type_and_payload() {
+    let arena = Bump::new();
+    let blob = json!({"mimeType":"image/jpeg","data":"AA==","future":7});
+    let changed = event::Blob {
+        mime_type: "image/png",
+        payload: Some(event::Payload::Base64("AQ==")),
+        uri: None,
+    };
+    let expected = json!({"mimeType":"image/png","data":"AQ==","future":7});
+    for (source, expected) in [
+        (
+            json!({"realtimeInput":{"mediaChunks":[&blob]}}),
+            json!({"realtimeInput":{"mediaChunks":[&expected]}}),
+        ),
+        (
+            json!({"realtimeInput":{"video":&blob}}),
+            json!({"realtimeInput":{"video":&expected}}),
+        ),
+        (
+            json!({"clientContent":{"turns":[{"parts":[{"inlineData":&blob}]}]}}),
+            json!({"clientContent":{"turns":[{"parts":[{"inlineData":&expected}]}]}}),
+        ),
+    ] {
+        let bytes = serde_json::to_vec(&source).unwrap();
+        let mut frame = gemini_live::read::up(&bytes, &arena).unwrap();
+        let next = match &frame.event.kind {
+            Up::Batch([Up::Video(_)]) => Up::Video(changed),
+            Up::Batch([Up::Item(item)]) => Up::Item(event::Item {
+                parts: arena.alloc_slice_fill_iter([event::Part::Media(changed)]),
+                id: item.id,
+                role: item.role,
+                previous_id: item.previous_id,
+            }),
+            _ => panic!("expected inline media"),
+        };
+        frame.event.kind = Up::Batch(arena.alloc_slice_fill_iter([next]));
+        frame.event.origin.bytes = &[];
+        let mut output = bytes::BytesMut::new();
+        gemini_live::write::up(&frame, &mut output).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), expected);
+    }
+
+    let mut frame = gemini_live::read::up(
+        br#"{"realtimeInput":{"mediaChunks":[{"mimeType":"image/jpeg"}]}}"#,
+        &arena,
+    )
+    .unwrap();
+    frame.event.kind = Up::Batch(arena.alloc_slice_fill_iter([Up::Video(changed)]));
+    let mut output = bytes::BytesMut::from(&b"prefix"[..]);
+    assert!(gemini_live::write::up(&frame, &mut output).is_err());
+    assert_eq!(&output[..], b"prefix");
+}
+
+#[test]
+fn empty_gemini_blobs_preserve_their_shape_and_sibling_facts() {
+    for mime in ["audio/pcm;rate=24000", "image/jpeg"] {
+        for null_data in [false, true] {
+            let mut blob = json!({"mimeType":mime, "future":"keep"});
+            if null_data {
+                blob["data"] = Value::Null;
+            }
+            let frame = json!({"realtimeInput":{"mediaChunks":[&blob], "text":"sibling"}});
+            roundtrip(&frame, true);
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            let arena = Bump::new();
+            let typed = gemini_live::read::up(&bytes, &arena).unwrap();
+            let Up::Batch(events) = typed.event.kind else {
+                panic!("expected batch")
+            };
+            assert!(events
+                .iter()
+                .any(|event| matches!(event, Up::Text("sibling"))));
+            if mime.starts_with("audio/") {
+                assert!(events.iter().any(|event| matches!(event, Up::Audio(chunk) if chunk.payload == event::Payload::Base64(""))));
+            } else {
+                assert!(events
+                    .iter()
+                    .any(|event| matches!(event, Up::Video(blob) if blob.payload.is_none())));
+            }
+            roundtrip(
+                &json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":&blob},{"text":"sibling"}]}}}),
+                false,
+            );
+        }
     }
 }
