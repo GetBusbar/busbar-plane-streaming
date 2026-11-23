@@ -1,14 +1,13 @@
-# Voice
+# Streams and realtime audio
 
-Busbar fronts live, full-duplex voice and realtime sessions: the streaming plane, beside the model
-plane, MCP and A2A. A caller opens a session against Busbar exactly as it reaches any other
+Busbar fronts live, full-duplex voice and realtime sessions: the streams plane. A caller opens a session against Busbar exactly as it reaches any other
 audience-checked surface: a key at the door, then a governed open that runs the same admission gate,
 the same fail-closed metering discipline and the same audit trail every other plane runs, before a
 single audio frame moves. Busbar mints the ephemeral credential a browser needs, or sits between a
 telephony carrier or a realtime client and the provider as a thin proxy. Either way Busbar never
 becomes a second place tool definitions and instructions live: the locked session is the operator's.
 
-The streaming plane is not code in this repository. It is a `kind: plane` plugin, built from
+The streams plane is not code in this repository. It is a `kind: plane` plugin, built from
 GetBusbar/busbar-plane-streaming, that the default build links and that can also be dropped in as a
 signed plugin (see [Plugins](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md)). The plane states what bytes mean and reports usage;
 Busbar's core authenticates, admits, meters, prices, audits and runs every socket. This page is the
@@ -49,7 +48,7 @@ must stop subsequent events and media, not merely hide the transcript.
 
 ## What the plane is
 
-`streams:` is the streaming plane's one top-level section, beside `pools:` / `tools:` / `agents:`.
+`streams:` is the streams plane's one top-level section, beside `pools:` / `tools:` / `agents:`.
 Unlike `tools:` and `agents:` it is not a named-definition registry: a deployment has exactly one
 live-voice posture, the **locked session** every live session opens with, plus a few ceilings. The
 section is read strictly: a key the plane does not model is refused at load, naming its path.
@@ -64,6 +63,18 @@ The plane speaks three caller dialects:
 It dials the member of `streams.models` the session names. The OpenAI Realtime and Twilio doors
 need a provider whose `protocol` is `openai_realtime`; the Gemini door needs `gemini_live`. A member
 whose provider speaks the other realtime dialect is refused at the door before any dial.
+
+### Selecting a model for a call
+
+For a support line, set `streams.session.model` to the name of a configured `streams.models` member and give the caller that member in `allowed_streams`. The operator sets the session model. A model name in a client message does not grant another member or switch the locked session. The mint checks that grant before issuing a ticket, SDP uses the ticket's model and lock, and sideband attaches to the same caller's existing call. The signed Twilio door still requires its configured signature verifier.
+
+| Socket door | OpenAI Realtime backend | Gemini Live backend |
+| --- | --- | --- |
+| OpenAI Realtime | Native | Refused |
+| Gemini Live | Refused | Native |
+| Twilio Media Streams | Media and playback bridge | Refused |
+
+The session configuration and usage have a plane-owned intermediate representation (IR). On the Twilio bridge, audio and playback acknowledgements have mappings. A keypad digit has no equivalent OpenAI Realtime event: the first such loss in a session produces a warning and an `AUDIT_DEGRADED` record with action `streams.request_unrepresentable` and detail `dtmf on openai_realtime`. A repeated digit does not produce another warning for that path. A missing dialect pairing is a refusal before dialing, never permission to drop an entire conversation.
 
 ### A deployment with no `public_url` fronts nothing
 
@@ -304,7 +315,7 @@ separate from core's unchanged `BUSBAR-7113` (`PLANE_NEST_CROSS_CLAIM`).
 
 ## Conformance
 
-The streaming plane's tests, and the audio conformance cases of the model plane, live in their own
+The streams plane's tests, and the audio conformance cases of the model plane, live in their own
 repositories and run in their own CI. A loopback conformance result is distinct from a real-provider
 smoke result. If you are evaluating this plane for a production workload, qualify the dialect,
 transport, provider, credential mode and usage accounting together against the release candidate:
