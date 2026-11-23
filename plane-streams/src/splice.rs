@@ -222,7 +222,11 @@ impl LockedKeys for OpenAiRealtimeCodec {
                     ),
                     _ => format_args!("the session ends: {code}"),
                 },
-                kind: "invalid_request_error",
+                kind: if code == "budget_exhausted" {
+                    crate::reply::QUOTA_EXHAUSTED_TYPE
+                } else {
+                    "invalid_request_error"
+                },
             },
             event_id: format_args!("evt_{code}"),
             kind: "error",
