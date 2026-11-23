@@ -41,6 +41,10 @@
         "session": [
           {"send": {"event": "connected", "protocol": "Call", "version": "1.0.0"}},
           {"send": {"event": "start", "sequenceNumber": "1", "start": {"accountSid": "ACXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", "streamSid": "MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", "callSid": "CAXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", "tracks": ["inbound"], "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1}}, "streamSid": "MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"}},
+          {"send":{"event":"mark","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","mark":{"name":"played"}}},
+          {"send":{"event":"mark","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","mark":{"name":"played"}}},
+          {"send":{"event":"dtmf","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","dtmf":{"digit":"5"}}},
+          {"send":{"event":"dtmf","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","dtmf":{"digit":"5"}}},
           {"send": {"event": "media", "streamSid": "MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", "media": {"payload": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}},
           {"await": {"pointer": "/event", "value": "clear"}}
         ]
@@ -112,6 +116,8 @@
     ]
   },
   "dropped": [
+    {"fact":"mark","caller":"twilio_media_streams","upstream":"openai_realtime","doc":"docs/voice.md","says":"Twilio `mark` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.","audit":"streams.request_unrepresentable"},
+    {"fact":"dtmf","caller":"twilio_media_streams","upstream":"openai_realtime","doc":"docs/voice.md","says":"Twilio `dtmf` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.","audit":"streams.request_unrepresentable"},
     {"fact": "carrier_connected", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
      "says": "The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.", "audit": "egress.control_unrepresentable"},
     {"fact": "carrier_start", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
