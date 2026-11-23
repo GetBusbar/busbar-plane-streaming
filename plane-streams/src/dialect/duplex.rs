@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Connect a caller reader and renderer to a far reader and renderer across the event IR.
+use super::{caller::Caller, far, gemini_live, negotiated::Negotiated, openai_realtime};
+use crate::{
+    codec::ir::{
+        codec::{peek::base64_len, usage_floor, OpenAiRealtimeCodec},
+        config::SessionConfig,
+        media::AudioFormat,
+        usage::IrDuplexUsage,
+    },
+    ir::{
+        bridge::{Converter, Limits, Phase, Queue},
+        event::{self, Down, Event, Field, Part, Payload, Up},
+        seam::{Direction, Drops, Seam},
+    },
+    provider::{GEMINI_LIVE, OPENAI_REALTIME},
+    session::TurnCounters,
+    session_pump::TurnSink,
+    session_unit::{Carry, CumulativeUnits},
+    splice::LockedKeys,
+};
+use serde_json::value::RawValue;
+use std::collections::BTreeMap;
+
+pub(crate) struct Duplex {
+    phase: Phase,
+    cfg: Negotiated,
+    limits: Limits,
+    caller: Caller,
+    drops: Drops,
+    held: Queue,
+    text: Queue,
+    calls: BTreeMap<String, String>,
+    buf: Vec<u8>,
+    up: Converter,
+    down: Converter,
+    turn: TurnCounters,
+    settled: CumulativeUnits,
+    report: Option<IrDuplexUsage>,
+    owed: bool,
+    floored: bool,
+    audio_ticks: u64,
+    pending_audio: bool,
+    activity: bool,
+    suppress: bool,
+    implicit: bool,
+    go_away: bool,
+}
+impl std::fmt::Debug for Duplex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Duplex")
+            .field("phase", &self.phase)
+            .finish_non_exhaustive()
+    }
+}
+impl Duplex {
+    pub fn new(lock: SessionConfig, limits: Limits) -> Self {
+        let cfg = Negotiated::new(lock);
+        let up = Converter::new(cfg.input, true);
+        let down = Converter::new(cfg.output, false);
+        Self {
+            phase: Phase::Opened,
+            cfg,
+            limits,
+            caller: Caller::new(limits.item_ids),
+            drops: Drops::default(),
+            held: Queue::default(),
+            text: Queue::default(),
+            calls: BTreeMap::new(),
+            buf: Vec::new(),
+            up,
+            down,
+            turn: TurnCounters::default(),
+            settled: CumulativeUnits::default(),
+            report: None,
+            owed: false,
+            floored: false,
+            audio_ticks: 0,
+            pending_audio: false,
+            activity: false,
+            suppress: false,
+            implicit: false,
+            go_away: false,
+        }
+    }
+    fn loss(&mut self, path: &'static str, direction: Direction, to: &mut dyn Carry) {
+        let (ingress, egress) = (OPENAI_REALTIME, GEMINI_LIVE);
+        if let Some(d) = self
+            .drops
+            .scope(Seam {
+                direction,
+                ingress,
+                egress,
+            })
+            .note(path)
+        {
+            to.degraded(d)
+        }
+    }
+    fn settings_losses(&mut self, to: &mut dyn Carry) {
+        for path in std::mem::take(&mut self.cfg.lost) {
+            self.loss(path, Direction::Request, to)
+        }
+    }
+    fn invalid(&mut self, path: &'static str, id: Option<&str>, to: &mut dyn Carry) {
+        self.loss(path, Direction::Request, to);
+        self.caller.error("unsupported_event", path, id, to);
+    }
+    pub fn opened(&mut self, to: &mut dyn Carry) {
+        self.settings_losses(to);
+        self.caller.session(true, &self.cfg, to)
+    }
+    pub fn needs_configure(&self) -> bool {
+        self.phase == Phase::Opened
+    }
+    pub fn configure(&mut self, to: &mut dyn Carry) {
+        if self.needs_configure() {
+            far::setup(&self.cfg, &mut self.buf, to);
+            self.phase = Phase::Configuring;
+        }
+    }
+    pub fn closed(&self) -> bool {
+        self.phase == Phase::Closing
+    }
+    pub fn units(&self) -> CumulativeUnits {
+        let mut units = self.settled;
+        units.turn_closed(None, self.turn);
+        units
+    }
+    pub fn floored(&self) -> bool {
+        self.floored
+    }
+    pub fn owes_session_fee(&self) -> bool {
+        true
+    }
+    pub fn owe_lock(&mut self) {} // Configure writes the lock with the first client patch.
+    fn settle(&mut self) {
+        self.settled
+            .turn_closed(self.report.take().as_ref(), self.turn.close());
+        self.owed = false;
+    }
+    pub fn end_session(&mut self) {
+        if !self.closed() {
+            self.settle();
+            self.phase = Phase::Closing
+        }
+    }
+    pub fn close_with_reason_into(&mut self, code: &str, seconds: u64, to: &mut dyn Carry) {
+        if self.closed() {
+            return;
+        }
+        self.caller.finish(Some("client_cancelled"), to);
+        if let Some(frame) =
+            OpenAiRealtimeCodec.ceiling_frame_into(code, seconds, &mut bytes::BytesMut::new())
+        {
+            to.caller(&frame)
+        }
+        self.end_session();
+    }
+    pub fn close_at_ceiling_into(&mut self, seconds: u64, to: &mut dyn Carry) {
+        self.close_with_reason_into("session_expired", seconds, to)
+    }
+    pub fn far_closed(&mut self, to: &mut dyn Carry) {
+        if self.closed() {
+            return;
+        }
+        if self.go_away {
+            self.fail(
+                crate::reply::BACKEND_SESSION_LIMIT,
+                "session_expired",
+                "The provider reached its session limit",
+                to,
+            )
+        } else if self.phase != Phase::Ready {
+            self.fail(
+                crate::reply::BRIDGE_UNAVAILABLE,
+                "bridge_unavailable",
+                "The provider closed before accepting setup",
+                to,
+            )
+        } else {
+            self.caller.finish(Some("client_cancelled"), to);
+            self.end_session()
+        }
+    }
+    fn fail(&mut self, diag: u16, code: &str, msg: &str, to: &mut dyn Carry) {
+        tracing::warn!(
+            diag = u64::from(diag),
+            reason = code,
+            "translated session ended"
+        );
+        self.caller.finish(Some("client_cancelled"), to);
+        self.caller.error(code, msg, None, to);
+        self.end_session();
+    }
+    fn overflow(&mut self, to: &mut dyn Carry) {
+        self.fail(
+            crate::reply::BRIDGE_OVERFLOW,
+            "bridge_queue_overflow",
+            "The translated session exceeded its configured capacity",
+            to,
+        )
+    }
+    fn input_format(&self) -> event::AudioFormat<'static> {
+        event::AudioFormat {
+            encoding: if self.cfg.input == AudioFormat::Pcm16 {
+                "pcm_s16le"
+            } else {
+                self.cfg.input.wire_name()
+            },
+            rate: if self.cfg.input == AudioFormat::Pcm16 {
+                24000
+            } else {
+                8000
+            },
+            channels: 1,
+        }
+    }
+    fn patch(
+        &mut self,
+        p: &event::SessionPatch<'_>,
+        raw: &[event::RawMember<'_>],
+        to: &mut dyn Carry,
+    ) {
+        let (input, output) = (self.cfg.input, self.cfg.output);
+        self.cfg.patch(p, self.needs_configure());
+        for member in raw {
+            let path = match member.name {
+                "type" => continue,
+                "noise_reduction" => "noise_reduction",
+                "speed" => "speed",
+                "truncation" => "truncation",
+                "tracing" => "tracing",
+                "include" => "include",
+                _ => "session.update.extension",
+            };
+            self.loss(path, Direction::Request, to);
+        }
+        self.settings_losses(to);
+        if input != self.cfg.input {
+            self.up = Converter::new(self.cfg.input, true)
+        }
+        if output != self.cfg.output {
+            self.down = Converter::new(self.cfg.output, false)
+        }
+    }
+    pub fn caller_piece_into(&mut self, bytes: &[u8], to: &mut dyn Carry) -> bool {
+        if self.closed() {
+            return true;
+        }
+        let arena = bumpalo::Bump::new();
+        let Some(e) = openai_realtime::read::up(bytes, &arena, self.input_format()) else {
+            return false;
+        };
+        if self.needs_configure() {
+            match &e.kind {
+                Up::Configure(p) => {
+                    self.patch(p, e.unmodeled, to);
+                    self.configure(to);
+                    return false;
+                }
+                Up::Audio(_) | Up::Commit | Up::Item(_) | Up::ToolResult(_) => self.configure(to),
+                Up::Respond(r) if !r.out_of_band => self.configure(to),
+                _ => {
+                    self.apply(&e, to);
+                    return self.closed();
+                }
+            }
+        }
+        if self.phase == Phase::Configuring {
+            let ticks = |c: &event::Chunk<'_>| match c.payload {
+                Payload::Base64(s) => base64_len(s).map_or(0, |n| self.ticks(n)),
+                _ => 0,
+            };
+            let time = match &e.kind {
+                Up::Audio(c) => ticks(c),
+                Up::Item(i) => i
+                    .parts
+                    .iter()
+                    .filter_map(|p| {
+                        if let Part::Audio { chunk, .. } = p {
+                            Some(ticks(chunk))
+                        } else {
+                            None
+                        }
+                    })
+                    .fold(0, u64::saturating_add),
+                _ => 0,
+            };
+            if !self.held.push(
+                bytes,
+                time,
+                self.limits.held_events,
+                self.limits.held_bytes,
+                u64::from(self.limits.held_audio_ms) * 48,
+            ) {
+                self.overflow(to)
+            }
+        } else {
+            self.apply(&e, to)
+        }
+        self.closed()
+    }
+    fn ticks(&self, n: usize) -> u64 {
+        (n as u64).saturating_mul(48) / self.cfg.input.bytes_per_ms()
+    }
+    fn admit(&mut self, n: usize) {
+        self.turn.admit_audio(self.cfg.input, n);
+        self.audio_ticks = self.audio_ticks.saturating_add(self.ticks(n))
+    }
+    fn apply(&mut self, e: &Event<'_, Up<'_>>, to: &mut dyn Carry) {
+        match &e.kind {
+            Up::Configure(p) => {
+                self.patch(p, e.unmodeled, to);
+                self.caller.session(false, &self.cfg, to)
+            }
+            Up::Audio(c) => {
+                if let Payload::Base64(s) = c.payload {
+                    if let Some((data, n)) = self.up.convert(s, true) {
+                        if self.cfg.manual() && !self.activity {
+                            to.far_end(far::START);
+                            self.activity = true
+                        }
+                        far::audio(data, &mut self.buf, to);
+                        self.admit(n);
+                        self.pending_audio = true;
+                    }
+                }
+            }
+            Up::Commit => {
+                if self.cfg.manual() {
+                    if self.activity {
+                        to.far_end(far::END);
+                        self.activity = false;
+                        self.implicit = true;
+                        self.pending_audio = false;
+                        self.caller.commit(self.audio_ticks / 48, to);
+                        self.loss("input_audio_buffer.commit", Direction::Request, to)
+                    }
+                } else {
+                    to.far_end(far::STREAM_END)
+                }
+            }
+            Up::Clear => {
+                self.activity = false;
+                self.loss("input_audio_buffer.clear", Direction::Request, to)
+            }
+            Up::Truncate { .. } => self.loss("conversation.item.truncate", Direction::Request, to),
+            Up::Retrieve(_) => self.invalid("conversation.item.retrieve", e.event_id, to),
+            Up::Delete(_) => self.invalid("conversation.item.delete", e.event_id, to),
+            Up::Item(item) => {
+                if matches!(item.previous_id,Field::Value(id) if self.caller.last()!=Some(id))
+                    || (matches!(item.previous_id, Field::Null) && self.caller.last().is_some())
+                {
+                    self.invalid("previous_item_id", e.event_id, to);
+                    return;
+                }
+                if item
+                    .role
+                    .is_some_and(|role| !matches!(role, "assistant" | "user"))
+                {
+                    self.loss("conversation.item.role", Direction::Request, to);
+                    return;
+                }
+                if self.caller.active() && item.parts.iter().any(|p| matches!(p, Part::Text { .. }))
+                {
+                    if !self.text.push(
+                        e.origin.bytes,
+                        0,
+                        self.limits.text_items,
+                        self.limits.text_bytes,
+                        u64::MAX,
+                    ) {
+                        self.overflow(to)
+                    }
+                    return;
+                }
+                for (i, part) in item.parts.iter().enumerate() {
+                    if let Part::ToolResult(r) = part {
+                        self.tool_result(r, to);
+                        continue;
+                    }
+                    let mut history_audio;
+                    let audio = if let Part::Audio {
+                        chunk:
+                            event::Chunk {
+                                payload: Payload::Base64(s),
+                                ..
+                            },
+                        ..
+                    } = part
+                    {
+                        history_audio = Converter::new(self.cfg.input, true);
+                        history_audio.convert(s, true)
+                    } else {
+                        None
+                    };
+                    if !far::item_part(
+                        if item.role == Some("assistant") || matches!(part, Part::ToolCall(_)) {
+                            "model"
+                        } else {
+                            "user"
+                        },
+                        part,
+                        audio.map(|a| a.0),
+                        i + 1 == item.parts.len() && item.role == Some("user"),
+                        &mut self.buf,
+                        to,
+                    ) {
+                        self.loss("conversation.item.content", Direction::Request, to);
+                        return;
+                    }
+                    if let Some((_, n)) = audio {
+                        self.admit(n)
+                    }
+                }
+                self.echo_item(e.origin.bytes, item.id, to);
+            }
+            Up::ToolResult(r) => {
+                if self.tool_result(r, to) {
+                    self.echo_item(e.origin.bytes, None, to)
+                }
+            }
+            Up::Respond(r) => {
+                if r.out_of_band {
+                    self.invalid("response.create.out_of_band", e.event_id, to);
+                    return;
+                }
+                if r.overrides.is_some() {
+                    self.loss("response.create.overrides", Direction::Request, to)
+                }
+                if let Field::Value(raw) = r.metadata {
+                    self.caller.metadata = serde_json::from_slice(raw.0).ok();
+                }
+                if !std::mem::take(&mut self.implicit) && !self.caller.active() {
+                    to.far_end(far::GREET);
+                    self.loss("response.create.greet_first", Direction::Request, to)
+                }
+            }
+            Up::Cancel(id) => {
+                if !self.caller.active() || id.is_some_and(|id| !self.caller.matches_response(id)) {
+                    self.invalid("response.cancel.idle", e.event_id, to)
+                } else {
+                    self.caller.finish(Some("client_cancelled"), to);
+                    self.suppress = true;
+                    self.loss("response.cancel", Direction::Request, to)
+                }
+            }
+            Up::Native(kind) => {
+                let path = match *kind {
+                    "output_audio_buffer.clear" => "output_audio_buffer.clear",
+                    "session.close" => "session.close",
+                    "transcription_session.update" => "transcription_session.update",
+                    _ => "session.input_audio_buffer.append",
+                };
+                self.loss(path, Direction::Request, to)
+            }
+            _ => {}
+        }
+    }
+    fn echo_item(&mut self, frame: &[u8], id: Option<&str>, to: &mut dyn Carry) {
+        #[derive(serde::Deserialize)]
+        struct Envelope<'a> {
+            item: &'a RawValue,
+        }
+        if let Ok(e) = serde_json::from_slice::<Envelope<'_>>(frame) {
+            self.caller.caller_item(id, e.item, to)
+        }
+    }
+    fn tool_result(&mut self, r: &event::ToolResult<'_>, to: &mut dyn Carry) -> bool {
+        if let Some(name) = self.calls.remove(r.call_id) {
+            far::result(
+                r.call_id,
+                &name,
+                r.output.unwrap_or_default(),
+                &mut self.buf,
+                to,
+            );
+            self.implicit = true;
+            true
+        } else {
+            self.loss("function_call_output.unknown_call", Direction::Request, to);
+            false
+        }
+    }
+    fn flush(&mut self, text: bool, to: &mut dyn Carry) {
+        let mut queue = std::mem::take(if text { &mut self.text } else { &mut self.held });
+        for frame in queue.drain() {
+            if self.caller_piece_into(&frame, to) {
+                break;
+            }
+        }
+    }
+    pub fn far_end_piece_into(&mut self, bytes: &[u8], to: &mut dyn Carry) {
+        if self.closed() {
+            return;
+        }
+        let arena = bumpalo::Bump::new();
+        let Some(frame) = gemini_live::read::down(bytes, &arena) else {
+            let u = usage_floor(bytes.len(), "unreadable provider frame");
+            self.usage(u);
+            if self.phase != Phase::Ready {
+                self.fail(
+                    crate::reply::BRIDGE_UNAVAILABLE,
+                    "bridge_unavailable",
+                    "The provider returned an unreadable setup response",
+                    to,
+                )
+            }
+            return;
+        };
+        let Down::Batch(es) = frame.event.kind else {
+            return;
+        };
+        // A report carried beside turnComplete belongs to that turn, in either JSON member order.
+        for e in es {
+            if let Down::Usage(u) = e {
+                self.usage(*u)
+            }
+        }
+        let mut tools = false;
+        for e in es {
+            if self.closed() {
+                break;
+            }
+            match e {
+                Down::Ready(_) if self.phase == Phase::Configuring => {
+                    self.phase = Phase::Ready;
+                    self.caller.session(false, &self.cfg, to);
+                    self.flush(false, to)
+                }
+                Down::Error { message, .. } => self.fail(
+                    crate::reply::BRIDGE_UNAVAILABLE,
+                    "bridge_unavailable",
+                    message,
+                    to,
+                ),
+                Down::GoAway { .. } => {
+                    self.go_away = true;
+                }
+                Down::ToolCancel(ids) => {
+                    for id in *ids {
+                        self.calls.remove(*id);
+                    }
+                }
+                _ if self.phase != Phase::Ready => {}
+                Down::TurnComplete => {
+                    if self.report.is_some() {
+                        self.settle()
+                    } else {
+                        self.owed = true
+                    }
+                    self.suppress = false;
+                    self.caller.finish(None, to);
+                    self.flush(true, to)
+                }
+                Down::Interrupted => {
+                    self.suppress = false;
+                    self.caller.finish(Some("turn_detected"), to);
+                    self.caller.start_speech(self.audio_ticks / 48, to);
+                    self.flush(true, to)
+                }
+                Down::ToolCall { call, .. } => {
+                    self.turn.open_tool_call();
+                    if !self.suppress {
+                        self.tool(call, to);
+                        tools = true
+                    }
+                }
+                _ if self.suppress => {}
+                Down::SpeechStarted { .. } => {
+                    self.caller.finish(Some("turn_detected"), to);
+                    self.caller.start_speech(self.audio_ticks / 48, to)
+                }
+                Down::SpeechStopped { .. } => {
+                    self.caller.commit(self.audio_ticks / 48, to);
+                    self.pending_audio = false
+                }
+                Down::ItemAdded(item) => {
+                    if self.pending_audio || self.caller.speaking() {
+                        self.caller.commit(self.audio_ticks / 48, to);
+                        self.pending_audio = false
+                    }
+                    self.implicit = false;
+                    for part in item.parts {
+                        match part {
+                            Part::Text { text, .. } => self.caller.delta(false, text, to),
+                            Part::Audio { chunk, .. } if chunk.format.rate == 24000 => {
+                                if let Payload::Base64(s) = chunk.payload {
+                                    if let Some((audio, _)) = self.down.convert(s, false) {
+                                        self.caller.delta(true, audio, to)
+                                    }
+                                }
+                            }
+                            Part::ToolCall(call) => {
+                                self.turn.open_tool_call();
+                                self.tool(call, to);
+                                tools = true
+                            }
+                            _ => self.loss("serverContent.modelTurn.part", Direction::Response, to),
+                        }
+                        if self.closed() {
+                            break;
+                        }
+                    }
+                }
+                Down::TranscriptDelta {
+                    text: Some(s),
+                    input: false,
+                    ..
+                } => {
+                    if !self.caller.transcript(s, to) {
+                        self.loss("serverContent.outputTranscription", Direction::Response, to)
+                    }
+                }
+                Down::Native(kind) => match *kind {
+                    "serverContent.groundingMetadata" => {
+                        self.loss("groundingMetadata", Direction::Response, to)
+                    }
+                    "serverContent.urlContextMetadata" => {
+                        self.loss("urlContextMetadata", Direction::Response, to)
+                    }
+                    "sessionResumptionUpdate" => {
+                        self.loss("sessionResumptionUpdate", Direction::Response, to)
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if tools && !self.closed() {
+            self.caller.finish(None, to);
+            self.flush(true, to)
+        }
+    }
+    fn tool(&mut self, c: &event::ToolCall<'_>, to: &mut dyn Carry) {
+        let Some(name) = c.name else { return };
+        let generated;
+        let id = match c.call_id {
+            Some(id) => id,
+            None => {
+                generated = self.caller.call_id();
+                &generated
+            }
+        };
+        if !self.calls.contains_key(id) && self.calls.len() >= self.limits.calls {
+            self.overflow(to);
+            return;
+        }
+        self.calls.insert(id.into(), name.into());
+        let args = c
+            .structured_arguments
+            .and_then(|r| std::str::from_utf8(r.0).ok())
+            .unwrap_or("{}");
+        self.caller.tool(id, name, args, to);
+    }
+    fn usage(&mut self, u: IrDuplexUsage) {
+        self.floored |= u.floor;
+        self.report = Some(u);
+        if self.owed {
+            self.settle()
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/bridge.rs"]
+mod tests;

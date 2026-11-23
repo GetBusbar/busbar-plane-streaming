@@ -4,8 +4,10 @@
 //! The plane's IR layer (STREAMS-P3-DESIGN.md s2): what every dialect reads into and writes from,
 //! and its translation rules. Dialect readers and writers import it; core never does.
 
+pub(crate) mod bridge;
+pub mod event;
+
 // busbar:request-path
-pub(crate) mod carrier_audio;
 #[cfg_attr(
     not(test),
     deny(
@@ -24,6 +26,5 @@ pub(crate) mod carrier_audio;
 pub(crate) mod pcm;
 pub mod seam;
 
-pub mod event;
 pub(crate) use crate::codec::ir::codec::peek::{base64_len, Lite};
 pub(crate) use crate::spans::scan;

@@ -54,14 +54,6 @@ use crate::ir::event::{AudioFormat, Chunk, Down, Event};
 use bumpalo::Bump;
 use bytes::BytesMut;
 
-pub(crate) fn far_door(caller: Door, member: &str) -> Door {
-    if caller == Door::Twilio && member == crate::provider::GEMINI_LIVE {
-        Door::Gemini
-    } else {
-        caller
-    }
-}
-
 /// The audio reader and writer selected for the provider at admission.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ModelAudio {
@@ -78,7 +70,7 @@ impl ModelAudio {
                 dialect,
                 pcm: true,
                 read: |frame, arena, _| Some(gemini_live::read::down(frame, arena)?.event),
-                write: gemini_live::write::append_audio,
+                write: far::append_audio,
             }
         } else {
             Self {
@@ -110,6 +102,72 @@ pub(crate) fn end_frame(
         Door::Gemini => GeminiLiveCodec.ceiling_frame_into(code, seconds, out),
         Door::Realtime | Door::Sideband | Door::Sdp => {
             OpenAiRealtimeCodec.ceiling_frame_into(code, seconds, out)
+        }
+    }
+}
+
+mod duplex;
+mod negotiated;
+mod wire;
+pub(crate) use duplex::Duplex;
+#[path = "openai_realtime/render.rs"]
+mod caller;
+#[path = "gemini_live/render.rs"]
+mod far;
+
+pub(crate) fn translated(door: Door, dialect: &str) -> bool {
+    door == Door::Realtime && dialect == crate::provider::GEMINI_LIVE
+}
+
+pub(crate) fn far_door(door: Door, dialect: &str) -> Door {
+    if translated(door, dialect) || (is_carrier(door) && dialect == crate::provider::GEMINI_LIVE) {
+        Door::Gemini
+    } else {
+        door
+    }
+}
+
+/// Additive engine facts assigned in STREAMS-P3-ENGINE-PROBE-S1, plane ABI.
+pub(crate) fn translation(out: &mut impl Writer) -> Result<(), Full> {
+    out.put_fact_text(0x20c, crate::provider::OPENAI_REALTIME)?;
+    out.put_fact_text(0x20d, crate::provider::GEMINI_LIVE)
+}
+
+pub(crate) fn project_lock(
+    lock: &mut SessionConfig,
+    _cfg: &crate::config::StreamsCfg,
+) -> Result<(), busbar_plugin_abi::fail::Fail> {
+    lock.validate_gemini().map_err(|why| {
+        busbar_plugin_abi::fail::Fail::refused_because(
+            busbar_plugin_abi::fail::refused::R_CONFIG,
+            why,
+        )
+    })?;
+    if !lock.written.contains(&"turn_detection") {
+        lock.turn_detection = None
+    }
+    Ok(())
+}
+
+impl crate::plane::Unit {
+    pub(crate) fn for_provider(
+        door: Door,
+        far: Door,
+        locked: SessionConfig,
+        limits: crate::ir::bridge::Limits,
+    ) -> Self {
+        use crate::codec::ir::codec::{gemini::GeminiLiveCodec, OpenAiRealtimeCodec};
+        use crate::session_unit::SessionUnit;
+        match far {
+            Door::Gemini if door == Door::Realtime => {
+                Self::Translated(Box::new(Duplex::new(locked, limits)))
+            }
+            Door::Gemini => {
+                let mut unit = SessionUnit::open_for(GeminiLiveCodec, locked, door);
+                unit.set_carrier_limits(limits);
+                Self::Gemini(unit)
+            }
+            _ => Self::Realtime(SessionUnit::open_for(OpenAiRealtimeCodec, locked, door)),
         }
     }
 }

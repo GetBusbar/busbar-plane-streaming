@@ -121,7 +121,13 @@ fn strict_session<'de, D: Deserializer<'de>>(d: D) -> Result<SessionConfig, D::E
             .filter(|key| vad.contains_key(*key) && !vad[*key].is_null())
             .collect()
         });
+    let written = SESSION_KEYS
+        .iter()
+        .copied()
+        .filter(|k| value.get(*k).is_some())
+        .collect();
     let mut session = SessionConfig::deserialize(value).map_err(D::Error::custom)?;
+    session.written = written;
     session.authored_vad = Some(authored_vad.unwrap_or_default());
     if default_vad {
         session.turn_detection = default_session().turn_detection;
@@ -171,6 +177,9 @@ pub struct StreamsCfg {
     /// never lift it past what the provider allows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_max_secs: Option<std::num::NonZeroU32>,
+    /// Per-session bridge bounds and configure timer.
+    #[serde(default)]
+    pub bridge: crate::ir::bridge::Limits,
     /// Context-window ceiling. Default 32768.
     #[serde(default = "default_context_window_tokens")]
     pub context_window_tokens: u32,
@@ -226,6 +235,7 @@ impl Default for StreamsCfg {
         StreamsCfg {
             session: default_session(),
             session_max_secs: None,
+            bridge: Default::default(),
             context_window_tokens: default_context_window_tokens(),
             max_output_tokens: default_max_output_tokens(),
         }

@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Per-session readiness, capacity and conversion state shared by the two dialect ends.
+use super::pcm::{self, Resampler};
+use crate::codec::ir::media::AudioFormat;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub configure_secs: u32,
+    pub held_audio_ms: u32,
+    pub held_events: usize,
+    pub held_bytes: usize,
+    pub text_items: usize,
+    pub text_bytes: usize,
+    pub calls: usize,
+    pub item_ids: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            configure_secs: 5,
+            held_audio_ms: 2000,
+            held_events: 64,
+            held_bytes: 4 * 1024 * 1024,
+            text_items: 32,
+            text_bytes: 64 * 1024,
+            calls: 64,
+            item_ids: 1024,
+        }
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Opened,
+    Configuring,
+    Ready,
+    Closing,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Queue {
+    frames: VecDeque<bytes::Bytes>,
+    bytes: usize,
+    // Duration in 1/48,000s units, exact for each supported PCM or G.711 rate.
+    ticks: u64,
+}
+impl Queue {
+    pub fn push(
+        &mut self,
+        frame: &[u8],
+        ticks: u64,
+        count: usize,
+        bytes: usize,
+        duration: u64,
+    ) -> bool {
+        let size = self.bytes.saturating_add(frame.len());
+        let time = self.ticks.saturating_add(ticks);
+        if self.frames.len() >= count || size > bytes || time > duration {
+            return false;
+        }
+        self.frames.push_back(bytes::Bytes::copy_from_slice(frame));
+        self.bytes = size;
+        self.ticks = time;
+        true
+    }
+    pub fn drain(&mut self) -> impl Iterator<Item = bytes::Bytes> + '_ {
+        self.bytes = 0;
+        self.ticks = 0;
+        self.frames.drain(..)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Converter {
+    format: AudioFormat,
+    filter: Option<Resampler>,
+    decoded: Vec<u8>,
+    pcm: Vec<u8>,
+    encoded: String,
+}
+impl Converter {
+    pub fn new(format: AudioFormat, up: bool) -> Self {
+        let rate = if format == AudioFormat::Pcm16 {
+            pcm::HZ_24K
+        } else {
+            pcm::HZ_8K
+        };
+        Self {
+            format,
+            filter: if up {
+                Resampler::new(rate, pcm::HZ_16K)
+            } else {
+                Resampler::new(pcm::HZ_24K, rate)
+            },
+            decoded: Vec::new(),
+            pcm: Vec::new(),
+            encoded: String::new(),
+        }
+    }
+    pub fn reset(&mut self) {
+        if let Some(filter) = &mut self.filter {
+            filter.reset();
+        }
+    }
+    pub fn convert<'a>(&'a mut self, data: &'a str, up: bool) -> Option<(&'a str, usize)> {
+        self.decoded.clear();
+        STANDARD.decode_vec(data, &mut self.decoded).ok()?;
+        let n = self.decoded.len();
+        if (!up || self.format == AudioFormat::Pcm16) && !n.is_multiple_of(2) {
+            return None;
+        }
+        let Some(filter) = self.filter.as_mut() else {
+            return Some((data, n));
+        };
+        self.pcm.clear();
+        let pcm = &mut self.pcm;
+        let fmt = self.format;
+        let mut emit = |s: i16| {
+            if up || fmt == AudioFormat::Pcm16 {
+                pcm.extend_from_slice(&s.to_le_bytes());
+            } else {
+                pcm.push(if fmt == AudioFormat::G711Ulaw {
+                    pcm::pcm_to_ulaw(s)
+                } else {
+                    pcm::pcm_to_alaw(s)
+                });
+            }
+        };
+        if up && fmt != AudioFormat::Pcm16 {
+            filter.process(
+                self.decoded.iter().map(|&b| {
+                    if fmt == AudioFormat::G711Ulaw {
+                        pcm::ulaw_to_pcm(b)
+                    } else {
+                        pcm::alaw_to_pcm(b)
+                    }
+                }),
+                &mut emit,
+            );
+        } else {
+            filter.process(
+                self.decoded
+                    .chunks_exact(2)
+                    .map(|b| i16::from_le_bytes([b[0], b[1]])),
+                &mut emit,
+            );
+        }
+        self.encoded.clear();
+        STANDARD.encode_string(&self.pcm, &mut self.encoded);
+        Some((&self.encoded, n))
+    }
+}

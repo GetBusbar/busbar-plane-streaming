@@ -16,11 +16,9 @@ door.rs	assert_eq!(Door::Twilio.caller(), CALLER_SIGNED);
 door.rs	const GEMINI_SOCKET_PATH: &str =
 plane.rs	(crate::provider::GEMINI_LIVE, Some("x-goog-api-key")),
 plane.rs	(crate::provider::OPENAI_REALTIME, None),
-plane.rs	Door::Gemini => Unit::Gemini(SessionUnit::open_for(GeminiLiveCodec, locked, door)),
 plane.rs	Gemini(SessionUnit<GeminiLiveCodec>),
 plane.rs	Realtime(SessionUnit<OpenAiRealtimeCodec>),
 plane.rs	Unit::Gemini($u) => $body,
-plane.rs	_ => Unit::Realtime(SessionUnit::open_for(OpenAiRealtimeCodec, locked, door)),
 plane.rs	crate::provider::GEMINI_LIVE,
 plane.rs	crate::provider::OPENAI_REALTIME,
 plane.rs	if door == Door::Gemini {
