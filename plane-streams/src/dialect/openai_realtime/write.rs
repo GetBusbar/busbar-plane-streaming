@@ -57,6 +57,15 @@ impl Object<'_> {
         object.out.extend_from_slice(b"}");
         Some(())
     }
+    fn audio(&mut self, key: &str, chunk: &Chunk<'_>) -> Option<()> {
+        if !audio_format(chunk.format) {
+            return None;
+        }
+        let Payload::Base64(data) = chunk.payload else {
+            return None;
+        };
+        self.field(key, data)
+    }
     fn position(&mut self, p: &Position<'_>) -> Option<()> {
         if let Some(id) = p.response_id {
             self.field("response_id", id)?;
@@ -168,7 +177,18 @@ fn render<T>(
     }
     if event.unmodeled.iter().any(|member| {
         !member.path.is_empty()
-            && !nested.is_some_and(|name| member.path == [PathPart::Member(name)])
+            && !nested.is_some_and(|name| {
+                member.path == [PathPart::Member(name)]
+                    || (name == "item"
+                        && matches!(
+                            member.path,
+                            [
+                                PathPart::Member("item"),
+                                PathPart::Member("content"),
+                                PathPart::Index(_)
+                            ]
+                        ))
+            })
     }) {
         return None;
     }
@@ -200,18 +220,24 @@ fn render<T>(
 
 /// Append a caller event, or refuse a variant this dialect cannot represent.
 pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
+    if event.origin.dialect != Dialect("openai_realtime") {
+        let Up::Audio(chunk) = &event.kind else {
+            return None;
+        };
+        let start = out.len();
+        out.extend_from_slice(br#"{"type":"input_audio_buffer.append""#);
+        let mut object = Object { out, first: false };
+        if object.audio("audio", chunk).is_none() {
+            object.out.truncate(start);
+            return None;
+        }
+        object.out.extend_from_slice(b"}");
+        return Some(());
+    }
     render(event, out, None, |object| {
         match &event.kind {
             Up::Commit | Up::Clear => {}
-            Up::Audio(chunk) => {
-                if !audio_format(chunk.format) {
-                    return None;
-                }
-                let Payload::Base64(data) = chunk.payload else {
-                    return None;
-                };
-                object.field("audio", data)?;
-            }
+            Up::Audio(chunk) => object.audio("audio", chunk)?,
             Up::Retrieve(id) | Up::Delete(id) => object.field("item_id", id)?,
             Up::Truncate {
                 item_id,
@@ -235,7 +261,13 @@ pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
 
 /// Append a provider event, preserving unknown root members as borrowed spans.
 pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
-    render(event, out, |object| {
+    let nested = match &event.kind {
+        Down::Error { .. } => Some("error"),
+        Down::RespStart { .. } => Some("response"),
+        Down::ItemAdded(_) | Down::ItemDone(_) => Some("item"),
+        _ => None,
+    };
+    render(event, out, nested, |object| {
         match &event.kind {
             Down::Error {
                 class,
@@ -304,14 +336,8 @@ pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
                 object.field("transcript", text)?;
             }
             Down::AudioDelta { position, chunk } => {
-                if !audio_format(chunk.format) {
-                    return None;
-                }
-                let Payload::Base64(data) = chunk.payload else {
-                    return None;
-                };
                 object.position(position)?;
-                object.field("delta", data)?;
+                object.audio("delta", chunk)?;
             }
             Down::AudioDone(position) => object.position(position)?,
             Down::SpeechStarted { ms } => {

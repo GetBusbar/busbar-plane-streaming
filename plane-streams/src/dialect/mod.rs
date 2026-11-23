@@ -46,3 +46,17 @@ pub(crate) fn note_locked(
     }
     Ok(())
 }
+
+pub mod openai_realtime;
+pub(crate) mod twilio_media_streams;
+
+pub(crate) use openai_realtime::{read::down as read_model_event, write::up as write_model_event};
+
+/// Refusal reported when a member cannot serve the caller's locked media format.
+pub(crate) fn member_refusal(door: Door, member: &str) -> &'static [u8] {
+    if door == Door::Twilio && member == crate::provider::GEMINI_LIVE {
+        b"Twilio g711_ulaw/8000Hz/mono cannot be relayed to Gemini Live PCM16"
+    } else {
+        b"the member does not speak this door's provider protocol"
+    }
+}

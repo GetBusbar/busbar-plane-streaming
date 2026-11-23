@@ -96,3 +96,11 @@ openai_realtime	Up	session.close	Native
 openai_realtime	Up	session.input_audio_buffer.append	Native
 openai_realtime	Up	session.update	Configure
 openai_realtime	Up	transcription_session.update	Native
+twilio_media_streams	Up	connected	Carrier
+twilio_media_streams	Up	start	Carrier
+twilio_media_streams	Up	media	Audio
+twilio_media_streams	Up	mark	Carrier
+twilio_media_streams	Up	dtmf	Carrier
+twilio_media_streams	Up	stop	Carrier
+twilio_media_streams	Down	media	AudioDelta
+twilio_media_streams	Down	clear	SpeechStarted
