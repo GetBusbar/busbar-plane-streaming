@@ -256,3 +256,143 @@ fn core_ending_is_declared_by_the_admitted_streaming_plane() {
         .expect("open streaming");
     assert!(plane.ending());
 }
+
+/// Monetary notices are core observations, never synthetic vendor rate limits or turn ends.
+#[test]
+fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_once() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_test::PlaneOut;
+
+    for door in [Door::Realtime, Door::Gemini, Door::Twilio, Door::Sdp] {
+        let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+        let plane = harness
+            .open_plane("notice", SETTINGS)
+            .expect("open streaming");
+        let headers = [line("x-twilio-signature", "c2lnbmF0dXJl")];
+        let path = door.pattern().replace("{call_id}", "rtc_notice");
+        let input = case(door, &path, &headers, 101);
+        let mut session = plane
+            .request(&input.req, b"v=0\r\n", &mut |_| {})
+            .expect("session");
+        let audio = br#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#;
+        let frame = if door == Door::Sdp {
+            [1u64.to_le_bytes().as_slice(), audio].concat()
+        } else if door == Door::Gemini {
+            br#"{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"AAAA"}}}"#
+                .to_vec()
+        } else if door == Door::Twilio {
+            br#"{"event":"media","streamSid":"MZ1","media":{"payload":"AAAA"}}"#.to_vec()
+        } else {
+            audio.to_vec()
+        };
+        let exchange = u32::from(door == Door::Sdp);
+        if door == Door::Twilio {
+            let start = br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#;
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CLIENT,
+                    0,
+                    p::P_TEXT,
+                    start,
+                    &mut |_| {},
+                )
+                .expect("start carrier");
+        }
+
+        plane
+            .piece(
+                &mut session,
+                p::FROM_CLIENT,
+                exchange,
+                p::P_TEXT,
+                &frame,
+                &mut |_| {},
+            )
+            .expect("open turn");
+        let notice = [
+            100u64.to_le_bytes().as_slice(),
+            20u64.to_le_bytes().as_slice(),
+            20u32.to_le_bytes().as_slice(),
+            0u32.to_le_bytes().as_slice(),
+        ]
+        .concat();
+        for _ in 0..2 {
+            let mut outputs = 0;
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CORE,
+                    0,
+                    p::P_LOW_BALANCE,
+                    &notice,
+                    &mut |_| outputs += 1,
+                )
+                .expect("notice");
+            assert_eq!(
+                outputs, 0,
+                "{door:?}: no frame, settlement, audit, metric or export duplicated by the plane"
+            );
+        }
+        let mut relayed = 0;
+        plane
+            .piece(
+                &mut session,
+                p::FROM_CLIENT,
+                exchange,
+                p::P_TEXT,
+                &frame,
+                &mut |out| {
+                    if matches!(out, PlaneOut::UpMsg { .. } | PlaneOut::ExMsg { .. }) {
+                        relayed += 1;
+                    }
+                },
+            )
+            .expect("turn continues");
+        assert!(relayed > 0, "{door:?}: warning preserves the open turn");
+        let ending = [p::END_BUDGET_EXHAUSTED.to_le_bytes(), 0u32.to_le_bytes()].concat();
+        let mut finishes = 0;
+        plane
+            .piece(
+                &mut session,
+                p::FROM_CORE,
+                0,
+                p::P_ENDING,
+                &ending,
+                &mut |out| {
+                    if matches!(out, PlaneOut::Finish) {
+                        finishes += 1;
+                    }
+                },
+            )
+            .expect("budget cut");
+        assert_eq!(finishes, 1);
+        let mut repeated = 0;
+        plane
+            .piece(
+                &mut session,
+                p::FROM_CORE,
+                0,
+                p::P_ENDING,
+                &ending,
+                &mut |_| repeated += 1,
+            )
+            .expect("repeat cut");
+        assert_eq!(repeated, 0, "ending settles once");
+        let logs = harness.logs();
+        let cuts: Vec<_> = logs
+            .iter()
+            .filter(|line| line.code.ends_with("-7113"))
+            .collect();
+        assert_eq!(
+            cuts.len(),
+            usize::from(door != Door::Twilio),
+            "{door:?}: one diagnostic per rendered cut"
+        );
+        assert!(
+            harness.undeclared().is_empty(),
+            "7113 is declared in the plugin namespace"
+        );
+        plane.end(session, &mut |_| {}).expect("release session");
+    }
+}
