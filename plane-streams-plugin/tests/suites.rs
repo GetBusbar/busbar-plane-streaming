@@ -71,6 +71,61 @@ fn line<'a>(name: &'a str, value: &'a str) -> Pair<'a> {
     }
 }
 
+/// An output-gated SDP call must fail before any rendezvous or upstream intent: its media
+/// path cannot yet state screened output. RQ_OUTPUT is the engine's additive flag (8), also
+/// tested with each older request flag so projection cannot mask the refusal.
+#[test]
+fn output_gated_sdp_is_refused_before_media_or_upstream_intents() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit the streaming plane");
+    let port = harness
+        .open_plane("output-gated-sdp", SETTINGS)
+        .expect("open the plane");
+    for flags in [8, 9, 10, 12, 15] {
+        for ticket in [&b""[..], &b"unread ticket"[..]] {
+            let mut call = case(Door::Sdp, "/v1/realtime/calls", &[], 403);
+            call.req.flags = flags;
+            call.req.ticket_record = ticket;
+            let mut intents = 0;
+            let result = port.request(&call.req, b"v=0\r\n", &mut |_| intents += 1);
+            match result {
+                Err(busbar_plugin_test::PortError::Refused { code, text, .. }) => {
+                    assert_eq!(code, busbar_plugin_abi::fail::refused::R_POLICY);
+                    assert_eq!(text.as_ref(), "streams.output_gate_sdp_unsupported: output screening is unavailable for SDP media calls");
+                }
+                _ => panic!("an output-gated SDP call must be refused by policy"),
+            }
+            assert_eq!(intents, 0, "refusal precedes media and upstream setup");
+        }
+    }
+    let mut call = case(Door::Sdp, "/v1/realtime/calls", &[], 403);
+    call.req.flags = 8;
+    call.body = b"v=0\r\n";
+    suites::plane(&PLUGIN, SETTINGS, FakeNeeds::new(), &[call]);
+}
+
+/// Older flags alone must keep the existing SDP rendezvous path available.
+#[test]
+fn sdp_without_an_output_gate_still_opens_media() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit the streaming plane");
+    let port = harness
+        .open_plane("ungated-sdp", SETTINGS)
+        .expect("open the plane");
+    for flags in [0, 1, 2, 4, 7] {
+        let mut call = case(Door::Sdp, "/v1/realtime/calls", &[], 200);
+        call.req.flags = flags;
+        let mut rendezvous = 0;
+        let session = port
+            .request(&call.req, b"v=0\r\n", &mut |out| {
+                if let busbar_plugin_test::PlaneOut::Rendezvous { .. } = out {
+                    rendezvous += 1;
+                }
+            })
+            .expect("an ungated call still opens");
+        assert_eq!(rendezvous, 1);
+        drop(session);
+    }
+}
+
 /// The doors the plane declares answer as they did: the three socket doors that need no brokered call
 /// go on to a member and commit their upgrade (101) as it accepts, the telephony door among them with
 /// its signature line present; a sideband for a call no offer placed is refused, and a request for a
