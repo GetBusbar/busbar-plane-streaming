@@ -125,9 +125,11 @@ impl Duplex {
     pub fn closed(&self) -> bool {
         self.phase == Phase::Closing
     }
+    /// The settled turns' units and the open turn's as it would settle now: its counters and the
+    /// member's last usage report for it, stated as it arrives (Core keeps the last amount stated).
     pub fn units(&self) -> CumulativeUnits {
         let mut units = self.settled;
-        units.turn_closed(None, self.turn);
+        units.turn_closed(self.report.as_ref(), self.turn);
         units
     }
     pub fn floored(&self) -> bool {

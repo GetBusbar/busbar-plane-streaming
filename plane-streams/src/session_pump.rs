@@ -338,6 +338,14 @@ where
         self.turn
     }
 
+    /// The open turn's last usage report as it stands (a dialect whose report does not close its turn,
+    /// [`DuplexReader::REPORT_ENDS_TURN`]): what [`Self::settle_open_turn`] would bill with the open
+    /// turn's counters now. A later report replaces it.
+    #[must_use]
+    pub fn open_report(&self) -> Option<&IrDuplexUsage> {
+        self.report.as_ref()
+    }
+
     /// The session ends with a turn open: the turn's counters and its last usage report settle,
     /// once.
     pub fn settle_open_turn(&mut self, sink: &mut dyn TurnSink) {
