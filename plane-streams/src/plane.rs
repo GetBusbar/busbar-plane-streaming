@@ -1511,7 +1511,7 @@ impl Streaming {
                     Some(output) => match output.caller_message(bytes, flags & p::P_FIN != 0) {
                         Some(Some(frame)) => {
                             gated = frame;
-                            &gated
+                            &*gated
                         }
                         Some(None) => return Ok(()),
                         None => return Self::end_live(h, live, Some(("policy_blocked", 0)), out),
