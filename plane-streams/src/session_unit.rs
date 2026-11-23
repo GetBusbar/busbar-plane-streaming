@@ -5,6 +5,9 @@
 //! carrier's envelope where the session came in over the telephony door, the session's
 //! cumulative units and its wall-clock ceiling.
 
+use std::sync::Arc;
+
+use crate::calls::CallInputFormat;
 use crate::codec::ir::codec::peek::Head;
 use crate::codec::ir::codec::DuplexReader;
 use crate::codec::ir::config::SessionConfig;
@@ -169,11 +172,24 @@ where
     /// call busbar placed, whose own session already meters the provider's events (a mirrored
     /// usage report or tool call is never billed twice; docs/voice.md, the sideband door).
     pub fn open_for(codec: C, locked: SessionConfig, door: Door) -> Self {
+        let negotiate_input = door == Door::Sdp && locked.input_audio_format.is_none();
         let mut session = Self::open(codec, locked, door == Door::Twilio);
+        if negotiate_input {
+            session.pump.negotiated_input = Some(Arc::default());
+        }
         session.caller = Some(door);
         session.pump.mirrored = door == Door::Sideband;
         session
     }
+    /// The primary call's observed input format, shared with each sideband at attachment.
+    pub(crate) fn negotiated_input(&self) -> Option<Arc<CallInputFormat>> {
+        self.pump.negotiated_input.clone()
+    }
+
+    pub(crate) fn follow_call_input(&mut self, input: &Arc<CallInputFormat>) {
+        self.pump.follow_call_input(input);
+    }
+
     /// The session's cumulative units, per class in [`CLASSES`] order: every closed turn's, and
     /// the open turn's running counts (its uplink audio and the tool calls it opened so far).
     #[must_use]

@@ -254,6 +254,20 @@ struct Live {
     told: Told,
 }
 
+impl Live {
+    fn open_unit(&mut self, locked: SessionConfig) {
+        let mut unit = Unit::open(self.door, locked);
+        if let Some(input) = self
+            .attach
+            .as_ref()
+            .and_then(|attachment| attachment.negotiated_input.as_ref())
+        {
+            each!(&mut unit, |u| u.follow_call_input(input));
+        }
+        self.unit = Some(unit);
+    }
+}
+
 /// The SDP door's call: busbar terminates the browser's media and places its own call.
 struct Call {
     locked: SessionConfig,
@@ -1583,6 +1597,7 @@ impl Streaming {
                     origin,
                     member: call.member(&self.cfg).map(crate::cold::owned),
                     locked: call.locked.clone(),
+                    negotiated_input: each!(&call.unit, |u| u.negotiated_input()),
                 };
                 lock(&call.calls).named(&call.id, attachment, Self::now_ms(h))
             }
@@ -1684,7 +1699,7 @@ impl Streaming {
             p::FROM_CLIENT if message => {
                 // The locked session is copied only where no attempt has opened the unit yet.
                 if live.unit.is_none() {
-                    live.unit = Some(Unit::open(live.door, live.locked.clone()));
+                    live.open_unit(live.locked.clone());
                 }
                 let Some(unit) = live.unit.as_mut() else {
                     return Ok(());
@@ -1878,7 +1893,7 @@ impl Plane for Streaming {
                 } else {
                     self.cfg.wire_session(live.locked.clone(), wire)
                 };
-                live.unit = Some(Unit::open(live.door, locked));
+                live.open_unit(locked);
                 live.accepted = false;
                 live.refused_attempt = false;
                 let model = wire.or(self.cfg.session.model.as_deref());

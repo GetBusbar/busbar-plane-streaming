@@ -282,6 +282,22 @@ fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin(
         assert_eq!(intents, 0);
     }
 
+    // The provider's RTC data channel reports a negotiable format before attachment.
+    let observed = [
+        9_u64.to_le_bytes().as_slice(),
+        br#"{"type":"session.created","session":{"input_audio_format":"g711_ulaw"}}"#,
+    ]
+    .concat();
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        0,
+        p::P_TEXT,
+        &observed,
+        &mut |_| {},
+    )
+    .expect("observe the primary call's input format");
+
     let input = case(Door::Sideband, &known, &[], 101);
     let mut member = None;
     let mut sideband = port
@@ -357,6 +373,33 @@ fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin(
     .expect("forward a governed response request");
     assert_eq!(outputs.len(), 1);
     assert_eq!(outputs[0]["response"]["max_output_tokens"], 90);
+    // 24,000 decoded bytes at the observed 8 kHz G.711 rate.
+    let audio = serde_json::to_vec(&serde_json::json!({
+        "type": "input_audio_buffer.append",
+        "audio": "A".repeat(32_000)
+    }))
+    .unwrap();
+    let mut seconds = Vec::new();
+    port.piece(
+        &mut sideband,
+        p::FROM_CLIENT,
+        0,
+        p::P_TEXT,
+        &audio,
+        &mut |out| {
+            if let PlaneOut::Usage {
+                class: "audio_seconds_in",
+                amount,
+                ..
+            } = out
+            {
+                seconds.push(amount);
+            }
+        },
+    )
+    .expect("meter the sideband's own audio");
+    assert_eq!(seconds, [3]);
+
     port.end(sideband, &mut |_| {}).expect("end the sideband");
 
     let mut gated = case(Door::Sideband, &known, &[], 101);
