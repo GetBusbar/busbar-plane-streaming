@@ -458,14 +458,17 @@ impl LockedKeys for GeminiLiveCodec {
         Some(out.split().freeze())
     }
 
-    /// Gemini Live has no in-band error message: it reports errors with the socket's close.
+    /// Gemini Live has no in-band error message; the server says it ends the session with
+    /// `goAway`, here with no time left, so the cut reads as the server's end, not a drop.
     fn ceiling_frame_into(
         &self,
         _code: &str,
         _ceiling_secs: u64,
-        _out: &mut BytesMut,
+        out: &mut BytesMut,
     ) -> Option<Bytes> {
-        None
+        out.clear();
+        out.extend_from_slice(br#"{"goAway":{"timeLeft":"0s"}}"#);
+        Some(out.split().freeze())
     }
 
     /// Gemini Live's conversation turns are `user` and `model`: no item instructs the model.

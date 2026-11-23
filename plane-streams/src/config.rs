@@ -107,6 +107,16 @@ fn strict_session<'de, D: Deserializer<'de>>(d: D) -> Result<SessionConfig, D::E
              cannot answer)",
         ));
     }
+    if let Some(at) = session
+        .tools
+        .iter()
+        .position(|t| t.get("type").and_then(serde_json::Value::as_str) == Some("mcp"))
+    {
+        return Err(D::Error::custom(format!(
+            "streams.session.tools[{at}]: a provider-executed \"mcp\" tool is refused (the \
+             provider runs it outside the plane, so its calls pass the lock unmetered)"
+        )));
+    }
     let one = matches!(session.modalities.as_slice(), [m] if m == "audio" || m == "text");
     if !session.modalities.is_empty() && !one {
         return Err(D::Error::custom(format!(

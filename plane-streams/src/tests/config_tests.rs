@@ -145,3 +145,19 @@ fn audit_partial_session_keeps_default_vad_but_explicit_null_disables_it() {
     let cfg: StreamsCfg = serde_json::from_str(r#"{"session":{"turn_detection":null}}"#).unwrap();
     assert_eq!(cfg.session.turn_detection, Some(None));
 }
+
+/// A provider-executed `mcp` tool runs at the provider, outside the plane's lock and meter: the
+/// locked session refuses it at load, naming its index.
+#[test]
+fn a_provider_executed_mcp_tool_is_refused_at_load() {
+    let err = serde_json::from_str::<StreamsCfg>(
+        r#"{"session":{"tools":[{"type":"function","name":"f"},{"type":"mcp","server_label":"s","server_url":"https://example.invalid/mcp"}]}}"#,
+    )
+    .expect_err("a provider-executed mcp tool is refused");
+    assert!(
+        err.to_string().contains("streams.session.tools[1]"),
+        "{err}"
+    );
+    serde_json::from_str::<StreamsCfg>(r#"{"session":{"tools":[{"type":"function","name":"f"}]}}"#)
+        .expect("a function tool still loads");
+}

@@ -77,11 +77,15 @@ fn the_locked_setup_is_told_in_gemini_shape() {
     assert_eq!(s["tools"][0]["functionDeclarations"][0]["name"], "lookup");
 }
 
-/// Gemini Live has no in-band session ceiling error frame.
+/// A Gemini Live session the plane cuts at its ceiling is told the server ends it now
+/// (`goAway` with no time left), not left to read a bare socket drop.
 #[test]
-fn a_gemini_session_is_told_no_in_band_error() {
-    let framed = GeminiLiveCodec.ceiling_frame("session_expired", 1800);
-    assert!(framed.is_none(), "{framed:?}");
+fn a_gemini_session_cut_at_its_ceiling_is_told_go_away_now() {
+    let framed = GeminiLiveCodec
+        .ceiling_frame("session_expired", 1800)
+        .expect("Gemini Live tells a cut session in-band");
+    let v: Value = serde_json::from_slice(&framed).expect("the frame is JSON");
+    assert_eq!(v, json!({ "goAway": { "timeLeft": "0s" } }), "{v}");
 }
 
 #[test]
