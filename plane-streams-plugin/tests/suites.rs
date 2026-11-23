@@ -1486,3 +1486,203 @@ fn published_models_and_doors_open_together() {
         port.end(session, &mut |_| {}).expect("end");
     }
 }
+
+/// What one translated piece wrote, in order, as readable labels with any JSON frame.
+macro_rules! translated_piece {
+    ($port:expr, $session:expr, $from:expr, $flags:expr, $bytes:expr) => {{
+        use busbar_plugin_test::PlaneOut;
+        let mut seen: Vec<(String, serde_json::Value)> = Vec::new();
+        let json = |b: &[u8]| serde_json::from_slice(b).unwrap_or(serde_json::Value::Null);
+        $port
+            .piece($session, $from, 0, $flags, $bytes, &mut |out| match out {
+                PlaneOut::Respond { status } => {
+                    seen.push((format!("respond {status}"), serde_json::Value::Null))
+                }
+                PlaneOut::Msg { bytes, .. } => seen.push(("caller".into(), json(bytes))),
+                PlaneOut::UpMsg { bytes, .. } => seen.push(("far".into(), json(bytes))),
+                PlaneOut::Fact(key, value) => {
+                    seen.push((format!("fact {key:#x} {value:?}"), serde_json::Value::Null))
+                }
+                PlaneOut::WakeAt(_) => seen.push(("wake".into(), serde_json::Value::Null)),
+                PlaneOut::Finish => seen.push(("finish".into(), serde_json::Value::Null)),
+                _ => {}
+            })
+            .expect("piece");
+        seen
+    }};
+}
+
+/// An OpenAI Realtime caller selecting a Gemini Live entry is bridged: the 101 answer carries
+/// `session.created` after the 101 and the translation facts, the configure timer is armed, the
+/// caller's `session.update` becomes the Live `setup`, `setupComplete` becomes `session.updated`, and
+/// the model's turn is synthesized as an OpenAI response.
+#[test]
+fn a_realtime_caller_is_bridged_to_a_live_member_through_the_event_ir() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("bridge", SETTINGS).expect("open");
+    let mut input = case(Door::Realtime, "/v1/realtime", &[], 101);
+    input.req.query = "model=live";
+    let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        dialect: "gemini_live",
+        model: "gemini-live",
+        base_path: "",
+        upstream: "live",
+        provider: "g",
+        params: &[],
+        admission: &[],
+    };
+    let mut path = String::new();
+    port.upstream(&mut session, &target, &mut |out| {
+        if let PlaneOut::UpPath(dialled) = out {
+            path = dialled.to_owned();
+        }
+    })
+    .expect("a Live member is dialled for the realtime door");
+    assert!(
+        path.contains("BidiGenerateContent"),
+        "the far end is dialled on the Live socket: {path}"
+    );
+
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
+    let opened = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_UPSTREAM,
+        p::P_HEAD,
+        head.as_bytes()
+    );
+    let labels: Vec<&str> = opened.iter().map(|(label, _)| label.as_str()).collect();
+    let respond = labels
+        .iter()
+        .position(|l| *l == "respond 101")
+        .expect("101");
+    let created = labels
+        .iter()
+        .position(|l| *l == "caller")
+        .expect("session.created");
+    assert!(
+        respond < created,
+        "MSG items follow RESPOND(101): {labels:?}"
+    );
+    assert_eq!(opened[created].1["type"], "session.created");
+    assert!(
+        labels.contains(&"fact 0x20c Text(\"openai_realtime\")"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"fact 0x20d Text(\"gemini_live\")"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"wake"),
+        "the configure timer is armed: {labels:?}"
+    );
+    assert!(
+        !labels.contains(&"far"),
+        "nothing reaches the member before configure"
+    );
+
+    let update = br#"{"type":"session.update","event_id":"e1","session":{"type":"realtime","instructions":"hi"}}"#;
+    let configured = translated_piece!(port, &mut session, p::FROM_CLIENT, p::P_TEXT, update);
+    let setup: Vec<_> = configured.iter().filter(|(l, _)| l == "far").collect();
+    assert_eq!(setup.len(), 1, "one setup: {configured:?}");
+    assert_eq!(setup[0].1["setup"]["model"], "models/gemini-live");
+
+    let ready = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_UPSTREAM,
+        p::P_TEXT,
+        br#"{"setupComplete":{}}"#,
+    );
+    assert!(
+        ready
+            .iter()
+            .any(|(l, v)| l == "caller" && v["type"] == "session.updated"),
+        "{ready:?}"
+    );
+
+    let turn = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_UPSTREAM,
+        p::P_TEXT,
+        br#"{"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"hello"}]}}}"#,
+    );
+    let kinds: Vec<&str> = turn
+        .iter()
+        .filter(|(l, _)| l == "caller")
+        .filter_map(|(_, v)| v["type"].as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "response.created",
+            "conversation.item.added",
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_text.delta",
+        ]
+    );
+    let done = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_UPSTREAM,
+        p::P_TEXT,
+        br#"{"serverContent":{"turnComplete":true}}"#,
+    );
+    assert_eq!(
+        done.iter()
+            .filter(|(l, v)| l == "caller" && v["type"] == "response.done")
+            .count(),
+        1,
+        "{done:?}"
+    );
+    port.end(session, &mut |_| {}).expect("end");
+}
+
+/// A gated session (RQ_OUTPUT) screens far frames in the caller's own dialect, so it is never
+/// bridged: the attempt on a Live member is refused before any dial.
+#[test]
+fn a_gated_realtime_session_is_not_bridged() {
+    use busbar_plugin_abi::fail::refused;
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_test::{PortError, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("bridge-gated", SETTINGS).expect("open");
+    let mut input = case(Door::Realtime, "/v1/realtime", &[], 101);
+    input.req.query = "model=live";
+    input.req.flags = p::RQ_OUTPUT;
+    let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        dialect: "gemini_live",
+        model: "gemini-live",
+        base_path: "",
+        upstream: "live",
+        provider: "g",
+        params: &[],
+        admission: &[],
+    };
+    let mut dialled = false;
+    let result = port.upstream(&mut session, &target, &mut |_| dialled = true);
+    assert!(matches!(
+        result,
+        Err(PortError::Refused {
+            code: refused::R_UNSUPPORTED,
+            ..
+        })
+    ));
+    assert!(!dialled);
+}
