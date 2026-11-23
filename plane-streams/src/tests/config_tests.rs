@@ -64,6 +64,7 @@ fn the_strict_key_lists_are_the_session_objects_own_members() {
         k
     };
     let full = SessionConfig {
+        authored_vad: None,
         model: Some("m".into()),
         modalities: vec!["audio".into()],
         instructions: Some("i".into()),
@@ -86,9 +87,13 @@ fn the_strict_key_lists_are_the_session_objects_own_members() {
         silence_duration_ms: 1,
         create_response: true,
         interrupt_response: true,
+        idle_timeout_ms: Some(30_000),
     };
     let semantic = IrVad::SemanticVad {
         eagerness: Eagerness::Auto,
+        create_response: true,
+        interrupt_response: true,
+        idle_timeout_ms: Some(30_000),
     };
     for (vad, ty) in [(server, "server_vad"), (semantic, "semantic_vad")] {
         let (_, list) = VAD_KEYS.iter().find(|(t, _)| *t == ty).expect("listed");

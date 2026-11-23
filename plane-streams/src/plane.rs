@@ -173,6 +173,7 @@ impl Unit {
 /// One live duplex session on a socket door.
 #[derive(Debug)]
 struct Live {
+    drops: crate::ir::seam::Drops,
     door: Door,
     /// The session params, locked at the open (the unit is built per attempt, over the wire model).
     locked: SessionConfig,
@@ -291,6 +292,7 @@ const CALL_EXCHANGE: u32 = 1;
 
 /// The plugin: the section it runs on, and the live calls it brokered.
 pub struct Streaming {
+    log: tracing::Dispatch,
     cfg: StreamsCfg,
     calls: std::sync::Arc<Mutex<Calls>>,
     /// The canonical settings, when `open` converted an older shape.
@@ -475,6 +477,12 @@ where
     F: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
     N: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
 {
+    fn degraded(&mut self, dropped: crate::ir::seam::Dropped) {
+        if self.result.is_ok() {
+            self.result = dropped.audit(self.out);
+        }
+    }
+
     fn far_end(&mut self, frame: &[u8]) {
         if self.result.is_ok() {
             self.result = (self.far)(self.out, frame);
@@ -578,7 +586,7 @@ fn dial_target(base_path: &str, door: Door, model: Option<&str>, attach: Option<
 }
 
 impl Open for Streaming {
-    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let read = config.with(settings::read).map_err(config_refusal)?;
         let media = read
             .media
@@ -586,6 +594,7 @@ impl Open for Streaming {
             .and_then(crate::cold::json)
             .map(|json| String::from_utf8_lossy(&json).into_owned());
         Ok(Self {
+            log: crate::log_bridge::LogBridge::dispatch(h),
             cfg: read.cfg,
             calls: std::sync::Arc::new(Mutex::new(Calls::default())),
             canonical: read.canonical,
@@ -614,6 +623,7 @@ impl Open for Streaming {
             .schema(SETTINGS_SCHEMA)
             .public_url_path("/public_url");
         d.item_text(t::D_ROOT_TERM, settings::ROOT_TERM);
+        d.errors(reply::ERRORS);
         for door in Door::ALL {
             d.item(
                 t::D_ROUTE,
@@ -991,6 +1001,7 @@ impl Streaming {
         out.put_fact(p::W_STREAM, 1)?;
         Ok(Session {
             state: State::Live(Box::new(Live {
+                drops: crate::ir::seam::Drops::default(),
                 door,
                 locked,
                 unit: None,
@@ -1364,6 +1375,13 @@ impl Streaming {
                     live.committed = true;
                 }
                 live.accepted = true;
+                crate::dialect::note_locked(
+                    live.door,
+                    &self.cfg.session,
+                    &live.locked,
+                    &mut live.drops,
+                    out,
+                )?;
                 // The native sockets owe the far end the locked session from its acceptance: it
                 // rides the caller's own configuration where that is the caller's first frame, and
                 // goes ahead of any other (`SessionUnit::owe_lock`), so the far end sees one client
@@ -1585,7 +1603,7 @@ impl Plane for Streaming {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let bytes = bytes.get();
-        match &mut s.state {
+        tracing::dispatcher::with_default(&self.log, || match &mut s.state {
             State::Mint(m) => Self::piece_mint(m, from, flags, bytes, h.now_s(), out),
             State::Call(call) => {
                 if from == p::FROM_CORE
@@ -1604,7 +1622,7 @@ impl Plane for Streaming {
                 self.piece_call(call, from, exchange, flags, bytes, out)
             }
             State::Live(live) => self.piece_live(h, live, from, flags, bytes, out),
-        }
+        })
     }
 
     fn end(&self, _h: &Host, s: Session, out: &mut Out<'_>) -> Result<(), Fail> {

@@ -277,3 +277,13 @@ smoke result. If you are evaluating this plane for a production workload, qualif
 transport, provider, credential mode and usage accounting together against the release candidate:
 the transport's ability to frame or authenticate a connection does not by itself establish provider
 interoperability.
+
+### Translation losses
+
+Twilio `mark` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.
+Twilio `dtmf` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.
+The request audit action is `streams.request_unrepresentable`, with text `mark on openai_realtime` or `dtmf on openai_realtime`.
+Operator-written `tools` and `tool_choice` are omitted on the telephony door and each emits the same warning and audit action once per session.
+Gemini Live cannot carry operator-written VAD `threshold`, `create_response`, `eagerness` or `idle_timeout_ms`; each emits diagnostic 7110 and `streams.request_unrepresentable` once per session, with text `<setting> on gemini_live`.
+Explicit values equal to the OpenAI defaults still count as operator-written; omitted values never warn.
+Response losses use `streams.response_unrepresentable`, with text `<member> from <source dialect>`.
