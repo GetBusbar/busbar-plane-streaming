@@ -206,6 +206,8 @@ fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
 
 #[test]
 fn native_formats_are_validated_for_the_selected_door() {
+    let defaults = StreamsCfg::default();
+    assert!(admit_lock(Door::Gemini, &defaults, defaults.session.clone()).is_ok());
     for format in [
         AudioFormat::Pcm16,
         AudioFormat::G711Ulaw,
@@ -218,7 +220,7 @@ fn native_formats_are_validated_for_the_selected_door() {
             assert!(admit_lock(Door::Realtime, &cfg, cfg.session.clone()).is_ok());
             assert_eq!(
                 admit_lock(Door::Gemini, &cfg, cfg.session.clone()).is_ok(),
-                format == AudioFormat::Pcm16,
+                output.is_none() && format == AudioFormat::Pcm16,
                 "input={input:?}, output={output:?}"
             );
         }

@@ -639,6 +639,25 @@ fn a_gemini_callers_setup_keeps_its_fields_and_takes_the_locked_instruction() {
     assert!(v["setup"].get("tools").is_none(), "{v}");
 }
 
+#[test]
+fn gemini_preserves_caller_output_preferences_without_an_output_lock() {
+    let mut pump = gemini_locked_pump();
+    let response_format = serde_json::json!({
+        "audio": {"mimeType":"AUDIO_OGG_OPUS","sampleRate":48000},
+        "text": {"mimeType":"TEXT_PLAIN"}
+    });
+    let setup = wire(serde_json::json!({
+        "setup": {"generationConfig":{"responseFormat":response_format}}
+    }));
+    let out = pump.on_client_frame(setup);
+    assert_eq!(out.upstream.len(), 1);
+    let frame: serde_json::Value = serde_json::from_slice(&out.upstream[0].0).unwrap();
+    assert_eq!(
+        frame["setup"]["generationConfig"]["responseFormat"],
+        response_format
+    );
+}
+
 /// A snake-case Gemini instruction is governed like its camel-case equivalent.
 #[test]
 fn a_gemini_callers_snake_case_instruction_is_governed_as_the_camel_case_one() {
