@@ -16,7 +16,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use crate::codec::ir::codec::peek::{base64_len, Head, Lite};
 use crate::codec::ir::codec::{wire, WireEvent};
 use crate::codec::ir::media::AudioFormat;
-use crate::playback::{Cut, Mark, Playback, Relay};
+use crate::playback::{Cut, Mark, Playback};
 use crate::session_unit::Carry;
 
 /// The most characters of a carrier-chosen string a log line repeats.
@@ -193,6 +193,14 @@ fn text<'l>(v: &'l Lite<'_>, key: &str) -> Option<&'l str> {
         Some(Lite::Str(s)) => Some(s),
         _ => None,
     }
+}
+
+/// Realtime permits truncate only for the first content part. Require an explicit zero.
+fn truncatable_content(v: &Lite<'_>) -> bool {
+    v.get("content_index")
+        .and_then(Lite::as_number)
+        .and_then(|(index, _)| index)
+        == Some(0)
 }
 
 /// The whole-number member `key` of `v`, as a whole-frame read takes it; `0` where there is none.
@@ -643,7 +651,16 @@ impl TwilioBridge {
         }
         match kind {
             "response.output_audio.delta" | "response.audio.delta" => {
-                self.relay_audio(frame, playback, to)
+                self.relay_audio(frame, playback, to);
+                None
+            }
+            "response.output_audio.done" | "response.audio.done" => {
+                let arena = bumpalo::Bump::new();
+                let top = Lite::read_in(frame, &arena)?;
+                if !truncatable_content(&top) {
+                    return None;
+                }
+                playback.audio_done(text(&top, "item_id")?)
             }
             "input_audio_buffer.speech_started" => {
                 if let Some(envelope) = self.envelope.as_ref() {
@@ -656,17 +673,16 @@ impl TwilioBridge {
     }
 
     /// Model audio goes to the carrier as media followed by a mark for named items. A cut
-    /// item's audio stays suppressed, and a deferred cut can be returned with that decision.
-    fn relay_audio<'p>(
-        &mut self,
-        frame: &[u8],
-        playback: &'p mut Playback,
-        to: &mut dyn Carry,
-    ) -> Option<Cut<'p>> {
-        let envelope = self.envelope.as_ref()?;
+    /// item's audio stays suppressed.
+    fn relay_audio(&mut self, frame: &[u8], playback: &mut Playback, to: &mut dyn Carry) {
+        let Some(envelope) = self.envelope.as_ref() else {
+            return;
+        };
         // The frame is read whole (as `Lite::read` reads it), for its `delta` and `item_id`.
         let arena = bumpalo::Bump::new();
-        let top = Lite::read_in(frame, &arena)?;
+        let Some(top) = Lite::read_in(frame, &arena) else {
+            return;
+        };
         let audio = match top.get("delta") {
             Some(Lite::Str(audio)) => base64_len(audio).map(|len| (audio, len)),
             _ => None,
@@ -678,12 +694,12 @@ impl TwilioBridge {
                      gap, and no later such frame on this call is said"
                 );
             }
-            return None;
+            return;
         };
         let mark = match text(&top, "item_id") {
-            Some(item_id) => match playback.relay(item_id, len) {
-                Relay::Send(mark) => Some(mark),
-                Relay::Suppress(cut) => return cut,
+            Some(item_id) => match playback.relay(item_id, len, truncatable_content(&top)) {
+                Some(mark) => Some(mark),
+                None => return,
             },
             None => None,
         };
@@ -702,7 +718,6 @@ impl TwilioBridge {
             }
             self.out.clear();
         }
-        None
     }
 }
 
