@@ -31,41 +31,15 @@ pub struct GeminiLiveCodec;
 /// the type): a blob of another type is not audio, and is not metered as audio.
 const AUDIO_MIME_PREFIX: &str = "audio/";
 
-/// The one audio media type the meter counts: linear PCM16 (`audio/pcm`, its `rate` a parameter).
-const PCM_MIME: &str = "audio/pcm";
-
 /// Map a Gemini UPLINK audio `mimeType` to the shared [`AudioFormat`] its bytes are metered at.
 /// Counts `audio/pcm` case-insensitively at 16000 or 24000 Hz. A missing rate means 16000 Hz.
 /// Repeated rate parameters must agree, whether their values are tokens or quoted strings.
 #[must_use]
 pub fn audio_format_from_mime(mime: &str) -> Option<AudioFormat> {
-    let mut parts = mime.split(';');
-    if !parts.next()?.trim().eq_ignore_ascii_case(PCM_MIME) {
-        return None;
-    }
-    let mut rate: Option<&str> = None;
-    for param in parts {
-        if param.trim().is_empty() {
-            continue;
-        }
-        let (name, value) = param.split_once('=')?;
-        if !name.trim().eq_ignore_ascii_case("rate") {
-            continue;
-        }
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .unwrap_or(value);
-        if rate.is_some_and(|stated| stated != value) {
-            return None;
-        }
-        rate = Some(value);
-    }
-    match rate {
-        None | Some("16000") => Some(AudioFormat::Pcm16At16k),
-        Some("24000") => Some(AudioFormat::Pcm16),
-        Some(_) => None,
+    match crate::codec::ir::media::pcm_rate_parameter(mime)? {
+        "16000" => Some(AudioFormat::Pcm16At16k),
+        "24000" => Some(AudioFormat::Pcm16),
+        _ => None,
     }
 }
 

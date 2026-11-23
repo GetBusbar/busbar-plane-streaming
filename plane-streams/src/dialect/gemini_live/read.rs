@@ -3,7 +3,7 @@
 
 //! Read once into Lite; all payloads and unknown spans borrow the frame/arena.
 
-use super::{Fact, Frame, Piece};
+use super::{Fact, Frame, Piece, SourceMime};
 use crate::codec::ir::codec::peek::Lite;
 use crate::codec::ir::usage::{read_count_u64, IrDuplexUsage};
 use crate::ir::event::*;
@@ -125,19 +125,19 @@ impl<'f> Node<'f> {
     }
 }
 
-struct Bound {
+struct Bound<'f> {
     start: usize,
     end: usize,
     event: usize,
-    field: Fact,
+    field: Fact<'f>,
 }
 struct Reader<'f> {
     arena: &'f Bump,
-    bound: ArenaVec<'f, Bound>,
+    bound: ArenaVec<'f, Bound<'f>>,
     unknown: ArenaVec<'f, RawMember<'f>>,
 }
 impl<'f> Reader<'f> {
-    fn bind(&mut self, node: Node<'f>, event: usize, field: Fact) {
+    fn bind(&mut self, node: Node<'f>, event: usize, field: Fact<'f>) {
         self.bound.push(Bound {
             start: node.offset,
             end: node.offset + node.raw.len(),
@@ -145,28 +145,63 @@ impl<'f> Reader<'f> {
             field,
         });
     }
-    fn text(&mut self, node: Node<'f>, event: usize, field: Fact) -> Option<&'f str> {
+    fn text(&mut self, node: Node<'f>, event: usize, field: Fact<'f>) -> Option<&'f str> {
         let text = node.string()?;
         self.bind(node, event, field);
         Some(text)
     }
-    fn chunk(&mut self, node: Node<'f>, event: usize, field: Fact) -> Option<Chunk<'f>> {
-        let mime = node.get("mimeType")?.string()?;
-        let mut parameters = mime.split(';');
-        if !parameters.next()?.trim().eq_ignore_ascii_case("audio/pcm") {
-            return None;
-        }
-        let rate = parameters
-            .find_map(|part| part.trim().strip_prefix("rate="))
-            .map_or(Some(16000), |rate| rate.trim_matches('"').parse().ok())?;
+    fn chunk(&mut self, node: Node<'f>, event: usize, field: Fact<'f>) -> Option<Chunk<'f>> {
+        let mime = node.get("mimeType")?;
+        let text = mime.string()?;
+        let rate = crate::codec::ir::media::pcm_rate_parameter(text)?
+            .parse::<u32>()
+            .ok()
+            .filter(|rate| *rate != 0)?;
         let data = node.get("data")?;
+        let payload = self.text(data, event, field)?;
+        let source = SourceMime { text, rate };
+        let mime_field = match field {
+            Fact::Audio => Fact::AudioMime(source),
+            Fact::PartAudio(i) => Fact::PartAudioMime(i, source),
+            _ => return None,
+        };
+        self.bind(mime, event, mime_field);
         Some(Chunk {
             format: AudioFormat {
                 encoding: "pcm_s16le",
                 rate,
                 channels: 1,
             },
-            payload: Payload::Base64(self.text(data, event, field)?),
+            payload: Payload::Base64(payload),
+        })
+    }
+    fn media(&mut self, node: Node<'f>, event: usize, part: Option<usize>) -> Option<Blob<'f>> {
+        let mime = node.get("mimeType")?;
+        let mime_type = mime.string()?;
+        if super::is_audio(mime_type) {
+            return None;
+        }
+        let payload = match node.get("data") {
+            Some(data) => Some(Payload::Base64(self.text(
+                data,
+                event,
+                part.map_or(Fact::Video, Fact::PartMedia),
+            )?)),
+            None => None,
+        };
+        let has_data = payload.is_some();
+        self.bind(
+            mime,
+            event,
+            match part {
+                Some(i) => Fact::PartMediaMime(i, has_data),
+                None => Fact::VideoMime { has_data },
+            },
+        );
+        Some(Blob {
+            mime_type,
+            payload,
+            uri: None,
         })
     }
     fn call(&mut self, node: Node<'f>, index: usize, part: Option<usize>) -> Option<ToolCall<'f>> {
@@ -236,14 +271,7 @@ impl<'f> Reader<'f> {
                                 chunk,
                                 transcript: None,
                             },
-                            None => Part::Media(Blob {
-                                mime_type: value.get("mimeType")?.string()?,
-                                payload: value
-                                    .get("data")
-                                    .and_then(|n| n.string())
-                                    .map(Payload::Base64),
-                                uri: None,
-                            }),
+                            None => Part::Media(self.media(*value, index, Some(at))?),
                         },
                         "functionCall" => Part::ToolCall(self.call(*value, index, Some(at))?),
                         "functionResponse" => {
@@ -501,28 +529,18 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
                                 {
                                     events.push(Up::Audio(chunk));
                                 } else {
-                                    events.push(Up::Video(Blob {
-                                        mime_type: blob.get("mimeType")?.string()?,
-                                        payload: blob
-                                            .get("data")
-                                            .and_then(Node::string)
-                                            .map(Payload::Base64),
-                                        uri: None,
-                                    }));
+                                    events.push(Up::Video(reader.media(
+                                        *blob,
+                                        events.len(),
+                                        None,
+                                    )?));
                                 }
                             }
                         }
                         "video" => {
-                            let data = node.get("data")?;
-                            events.push(Up::Video(Blob {
-                                mime_type: node.get("mimeType")?.string()?,
-                                payload: Some(Payload::Base64(reader.text(
-                                    data,
-                                    index,
-                                    Fact::Video,
-                                )?)),
-                                uri: None,
-                            }));
+                            let video = reader.media(*node, index, None)?;
+                            video.payload?;
+                            events.push(Up::Video(video));
                         }
                         "activityStart" => events.push(Up::ActivityStart),
                         "activityEnd" => events.push(Up::ActivityEnd),

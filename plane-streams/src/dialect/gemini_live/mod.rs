@@ -23,11 +23,17 @@ pub struct Frame<'f, T> {
 #[derive(Debug)]
 pub(crate) enum Piece<'f> {
     Raw(&'f [u8]),
-    Fact { event: usize, field: Fact },
+    Fact { event: usize, field: Fact<'f> },
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Fact {
+pub(crate) struct SourceMime<'f> {
+    text: &'f str,
+    rate: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Fact<'f> {
     Text,
     Flag,
     Role,
@@ -37,7 +43,11 @@ pub(crate) enum Fact {
     PartResultName(usize),
     PartResultOutput(usize),
     Audio,
+    AudioMime(SourceMime<'f>),
     Video,
+    VideoMime { has_data: bool },
+    PartMedia(usize),
+    PartMediaMime(usize, bool),
     Model,
     Instructions,
     Voice,
@@ -49,6 +59,7 @@ pub(crate) enum Fact {
     TurnDetection,
     PartText(usize),
     PartAudio(usize),
+    PartAudioMime(usize, SourceMime<'f>),
     PartName(usize),
     PartArgs(usize),
     CallId,
@@ -59,4 +70,9 @@ pub(crate) enum Fact {
     ResultOutput,
     GoAway,
     CancelId(usize),
+}
+
+fn is_audio(mime: &str) -> bool {
+    mime.split_once('/')
+        .is_some_and(|(kind, _)| kind.trim().eq_ignore_ascii_case("audio"))
 }
