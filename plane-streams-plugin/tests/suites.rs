@@ -544,6 +544,94 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         let mut session = plane
             .request(&input.req, b"v=0\r\n", &mut |_| {})
             .expect("session");
+        use busbar_plugin_abi::records::{tag, Reply, U32Rec, Writer};
+        let is_call = door == Door::Sdp;
+        let exchange = u32::from(is_call);
+        let target = busbar_plugin_test::TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: door.provider().expect("provider dialect"),
+            model: "realtime",
+            base_path: "",
+            upstream: "rt",
+            provider: "rt",
+            params: &[],
+            admission: &[],
+        };
+        if is_call {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CORE,
+                    exchange,
+                    p::P_RENDEZVOUS,
+                    b"client answer",
+                    &mut |_| {},
+                )
+                .expect("client rendezvous");
+        }
+        plane
+            .upstream(&mut session, &target, &mut |_| {})
+            .expect("select provider");
+        if is_call {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CORE,
+                    0,
+                    p::P_RENDEZVOUS,
+                    b"provider offer",
+                    &mut |_| {},
+                )
+                .expect("provider rendezvous");
+        }
+        let mut head = Reply::new();
+        head.put_pod(
+            tag::H_STATUS,
+            &U32Rec {
+                value: if is_call { 201 } else { 101 },
+                _r: 0,
+            },
+        )
+        .expect("status");
+        plane
+            .piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                exchange,
+                p::P_HEAD,
+                head.as_bytes(),
+                &mut |_| {},
+            )
+            .expect("provider accepts the session");
+        if is_call {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_UPSTREAM,
+                    exchange,
+                    p::P_BODY,
+                    b"provider answer",
+                    &mut |_| {},
+                )
+                .expect("remote description");
+            let mut status = None;
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_UPSTREAM,
+                    exchange,
+                    p::P_END,
+                    &[],
+                    &mut |out| {
+                        if let PlaneOut::Respond { status: code } = out {
+                            status = Some(code);
+                        }
+                    },
+                )
+                .expect("answer the caller");
+            assert_eq!(status, Some(201));
+        }
         let audio = br#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#;
         let frame = if door == Door::Sdp {
             [1u64.to_le_bytes().as_slice(), audio].concat()
@@ -555,7 +643,6 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         } else {
             audio.to_vec()
         };
-        let exchange = u32::from(door == Door::Sdp);
         if door == Door::Twilio {
             let start = br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#;
             plane
@@ -570,6 +657,7 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 .expect("start carrier");
         }
 
+        let mut charged_audio = None;
         plane
             .piece(
                 &mut session,
@@ -577,9 +665,23 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 exchange,
                 p::P_TEXT,
                 &frame,
-                &mut |_| {},
+                &mut |out| {
+                    if let PlaneOut::Usage {
+                        class: "audio_seconds_in",
+                        amount,
+                        ..
+                    } = out
+                    {
+                        charged_audio = Some(amount);
+                    }
+                },
             )
             .expect("open turn");
+        assert_eq!(
+            charged_audio,
+            Some(1),
+            "{door:?}: open turn has metered audio"
+        );
         let notice = [
             100u64.to_le_bytes().as_slice(),
             20u64.to_le_bytes().as_slice(),
@@ -620,7 +722,8 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
             )
             .expect("turn continues");
         assert!(relayed > 0, "{door:?}: warning preserves the open turn");
-        let ending = [p::END_BUDGET_EXHAUSTED.to_le_bytes(), 0u32.to_le_bytes()].concat();
+        let mut ending = [0; std::mem::size_of::<p::EndingRec>()];
+        ending[..4].copy_from_slice(&p::END_BUDGET_EXHAUSTED.to_le_bytes());
         let mut finishes = 0;
         plane
             .piece(
@@ -663,6 +766,15 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
             harness.undeclared().is_empty(),
             "7113 is declared in the plugin namespace"
         );
-        plane.end(session, &mut |_| {}).expect("release session");
+        let mut totals = std::collections::BTreeMap::new();
+        plane
+            .end(session, &mut |out| {
+                if let PlaneOut::Usage { class, amount, .. } = out {
+                    assert!(totals.insert(class.to_owned(), amount).is_none());
+                }
+            })
+            .expect("release session");
+        assert_eq!(totals.get("audio_seconds_in"), Some(&1), "{door:?}");
+        assert_eq!(totals.get("session"), Some(&1), "{door:?}");
     }
 }

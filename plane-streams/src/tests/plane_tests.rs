@@ -32,7 +32,7 @@ fn a_pod_is_its_words_in_field_order_then_its_tail() {
 #[test]
 fn the_plane_states_the_providers_session_ceiling() {
     assert_eq!(crate::config::SESSION_CEILING_SECS, 3600);
-    assert_eq!(D_SESSION_CEILING_S, 0x019C);
+    assert_eq!(t::D_SESSION_CEILING_S, 0x019C);
     assert_eq!(session_ceiling_item(), 3600u64.to_le_bytes());
 }
 
