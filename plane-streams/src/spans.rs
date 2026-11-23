@@ -87,9 +87,8 @@ pub struct RawMember<'a> {
     pub value_end: usize,
 }
 
-/// SCAN the object whose opening brace is the first significant byte at or after `at`, meeting each
-/// member in order. Answers the positions of the opening and closing braces, or `None` when the bytes
-/// are not one well-formed object.
+/// Visit members of an already validated JSON object in wire order. Return the brace positions
+/// so a caller scanning a complete document can check the bytes after the closing brace.
 pub fn scan<'a>(
     b: &'a [u8],
     at: usize,
