@@ -38,7 +38,10 @@ const SESSION_DOORS: [(Door, &str); 3] = [
 const RIDING: [Door; 2] = [Door::Sdp, Door::Sideband];
 
 /// The upstream dialects, with the provider protocol a member speaking each is registered under.
-const UPSTREAMS: [(&str, &str); 2] = [("openai_realtime", "openai"), ("gemini_live", "gemini")];
+const UPSTREAMS: [(&str, &str); 2] = [
+    ("openai_realtime", "openai_realtime"),
+    ("gemini_live", "gemini_live"),
+];
 
 /// What a door answers when no member speaks its provider protocol, as the table states it: the plane declines the
 /// member (`the member does not speak this door's provider protocol`) and core answers the caller before any 101.

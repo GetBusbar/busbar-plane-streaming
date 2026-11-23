@@ -64,17 +64,19 @@ fn a_door_dials_its_own_socket_under_the_members_base_path() {
     );
 }
 
-/// A member is declined when its provider protocol is not the door's; the dialect words core may state
-/// for the member (the provider's protocol or the realtime dialect it is spoken as) are accepted.
+/// A member is declined when its provider protocol is not the door's realtime dialect; the model
+/// plane's words are not this plane's and are declined on every door that dials.
 #[test]
 fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
-    assert!(speaks(Door::Realtime, "openai"));
     assert!(speaks(Door::Realtime, crate::provider::OPENAI_REALTIME));
     assert!(speaks(Door::Twilio, ""));
-    assert!(!speaks(Door::Realtime, "gemini"));
-    assert!(speaks(Door::Gemini, "gemini"));
+    assert!(!speaks(Door::Realtime, crate::provider::GEMINI_LIVE));
     assert!(speaks(Door::Gemini, crate::provider::GEMINI_LIVE));
-    assert!(!speaks(Door::Gemini, "openai"));
+    assert!(!speaks(Door::Gemini, crate::provider::OPENAI_REALTIME));
+    for word in ["openai", "gemini"] {
+        assert!(!speaks(Door::Realtime, word), "{word}");
+        assert!(!speaks(Door::Gemini, word), "{word}");
+    }
     assert!(speaks(Door::Mint, "anything"));
 }
 
@@ -335,8 +337,8 @@ fn the_billable_classes_are_the_declared_ones() {
     );
 }
 
-/// Every dialect with a typed outbound presentation is a declared dialect, and the Gemini ones carry
-/// their key in `x-goog-api-key` where the OpenAI ones use the bearer.
+/// Every dialect with a typed outbound presentation is a declared dialect, and Gemini Live carries
+/// its key in `x-goog-api-key` where OpenAI Realtime uses the bearer.
 #[test]
 fn every_dialect_auth_row_names_a_declared_dialect() {
     for (dialect, key_header) in DIALECT_AUTH {
