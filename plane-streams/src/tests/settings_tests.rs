@@ -3,11 +3,10 @@
 
 use super::*;
 
-/// An output cap at or above the context window is refused, naming both settings (the 1.5 grammar
-/// test, over every shape the bag arrives in).
+/// An output cap at or above the context window is refused, naming both settings.
 #[test]
 fn an_output_cap_at_or_above_the_context_window_is_refused_naming_both_settings() {
-    for (blob, words) in [
+    for (bag, words) in [
         (
             r#"{"max_output_tokens":4096,"context_window_tokens":4096}"#,
             "streams.max_output_tokens (4096) must be below streams.context_window_tokens (4096)",
@@ -17,25 +16,18 @@ fn an_output_cap_at_or_above_the_context_window_is_refused_naming_both_settings(
             "streams.max_output_tokens (8192) must be below streams.context_window_tokens (4096)",
         ),
     ] {
-        for bag in [
-            blob.to_owned(),
-            format!(r#"{{"streams":{blob},"models":{{}}}}"#),
-        ] {
-            let refused = read(bag.as_bytes()).expect_err(&bag);
-            assert!(refused.contains(words), "{bag}: {refused}");
-        }
+        let refused = read(bag.as_bytes()).expect_err(bag);
+        assert!(refused.contains(words), "{bag}: {refused}");
     }
 }
 
-/// An empty bag, `{}` and a null or empty wrapped section load the defaults, with the section's
-/// two ceilings applied to the locked session.
+/// An empty bag and `{}` load the defaults, with the section's two ceilings applied to the locked
+/// session.
 #[test]
 fn the_default_bags_load_the_default_section() {
     for blob in [
         &b""[..],
         &b"{}"[..],
-        &br#"{"streams":{}}"#[..],
-        &br#"{"streams":null}"#[..],
         &br#"{"public_url":"https://gw.example"}"#[..],
         &br#"{"public_url":null}"#[..],
     ] {
@@ -52,84 +44,44 @@ fn the_default_bags_load_the_default_section() {
     }
 }
 
-/// Core's `public_url` is core's: the operator's bag never carries it into the section, and a bag
-/// holding only it is canonical already (nothing to write back).
+/// Core's `public_url` is core's: the operator's bag never carries it into the section.
 #[test]
-fn the_public_url_is_core_s_and_a_canonical_bag_writes_nothing_back() {
+fn the_public_url_is_core_s_and_never_reaches_the_section() {
     let read = read(br#"{"public_url":"https://gw.example","session_max_secs":600}"#).unwrap();
-    assert_eq!(read.canonical, None);
-    assert_eq!(read.media, None);
     assert_eq!(
         read.cfg.session_max_secs.map(std::num::NonZeroU32::get),
         Some(600)
     );
 }
 
-/// The 1.5 wrapper is lifted, and handed back as the bare section.
-#[test]
-fn the_wrapped_section_is_lifted_and_handed_back_canonical() {
-    let old = br#"{"streams":{"models":{"realtime":{"provider":"rt"}},"session":{"model":"realtime","voice":"alloy"}},
-        "models":{"lane":{"provider":"openai"}},"providers":{"openai":{}}}"#;
-    let read = read(old).unwrap();
-    let canonical = read.canonical.expect("an older shape is converted");
-    let again = super::read(canonical.as_bytes()).unwrap();
-    assert_eq!(again.canonical, None, "canonical is a fixed point");
-    assert_eq!(again.cfg, read.cfg);
-    assert_eq!(
-        read.selection.default_entry(crate::door::Door::Mint),
-        Some("realtime")
-    );
-    assert!(!canonical.contains("providers"), "{canonical}");
-}
-
-/// The media listener leaves the bag for core's route config.
-#[test]
-fn the_media_listener_leaves_the_bag_for_core() {
-    let read = read(br#"{"media":{"listen":"203.0.113.5:4000"}}"#).unwrap();
-    assert_eq!(
-        read.media,
-        Some(MediaCfg {
-            listen: "203.0.113.5:4000".to_owned()
-        })
-    );
-    let canonical = read.canonical.expect("converted");
-    assert!(!canonical.contains("media"), "{canonical}");
-}
-
 /// The section's own `models` (its members at MEMBER_PATH, core's to read) stays in the bag as the
-/// operator wrote it: a canonical bag holding them converts nothing, and the session reads as written.
+/// operator wrote it, and the session reads as written.
 #[test]
 fn the_sections_members_are_core_s_and_stay_in_the_bag() {
     let read =
         read(br#"{"models":{"realtime":{"provider":"openai"}},"session":{"model":"realtime"}}"#)
             .expect("a section holding its members opens");
-    assert_eq!(read.canonical, None);
     assert_eq!(
         read.selection.default_entry(crate::door::Door::Mint),
         Some("realtime")
     );
-    // Converted for its media listener, the section keeps its members in the bag handed back.
-    let read = super::read(
-        br#"{"models":{"realtime":{"provider":"openai"}},"media":{"listen":"203.0.113.5:4000"}}"#,
-    )
-    .expect("converted");
-    let canonical = read.canonical.expect("the media listener is converted");
-    assert!(canonical.contains(r#""models""#), "{canonical}");
-    assert!(!canonical.contains("media"), "{canonical}");
 }
 
-/// A section the plane does not own without the plane's own is refused, and so is a bag that is no
-/// object, and an unknown key is refused with the grammar's words.
+/// A key the section does not own is refused (a `streams` wrapper, a `providers` section, a `media`
+/// listener among them), and so is a bag that is no object.
 #[test]
 fn a_bag_that_is_no_section_is_refused() {
     assert!(read(br#"{"providers":{}}"#).is_err());
+    assert!(read(br#"{"streams":{}}"#).is_err());
+    assert!(read(br#"{"media":{"listen":"203.0.113.5:4000"}}"#).is_err());
     assert!(read(b"[]").is_err());
     assert!(read(br#"{"nonsense":1}"#).is_err());
 }
 
 /// The describe-time schema and the reader agree on representative bags: every shape the schema
-/// admits the reader takes (the canonical section, core's `public_url`, the 1.5 wrapper), and the
-/// ones the schema refuses the reader refuses.
+/// admits the reader takes (the section, core's `public_url`), and the ones the schema refuses the
+/// reader refuses. The schema still admits the former wrapper and a section `media` key, which the
+/// reader refuses; those schema rows are describe surface and leave with ABI wave 2.
 #[test]
 fn the_schema_and_the_reader_agree() {
     let schema: serde_json::Value =
@@ -143,12 +95,6 @@ fn the_schema_and_the_reader_agree() {
             r#"{"models":{"realtime":{"provider":"rt"}},"session":{"model":"realtime","voice":"alloy"}}"#,
             true,
         ),
-        (
-            r#"{"streams":{"session":{}},"models":{},"providers":{}}"#,
-            true,
-        ),
-        (r#"{"streams":null}"#, true),
-        (r#"{"media":{"listen":"203.0.113.5:4000"}}"#, true),
         // The section's member map is core's: a map (or null) of any members, never a scalar.
         (
             r#"{"models":{"realtime":{"provider":"openai"}},"session":{"model":"realtime"}}"#,

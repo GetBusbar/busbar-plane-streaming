@@ -164,8 +164,7 @@ bearer, and a Gemini Live provider's binding names the `x-goog-api-key` header.
 
 The browser's WebRTC media listener is core route configuration (`routes.<id>.media`, the `ip:port`
 the browser's media arrives on), not part of `streams:`; with none configured the SDP door refuses
-every offer. A settings bag from an earlier release that carried `streams.media.listen` is converted
-once at load.
+every offer.
 
 Like every plane section, `streams:` accepts the reserved core-owned keys (`hooks`, `rate_card`,
 `fees`): see [Reserved names](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#reserved-names). Its billable classes are

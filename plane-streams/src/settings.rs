@@ -1,33 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plane's settings, and the one place an older shape is converted: `open` is the migration
-//! (MIN-3 round 31), keyed on the bag's own shape, on every load path.
+//! The plane's settings.
 //!
-//! The canonical bag is the `streams:` section itself (the locked `session`, its ceilings), with core's
+//! The bag is the `streams:` section itself (the locked `session`, its ceilings), with core's
 //! `public_url` written at `/public_url` by core, and the section's `models`: the plane's members at
 //! its declared member path ([`MEMBER_PATH`]), which core reads with its own member grammar and the
-//! plane passes over (they stay in the bag as written). Two older shapes are read and handed back through
-//! `Open::settled`:
-//!
-//! - the 1.5 wrapper `{"streams": {..}, "models": .., "providers": ..}`: the section is lifted out; the
-//!   `models` and `providers` sections are not the plane's and are dropped here, so a wrapped
-//!   `session.model` that named one of those outer models (not a member of the section's own
-//!   `models`) is refused naming `streams.models` (streaming is new in 1.6.0: nothing migrates);
-//! - a `media` key in the section (`{"listen": "ip:port"}`): the browser media listener is core route
-//!   config now (`routes.<id>.media`), handed over once as `CORE_CFG(ROUTE_MEDIA)` for the SDP door's
-//!   route and removed from the bag.
+//! plane passes over (they stay in the bag as written). Streaming is new in 1.6.0: no older shape is
+//! read or converted, and a key the section does not own is refused.
 
-use crate::config::{MediaCfg, StreamsCfg};
+use crate::config::StreamsCfg;
 
 /// The key core writes its top-level `public_url` under (D_PUBLIC_URL_PATH is `/public_url`).
 const PUBLIC_URL_KEY: &str = "public_url";
 
-/// The key a 1.5 section held the browser media listener under.
-const MEDIA_KEY: &str = "media";
-
 /// The one root config key this plane owns (`D_ROOT_TERM`): core hands the plane the whole
-/// `streams:` block, opaque. It is also the key a 1.5 section wrapper held the section under.
+/// `streams:` block, opaque.
 pub const ROOT_TERM: &str = crate::plane::ROOT_TERM;
 
 /// The key of the section's member map: core's, read at [`MEMBER_PATH`].
@@ -53,25 +41,15 @@ pub const METRIC_WORDS: &[(&str, &str)] = &[
     ("noun.members", "models"),
 ];
 
-/// The section a 1.5 settings blob carried beside the plane's own that a section never holds (its
-/// `models` beside it was core's catalogue; a section's own `models` is its member map).
-const HOST_PROVIDERS: &str = "providers";
-
 /// The plane's settings, read.
 #[derive(Debug)]
 pub struct Read {
     /// The section the plane runs on.
     pub cfg: StreamsCfg,
     pub(crate) selection: crate::selection::Selection,
-    /// The canonical bag, when the bag was an older shape (so `settled` can hand it back).
-    pub canonical: Option<String>,
-    /// The browser media listener an older bag named: core route config now.
-    pub media: Option<MediaCfg>,
 }
 
-/// Judge `settings` (any supported shape) with the plane's grammar; an empty bag is the default
-/// section. The canonical bag handed back for an older shape is the operator's own section as they
-/// wrote it (minus `media`), never the plane's defaults filled in.
+/// Judge `settings` with the plane's grammar; an empty bag is the default section.
 ///
 /// # Errors
 /// The words the operator is refused in, naming the setting.
@@ -80,8 +58,6 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
         return Ok(Read {
             cfg: StreamsCfg::default(),
             selection: crate::selection::Selection::default(),
-            canonical: None,
-            media: None,
         });
     }
     let serde_json::Value::Object(mut bag) =
@@ -98,44 +74,7 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
             ));
         }
     }
-    let mut converted = false;
-    let mut section = match bag.remove(ROOT_TERM) {
-        Some(section) => {
-            converted = true;
-            if section.is_null() {
-                serde_json::Value::Object(serde_json::Map::new())
-            } else {
-                section
-            }
-        }
-        None => {
-            if bag.contains_key(HOST_PROVIDERS) {
-                return Err(format!(
-                    "the settings name the `{HOST_PROVIDERS}` section the plane does not own, but \
-                     no `{ROOT_TERM}` section"
-                ));
-            }
-            serde_json::Value::Object(bag)
-        }
-    };
-    // The media listener is core route config now: lifted out of the section, judged by its own grammar.
-    let mut media = None;
-    if let serde_json::Value::Object(members) = &mut section {
-        if let Some(listener) = members.remove(MEDIA_KEY) {
-            converted = true;
-            if !listener.is_null() {
-                media = Some(
-                    serde_json::from_value::<MediaCfg>(listener)
-                        .map_err(|e| format!("streams.media: {e}"))?,
-                );
-            }
-        }
-    }
-    let canonical = if converted {
-        Some(serde_json::to_string(&section).map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
+    let mut section = serde_json::Value::Object(bag);
     // The section's members are core's: it reads each with its member grammar (MEMBER_PATH), so the
     // plane reads the provider, entry name and upstream name for selection.
     let mut members = None;
@@ -200,12 +139,7 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
     if selection.can_reach_live() {
         crate::dialect::validate_lock(&cfg.session).map_err(String::from)?;
     }
-    Ok(Read {
-        selection,
-        cfg,
-        canonical,
-        media,
-    })
+    Ok(Read { selection, cfg })
 }
 
 #[cfg(test)]
