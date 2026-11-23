@@ -40,7 +40,7 @@ fn the_locked_setup_is_told_in_gemini_shape() {
         instructions: Some("You are a helpful voice agent.".into()),
         voice: Some("Puck".into()),
         turn_detection: Some(Some(IrVad::ServerVad {
-            threshold: 0.5,
+            threshold: crate::codec::ir::config::default_threshold(),
             prefix_padding_ms: 300,
             silence_duration_ms: 200,
             create_response: true,
@@ -475,7 +475,7 @@ fn a_stated_but_unrecognized_rate_is_refused_not_substring_matched() {
 fn a_lock_that_turns_barge_in_off_is_told_to_gemini() {
     let vad = |interrupt_response| SessionConfig {
         turn_detection: Some(Some(IrVad::ServerVad {
-            threshold: 0.5,
+            threshold: crate::codec::ir::config::default_threshold(),
             prefix_padding_ms: 300,
             silence_duration_ms: 500,
             create_response: true,
@@ -874,5 +874,36 @@ fn projection_validates_the_entire_frame_before_emitting_usage() {
     for suffix in [&b"[}"[..], b"true} {}", b"\"\xff\"}", too_deep.as_bytes()] {
         let frame = [prefix.as_bytes(), suffix].concat();
         assert!(GeminiLiveCodec.meter_down(&frame).is_empty());
+    }
+}
+
+#[test]
+fn gemini_requires_each_wire_count_to_fit_signed_int32_before_summing() {
+    let accepted = usage_of(json!({
+        "promptTokenCount": i32::MAX, "toolUsePromptTokenCount": i32::MAX,
+        "responseTokensDetails":[{"modality":"AUDIO", "tokenCount":i32::MAX}]
+    }));
+    assert!(!accepted.floor);
+    assert_eq!(accepted.text_in, 2 * i32::MAX as u64);
+    assert_eq!(accepted.audio_out, i32::MAX as u64);
+    let overflow = u64::from(i32::MAX as u32) + 1;
+    for metadata in [
+        json!({"promptTokenCount":overflow}),
+        json!({"response_token_count":overflow}),
+        json!({"totalTokenCount":overflow}),
+        json!({"cachedContentTokenCount":overflow}),
+        json!({"toolUsePromptTokenCount":overflow}),
+        json!({"thoughtsTokenCount":overflow}),
+        json!({"promptTokensDetails":[{"token_count":overflow}]}),
+    ] {
+        let frame = json!({"usageMetadata":metadata}).to_string();
+        let full = GeminiLiveCodec.meter_down(frame.as_bytes());
+        let mut projected = Vec::new();
+        projection::meter(frame.as_bytes(), &mut projected);
+        assert!(
+            matches!(full.as_slice(), [Metered::Usage(u)] if u.floor),
+            "{frame}"
+        );
+        assert_eq!(full, projected, "{frame}");
     }
 }

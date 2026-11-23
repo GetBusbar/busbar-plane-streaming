@@ -151,3 +151,30 @@ fn a_present_usage_that_is_not_an_object_bills_the_floor_in_both_dialects() {
         "a null Gemini usageMetadata bills no floor: {ir:?}"
     );
 }
+
+#[test]
+fn openai_bills_only_exact_decimal_counts() {
+    for (raw, expected) in [
+        ("64.0", Some(64)),
+        ("12000e-3", Some(12)),
+        ("0.12e2", Some(12)),
+        ("-0.00e54", Some(0)),
+        ("1.00000000000000000001", None),
+        ("1e-999999999999999999999", None),
+        ("-1e-9999", None),
+        ("9007199254740991.0", Some(9_007_199_254_740_991)),
+        ("9007199254740992.0", None),
+        ("9007199254740992", Some(9_007_199_254_740_992)),
+        ("18446744073709551615", Some(u64::MAX)),
+        ("18446744073709551616", None),
+    ] {
+        let frame = format!(
+            r#"{{"type":"response.done","response":{{"usage":{{"output_tokens":{raw}}}}}}}"#
+        );
+        let result = OpenAiRealtimeCodec.meter_down(frame.as_bytes());
+        let [Metered::Usage(usage)] = result.as_slice() else {
+            panic!("{raw}: {result:?}")
+        };
+        assert_eq!((!usage.floor).then_some(usage.text_out), expected, "{raw}");
+    }
+}
