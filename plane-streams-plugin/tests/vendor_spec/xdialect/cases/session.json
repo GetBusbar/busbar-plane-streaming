@@ -87,6 +87,7 @@
     {"id": "open_event", "on": "request", "at": {"openai_realtime": "/frames/0/type"}},
     {"id": "open_session_kind", "on": "request", "at": {"openai_realtime": "/frames/0/session/type"}},
     {"id": "open_model", "on": "request", "at": {"gemini_live": "/frames/0/setup/model"}},
+    {"id": "model", "on": "request", "at": {"openai_realtime": "/query/model"}, "value": {"openai_realtime": "gpt-realtime-test"}},
     {"id": "mark", "on": "request", "at": {"twilio_media_streams": "/frames/2"}},
     {"id": "dtmf", "on": "request", "at": {"twilio_media_streams": "/frames/3"}},
     {"id": "connected", "on": "request", "at": {"twilio_media_streams": "/frames/0"}},
@@ -110,6 +111,7 @@
   ],
   "set": {
     "openai_realtime": [
+      {"at": "/query/model", "value": "gpt-realtime-test", "why": "the plane dials the member's socket with its upstream_model (streams.models.openai_realtime.upstream_model)"},
       {"at": "/frames/0", "why": "the plane's first frame to the provider is the session locked by streams.session, written over the caller's own session.update (docs/voice.md, Configuration)"},
       {"at": "/frames/2", "why": "On the telephony route a barge-in can generate a truncate at the carrier playback position (docs/voice.md, Telephony). On the native route the caller supplies this frame."}
     ],
