@@ -304,6 +304,11 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
     usage_object(u, "usage")?;
     let ind = u.get("input_token_details");
     let outd = u.get("output_token_details");
+    for (member, details) in [("input_token_details", ind), ("output_token_details", outd)] {
+        if let Some(details) = details.filter(|v| !matches!(v, Lite::Null)) {
+            usage_object(details, member)?;
+        }
+    }
     let audio_in = billed_count(ind, "audio_tokens")?;
     let image_in = billed_count(ind, "image_tokens")?;
     let reported_input = reported_count(Some(u), "input_tokens")?;
