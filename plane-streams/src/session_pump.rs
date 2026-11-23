@@ -44,8 +44,8 @@ pub struct SessionPump<C> {
     /// The open turn's last usage report, where the dialect's report does not close its turn
     /// ([`DuplexReader::REPORT_ENDS_TURN`]): a later report replaces it, and the turn's end settles it.
     report: Option<IrDuplexUsage>,
-    /// The far end ended a turn before it reported the turn's usage: the next report is that
-    /// turn's, and settles as it comes.
+    /// The last boundary had no usage. A standalone report can settle that turn's tokens.
+    /// A report attached to another boundary belongs to the turn ending there.
     report_owed: bool,
     /// The locked `session` config: its keys are spliced over a caller's own.
     locked_config: Option<SessionConfig>,
@@ -177,29 +177,34 @@ where
         if frame.is_empty() {
             return false;
         }
-        let mut unreadable = false;
-        let mut metered = std::mem::take(&mut self.metered);
-        metered.clear();
-        self.codec.meter_head(head, frame, &mut metered);
-        for m in metered.drain(..) {
-            match m {
-                Metered::Usage(u) => {
-                    unreadable |= u.floor;
-                    // A report that follows the end it belongs to (`report_owed`) is that turn's.
-                    if C::REPORT_ENDS_TURN || std::mem::take(&mut self.report_owed) {
-                        sink.turn_closed(Some(&u), self.turn.close());
-                    } else {
-                        self.report = Some(u);
-                    }
-                }
-                Metered::TurnEnd => match self.report.take() {
-                    Some(u) => sink.turn_closed(Some(&u), self.turn.close()),
-                    None => self.report_owed = true,
-                },
+        self.metered.clear();
+        self.codec.meter_head(head, frame, &mut self.metered);
+        let mut report = None;
+        let mut ends_turn = false;
+        for fact in self.metered.drain(..) {
+            match fact {
+                Metered::Usage(usage) => report = Some(usage),
+                Metered::TurnEnd => ends_turn = true,
                 Metered::ToolOpen => self.turn.open_tool_call(),
             }
         }
-        self.metered = metered;
+        let unreadable = report.is_some_and(|usage| usage.floor);
+        if ends_turn || (C::REPORT_ENDS_TURN && report.is_some()) {
+            // A report on the closing frame supersedes any earlier report for this turn.
+            let final_report = report.or(self.report.take());
+            self.report_owed = final_report.is_none();
+            let counters = self.turn.close();
+            if final_report.is_some() || !counters.is_empty() {
+                sink.turn_closed(final_report.as_ref(), counters);
+            }
+        } else if let Some(usage) = report {
+            if std::mem::take(&mut self.report_owed) {
+                // The preceding boundary already settled its counters. This turn stays open.
+                sink.turn_closed(Some(&usage), TurnCounters::default());
+            } else {
+                self.report = Some(usage);
+            }
+        }
         unreadable
     }
 
