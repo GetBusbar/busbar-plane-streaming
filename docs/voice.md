@@ -294,7 +294,11 @@ The outbound provider dial counts on the shared `busbar_upstream_attempts_total`
 `busbar_upstream_failures_total` families and runs under the same circuit breaker as every other
 plane's egress. See [Observability](/docs/observability/) for the shared metric families.
 
-The plane contributes no diagnostic codes of its own: it raises only core-owned codes.
+The plane declares plugin diagnostic 7113 and emits it through `Host::log_error` at info
+level after writing a session-end control frame into the host output. It is emitted once
+for a rendered cut on live sockets and calls; Twilio has no such frame and emits none.
+This number belongs to the plugin's diagnostic namespace (`BUSBAR-<plugin>-7113`),
+separate from core's unchanged `BUSBAR-7113` (`PLANE_NEST_CROSS_CLAIM`).
 
 ---
 

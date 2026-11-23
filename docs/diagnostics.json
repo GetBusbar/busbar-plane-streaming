@@ -9,5 +9,16 @@
     "action": "Remove the setting from the session configuration, or serve the session on a backend that carries it. The session itself is unaffected otherwise.",
     "since": "1.6.0",
     "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-streaming-7113",
+    "number": 7113,
+    "plugin": "busbar-plane-streaming",
+    "slug": "session-end-rendered",
+    "title": "A session-end control frame was rendered to the caller",
+    "summary": "Core ended a live voice session (budget exhausted, server draining, credential revoked, session deadline or policy block) and the plane told the caller in its own dialect: an OpenAI Realtime error event or a Gemini Live goAway naming the reason and the drain window.",
+    "action": "None: informational. The reason names why core ended the session.",
+    "since": "1.6.0",
+    "retired": false
   }
 ]

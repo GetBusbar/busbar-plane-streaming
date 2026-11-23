@@ -137,8 +137,12 @@ pub const GEMINI_EGRESS: &str = "gemini_live";
 /// Diagnostic 7110: a field was dropped or approximated at the seam (declared in `ERRORS`).
 pub const FIELD_DROPPED: u16 = 7110;
 
+/// Diagnostic 7113: a session-end control frame was rendered to the caller (core's own 7113,
+/// PLANE_NEST_CROSS_CLAIM, is a different namespace and stays unchanged).
+pub const SESSION_END_RENDERED: u16 = 7113;
+
 /// The diagnostics this plane declares (`Describe::errors`); text in `docs/diagnostics.json`.
-pub const ERRORS: &[u16] = &[FIELD_DROPPED];
+pub const ERRORS: &[u16] = &[FIELD_DROPPED, SESSION_END_RENDERED];
 
 /// The audit action a mint the plane refuses is recorded under.
 pub const MINT_AUDIT_ACTION: &str = "realtime_ticket.mint";
