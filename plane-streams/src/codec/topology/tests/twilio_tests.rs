@@ -197,10 +197,7 @@ fn media_of(sid: &str) -> Vec<u8> {
     }))
 }
 
-/// A refused carrier frame is logged once with its reason.
-#[test]
-fn a_refused_carrier_frame_is_said_in_one_log_line_naming_why() {
-    use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
+fn warnings(record: impl FnOnce()) -> String {
     struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
     impl std::io::Write for Log {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -219,18 +216,62 @@ fn a_refused_carrier_frame_is_said_in_one_log_line_naming_why() {
         .with_max_level(tracing::Level::WARN)
         .with_writer(move || Log(std::sync::Arc::clone(&writer)))
         .finish();
-    let steps = tracing::subscriber::with_default(subscriber, || {
+    tracing::subscriber::with_default(subscriber, record);
+    let bytes = output.lock().unwrap().clone();
+    String::from_utf8(bytes).expect("UTF-8 diagnostics")
+}
+
+/// A refused carrier frame is logged once with its reason.
+#[test]
+fn a_refused_carrier_frame_is_said_in_one_log_line_naming_why() {
+    use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
+    let lines = warnings(|| {
         let mut bridge = TwilioBridge::default();
-        [
-            bridge.from_caller(&start_of("MZ1", "audio/l16", 16_000)),
-            TwilioBridge::default().from_caller(b"not json"),
-        ]
+        assert!(matches!(
+            bridge.read_caller(&start_of("MZ1", "audio/l16", 16_000)),
+            CallerStep::Refused
+        ));
+        assert!(matches!(
+            TwilioBridge::default().read_caller(b"not json"),
+            CallerStep::Refused
+        ));
     });
-    assert!(steps.iter().all(|s| matches!(s, CallerStep::Refused)));
-    let lines = String::from_utf8(output.lock().unwrap().clone()).expect("UTF-8 diagnostics");
     assert_eq!(lines.lines().count(), 2, "{lines}");
     assert!(lines.contains("16000Hz"), "the format is named: {lines}");
     assert!(lines.contains("malformed"), "{lines}");
+}
+
+#[test]
+fn provider_errors_and_unreadable_audio_each_warn_once_and_keep_the_carrier_open() {
+    let mut bridge = super::TwilioBridge::default();
+    bridge.read_caller(&start_of("MZ1", "audio/x-mulaw", 8_000));
+    let lines = warnings(|| {
+        let error = br#"{"type":"error","error":{"type":"invalid_request_error","code":"invalid_audio","event_id":"evt1","message":"private text"}}"#;
+        for _ in 0..2 {
+            assert_eq!(bridge.carry(error), crate::session_unit::Plan::default());
+        }
+        // Exercise a whole-frame read failure after dispatch selected an audio delta.
+        let mut plan = crate::session_unit::Plan::default();
+        bridge
+            .relay_audio(b"{", &mut super::Playback::default(), &mut plan)
+            .unwrap();
+        assert_eq!(plan, crate::session_unit::Plan::default());
+        assert!(bridge
+            .to_caller(br#"{"type":"response.output_audio.delta","delta":null}"#)
+            .is_none());
+        assert!(bridge
+            .to_caller(br#"{"type":"response.output_audio.delta","delta":"AAAA"}"#)
+            .is_some());
+    });
+    assert_eq!(lines.lines().count(), 2, "{lines}");
+    assert!(
+        lines.contains("invalid_audio") && lines.contains("evt1"),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("carrier hears a gap") && !lines.contains("private text"),
+        "{lines}"
+    );
 }
 
 /// A second start frame cannot rebind the call's stream.
@@ -239,20 +280,20 @@ fn a_second_start_does_not_rebind_the_calls_stream() {
     use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
     let mut bridge = TwilioBridge::default();
     assert!(matches!(
-        bridge.from_caller(&start_of("MZa", "audio/x-mulaw", 8000)),
+        bridge.read_caller(&start_of("MZa", "audio/x-mulaw", 8000)),
         CallerStep::Nothing
     ));
     assert!(matches!(
-        bridge.from_caller(&start_of("MZb", "audio/x-mulaw", 8000)),
+        bridge.read_caller(&start_of("MZb", "audio/x-mulaw", 8000)),
         CallerStep::Nothing
     ));
     assert!(
-        matches!(bridge.from_caller(&media_of("MZb")), CallerStep::Nothing),
+        matches!(bridge.read_caller(&media_of("MZb")), CallerStep::Nothing),
         "media for a stream the call did not start is not admitted"
     );
     assert!(
         matches!(
-            bridge.from_caller(&media_of("MZa")),
+            bridge.read_caller(&media_of("MZa")),
             CallerStep::Append { .. }
         ),
         "the stream the call started still is"
@@ -292,11 +333,11 @@ fn audit_carrier_diagnostics_escape_and_bound_input() {
 fn audit_bridge_preserves_base64_without_decode_encode() {
     use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
     let mut bridge = TwilioBridge::default();
-    bridge.from_caller(br#"{"event":"start","start":{"streamSid":"MZ1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#);
+    bridge.read_caller(br#"{"event":"start","start":{"streamSid":"MZ1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#);
     let CallerStep::Append {
         frame: wire,
         audio_len,
-    } = bridge.from_caller(br#"{"event":"media","streamSid":"MZ1","media":{"payload":"AQID"}}"#)
+    } = bridge.read_caller(br#"{"event":"media","streamSid":"MZ1","media":{"payload":"AQID"}}"#)
     else {
         panic!("audio");
     };
@@ -324,7 +365,7 @@ fn audit_twilio_owned_decode_and_item_paths_enforce_node_budget() {
     let start = serde_json::to_vec(&serde_json::json!({"event":"start","padding":padding,"start":{"streamSid":"MZ1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}})).unwrap();
     assert!(TwilioEnvelope::decode(&start).is_err());
     let mut bridge = TwilioBridge::default();
-    assert!(matches!(bridge.from_caller(&start), CallerStep::Refused));
+    assert!(matches!(bridge.read_caller(&start), CallerStep::Refused));
     assert!(!bridge.started());
     let item = serde_json::to_vec(&serde_json::json!({"type":"response.output_item.added","item":{"type":"function_call"},"padding":padding})).unwrap();
     assert!(bridge.to_caller(&item).is_none());
@@ -348,7 +389,7 @@ fn the_written_envelopes_are_the_templates_bytes() {
     ] {
         let mut bridge = TwilioBridge::default();
         assert_eq!(
-            bridge.from_caller(&start_of(sid, "audio/x-mulaw", 8000)),
+            bridge.read_caller(&start_of(sid, "audio/x-mulaw", 8000)),
             CallerStep::Nothing
         );
         for audio in [
@@ -385,7 +426,7 @@ fn the_written_envelopes_are_the_templates_bytes() {
             "streamSid": sid,
             "media": { "payload": "AQID" },
         }));
-        let CallerStep::Append { frame: append, .. } = bridge.from_caller(&media) else {
+        let CallerStep::Append { frame: append, .. } = bridge.read_caller(&media) else {
             panic!("the admitted stream's media is audio");
         };
         assert_eq!(
@@ -424,11 +465,11 @@ fn seam_twilio_marks_and_keypresses_warn_once_per_session_and_type() {
     tracing::subscriber::with_default(subscriber, || {
         for _ in 0..2 {
             let mut bridge = TwilioBridge::default();
-            bridge.from_caller(&start_of("MZ1", "audio/x-mulaw", 8000));
+            bridge.read_caller(&start_of("MZ1", "audio/x-mulaw", 8000));
             for _ in 0..3 {
                 bridge
-                    .from_caller(br#"{"event":"mark","streamSid":"MZ1","mark":{"name":"played"}}"#);
-                bridge.from_caller(br#"{"event":"dtmf","streamSid":"MZ1","dtmf":{"digit":"5"}}"#);
+                    .read_caller(br#"{"event":"mark","streamSid":"MZ1","mark":{"name":"played"}}"#);
+                bridge.read_caller(br#"{"event":"dtmf","streamSid":"MZ1","dtmf":{"digit":"5"}}"#);
             }
         }
     });

@@ -224,7 +224,9 @@ impl DuplexReader for OpenAiRealtimeCodec {
         admit: &mut dyn FnMut(Option<AudioFormat>, usize),
     ) -> Result<(), crate::splice::Unmeterable> {
         match frame_type(top)? {
-            wire::INPUT_AUDIO_APPEND => admit(None, audio_len(top)?),
+            wire::INPUT_AUDIO_APPEND => {
+                admit(None, audio_len(top)?.ok_or(crate::splice::Unmeterable)?)
+            }
             wire::ITEM_CREATE => item_audio(only(top, "item")?, admit)?,
             wire::RESPONSE_CREATE => {
                 let input = only(top, "response")?
@@ -265,12 +267,13 @@ fn frame_type<'l>(top: &'l Lite<'_>) -> Result<&'l str, crate::splice::Unmeterab
     Ok(top.str_at("type"))
 }
 
-/// The decoded length of `holder`'s `audio`: `0` where it names none, `Err` where it is not one
-/// base64 string.
-fn audio_len(holder: &Lite<'_>) -> Result<usize, crate::splice::Unmeterable> {
+/// The length of one base64 audio string. Omitted or null audio is allowed on item parts.
+fn audio_len(holder: &Lite<'_>) -> Result<Option<usize>, crate::splice::Unmeterable> {
     match only(holder, "audio")? {
-        None | Some(Lite::Null) => Ok(0),
-        Some(Lite::Str(audio)) => base64_len(audio).ok_or(crate::splice::Unmeterable),
+        None | Some(Lite::Null) => Ok(None),
+        Some(Lite::Str(audio)) => base64_len(audio)
+            .map(Some)
+            .ok_or(crate::splice::Unmeterable),
         Some(_) => Err(crate::splice::Unmeterable),
     }
 }
@@ -286,7 +289,7 @@ fn item_audio(
     if let Some(Lite::Arr(parts)) = only(item, "content")? {
         for part in parts.iter() {
             if frame_type(part)? == wire::INPUT_AUDIO_PART {
-                admit(None, audio_len(part)?);
+                admit(None, audio_len(part)?.unwrap_or_default());
             }
         }
     }

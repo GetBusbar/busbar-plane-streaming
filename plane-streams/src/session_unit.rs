@@ -251,7 +251,7 @@ where
             self.relay_native(bytes, to);
             return false;
         };
-        let step = bridge.from_caller(bytes);
+        let step = bridge.read_caller(bytes);
         let started = bridge.started();
         let append = match step {
             CallerStep::Append { frame, audio_len } => Some((frame.0, audio_len)),
