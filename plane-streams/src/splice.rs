@@ -3,10 +3,9 @@
 
 //! The governed splice: the one edit a same-dialect relay makes to a caller's bytes.
 
-use std::borrow::Cow;
 use std::io::Write as _;
 
-use crate::spans::{self, past_ws, value_end};
+use crate::spans::{self, each_element, past_ws, text_of, value_end};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::Serialize;
 
@@ -473,33 +472,6 @@ fn input_instructs(b: &[u8], at: usize) -> Option<bool> {
     }
 }
 
-/// Each element of the array at `b[open]`, where it starts, handed to `f` in order until `f`
-/// answers `Err(e)` (answered `Err(Some(e))`); nothing when `b[open]` is not an array, and
-/// `Err(None)` when it is one that cannot be read.
-fn each_element<E>(
-    b: &[u8],
-    open: usize,
-    mut f: impl FnMut(usize) -> Result<(), E>,
-) -> Result<(), Option<E>> {
-    if b.get(open) != Some(&b'[') {
-        return Ok(());
-    }
-    let mut i = past_ws(b, open + 1);
-    if b.get(i) == Some(&b']') {
-        return Ok(());
-    }
-    loop {
-        let end = value_end(b, i).ok_or(None)?;
-        f(i).map_err(Some)?;
-        let next = past_ws(b, end);
-        match b.get(next).ok_or(None)? {
-            b',' => i = past_ws(b, next + 1),
-            b']' => return Ok(()),
-            _ => return Err(None),
-        }
-    }
-}
-
 impl LockedKeys for GeminiLiveCodec {
     const GOVERNED: &'static [&'static str] = &["setup"];
 
@@ -647,15 +619,6 @@ fn named(key: &str, proto: bool, name: &str) -> bool {
         }
     }
     want.next().is_none()
-}
-
-/// The JSON string `raw` (quotes included), unescaped: borrowed from the frame where it holds no
-/// escape; `None` when it is no JSON string.
-fn text_of(raw: &[u8]) -> Option<Cow<'_, str>> {
-    match serde_json::from_slice::<&str>(raw) {
-        Ok(text) => Some(Cow::Borrowed(text)),
-        Err(_) => serde_json::from_slice::<String>(raw).ok().map(Cow::Owned),
-    }
 }
 
 /// Write the separator before every member but the first.
