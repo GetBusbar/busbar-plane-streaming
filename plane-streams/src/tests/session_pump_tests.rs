@@ -691,13 +691,22 @@ fn uplink_bytes(bytes: usize) -> WireEvent {
 
 #[test]
 fn non_configuration_events_keep_the_current_meter_format() {
-    for frame in [
-        r#"{"type":"response.create","session":{"input_audio_format":"g711_ulaw"}}"#,
-        r#"{"type":"response.create","type":"session.update","session":{"input_audio_format":"g711_ulaw"}}"#,
+    for (frame, ambiguous) in [
+        (
+            r#"{"type":"response.create","session":{"input_audio_format":"g711_ulaw"}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"session.update","type":"session.update","session":{"input_audio_format":"g711_ulaw"}}"#,
+            true,
+        ),
     ] {
         let mut p = locked_pump();
         assert!(!p.configures(frame.as_bytes()));
-        let _ = p.on_client_frame(raw(frame));
+        let relayed = p.on_client_frame(raw(frame));
+        if ambiguous {
+            assert!(relayed.upstream.is_empty());
+        }
         let _ = p.on_client_frame(uplink_bytes(48_000));
         let mut sink = Turns::default();
         p.settle_open_turn(&mut sink);
