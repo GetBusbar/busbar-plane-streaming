@@ -79,6 +79,23 @@ fn media_for_another_stream_and_unmodelled_events_reach_no_one() {
 }
 
 #[test]
+fn a_stop_only_ends_the_bound_stream_when_its_sid_matches_or_is_missing() {
+    let stop = |sid: &str| json(serde_json::json!({"event":"stop","streamSid":sid}));
+    for matching_stop in [stop("MZ1"), json(serde_json::json!({"event":"stop"}))] {
+        let mut s = telephony();
+        let _ = s.from_caller(&start("audio/x-mulaw"));
+        assert_eq!(s.from_caller(&stop("MZ-other")), Plan::default());
+        assert!(!s.ended());
+        assert!(s.from_caller(&matching_stop).end);
+        assert!(s.ended());
+    }
+
+    let mut s = telephony();
+    assert!(s.from_caller(&stop("MZ1")).end);
+    assert!(s.ended());
+}
+
+#[test]
 fn a_call_in_another_media_format_ends_the_session() {
     let mut s = telephony();
     assert!(s.from_caller(&start("audio/l16")).end);
