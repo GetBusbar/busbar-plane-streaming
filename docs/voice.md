@@ -355,4 +355,4 @@ The request audit action is `streams.request_unrepresentable`, with text `mark o
 Operator-written `tools` and `tool_choice` are omitted on the telephony door and each emits the same warning and audit action once per session.
 Gemini Live cannot carry operator-written VAD `threshold`, `create_response`, `eagerness` or `idle_timeout_ms`; each emits diagnostic 7110 and `streams.request_unrepresentable` once per session, with text `<setting> on gemini_live`.
 Explicit values equal to the OpenAI defaults still count as operator-written; omitted values never warn.
-Response losses use `streams.response_unrepresentable`, with text `<member> from <source dialect>`.
+The Twilio bridge filters provider tool events before writing to the carrier. These filtered events generate no response-loss audit row.
