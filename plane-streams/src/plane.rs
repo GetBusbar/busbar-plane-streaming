@@ -387,6 +387,33 @@ fn subject_of(identity: Bytes<'_>) -> String {
         .unwrap_or_default()
 }
 
+/// Resolve the public member that core retained with an already-issued ticket. A nonempty
+/// ticket record and its identity prefix are delivered together after core's verification.
+fn restore_ticket_member(grant: &mut reply::ProviderGrant, identity: &[u8]) -> Result<(), Fail> {
+    if grant.member.is_none() {
+        let member = Records::new(identity)
+            .map_while(Result::ok)
+            .filter(|rec| rec.tag == gt::ID_CLAIM)
+            .filter_map(|rec| rec.pair().ok())
+            .find(|(name, _)| *name == "scope")
+            .and_then(|(_, value)| std::str::from_utf8(value).ok())
+            .and_then(|scope| scope.split_once(':'))
+            .filter(|(kind, member)| *kind == settings::ROOT_TERM && !member.is_empty())
+            .map(|(_, member)| crate::cold::owned(member))
+            .ok_or_else(|| Fail::refused_because(refused::R_EXPIRED, reply::TICKET_UNREAD_TEXT))?;
+        grant.member = Some(member);
+    }
+    Ok(())
+}
+
+fn forward_call(out: &mut impl Writer, member: Option<&str>) -> Result<(), Full> {
+    out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
+    if let Some(member) = member {
+        out.put_fact_text(p::W_MODEL, member)?;
+    }
+    Ok(())
+}
+
 /// One whole answer: status, content type and a body, then END.
 fn respond(
     out: &mut impl Writer,
@@ -976,8 +1003,8 @@ impl Streaming {
             ));
         }
         let subject = subject_of(req.identity);
-        let (base, grant) =
-            session_base(req.ticket_record.get(), &self.cfg.session).inspect_err(|_| {
+        let (base, mut grant) = session_base(req.ticket_record.get(), &self.cfg.session)
+            .inspect_err(|_| {
                 h.log(
                     level::WARN,
                     "the realtime call's ticket could not be redeemed",
@@ -993,6 +1020,9 @@ impl Streaming {
             ));
         }
         let mut locked = admit_lock(Door::Sdp, &self.cfg, base)?;
+        if let Some(grant) = &mut grant {
+            restore_ticket_member(grant, req.identity.get())?;
+        }
         locked.output_transcription = req.flags & RQ_OUTPUT != 0;
         let offer = std::str::from_utf8(body.get())
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
@@ -1252,15 +1282,12 @@ impl Streaming {
             p::FROM_CORE if flags & p::P_RENDEZVOUS != 0 && exchange == CLIENT_EXCHANGE => {
                 // Busbar's answer to the browser's offer is held until the provider's call is up.
                 call.answer = std::str::from_utf8(bytes).ok().map(crate::cold::owned);
-                out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
                 let member = call
                     .grant
                     .as_ref()
                     .and_then(|grant| grant.member.as_deref())
                     .or(self.cfg.session.model.as_deref());
-                if let Some(member) = member {
-                    out.put_fact_text(p::W_MODEL, member)?;
-                }
+                forward_call(out, member)?;
             }
             p::FROM_CORE if flags & p::P_RENDEZVOUS != 0 && exchange == RTC_EXCHANGE => {
                 // The RTC leg's local offer: placed as busbar's own call to the provider.
