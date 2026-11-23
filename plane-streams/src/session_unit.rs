@@ -70,6 +70,8 @@ impl TurnSink for CumulativeUnits {
 /// lent for the call only (the piece's own bytes where it is relayed unchanged, the session's
 /// where the session wrote it): whoever carries it writes it out before returning.
 pub trait Carry {
+    /// A translation loss owed to the session audit chain.
+    fn degraded(&mut self, dropped: crate::ir::seam::Dropped);
     /// A frame bound for the far end.
     fn far_end(&mut self, frame: &[u8]);
     /// A frame bound for the caller.
@@ -80,6 +82,8 @@ pub trait Carry {
 #[cfg(test)]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
+    /// Degraded audit records, encoded as the production writer encodes them.
+    pub audit: Vec<u8>,
     /// Frames bound for the far end, in order.
     pub to_far_end: Vec<Bytes>,
     /// Frames bound for the caller, in order.
@@ -90,6 +94,11 @@ pub struct Plan {
 
 #[cfg(test)]
 impl Carry for Plan {
+    fn degraded(&mut self, dropped: crate::ir::seam::Dropped) {
+        let mut out = busbar_plugin_abi::records::Reply::new();
+        dropped.audit(&mut out).expect("audit fits");
+        self.audit.extend_from_slice(out.as_bytes());
+    }
     fn far_end(&mut self, frame: &[u8]) {
         self.to_far_end.push(Bytes::copy_from_slice(frame));
     }
@@ -216,6 +225,10 @@ where
             CallerStep::Stop | CallerStep::Refused => {
                 self.end_session();
                 return true;
+            }
+            CallerStep::Dropped(dropped) => {
+                to.degraded(dropped);
+                None
             }
             CallerStep::Nothing => None,
         };

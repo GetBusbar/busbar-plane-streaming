@@ -19,22 +19,16 @@ plane.rs	(crate::provider::OPENAI_REALTIME, None),
 plane.rs	Door::Gemini => Unit::Gemini(SessionUnit::open_for(GeminiLiveCodec, locked, door)),
 plane.rs	Gemini(SessionUnit<GeminiLiveCodec>),
 plane.rs	Realtime(SessionUnit<OpenAiRealtimeCodec>),
-plane.rs	Self::gemini_degraded(h, &live.locked, out)?;
 plane.rs	Unit::Gemini($u) => $body,
 plane.rs	_ => Unit::Realtime(SessionUnit::open_for(OpenAiRealtimeCodec, locked, door)),
 plane.rs	crate::provider::GEMINI_LIVE,
 plane.rs	crate::provider::OPENAI_REALTIME,
-plane.rs	fn gemini_degraded(h: &Host, locked: &SessionConfig, out: &mut Out<'_>) -> Result<(), Fail> {
-plane.rs	for knob in gemini_dropped_vad(locked) {
 plane.rs	if door == Door::Gemini {
 plane.rs	if door == Door::Twilio {
 plane.rs	if let Err(why) = locked.validate_gemini() {
-plane.rs	if live.door == Door::Gemini {
 plane.rs	if matches!(live.door, Door::Realtime | Door::Gemini) {
-plane.rs	let text = crate::cold::words(format_args!("{knob} on {}", reply::GEMINI_EGRESS));
 plane.rs	use crate::codec::ir::codec::OpenAiRealtimeCodec;
 plane.rs	use crate::codec::ir::codec::gemini::GeminiLiveCodec;
-plane.rs	use crate::codec::ir::config::{gemini_dropped_vad, MaxOutputTokens, SessionConfig};
 plane.rs	} else if door != Door::Gemini {
 reply.rs	pub const GEMINI_EGRESS: &str = "gemini_live";
 session_unit.rs	if let (Some(told), None) = (told, &self.twilio) {

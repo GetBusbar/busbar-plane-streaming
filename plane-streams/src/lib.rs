@@ -39,6 +39,9 @@ pub mod calls;
 #[allow(missing_docs)]
 mod codec;
 mod config;
+mod dialect;
+pub mod ir;
+mod log_bridge;
 // Once-per-failure, -refusal or -open allocations: the sanctioned cold module, unmarked.
 mod cold;
 pub mod door;

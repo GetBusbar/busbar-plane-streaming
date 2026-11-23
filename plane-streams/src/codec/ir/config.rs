@@ -123,6 +123,9 @@ mod opt_audio_fmt {
 /// THREE wire states rather than two, because GA gives `null` its own meaning: see the field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SessionConfig {
+    /// Operator-authored VAD members; absent for a programmatically constructed IR.
+    #[serde(skip)]
+    pub authored_vad: Option<Vec<&'static str>>,
     /// The upstream model id the session targets. OpenAI Realtime carries this SERVER-SIDE (it appears
     /// on `session.created`, not the writable `session.update` patch), so it stays `None` for the
     /// OpenAI dialect; Gemini Live carries it as `setup.model`. Modeled here as the genuinely-shared
@@ -389,6 +392,9 @@ pub(crate) fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, serde
 /// them where it can be heard (a warning, an audit row) rather than dropping them silently.
 #[must_use]
 pub(crate) fn gemini_dropped_vad(cfg: &SessionConfig) -> Vec<&'static str> {
+    if let Some(authored) = &cfg.authored_vad {
+        return authored.clone();
+    }
     let mut dropped = Vec::new();
     match &cfg.turn_detection {
         Some(Some(IrVad::ServerVad {
