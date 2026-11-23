@@ -200,18 +200,24 @@ where
 
     /// A native socket's caller frame, the owed lock settled first.
     fn relay_native(&mut self, bytes: &[u8], to: &mut dyn Carry) {
-        let configures = self.pump.configures(bytes);
-        if self.lock_owed && !configures {
-            self.lock_owed = false;
-            self.locked_told = true;
-            if let Some(w) = self.pump.locked_update() {
-                to.far_end(&w.0);
-            }
+        if !self.lock_owed {
+            relay_caller(&mut self.pump, bytes, to);
+            return;
         }
-        if relay_caller(&mut self.pump, bytes, to) && configures {
-            self.lock_owed = false;
-            self.locked_told = true;
+        let prefix = if self.pump.configures(bytes) {
+            None
+        } else {
+            self.pump.locked_update()
+        };
+        let Some(relayed) = self.pump.client_frame(bytes) else {
+            return;
+        };
+        if let Some(lock) = prefix {
+            to.far_end(&lock.0);
         }
+        to.far_end(relayed.unwrap_or(bytes));
+        self.lock_owed = false;
+        self.locked_told = true;
     }
 
     /// A piece from the caller: what it owes the far end goes to `to`. Answers whether the
