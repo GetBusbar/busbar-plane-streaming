@@ -42,6 +42,17 @@ fn openai_realtime_absent_counts_still_read_as_zero() {
 }
 
 #[test]
+fn openai_realtime_floors_an_unreadable_aggregate_even_with_valid_directional_counts() {
+    for total in [json!(-1), json!(2.5), json!("19")] {
+        let src = json!({
+            "type": "response.done",
+            "response": {"usage": {"total_tokens": total, "input_tokens": 10, "output_tokens": 9}}
+        });
+        assert!(floored(&OpenAiRealtimeCodec.meter_down(&wire(&src)), &src));
+    }
+}
+
+#[test]
 fn gemini_live_bills_the_floor_for_a_stringified_count() {
     for um in [
         json!({"promptTokenCount": "95", "responseTokenCount": 50}),

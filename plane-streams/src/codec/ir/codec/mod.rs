@@ -84,9 +84,19 @@ fn billed_count<'l, 'a>(
     o: Option<&'l Lite<'a>>,
     key: &'static str,
 ) -> Result<u64, Unreadable<'l, 'a>> {
+    Ok(reported_count(o, key)?.unwrap_or_default())
+}
+
+/// Keep a reported zero distinct from a missing count when attributing aggregate usage.
+fn reported_count<'l, 'a>(
+    o: Option<&'l Lite<'a>>,
+    key: &'static str,
+) -> Result<Option<u64>, Unreadable<'l, 'a>> {
     match o.and_then(|x| x.get(key)) {
-        None | Some(Lite::Null) => Ok(0),
-        Some(v) => crate::codec::ir::usage::read_count_u64(v).ok_or(Unreadable::NotCount(key, v)),
+        None | Some(Lite::Null) => Ok(None),
+        Some(v) => crate::codec::ir::usage::read_count_u64(v)
+            .map(Some)
+            .ok_or(Unreadable::NotCount(key, v)),
     }
 }
 
@@ -296,14 +306,26 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
     let outd = u.get("output_token_details");
     let audio_in = billed_count(ind, "audio_tokens")?;
     let image_in = billed_count(ind, "image_tokens")?;
-    let input = billed_count(Some(u), "input_tokens")?.max(
+    let reported_input = reported_count(Some(u), "input_tokens")?;
+    let reported_output = reported_count(Some(u), "output_tokens")?;
+    let mut input = reported_input.unwrap_or_default().max(
         audio_in
             .saturating_add(billed_count(ind, "text_tokens")?)
             .saturating_add(image_in),
     );
     let audio_out = billed_count(outd, "audio_tokens")?;
-    let output = billed_count(Some(u), "output_tokens")?
+    let mut output = reported_output
+        .unwrap_or_default()
         .max(audio_out.saturating_add(billed_count(outd, "text_tokens")?));
+    let remainder =
+        billed_count(Some(u), "total_tokens")?.saturating_sub(input.saturating_add(output));
+    // Attribute an unexplained remainder to the missing direction if only input was reported.
+    // Otherwise use input text, as the Gemini meter does for aggregate remainders.
+    if reported_input.is_some() && reported_output.is_none() {
+        output = output.saturating_add(remainder);
+    } else {
+        input = input.saturating_add(remainder);
+    }
     Ok(IrDuplexUsage {
         audio_in,
         audio_out,
