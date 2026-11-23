@@ -75,7 +75,10 @@ fn the_wrapped_section_is_lifted_and_handed_back_canonical() {
     let again = super::read(canonical.as_bytes()).unwrap();
     assert_eq!(again.canonical, None, "canonical is a fixed point");
     assert_eq!(again.cfg, read.cfg);
-    assert_eq!(read.cfg.session.model.as_deref(), Some("realtime"));
+    assert_eq!(
+        read.selection.default_entry(crate::door::Door::Mint),
+        Some("realtime")
+    );
     assert!(!canonical.contains("providers"), "{canonical}");
 }
 
@@ -101,7 +104,10 @@ fn the_sections_members_are_core_s_and_stay_in_the_bag() {
         read(br#"{"models":{"realtime":{"provider":"openai"}},"session":{"model":"realtime"}}"#)
             .expect("a section holding its members opens");
     assert_eq!(read.canonical, None);
-    assert_eq!(read.cfg.session.model.as_deref(), Some("realtime"));
+    assert_eq!(
+        read.selection.default_entry(crate::door::Door::Mint),
+        Some("realtime")
+    );
     // Converted for its media listener, the section keeps its members in the bag handed back.
     let read = super::read(
         br#"{"models":{"realtime":{"provider":"openai"}},"media":{"listen":"203.0.113.5:4000"}}"#,
@@ -149,6 +155,13 @@ fn the_schema_and_the_reader_agree() {
             true,
         ),
         (r#"{"models":null}"#, true),
+        (r#"{"doors":{},"session":{"model":"voice"}}"#, false),
+        (r#"{"doors":{},"session":{"voice":"marin"}}"#, false),
+        (r#"{"doors":{},"session":{"voice":{"id":"Puck"}}}"#, false),
+        (
+            r#"{"doors":{},"session":{"voice":{"gemini_live":"Puck"}}}"#,
+            true,
+        ),
         (r#"{"models":5}"#, false),
         (r#"{"session_max_secs":0}"#, false),
         // The operator may shorten the plane's stated ceiling, never lift it past it.
@@ -168,18 +181,7 @@ fn the_schema_and_the_reader_agree() {
     }
 }
 
-const EXAMPLE: &[u8] = br#"{
-  "models":{
-    "gpt-realtime-2":{"provider":"oai-rt","upstream_model":"gpt-realtime-2"},
-    "gemini-live":{"provider":"gem-live","upstream_model":"gemini-live-2.5-flash"}
-  },
-  "doors":{"realtime":"gpt-realtime-2","gemini":"gemini-live","twilio":"gpt-realtime-2","sdp":"gpt-realtime-2"},
-  "session":{"instructions":"You are a support agent for Acme.",
-    "voice":{"openai_realtime":"marin","gemini_live":"Puck"},
-    "tools":[{"type":"function","name":"lookup_order","description":"Look up an order",
-      "parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}]},
-  "media":{"listen":"127.0.0.1:0"}
-}"#;
+const EXAMPLE: &[u8] = include_bytes!("../../tests/fixtures/streams-model-selection.json");
 
 #[test]
 fn example_selects_its_own_members_and_far_voices() {

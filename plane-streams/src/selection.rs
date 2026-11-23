@@ -51,6 +51,10 @@ fn name_in<'a>(protocol: Option<&str>, name: &'a str) -> &'a str {
     }
 }
 
+pub(crate) fn legacy_voices(name: &str) -> serde_json::Value {
+    serde_json::json!({(OPENAI_REALTIME): name, (GEMINI_LIVE): name})
+}
+
 impl Selection {
     pub(crate) fn read(
         models: Option<serde_json::Map<String, serde_json::Value>>,
@@ -58,7 +62,7 @@ impl Selection {
         voices: Option<serde_json::Value>,
         legacy: Option<&str>,
     ) -> Result<Self, String> {
-        let models: BTreeMap<String, Member> =
+        let mut models: BTreeMap<String, Member> =
             serde_json::from_value(serde_json::Value::Object(models.unwrap_or_default()))
                 .map_err(|e| format!("streams.models: {e}"))?;
         let doors = match (doors, legacy) {
@@ -94,6 +98,46 @@ impl Selection {
                 {
                     return Err(format!("streams.session.voice.{protocol}: expected a voice for a streams provider protocol"));
                 }
+            }
+        }
+        // Core checks every authored member protocol against its provider. A configured
+        // door also constrains every member using the same provider to one far protocol.
+        // The upstream callback separately checks core's actual target on every dial.
+        let mut required = BTreeMap::new();
+        let mut constrain = |provider: &str, protocol: &str| -> Result<(), String> {
+            if ![OPENAI_REALTIME, GEMINI_LIVE].contains(&protocol) {
+                return Err(format!(
+                    "streams.models: unsupported protocol `{protocol}` for `{provider}`"
+                ));
+            }
+            if required
+                .insert(provider.to_owned(), protocol.to_owned())
+                .is_some_and(|old| old != protocol)
+            {
+                return Err(format!("streams.models: provider `{provider}` is required to speak conflicting protocols"));
+            }
+            Ok(())
+        };
+        for member in models.values() {
+            if let (Some(provider), Some(protocol)) = (&member.provider, &member.protocol) {
+                constrain(provider, protocol)?;
+            }
+        }
+        if legacy.is_none() {
+            for door in Door::ALL {
+                if let Some((provider, protocol)) = doors
+                    .entry(door)
+                    .and_then(|name| models.get(name))
+                    .and_then(|m| m.provider.as_deref())
+                    .zip(door.provider())
+                {
+                    constrain(provider, protocol)?;
+                }
+            }
+        }
+        for member in models.values_mut() {
+            if let Some(protocol) = member.provider.as_deref().and_then(|p| required.get(p)) {
+                member.protocol = Some(protocol.clone());
             }
         }
         let selection = Self {
@@ -187,11 +231,11 @@ impl Selection {
             .map(String::as_str)
     }
 
-    pub(crate) fn requested<'a>(
-        &'a self,
+    pub(crate) fn requested(
+        &self,
         door: Door,
         name: Option<&str>,
-    ) -> Result<&'a str, busbar_plugin_abi::fail::Fail> {
+    ) -> Result<&str, busbar_plugin_abi::fail::Fail> {
         use busbar_plugin_abi::fail::{refused, Fail};
         let default = self
             .default_entry(door)

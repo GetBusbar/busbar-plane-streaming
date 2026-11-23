@@ -575,30 +575,16 @@ fn attempt_verdict(status: u32) -> (u32, u32) {
     }
 }
 
-/// A dialect word core states for a member that `door` can dial: the door's own realtime dialect,
-/// or none stated.
-fn speaks(door: Door, dialect: &str) -> bool {
-    door.provider()
-        .is_none_or(|provider| dialect.is_empty() || dialect == provider)
-}
-
-/// Decline the attempt, before any dial, when the member core chose speaks a dialect `door` cannot
-/// dial (a Gemini Live member on an OpenAI Realtime door, or the reverse): core moves to the next
-/// member. `true` when declined.
-fn decline_foreign(door: Door, dialect: &str, out: &mut impl Writer) -> Result<bool, Full> {
-    if speaks(door, dialect) {
-        return Ok(false);
+/// The resolved provider protocol must match the selected door before any dial.
+fn require_protocol(door: Door, dialect: &str) -> Result<(), Fail> {
+    if door.provider() == Some(dialect) {
+        Ok(())
+    } else {
+        Err(Fail::refused_because(
+            refused::R_INVALID,
+            "the member does not speak this door's provider protocol",
+        ))
     }
-    out.put_pod_tail(
-        t::ATTEMPT,
-        &p::AttemptRec {
-            verdict: p::ATT_DECLINE,
-            class: p::FC_NONE,
-            retry_after_s: 0,
-        },
-        b"the member does not speak this door's provider protocol",
-    )?;
-    Ok(true)
 }
 
 /// The path a session dials upstream: the member's base path, the door's socket and its query.
@@ -992,7 +978,6 @@ impl Streaming {
                         .model
                         .as_deref()
                         .and_then(|model| self.selection.resolve(Door::Sdp, model))
-                        .or(self.cfg.session.model.as_deref())
                         .ok_or_else(|| {
                             Fail::refused_because(refused::R_EXPIRED, reply::TICKET_UNREAD_TEXT)
                         })?,
@@ -1022,12 +1007,6 @@ impl Streaming {
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
         let random = h.random::<16>().map_err(|_| internal())?;
         let id = reply::call_id(&random);
-        if !lock(&self.calls).record(&id, &subject, Self::now_ms(h)) {
-            return Err(Fail::refused_because(
-                refused::R_RATE_LIMITED,
-                reply::CALLS_FULL_TEXT,
-            ));
-        }
         let pending_offer = if grant.is_none() {
             ask_entitle(out, entry)?;
             Some(offer.as_bytes().to_vec())
@@ -1035,6 +1014,12 @@ impl Streaming {
             accept_offer(out, offer.as_bytes())?;
             None
         };
+        if !lock(&self.calls).record(&id, &subject, Self::now_ms(h)) {
+            return Err(Fail::refused_because(
+                refused::R_RATE_LIMITED,
+                reply::CALLS_FULL_TEXT,
+            ));
+        }
         Ok(Session {
             state: State::Call(Box::new(Call {
                 entry: crate::cold::owned(entry),
@@ -1240,7 +1225,15 @@ impl Streaming {
                     accept_offer(out, &offer)?;
                 } else {
                     call.ended = true;
-                    respond_json(out, 403, &reply::mint_not_granted(&call.entry))?;
+                    respond_json(
+                        out,
+                        403,
+                        &reply::refusal_render(
+                            403,
+                            refused::R_POLICY,
+                            "the caller is not granted the selected stream model",
+                        ),
+                    )?;
                     out.put(t::FINISH, &[])?;
                 }
             }
@@ -1711,9 +1704,7 @@ impl Plane for Streaming {
                 "the gated voice session requires a far end with output transcription",
             ));
         }
-        if decline_foreign(door, target.dialect.get(), out)? {
-            return Ok(());
-        }
+        require_protocol(door, target.dialect.get())?;
         match &mut s.state {
             State::Live(live) => {
                 let wire = Some(target.model.get()).filter(|m| !m.is_empty());

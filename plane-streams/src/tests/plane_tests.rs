@@ -68,17 +68,17 @@ fn a_door_dials_its_own_socket_under_the_members_base_path() {
 /// plane's words are not this plane's and are declined on every door that dials.
 #[test]
 fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
-    assert!(speaks(Door::Realtime, crate::provider::OPENAI_REALTIME));
-    assert!(speaks(Door::Twilio, ""));
-    assert!(!speaks(Door::Realtime, crate::provider::GEMINI_LIVE));
-    assert!(speaks(Door::Gemini, crate::provider::GEMINI_LIVE));
-    assert!(!speaks(Door::Gemini, crate::provider::OPENAI_REALTIME));
+    assert!(require_protocol(Door::Realtime, crate::provider::OPENAI_REALTIME).is_ok());
+    assert!(require_protocol(Door::Twilio, "").is_err());
+    assert!(require_protocol(Door::Realtime, crate::provider::GEMINI_LIVE).is_err());
+    assert!(require_protocol(Door::Gemini, crate::provider::GEMINI_LIVE).is_ok());
+    assert!(require_protocol(Door::Gemini, crate::provider::OPENAI_REALTIME).is_err());
     for word in ["openai", "gemini"] {
-        assert!(!speaks(Door::Realtime, word), "{word}");
-        assert!(!speaks(Door::Gemini, word), "{word}");
+        assert!(require_protocol(Door::Realtime, word).is_err(), "{word}");
+        assert!(require_protocol(Door::Gemini, word).is_err(), "{word}");
     }
-    assert!(!speaks(Door::Mint, "anything"));
-    assert!(speaks(Door::Mint, crate::provider::OPENAI_REALTIME));
+    assert!(require_protocol(Door::Mint, "anything").is_err());
+    assert!(require_protocol(Door::Mint, crate::provider::OPENAI_REALTIME).is_ok());
 }
 
 /// The telephony door's carrier is physically 8 kHz µ-law both ways: the lock asserts it whatever the
@@ -86,8 +86,7 @@ fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
 /// ceilings with the attempt's wire model named.
 #[test]
 fn a_session_locks_under_the_ceilings_and_the_telephony_carriers_format() {
-    // The section names the catalog alias as its session model: only that model is renamed to the
-    // attempt's wire model (`StreamsCfg::wire_session`); a session naming any other model is not.
+    // The selected entry uses the upstream model on the provider wire.
     let mut cfg = StreamsCfg::default();
     cfg.session.model = Some("alias".to_owned());
     let mut base = cfg.session.clone();

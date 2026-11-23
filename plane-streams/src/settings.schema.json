@@ -19,10 +19,10 @@
           ]
         },
         "models": {
-          "description": "Host model catalogue used to resolve session.model."
+          "description": "Former wrapper member, ignored during conversion."
         },
         "providers": {
-          "description": "Host provider catalogue used to resolve provider protocol."
+          "description": "Former wrapper member, owned by core."
         },
         "public_url": {
           "anyOf": [
@@ -56,7 +56,8 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "deprecated": true
             },
             "modalities": {
               "enum": [
@@ -360,7 +361,46 @@
         }
       },
       "additionalProperties": false,
-      "description": "The lifecycle additionally requires max_output_tokens < context_window_tokens; JSON Schema cannot compare sibling numeric values."
+      "description": "The lifecycle additionally requires max_output_tokens < context_window_tokens; JSON Schema cannot compare sibling numeric values.",
+      "if": {
+        "required": [
+          "doors"
+        ]
+      },
+      "then": {
+        "properties": {
+          "session": {
+            "not": {
+              "required": [
+                "model"
+              ]
+            },
+            "properties": {
+              "voice": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "openai_realtime": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "gemini_live": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
     }
   },
   "x-busbar-settings-profile": "integer-token-v1"
