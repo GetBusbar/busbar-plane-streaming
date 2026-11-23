@@ -12,15 +12,23 @@ use busbar_plugin_test::{
     FakeNeeds, PlaneOut, PortError, TargetIn,
 };
 
-const SETTINGS: &[u8] = br#"{"models":{"voice":{"provider":"rt"}},"session":{"model":"voice"}}"#;
+const SETTINGS: &[u8] = br#"{"models":{"voice":{"provider":"rt","upstream_model":"gpt-realtime"},"base":{"provider":"rt"}},"doors":{"sdp":"base"}}"#;
 const PROVIDER_SECRET: &str = "ek_provider_only_custody_test";
 
 fn request(door: Door, record: &[u8]) -> PlaneIn<'_> {
     PlaneIn {
         route: door.route(),
         flags: 0,
-        auth: 1,
-        method: "POST",
+        auth: if record.is_empty() {
+            p::AUTH_PRINCIPAL
+        } else {
+            p::AUTH_TICKET
+        },
+        method: if door.methods() == busbar_plane_streams::door::POST {
+            "POST"
+        } else {
+            "GET"
+        },
         path: door.pattern(),
         query: "",
         headers: &[],
@@ -104,7 +112,11 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     let port = harness.open_plane("realtime", SETTINGS).expect("open");
     let mut output = Output::default();
     let mut session = port
-        .request(&request(Door::Mint, &[]), b"{}", &mut |o| output.take(o))
+        .request(
+            &request(Door::Mint, &[]),
+            br#"{"session":{"model":"gpt-realtime"}}"#,
+            &mut |o| output.take(o),
+        )
         .expect("request");
     assert!(!output.forward);
     assert_eq!(output.issues, 0);
@@ -212,7 +224,7 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
 
     // The SDK posts to /calls without a model. A different default on the redeeming
     // replica must not change the sealed route.
-    let port = harness.open_plane("redeem", br#"{"models":{"voice":{"provider":"rt"},"other":{"provider":"rt"}},"session":{"model":"other"}}"#).expect("open redeeming instance");
+    let port = harness.open_plane("redeem", br#"{"models":{"voice":{"provider":"rt","upstream_model":"gpt-realtime"},"other":{"provider":"rt"}},"doors":{"sdp":"other"}}"#).expect("open redeeming instance");
     let mut walked = None;
     let mut call = port
         .request(&request(Door::Sdp, &output.record), b"v=0\r\n", &mut |_| {})

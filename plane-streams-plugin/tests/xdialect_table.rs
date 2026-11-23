@@ -43,13 +43,17 @@ const UPSTREAMS: [(&str, &str); 2] = [
     ("gemini_live", "gemini_live"),
 ];
 
-/// What a door answers when no member speaks its provider protocol, as the table states it: the plane declines the
-/// member (`the member does not speak this door's provider protocol`) and core answers the caller before any 101.
-const REFUSAL: (u16, &str, &str) = (
-    502,
-    "server_error",
-    "the member does not speak this door's provider protocol",
-);
+/// Each cell grants only its named upstream. Live and telephony select their fixed
+/// defaults, while Realtime receives an explicit model query.
+fn refusal_for(door: Door) -> (u16, &'static str, &'static str) {
+    let denied = "Your API key does not have permission to access this resource.";
+    match door {
+        Door::Realtime => (400, "invalid_request_error", "unknown model for this door"),
+        Door::Gemini => (403, "PERMISSION_DENIED", denied),
+        Door::Twilio => (403, "permission_error", denied),
+        _ => unreachable!("only the three socket doors have cells"),
+    }
+}
 
 fn plugin_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -168,7 +172,7 @@ fn a_row_is_served_exactly_when_the_door_and_the_member_speak_one_provider_proto
                 (Expect::Refused(refusal), false) => {
                     assert_eq!(
                         (refusal.status, refusal.kind.as_str(), refusal.words.as_str()),
-                        REFUSAL,
+                        refusal_for(door),
                         "{}: what the caller reads when every member is declined",
                         cell.label()
                     );

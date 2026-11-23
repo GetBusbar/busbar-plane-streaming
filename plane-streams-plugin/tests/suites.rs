@@ -23,8 +23,8 @@ use busbar_plugin_test::FakeNeeds;
 
 /// The operator's settings: core's `public_url` is written at `/public_url` before `check` and `open`.
 const SETTINGS: &[u8] =
-    br#"{"public_url":"https://gw.example","models":{"realtime":{"provider":"rt"}},
-    "session":{"model":"realtime"}}"#;
+    br#"{"public_url":"https://gw.example","models":{"realtime":{"provider":"rt"},"live":{"provider":"g","upstream_model":"gemini-live"}},
+    "doors":{"realtime":"realtime","twilio":"realtime","sdp":"realtime","gemini":"live"}}"#;
 
 /// The verified subject of a request, as core's auth answer states it: one `ID_SUBJECT` record.
 const SUBJECT: &[u8] = &[
@@ -158,20 +158,19 @@ fn sdp_without_an_output_gate_still_opens_media() {
     }
 }
 
-/// The doors the plane declares answer as they did: the three socket doors that need no brokered call
-/// go on to a member and commit their upgrade (101) as it accepts, the telephony door among them with
-/// its signature line present; a sideband for a call no offer placed is refused, and a request for a
-/// route the plane never declared is refused too.
+/// The generic suite supplies an OpenAI target. Its configured socket doors upgrade,
+/// an omitted Live door returns 404, and a sideband needs a brokered call. The Live
+/// upgrade uses its actual target in live_setup_must_name_the_admitted_entry_before_the_first_fee.
 #[test]
 fn the_doors_answer_as_declared() {
     let twilio = [line("x-twilio-signature", "c2lnbmF0dXJl")];
     suites::plane(
         &PLUGIN,
-        SETTINGS,
+        br#"{"doors":{"realtime":"voice","sdp":"voice","twilio":"voice"},"models":{"voice":{"provider":"rt"}}}"#,
         FakeNeeds::new(),
         &[
             case(Door::Realtime, "/v1/realtime", &[], 101),
-            case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101),
+            case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 404),
             case(Door::Twilio, "/twilio/rtc_a", &twilio, 101),
             case(
                 Door::Sideband,
@@ -744,5 +743,37 @@ fn live_setup_must_name_the_admitted_entry_before_the_first_fee() {
             }
         })
         .expect("settle");
+    }
+}
+
+#[test]
+fn published_models_and_doors_open_together() {
+    let h = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let settings =
+        include_bytes!("../../plane-streams/tests/fixtures/streams-model-selection.json");
+    let port = h
+        .open_plane("streams", settings)
+        .expect("open example with both providers and media migration");
+    for (door, entry) in [
+        (Door::Realtime, "gpt-realtime-2"),
+        (Door::Gemini, "gemini-live"),
+        (Door::Twilio, "gpt-realtime-2"),
+    ] {
+        let path = door.pattern().replace("{call_id}", "rtc_example");
+        let input = case(door, &path, &[], 101);
+        let mut walked = None;
+        let session = port
+            .request(&input.req, b"", &mut |o| {
+                if let busbar_plugin_test::PlaneOut::Want(
+                    busbar_plugin_abi::plane::W_MODEL,
+                    value,
+                ) = o
+                {
+                    walked = Some(format!("{value:?}"));
+                }
+            })
+            .expect("configured door");
+        assert_eq!(walked, Some(format!("Text({entry:?})")));
+        port.end(session, &mut |_| {}).expect("end");
     }
 }

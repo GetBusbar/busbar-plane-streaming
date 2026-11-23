@@ -122,7 +122,7 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
         None
     };
     // The section's members are core's: it reads each with its member grammar (MEMBER_PATH), so the
-    // plane holds the map only to its shape and reads only which names it holds.
+    // plane reads the provider, entry name and upstream name for selection.
     let mut members = None;
     if let serde_json::Value::Object(keys) = &mut section {
         if let Some(map) = keys.remove(MEMBERS_KEY) {
@@ -140,22 +140,48 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
     let doors = section
         .as_object_mut()
         .and_then(|keys| keys.remove("doors"));
-    let session = section
+    let mut session = section
         .get_mut("session")
         .and_then(serde_json::Value::as_object_mut);
-    let voices = session.and_then(|session| {
-        let map = session.get("voice")?.as_object()?;
-        if map.contains_key("id") {
-            return None;
+    // Only the legacy reader accepts session.model. The request-time session lock
+    // receives its model from selection or a redeemed ticket.
+    let legacy_model = session.as_deref_mut().and_then(|s| s.remove("model"));
+    if doors.is_some() && legacy_model.is_some() {
+        return Err("streams.session.model has been replaced by streams.doors".into());
+    }
+    let legacy_model: Option<String> = legacy_model
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| format!("streams.session.model: {e}"))?
+        .flatten();
+    let voices = match session.and_then(|s| s.remove("voice")) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) if value.as_object().is_some_and(|m| !m.contains_key("id")) => Some(value),
+        Some(value) if doors.is_none() => {
+            let voice = value
+                .as_str()
+                .or_else(|| {
+                    value
+                        .as_object()
+                        .filter(|m| m.len() == 1)?
+                        .get("id")?
+                        .as_str()
+                })
+                .ok_or("streams.session.voice: expected a voice name")?;
+            Some(crate::selection::legacy_voices(voice))
         }
-        session.remove("voice")
-    });
+        Some(_) => {
+            return Err(
+                "streams.session.voice: expected a map of provider protocols to voices".into(),
+            )
+        }
+    };
     let cfg = serde_json::from_value::<StreamsCfg>(section).map_err(|e| e.to_string())?;
     if let Some(reason) = cfg.ceilings_conflict() {
         return Err(reason);
     }
     let selection =
-        crate::selection::Selection::read(members, doors, voices, cfg.session.model.as_deref())?;
+        crate::selection::Selection::read(members, doors, voices, legacy_model.as_deref())?;
     Ok(Read {
         selection,
         cfg,

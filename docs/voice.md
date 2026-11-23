@@ -79,8 +79,9 @@ invalid one) the plane is not given a base to claim and mounts nothing. `streams
 
 | Key | Type | Default | What it is |
 |---|---|---|---|
-| `models` | map | none | The plane's own members: each entry is one model (`provider`, optional `model` wire name, or an inline connection, in core's member grammar), served on this plane only. `session.model` must name one of them: a model declared only in another plane's block is refused at load, naming `streams.models`. |
-| `session` | object | the locked session defaults below | The session every live session opens with. It is the plane's flat session configuration with these keys only: `model`, `modalities`, `instructions`, `voice`, `input_audio_format`, `output_audio_format`, `turn_detection`, `tools`, `tool_choice`, `max_output_tokens`. The plane translates them into each provider's wire format. |
+| `models` | map | none | Streams entries, each naming a provider and optionally an `upstream_model`. Clients may select an entry by either name. |
+| `doors` | map | none | The default entry for each enabled door. Use `realtime`, `gemini`, `twilio` and `sdp`. The last controls client secrets, calls and sideband together. |
+| `session` | object | the locked session defaults below | The shared instructions, modalities, audio formats, turn detection, tools, tool choice and output limit. The optional `voice` map names one voice per served provider protocol. |
 | `session_max_secs` | integer (seconds) | 3600 (the plane ceiling) | Hard wall-clock ceiling of one session. Absent means the plane's own ceiling of 3600 s (`D_SESSION_CEILING_S`, the longest session OpenAI Realtime allows), which the engine enforces. A larger value, a negative one and `0` are refused. |
 | `context_window_tokens` | integer | `32768` | Context-window ceiling. |
 | `max_output_tokens` | integer | `4096` | Per-response output ceiling. Must be **below** `context_window_tokens`; `0` is refused. |
@@ -104,11 +105,13 @@ streams:
   models:
     my-realtime-model:
       provider: openai-rt           # a provider that speaks the realtime dialect
+      upstream_model: gpt-realtime
+  doors: {realtime: my-realtime-model, sdp: my-realtime-model}
   session:
-    model: my-realtime-model        # a member of `streams.models`
-    voice: marin
+    voice: {openai_realtime: marin}
     instructions: You are a support agent for Acme. Be concise.
     turn_detection:
+      type: server_vad
       threshold: 0.6
       prefix_padding_ms: 300
       silence_duration_ms: 400
@@ -130,8 +133,7 @@ tokens.
 `gemini` entries are not reachable from `streams:`; `twilio_media_streams` is a caller-side word,
 read on the telephony door and never dialled, so it is not a provider protocol and an entry stating
 it is refused), with its own `base_url` and its own outbound
-credential binding (`auth`): `streams.session.model` names a member of `streams.models`, and that
-member names the realtime provider entry.
+credential binding (`auth`). Each door selects an entry in `streams.models`, which names its provider.
 How the key is presented upstream is that binding's, not the plane's: OpenAI Realtime takes a
 bearer, and a Gemini Live provider's binding names the `x-goog-api-key` header.
 
@@ -154,9 +156,11 @@ request. Every door but the telephony door admits a credential holder, verified 
 every other plane uses; a token issued for a different resource is refused before any hook, lease or
 dial runs. The SDP door's holder may present the short-lived ticket core issued through the mint
 door: core issues it single-use, bound to the session's model (`streams:<model>`), keeps the locked
-session with it, and hands that session back to the plane with the call that presents it. The mint
-needs `streams.session.model` set: with no model there is nothing a ticket could be bound to, and
-the mint answers `502 mint_failed`. The telephony door's caller is a signed sender (below).
+session with it, and hands that session back to the plane with the call that presents it. The mint takes `session.model` from the request body or uses `doors.sdp`. A browser can post
+its ticket to `/v1/realtime/calls` without a model query. Key-authenticated offers and plain
+realtime sockets take an optional `?model=`. Unknown names return 400 and denied grants
+return 403. Gemini checks its caller’s `setup.model` against the entry already admitted for
+the door. A rejected first setup closes before the plane charges the session fee. The telephony door's caller is a signed sender (below).
 
 A key reaches this plane only through its `allowed_streams` grant, the plane's one grant kind, named
 from its root term `streams`: a list names the members the key may open sessions on, `["*"]` grants
