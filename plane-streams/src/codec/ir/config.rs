@@ -232,6 +232,24 @@ impl SessionConfig {
         }
     }
 
+    /// Validate the turn detector the operator locked for OpenAI Realtime.
+    pub(crate) fn validate_openai(&self) -> Result<(), &'static str> {
+        match self.turn_detection.as_ref().and_then(Option::as_ref) {
+            Some(IrVad::ServerVad { threshold, .. }) if !(0.0..=1.0).contains(threshold) => {
+                Err("streams.session.turn_detection.threshold must be between 0.0 and 1.0 for OpenAI Realtime")
+            }
+            Some(IrVad::ServerVad { idle_timeout_ms: Some(timeout), .. })
+                if !(5_000..=30_000).contains(timeout) =>
+            {
+                Err("streams.session.turn_detection.idle_timeout_ms must be between 5000 and 30000 for OpenAI Realtime")
+            }
+            Some(IrVad::SemanticVad { idle_timeout_ms: Some(_), .. }) => {
+                Err("streams.session.turn_detection.idle_timeout_ms requires server_vad on OpenAI Realtime; omit it with semantic_vad")
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The locked session in the GA `session` shape, the shape the GA `/v1/realtime` socket reads on session updates.
     #[must_use]
     pub fn ga_session(&self) -> serde_json::Map<String, serde_json::Value> {
@@ -252,10 +270,11 @@ impl SessionConfig {
             input.insert("format".into(), format.ga_format());
         }
         if let Some(vad) = &self.turn_detection {
-            input.insert(
-                "turn_detection".into(),
-                serde_json::to_value(vad).unwrap_or(Value::Null),
-            );
+            let mut wire = serde_json::to_value(vad).unwrap_or(Value::Null);
+            if let (Some(IrVad::SemanticVad { .. }), Value::Object(fields)) = (vad, &mut wire) {
+                fields.remove("idle_timeout_ms");
+            }
+            input.insert("turn_detection".into(), wire);
         }
         let mut output = Map::new();
         if let Some(format) = self.output_audio_format {
