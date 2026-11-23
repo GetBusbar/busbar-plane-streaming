@@ -857,7 +857,7 @@ fn a_socket_deadline_logs_once_when_it_renders_the_caller_frame() {
 }
 
 #[test]
-fn an_exhausted_socket_walk_returns_the_dialect_quota_status() {
+fn exhausted_socket_and_sdp_walks_return_the_dialect_quota_status() {
     use busbar_plugin_abi::{
         fail::refused,
         plane as p,
@@ -869,10 +869,6 @@ fn an_exhausted_socket_walk_returns_the_dialect_quota_status() {
     let plane = harness
         .open_plane("socket-budget", SETTINGS)
         .expect("open streaming");
-    let input = case(Door::Realtime, "/v1/realtime", &[], 429);
-    let mut session = plane
-        .request(&input.req, b"", &mut |_| {})
-        .expect("request");
     let mut refusal = Reply::new();
     refusal
         .put_pod_tail(
@@ -885,29 +881,50 @@ fn an_exhausted_socket_walk_returns_the_dialect_quota_status() {
         )
         .expect("refusal");
 
-    let mut status = None;
-    let mut body = Vec::new();
-    let mut finishes = 0;
-    plane
-        .piece(
-            &mut session,
-            p::FROM_CORE,
-            0,
-            p::P_EXHAUSTED,
-            refusal.as_bytes(),
-            &mut |out| match out {
-                PlaneOut::Respond { status: code } => status = Some(code),
-                PlaneOut::Body(bytes) => body.extend_from_slice(bytes),
-                PlaneOut::Finish => finishes += 1,
-                _ => {}
-            },
-        )
-        .expect("exhausted walk");
-    assert_eq!(status, Some(429));
-    let body: serde_json::Value = serde_json::from_slice(&body).expect("quota response");
-    assert_eq!(body["error"]["code"], "insufficient_quota");
-    assert_eq!(finishes, 1);
-    plane.end(session, &mut |_| {}).expect("release session");
+    for (door, path) in [
+        (Door::Realtime, "/v1/realtime"),
+        (Door::Sdp, "/v1/realtime/calls"),
+    ] {
+        let input = case(door, path, &[], 429);
+        let mut session = plane
+            .request(&input.req, b"v=0\r\n", &mut |_| {})
+            .expect("request");
+        if door == Door::Sdp {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CORE,
+                    1,
+                    p::P_RENDEZVOUS,
+                    b"v=0\r\n",
+                    &mut |_| {},
+                )
+                .expect("local answer");
+        }
+        let mut status = None;
+        let mut body = Vec::new();
+        let mut finishes = 0;
+        plane
+            .piece(
+                &mut session,
+                p::FROM_CORE,
+                0,
+                p::P_EXHAUSTED,
+                refusal.as_bytes(),
+                &mut |out| match out {
+                    PlaneOut::Respond { status: code } => status = Some(code),
+                    PlaneOut::Body(bytes) => body.extend_from_slice(bytes),
+                    PlaneOut::Finish => finishes += 1,
+                    _ => {}
+                },
+            )
+            .expect("exhausted walk");
+        assert_eq!(status, Some(429));
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("quota response");
+        assert_eq!(body["error"]["code"], "insufficient_quota");
+        assert_eq!(finishes, 1);
+        plane.end(session, &mut |_| {}).expect("release session");
+    }
 }
 
 /// Monetary notices are core observations, never synthetic vendor rate limits or turn ends.
