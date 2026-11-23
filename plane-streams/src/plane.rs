@@ -745,14 +745,10 @@ fn session_ceiling_item() -> [u8; 8] {
 }
 
 /// The words of `door`'s `RouteRec`: route, methods, flags, and the auth word (who may call is the
-/// door's `D_ROUTE_CALLER`; the word is 0 except where [`Door::ticket_mask`] states one).
+/// door's `D_ROUTE_CALLER`; the retired AUTH_* mask word is always 0: a holder route admits the
+/// credentials core issued for it by its class alone).
 fn route_words(door: Door) -> [u32; 4] {
-    [
-        door.route(),
-        door.methods(),
-        door.flags(),
-        door.ticket_mask(),
-    ]
+    [door.route(), door.methods(), door.flags(), 0]
 }
 
 /// The body of `door`'s `D_ROUTE_CALLER` item: a `RouteCallerRec` (route, class), no tail.
