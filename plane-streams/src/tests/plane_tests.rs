@@ -540,7 +540,16 @@ fn a_call_id_round_trips_through_its_location() {
 /// The upstream call's form carries the locked session, and ends where busbar's description begins.
 #[test]
 fn the_call_form_carries_the_locked_session_up_to_the_description() {
-    let form = String::from_utf8(reply::call_form(&StreamsCfg::default().session)).unwrap();
+    let mut locked = StreamsCfg::default().session;
+    locked.instructions = Some("Use the admitted call settings.".into());
+    let form = String::from_utf8(reply::call_form(&locked)).unwrap();
+    let session: serde_json::Value = serde_json::from_str(
+        form.lines()
+            .find(|line| line.starts_with('{'))
+            .expect("JSON session part"),
+    )
+    .unwrap();
+    assert_eq!(session, serde_json::Value::Object(locked.ga_session()));
     assert!(form.starts_with("--busbar-call-form\r\n"));
     assert!(form.contains("name=\"session\""));
     assert!(

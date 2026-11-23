@@ -148,7 +148,9 @@ fn gemini_writer_uses_ir_facts_and_refuses_foreign_audio() {
             payload: event::Payload::Base64("BBB="),
         }),
     ]));
+    let original = output.to_vec();
     assert!(gemini_live::write::up(&frame, &mut output).is_err());
+    assert_eq!(output.as_ref(), original.as_slice());
 }
 
 #[test]

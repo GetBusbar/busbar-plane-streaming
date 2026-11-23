@@ -126,6 +126,16 @@ fn openai_flat_events_reconstruct_from_typed_facts_without_origin_bytes() {
                 variant_down(&event.kind),
                 case["variant"].as_str().expect("variant")
             );
+            if let Down::TranscriptDelta { input, .. } | Down::TranscriptDone { input, .. } =
+                &event.kind
+            {
+                let ty = case["event"]["type"].as_str().expect("wire event type");
+                assert_eq!(
+                    *input,
+                    ty.starts_with("conversation.item.input_audio_transcription."),
+                    "{ty}"
+                );
+            }
             event.origin.bytes = &[];
             openai::write::down(&event, &mut out).expect("reconstruct provider event");
         }
