@@ -205,18 +205,11 @@ impl DuplexReader for OpenAiRealtimeCodec {
                 out.push(Metered::ToolOpen);
             }
 
-            wire::RESPONSE_DONE => out.push(Metered::Usage(
-                match v
-                    .get("response")
-                    .and_then(|r| r.get("usage"))
-                    .filter(|u| !matches!(u, Lite::Null))
-                    .map(extract_usage)
-                    .transpose()
-                {
-                    Ok(usage) => usage.unwrap_or_default(),
-                    Err(message) => usage_floor(frame.len(), message),
-                },
-            )),
+            wire::RESPONSE_DONE => {
+                let usage =
+                    response_usage(&v).unwrap_or_else(|error| usage_floor(frame.len(), error));
+                out.push(Metered::Usage(usage));
+            }
             _ => {}
         }
     }
@@ -298,6 +291,18 @@ fn item_audio(
         }
     }
     Ok(())
+}
+
+/// A completed response always carries its response object. Its usage report is optional.
+fn response_usage<'l, 'a>(event: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l, 'a>> {
+    let response = event.get("response").ok_or(Unreadable::Said(
+        "response.done is missing its response object",
+    ))?;
+    usage_object(response, "response")?;
+    match response.get("usage") {
+        None | Some(Lite::Null) => Ok(IrDuplexUsage::default()),
+        Some(usage) => extract_usage(usage),
+    }
 }
 
 /// Extract the split token classes from a `response.done.usage` object (audio vs text are attributed separately).
