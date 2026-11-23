@@ -239,9 +239,12 @@ priced against the plane's `streams.rate_card`; a class with no rate is unpriced
 
 The session's ceiling is the tightest remaining budget across the key's own bucket and every ancestor
 group. A caller with nothing capped opens an uncapped session; a caller whose tightest bucket is
-already spent is denied at the reserve; a caller with budget opens, and its session is hard-closed
-when its usage reaches that remaining amount. `session_max_secs` additionally closes a session at a
-wall-clock ceiling.
+already spent is denied at the reserve; a caller with budget opens. A budget is a hard ceiling for a
+live session: the session is cut at the usage report whose priced usage dries any budget limit of the
+key's group chain, so it overshoots by at most that one report, and what it used is metered and
+settled. A budget limit that declares `on_exhaustion: finish` lets the sessions on it run on after it
+dries (see [groups](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#groups)).
+`session_max_secs` additionally closes a session at a wall-clock ceiling, `finish` or not.
 
 ---
 
