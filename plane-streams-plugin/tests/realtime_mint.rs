@@ -140,7 +140,7 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
         "expires_at":expires, "session":native}))
     .expect("provider body");
     let mut head = Reply::new();
-    head.put_pod(gt::H_STATUS, &U32Rec { value: 200 })
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 200, _r: 0 })
         .expect("head");
     port.piece(
         &mut session,
@@ -295,7 +295,7 @@ fn denied_grants_and_failed_provider_mints_issue_no_ticket() {
             port.upstream(&mut session, &target(), &mut |o| output.take(o))
                 .expect("upstream");
             let mut head = Reply::new();
-            head.put_pod(gt::H_STATUS, &U32Rec { value: 401 })
+            head.put_pod(gt::H_STATUS, &U32Rec { value: 401, _r: 0 })
                 .expect("head");
             port.piece(
                 &mut session,
