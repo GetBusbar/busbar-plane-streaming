@@ -57,6 +57,15 @@ use crate::settings;
 /// `check` accepts: the canonical section and the older ones `open` converts.
 const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
+/// `D_METRIC_LABEL` (plane kind, 1.6 growth, describe): one metric word the plane owns; nested `ML_SLOT` then
+/// `ML_WORD`. The pinned SDK does not expose these tags yet, so they are stated raw (as the other 1.6 growth
+/// tags are by the planes that need them).
+const D_METRIC_LABEL: u16 = 0x01B6;
+/// `ML_SLOT`: the slot core names (TEXT).
+const ML_SLOT: u16 = 0x01B7;
+/// `ML_WORD`: the plane's word for it (TEXT).
+const ML_WORD: u16 = 0x01B8;
+
 /// Why a gated voice session refuses a member reached through a protocol bridge.
 pub(crate) const GATED_TRANSLATION_TEXT: &str =
     "the gated voice session requires a far end that speaks the door's own protocol";
@@ -724,6 +733,15 @@ impl Open for Streaming {
         // read by core with its member grammar and served on this plane alone (ROOT-TERM-CUT G4).
         // A session dials the member its model names; with no member path no model reaches here.
         d.upstream_path(settings::MEMBER_PATH);
+        // Where this plane's member sets sit in its block (`streams.pools.<name>.members`), and the words it
+        // names them and its members by. Disjoint from the member path above.
+        d.item_text(t::D_GROUP_PATH, settings::GROUP_PATH);
+        for &(slot, word) in settings::METRIC_WORDS {
+            d.item_nested(D_METRIC_LABEL, |n| {
+                n.put_text(ML_SLOT, slot)?;
+                n.put_text(ML_WORD, word)
+            });
+        }
         for (word, style, bound) in PROTOCOL_AUTH {
             d.item_nested(t::D_PROTOCOL_AUTH, |n| {
                 n.put_text(gt::TEXT, word)?;
