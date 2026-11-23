@@ -224,6 +224,8 @@ and mirrored events; audio injected directly on the sideband still contributes i
 sideband exposes no new session parameters and cannot rewrite the existing call; ownership is checked
 when attaching.
 
+A Gemini Live member is declined before the Twilio upgrade because the caller requires 8 kHz mono G.711 µ-law and the member requires PCM16.
+
 **Telephony.** The telephony door carries the carrier's envelope to and from OpenAI Realtime events, and
 only a member whose provider speaks OpenAI Realtime serves it (a Gemini Live member is declined).
 What crosses, in each direction:
@@ -313,7 +315,7 @@ interoperability.
 
 ### Translation losses
 
-Twilio `mark` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.
+The bridge consumes playback acknowledgements. A mark with an unrecognized name emits one `mark on openai_realtime` degraded audit row per session.
 Twilio `dtmf` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.
 The request audit action is `streams.request_unrepresentable`, with text `mark on openai_realtime` or `dtmf on openai_realtime`.
 Operator-written `tools` and `tool_choice` are omitted on the telephony door and each emits the same warning and audit action once per session.

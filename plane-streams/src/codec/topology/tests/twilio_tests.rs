@@ -3,177 +3,54 @@
 
 //! TWILIO ENVELOPE TESTS (behind `runtime`): the JSON Media Streams envelope decodes/encodes to the
 
-use crate::codec::topology::twilio::{assert_g711_ulaw, TwilioEnvelope, TwilioError, TwilioEvent};
+use crate::dialect::twilio_media_streams::{read, write, FORMAT};
+use crate::ir::event::{Carrier, Payload, Up};
 
 fn frame(v: serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(&v).unwrap()
 }
 
 #[test]
-fn media_frame_round_trips_byte_stable() {
-    let raw = vec![0u8, 0, 0];
-    let canonical = TwilioEnvelope::encode_media("MZ1", &raw);
-    assert_eq!(
-        canonical,
-        br#"{"event":"media","streamSid":"MZ1","media":{"payload":"AAAA"}}"#.to_vec(),
-        "the outbound media envelope has a fixed, deterministic shape"
-    );
-
-    let decoded = TwilioEnvelope::decode(&canonical).expect("the canonical media frame decodes");
-    let TwilioEvent::Media {
-        stream_sid,
-        payload,
-    } = decoded
-    else {
-        panic!("expected a media event, got {decoded:?}");
-    };
-    assert_eq!(stream_sid, "MZ1");
-    assert_eq!(payload, raw);
-
-    let re_encoded = TwilioEnvelope::encode_media(&stream_sid, &payload);
-    assert_eq!(re_encoded, canonical, "decode→encode is byte-stable");
-}
-
-#[test]
-fn base64_payload_maps_to_raw_mulaw_bytes() {
-    let inbound = frame(serde_json::json!({
-        "event": "media",
-        "sequenceNumber": "3",
-        "media": { "track": "inbound", "chunk": "3", "timestamp": "20", "payload": "////" },
-        "streamSid": "MZ1",
-    }));
-    let TwilioEvent::Media { payload, .. } =
-        TwilioEnvelope::decode(&inbound).expect("inbound media decodes")
-    else {
-        panic!("expected a media event");
-    };
-
-    assert_eq!(payload, vec![0xFFu8, 0xFF, 0xFF]);
-
-    let zeros = frame(serde_json::json!({
-        "event": "media",
-        "media": { "payload": "AAAA" },
-        "streamSid": "MZ1",
-    }));
-    let TwilioEvent::Media { payload, .. } =
-        TwilioEnvelope::decode(&zeros).expect("zeros media decodes")
-    else {
-        panic!("expected a media event");
-    };
-    assert_eq!(payload, vec![0u8, 0, 0]);
-}
-
-#[test]
-fn lifecycle_events_decode() {
-    assert_eq!(
-        TwilioEnvelope::decode(&frame(serde_json::json!({"event": "connected"}))).unwrap(),
-        TwilioEvent::Connected
-    );
-    assert_eq!(
-        TwilioEnvelope::decode(&frame(
-            serde_json::json!({"event": "stop", "streamSid": "MZ1"})
-        ))
-        .unwrap(),
-        TwilioEvent::Stop
-    );
-    let mark = TwilioEnvelope::decode(&frame(serde_json::json!({
-        "event": "mark", "streamSid": "MZ1", "mark": { "name": "playback-1" }
-    })))
+fn media_reconstructs_from_its_typed_chunk_without_origin_bytes() {
+    let arena = bumpalo::Bump::new();
+    let mut media = read::up(
+        br#"{"event":"media","streamSid":"MZ1","media":{"payload":"AAAA"}}"#,
+        &arena,
+    )
     .unwrap();
-    assert_eq!(
-        mark,
-        TwilioEvent::Mark {
-            stream_sid: "MZ1".into(),
-            name: "playback-1".into()
-        }
-    );
-}
-
-/// A CALLER PRESSING A KEY IS A LIFECYCLE EVENT, NOT A HOSTILE FRAME.
-#[test]
-fn a_dtmf_keypress_decodes_as_a_lifecycle_event() {
-    let dtmf = TwilioEnvelope::decode(&frame(serde_json::json!({
-        "event": "dtmf",
-        "streamSid": "MZ1",
-        "sequenceNumber": "5",
-        "dtmf": { "track": "inbound_track", "digit": "5" }
-    })))
-    .unwrap();
-    assert_eq!(
-        dtmf,
-        TwilioEvent::Dtmf {
-            stream_sid: "MZ1".into(),
-            digit: "5".into()
-        }
-    );
-
-    assert_eq!(
-        TwilioEnvelope::decode(&frame(
-            serde_json::json!({"event": "dtmf", "streamSid": "MZ1"})
-        ))
-        .unwrap(),
-        TwilioEvent::Dtmf {
-            stream_sid: "MZ1".into(),
-            digit: String::new()
-        }
-    );
-}
-
-#[test]
-fn start_media_format_guard_refuses_non_g711() {
-    let good = frame(serde_json::json!({
-        "event": "start",
-        "start": {
-            "streamSid": "MZ1",
-            "callSid": "CA1",
-            "mediaFormat": { "encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1 }
-        },
-        "streamSid": "MZ1",
-    }));
-    let TwilioEvent::Start(start) = TwilioEnvelope::decode(&good).unwrap() else {
-        panic!("expected a start event");
+    media.event.origin.bytes = &[];
+    let Up::Audio(mut chunk) = media.event.kind else {
+        panic!("audio chunk")
     };
-    assert_eq!(start.stream_sid, "MZ1");
-    assert_eq!(start.call_sid, "CA1");
-    assert!(assert_g711_ulaw(&start.media_format).is_ok());
-
-    let bad = frame(serde_json::json!({
-        "event": "start",
-        "start": {
-            "streamSid": "MZ1",
-            "callSid": "CA1",
-            "mediaFormat": { "encoding": "audio/l16", "sampleRate": 16000, "channels": 1 }
-        },
-        "streamSid": "MZ1",
-    }));
-    let TwilioEvent::Start(start) = TwilioEnvelope::decode(&bad).unwrap() else {
-        panic!("expected a start event");
-    };
-    assert!(
-        matches!(
-            assert_g711_ulaw(&start.media_format),
-            Err(TwilioError::FormatMismatch { .. })
-        ),
-        "a non-g711 mediaFormat is refused outright"
+    assert_eq!(chunk.format, FORMAT);
+    assert_eq!(chunk.payload, Payload::Base64("AAAA"));
+    chunk.payload = Payload::Base64("////");
+    let mut out = bytes::BytesMut::new();
+    let envelope = write::Envelope::new(media.stream_sid, &mut out);
+    assert_eq!(envelope.media(chunk, &mut out), Some(3));
+    assert_eq!(
+        &out[..],
+        br#"{"event":"media","streamSid":"MZ1","media":{"payload":"////"}}"#
     );
+    chunk.format.rate = 16000;
+    let before = out.clone();
+    assert_eq!(envelope.media(chunk, &mut out), None);
+    assert_eq!(out, before);
 }
 
 #[test]
-fn malformed_and_unknown_frames_fail_closed() {
+fn missing_digit_is_still_a_keypress_and_unknown_events_are_distinct_from_malformed_frames() {
+    let arena = bumpalo::Bump::new();
+    let read = read::up(br#"{"event":"dtmf","streamSid":"MZ1"}"#, &arena).unwrap();
+    assert!(matches!(read.event.kind, Up::Carrier(Carrier::Dtmf(""))));
+    assert_eq!(read.stream_sid, "MZ1");
     assert_eq!(
-        TwilioEnvelope::decode(b"not json"),
-        Err(TwilioError::Malformed)
+        read::up(b"not json", &arena).unwrap_err(),
+        read::Error::Malformed
     );
     assert_eq!(
-        TwilioEnvelope::decode(&frame(serde_json::json!({"event": "teleport"}))),
-        Err(TwilioError::UnknownEvent("teleport".into()))
-    );
-
-    assert_eq!(
-        TwilioEnvelope::decode(&frame(serde_json::json!({
-            "event": "media", "streamSid": "MZ1", "media": { "payload": "*not*base64*" }
-        }))),
-        Err(TwilioError::BadPayload)
+        read::up(br#"{"event":"teleport"}"#, &arena).unwrap_err(),
+        read::Error::Unknown("teleport")
     );
 }
 
@@ -222,8 +99,8 @@ fn a_refused_carrier_frame_is_said_in_one_log_line_naming_why() {
     let steps = tracing::subscriber::with_default(subscriber, || {
         let mut bridge = TwilioBridge::default();
         [
-            bridge.from_caller(&start_of("MZ1", "audio/l16", 16_000)),
-            TwilioBridge::default().from_caller(b"not json"),
+            bridge.caller_event(&start_of("MZ1", "audio/l16", 16_000)),
+            TwilioBridge::default().caller_event(b"not json"),
         ]
     });
     assert!(steps.iter().all(|s| matches!(s, CallerStep::Refused)));
@@ -239,20 +116,20 @@ fn a_second_start_does_not_rebind_the_calls_stream() {
     use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
     let mut bridge = TwilioBridge::default();
     assert!(matches!(
-        bridge.from_caller(&start_of("MZa", "audio/x-mulaw", 8000)),
+        bridge.caller_event(&start_of("MZa", "audio/x-mulaw", 8000)),
         CallerStep::Nothing
     ));
     assert!(matches!(
-        bridge.from_caller(&start_of("MZb", "audio/x-mulaw", 8000)),
+        bridge.caller_event(&start_of("MZb", "audio/x-mulaw", 8000)),
         CallerStep::Nothing
     ));
     assert!(
-        matches!(bridge.from_caller(&media_of("MZb")), CallerStep::Nothing),
+        matches!(bridge.caller_event(&media_of("MZb")), CallerStep::Nothing),
         "media for a stream the call did not start is not admitted"
     );
     assert!(
         matches!(
-            bridge.from_caller(&media_of("MZa")),
+            bridge.caller_event(&media_of("MZa")),
             CallerStep::Append { .. }
         ),
         "the stream the call started still is"
@@ -261,8 +138,9 @@ fn a_second_start_does_not_rebind_the_calls_stream() {
 
 #[test]
 fn audit_carrier_diagnostics_escape_and_bound_input() {
-    let error = TwilioError::FormatMismatch {
-        encoding: format!("bad\n{}", "x".repeat(1000)),
+    let encoding = format!("bad\n{}", "x".repeat(1000));
+    let error = read::Error::FormatMismatch {
+        encoding: &encoding,
         sample_rate: 1,
         channels: 1,
     };
@@ -276,11 +154,11 @@ fn audit_carrier_diagnostics_escape_and_bound_input() {
 fn audit_bridge_preserves_base64_without_decode_encode() {
     use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
     let mut bridge = TwilioBridge::default();
-    bridge.from_caller(br#"{"event":"start","start":{"streamSid":"MZ1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#);
+    bridge.caller_event(br#"{"event":"start","start":{"streamSid":"MZ1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#);
     let CallerStep::Append {
         frame: wire,
         audio_len,
-    } = bridge.from_caller(br#"{"event":"media","streamSid":"MZ1","media":{"payload":"AQID"}}"#)
+    } = bridge.caller_event(br#"{"event":"media","streamSid":"MZ1","media":{"payload":"AQID"}}"#)
     else {
         panic!("audio");
     };
@@ -306,9 +184,9 @@ fn audit_twilio_owned_decode_and_item_paths_enforce_node_budget() {
     use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
     let padding = vec![0; MAX_LITE_NODES];
     let start = serde_json::to_vec(&serde_json::json!({"event":"start","padding":padding,"start":{"streamSid":"MZ1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}})).unwrap();
-    assert!(TwilioEnvelope::decode(&start).is_err());
+    assert!(read::up(&start, &bumpalo::Bump::new()).is_err());
     let mut bridge = TwilioBridge::default();
-    assert!(matches!(bridge.from_caller(&start), CallerStep::Refused));
+    assert!(matches!(bridge.caller_event(&start), CallerStep::Refused));
     assert!(!bridge.started());
     let item = serde_json::to_vec(&serde_json::json!({"type":"response.output_item.added","item":{"type":"function_call"},"padding":padding})).unwrap();
     assert!(bridge.to_caller(&item).is_none());
@@ -332,7 +210,7 @@ fn the_written_envelopes_are_the_templates_bytes() {
     ] {
         let mut bridge = TwilioBridge::default();
         assert_eq!(
-            bridge.from_caller(&start_of(sid, "audio/x-mulaw", 8000)),
+            bridge.caller_event(&start_of(sid, "audio/x-mulaw", 8000)),
             CallerStep::Nothing
         );
         for audio in ["", "AQID", "QU\\/D", "AQ ID", "QUJD\\u0041"] {
@@ -359,7 +237,7 @@ fn the_written_envelopes_are_the_templates_bytes() {
             "streamSid": sid,
             "media": { "payload": "AQID" },
         }));
-        let CallerStep::Append { frame: append, .. } = bridge.from_caller(&media) else {
+        let CallerStep::Append { frame: append, .. } = bridge.caller_event(&media) else {
             panic!("the admitted stream's media is audio");
         };
         assert_eq!(
@@ -398,11 +276,12 @@ fn seam_twilio_marks_and_keypresses_warn_once_per_session_and_type() {
     tracing::subscriber::with_default(subscriber, || {
         for _ in 0..2 {
             let mut bridge = TwilioBridge::default();
-            bridge.from_caller(&start_of("MZ1", "audio/x-mulaw", 8000));
+            bridge.caller_event(&start_of("MZ1", "audio/x-mulaw", 8000));
             for _ in 0..3 {
-                bridge
-                    .from_caller(br#"{"event":"mark","streamSid":"MZ1","mark":{"name":"played"}}"#);
-                bridge.from_caller(br#"{"event":"dtmf","streamSid":"MZ1","dtmf":{"digit":"5"}}"#);
+                bridge.caller_event(
+                    br#"{"event":"mark","streamSid":"MZ1","mark":{"name":"played"}}"#,
+                );
+                bridge.caller_event(br#"{"event":"dtmf","streamSid":"MZ1","dtmf":{"digit":"5"}}"#);
             }
         }
     });
@@ -417,7 +296,7 @@ fn seam_twilio_marks_and_keypresses_warn_once_per_session_and_type() {
 fn model_audio_with_escaped_control_bytes_cannot_write_invalid_carrier_json() {
     use crate::codec::topology::twilio::TwilioBridge;
     let mut bridge = TwilioBridge::default();
-    bridge.from_caller(&start_of("MZ1", "audio/x-mulaw", 8000));
+    bridge.caller_event(&start_of("MZ1", "audio/x-mulaw", 8000));
     assert!(bridge
         .to_caller(br#"{"type":"response.output_audio.delta","delta":"AQ\nID"}"#)
         .is_none());

@@ -596,7 +596,7 @@ fn decline_foreign(door: Door, dialect: &str, out: &mut impl Writer) -> Result<b
             class: p::FC_NONE,
             retry_after_s: 0,
         },
-        b"the member does not speak this door's provider protocol",
+        crate::dialect::member_refusal(door, dialect),
     )?;
     Ok(true)
 }

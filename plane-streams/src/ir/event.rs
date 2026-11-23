@@ -171,10 +171,17 @@ pub struct Tool<'f> {
 #[derive(Debug)]
 pub enum Part<'f> {
     /// Text with its source part type (input/output text, for example).
-    Text { text: &'f str, kind: &'f str },
+    Text {
+        /// Decoded text carried by this event or part.
+        text: &'f str,
+        /// Part type supplied by the source dialect.
+        kind: &'f str,
+    },
     /// Audio with an optional associated transcript.
     Audio {
+        /// Audio samples and their encoding.
         chunk: Chunk<'f>,
+        /// Transcript accompanying the audio, when supplied.
         transcript: Option<&'f str>,
     },
     /// Image or video content.
@@ -184,7 +191,12 @@ pub enum Part<'f> {
     /// A function's result.
     ToolResult(ToolResult<'f>),
     /// A named part retained only for the same dialect.
-    Native { kind: &'f str, value: RawJson<'f> },
+    Native {
+        /// Part type supplied by the source dialect.
+        kind: &'f str,
+        /// Original JSON value of the part.
+        value: RawJson<'f>,
+    },
 }
 
 /// A conversation item, not an owned copy of its JSON object.
@@ -257,8 +269,15 @@ pub struct Position<'f> {
 /// Carrier control used by the separate Twilio dialect slice.
 #[derive(Debug)]
 pub enum Carrier<'f> {
-    /// A stream starts, carrying its dialect-specific settings as raw members.
-    Start,
+    /// The carrier has connected.
+    Connected,
+    /// The carrier has opened a stream in the negotiated format.
+    Start {
+        /// Carrier call identity, if supplied.
+        call_id: Option<&'f str>,
+        /// Negotiated audio format for both directions.
+        format: AudioFormat<'f>,
+    },
     /// A stream ends.
     Stop,
     /// A playout acknowledgement.
@@ -292,8 +311,11 @@ pub enum Up<'f> {
     ToolResult(ToolResult<'f>),
     /// Remove unplayed audio from an item.
     Truncate {
+        /// Identifier of the conversation item.
         item_id: &'f str,
+        /// Index of the content part in its item.
         content_index: u64,
+        /// Playback position in milliseconds.
         end_ms: u64,
     },
     /// Retrieve a conversation item.
@@ -323,77 +345,112 @@ pub enum Down<'f> {
     Ready(SessionPatch<'f>),
     /// Protocol error with the client's event id, if the source names it.
     Error {
+        /// Error class reported by the source.
         class: Option<&'f str>,
+        /// Protocol status or error code, when supplied.
         code: Option<&'f str>,
+        /// Human-readable error description.
         message: &'f str,
+        /// Caller event associated with the error.
         client_event_id: Option<&'f str>,
     },
     /// Input voice activity begins; Live may supply no timestamp.
-    SpeechStarted { ms: Option<u64> },
+    SpeechStarted {
+        /// Position in the input audio stream in milliseconds.
+        ms: Option<u64>,
+    },
     /// Input voice activity ends.
-    SpeechStopped { ms: Option<u64> },
+    SpeechStopped {
+        /// Position in the input audio stream in milliseconds.
+        ms: Option<u64>,
+    },
     /// Input was committed, with item identity for history bookkeeping.
     Committed {
+        /// Identifier of the conversation item.
         item_id: Option<&'f str>,
+        /// Identifier of the preceding item, when supplied.
         previous_id: Option<&'f str>,
     },
     /// A response starts.
-    RespStart { id: Option<&'f str> },
+    RespStart {
+        /// Response identifier, when supplied.
+        id: Option<&'f str>,
+    },
     /// A conversation item begins.
     ItemAdded(Item<'f>),
     /// A conversation item completes.
     ItemDone(Item<'f>),
     /// A content part begins.
     PartAdded {
+        /// Response, item and content-part position.
         position: Position<'f>,
+        /// Content part at this position.
         part: Part<'f>,
     },
     /// A content part completes.
     PartDone {
+        /// Response, item and content-part position.
         position: Position<'f>,
+        /// Content part at this position.
         part: Part<'f>,
     },
     /// Output audio in its source format.
     AudioDelta {
+        /// Response, item and content-part position.
         position: Position<'f>,
+        /// Audio samples and their encoding.
         chunk: Chunk<'f>,
     },
     /// Output audio for a part is complete.
     AudioDone(Position<'f>),
     /// A transcript delta, distinguished by input/output direction.
     TranscriptDelta {
+        /// Response, item and content-part position.
         position: Position<'f>,
         /// Absent on input-transcription events containing only log probabilities.
         text: Option<&'f str>,
+        /// Whether the transcript describes the input audio.
         input: bool,
     },
     /// A final transcript, available to hooks as borrowed text.
     TranscriptDone {
+        /// Response, item and content-part position.
         position: Position<'f>,
+        /// Decoded text carried by this event or part.
         text: &'f str,
+        /// Whether the transcript describes the input audio.
         input: bool,
     },
     /// A text delta.
     TextDelta {
+        /// Response, item and content-part position.
         position: Position<'f>,
+        /// Decoded text carried by this event or part.
         text: &'f str,
     },
     /// Final text of a part.
     TextDone {
+        /// Response, item and content-part position.
         position: Position<'f>,
+        /// Decoded text carried by this event or part.
         text: &'f str,
     },
     /// A function call or an argument delta.
     ToolCall {
+        /// Response, item and content-part position.
         position: Position<'f>,
+        /// Function call facts supplied by the provider.
         call: ToolCall<'f>,
     },
     /// Cancel outstanding function calls.
     ToolCancel(&'f [&'f str]),
     /// A response ends, with status/reason kept as source-neutral words.
     RespDone {
+        /// Response identifier, when supplied.
         id: Option<&'f str>,
+        /// Completion status reported by the provider.
         status: Option<&'f str>,
+        /// Source description of the completion or close.
         reason: Option<&'f str>,
     },
     /// Provider interrupted the current output.
@@ -405,10 +462,15 @@ pub enum Down<'f> {
     /// Meter facts; settlement timing remains session-owned.
     Usage(IrDuplexUsage),
     /// Advance notice of provider shutdown, as the source duration string.
-    GoAway { time_left: &'f str },
+    GoAway {
+        /// Remaining session duration in the source format.
+        time_left: &'f str,
+    },
     /// Session ended.
     Closed {
+        /// Protocol status or error code, when supplied.
         code: Option<u16>,
+        /// Source description of the completion or close.
         reason: Option<&'f str>,
     },
     /// A named but unmodeled event from events.tsv.

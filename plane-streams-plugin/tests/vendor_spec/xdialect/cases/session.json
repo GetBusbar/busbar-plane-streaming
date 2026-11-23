@@ -42,8 +42,6 @@
           {"send": {"event": "connected", "protocol": "Call", "version": "1.0.0"}},
           {"send": {"event": "start", "sequenceNumber": "1", "start": {"accountSid": "ACXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", "streamSid": "MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", "callSid": "CAXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", "tracks": ["inbound"], "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1}}, "streamSid": "MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"}},
           {"send":{"event":"mark","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","mark":{"name":"played"}}},
-          {"send":{"event":"mark","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","mark":{"name":"played"}}},
-          {"send":{"event":"dtmf","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","dtmf":{"digit":"5"}}},
           {"send":{"event":"dtmf","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","dtmf":{"digit":"5"}}},
           {"send": {"event": "media", "streamSid": "MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", "media": {"payload": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}},
           {"await": {"pointer": "/event", "value": "clear"}}
@@ -88,14 +86,16 @@
     {"id": "open_event", "on": "request", "at": {"openai_realtime": "/frames/0/type"}},
     {"id": "open_session_kind", "on": "request", "at": {"openai_realtime": "/frames/0/session/type"}},
     {"id": "open_model", "on": "request", "at": {"gemini_live": "/frames/0/setup/model"}},
-    {"id": "carrier_connected", "on": "request", "at": {"twilio_media_streams": "/frames/0"}},
-    {"id": "carrier_start", "on": "request", "at": {"twilio_media_streams": "/frames/1"}},
-    {"id": "carrier_stream_id", "on": "request", "at": {"twilio_media_streams": "/frames/2/streamSid"}},
+    {"id": "mark", "on": "request", "at": {"twilio_media_streams": "/frames/2"}},
+    {"id": "dtmf", "on": "request", "at": {"twilio_media_streams": "/frames/3"}},
+    {"id": "carrier_connected", "on": "request", "at": {"twilio_media_streams": "/frames/0", "openai_realtime": "@route"}, "value": {"openai_realtime": "WebSocket connection"}},
+    {"id": "carrier_start", "on": "request", "at": {"twilio_media_streams": "/frames/1", "openai_realtime": "/frames/0/type"}, "value": {"openai_realtime": "session.update"}},
+    {"id": "carrier_stream_id", "on": "request", "at": {"twilio_media_streams": "/frames/4/streamSid", "openai_realtime": "@route"}, "value": {"openai_realtime": "bound session"}},
     {"id": "audio_in_event", "on": "request",
-     "at": {"openai_realtime": "/frames/1/type", "twilio_media_streams": "/frames/2/event"},
+     "at": {"openai_realtime": "/frames/1/type", "twilio_media_streams": "/frames/4/event"},
      "value": {"openai_realtime": "input_audio_buffer.append"}},
     {"id": "audio_in", "on": "request",
-     "at": {"openai_realtime": "/frames/1/audio", "gemini_live": "/frames/1/realtimeInput/audio/data", "twilio_media_streams": "/frames/2/media/payload"}},
+     "at": {"openai_realtime": "/frames/1/audio", "gemini_live": "/frames/1/realtimeInput/audio/data", "twilio_media_streams": "/frames/4/media/payload"}},
     {"id": "audio_in_format", "on": "request", "at": {"gemini_live": "/frames/1/realtimeInput/audio/mimeType"}},
     {"id": "tool_result_event", "on": "request", "at": {"openai_realtime": "/frames/2/type"}},
     {"id": "tool_result", "on": "request", "at": {"openai_realtime": "/frames/2/item", "gemini_live": "/frames/2/toolResponse"}},
@@ -116,16 +116,10 @@
     ]
   },
   "dropped": [
-    {"fact":"mark","caller":"twilio_media_streams","upstream":"openai_realtime","doc":"docs/voice.md","says":"Twilio `mark` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.","audit":"streams.request_unrepresentable"},
+    {"fact":"mark","caller":"twilio_media_streams","upstream":"openai_realtime","doc":"docs/voice.md","says":"The bridge consumes playback acknowledgements. A mark with an unrecognized name emits one `mark on openai_realtime` degraded audit row per session.","audit":"streams.request_unrepresentable"},
     {"fact":"dtmf","caller":"twilio_media_streams","upstream":"openai_realtime","doc":"docs/voice.md","says":"Twilio `dtmf` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.","audit":"streams.request_unrepresentable"},
-    {"fact": "carrier_connected", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
-     "says": "The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.", "audit": "egress.control_unrepresentable"},
-    {"fact": "carrier_start", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
-     "says": "The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.", "audit": "egress.control_unrepresentable"},
-    {"fact": "carrier_stream_id", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
-     "says": "A `media` frame's `streamSid` names the call and is read by the plane; only its `media.payload` is sent to the provider.", "audit": "egress.control_unrepresentable"},
     {"fact": "tool_call", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
-     "says": "A tool call the model makes on a telephony session is filtered, not relayed: the carrier speaks only media, mark and clear.", "audit": "egress.control_unrepresentable"}
+     "says": "A tool call the model makes on a telephony session is filtered, not relayed: the carrier speaks only media, mark and clear.", "audit": "streams.response_unrepresentable"}
   ],
   "units": {"audio_tokens_in": 100, "audio_tokens_out": 80, "text_tokens_in": 40, "audio_seconds_in": 1, "tool_calls": 1}
 }
