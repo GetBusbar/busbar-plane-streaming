@@ -143,7 +143,7 @@ impl Playback {
             && mark.item == self.item
             && mark.sent <= self.sent
         {
-            self.played = mark.sent;
+            self.played = self.played.max(mark.sent);
         }
     }
 
