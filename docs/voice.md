@@ -23,7 +23,7 @@ Cross-references: [Circuit breaker](/docs/circuit-breaker/) · [Configuration](/
 ## Media and control paths
 
 <figure class="doc-diagram">
-<img src="/docs/diagrams/realtime-media-control.svg" alt="Direct WebRTC audio flows between browser and provider; Busbar brokers and controls the session separately. Other transports use their configured bridge." loading="lazy" />
+<img src="/docs/diagrams/realtime-media-control.svg" alt="The browser's WebRTC media terminates at Busbar. Busbar places a separate provider call and exposes a sideband control socket." loading="lazy" />
 <figcaption><a href="/docs/diagrams/realtime-media-control.svg" download>Download SVG</a></figcaption>
 </figure>
 
@@ -217,7 +217,7 @@ What an operator can do about it:
 
 ## The doors
 
-Six doors, all behind the same audience and key check. The four socket doors are WebSocket upgrades.
+Five doors accept credential holders. The SDP door also accepts the single-use browser ticket. The Twilio door requires a signed-sender binding. The four socket doors use WebSocket upgrades.
 
 | Route | Method | What it does |
 |---|---|---|
