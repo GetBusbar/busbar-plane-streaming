@@ -2068,7 +2068,7 @@ impl Plane for Streaming {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let bytes = bytes.get();
-        tracing::dispatcher::with_default(&self.log, || match &mut s.state {
+        crate::log_bridge::within(&self.log, || match &mut s.state {
             State::Mint(m) => Self::piece_mint(m, from, flags, bytes, h.now_s(), out),
             State::Call(call) => {
                 if from == p::FROM_CORE

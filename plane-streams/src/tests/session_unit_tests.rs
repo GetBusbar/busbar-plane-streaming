@@ -259,26 +259,35 @@ fn a_barge_in_after_the_whole_item_played_truncates_nothing() {
 
 /// The truncate is written in the far end's dialect: a far end whose dialect has no way to cut an
 /// item at the audio the caller heard (Gemini Live) is never sent another dialect's truncate. The
-/// carrier is still cleared, and the cut item's later audio still never reaches it.
+/// carrier is still cleared, the cut audio's marks measure nothing after the clear, and the
+/// far end's next audio plays under marks of its own. The far end speaks its own dialect here:
+/// Live answers the setup with `setupComplete`, its audio is 24 kHz PCM in `modelTurn`, and it
+/// says the caller spoke over it with `interrupted`.
 #[test]
 fn a_barge_in_sends_no_truncate_to_a_far_end_whose_dialect_has_none() {
     let _case = session_case!();
     let g711 = SessionConfig {
+        model: Some("live".into()),
         input_audio_format: Some(AudioFormat::G711Ulaw),
         output_audio_format: Some(AudioFormat::G711Ulaw),
         ..SessionConfig::default()
     };
     let mut s = SessionUnit::open(crate::codec::ir::codec::gemini::GeminiLiveCodec, g711, true);
     let _ = s.from_caller(&start("audio/x-mulaw"));
-    let first = s.from_far_end(&model_audio("it1", 160));
+    assert!(s
+        .from_far_end(br#"{"setupComplete":{}}"#)
+        .to_caller
+        .is_empty());
+    let first = s.from_far_end(&live_audio(480));
     assert_eq!(first.to_caller.len(), 2, "{}", text(&first.to_caller));
-    let _ = s.from_far_end(&model_audio("it1", 160));
+    let second = s.from_far_end(&live_audio(480));
+    assert_eq!(second.to_caller.len(), 2, "{}", text(&second.to_caller));
     assert_eq!(
         s.from_caller(&echo_of(&first.to_caller[1])),
         Plan::default()
     );
 
-    let barge = s.from_far_end(&speech_started());
+    let barge = s.from_far_end(br#"{"serverContent":{"interrupted":true}}"#);
     assert_eq!(
         values(&barge.to_caller),
         [serde_json::json!({"event":"clear","streamSid":"MZ1"})]
@@ -289,11 +298,41 @@ fn a_barge_in_sends_no_truncate_to_a_far_end_whose_dialect_has_none() {
         text(&barge.to_far_end)
     );
     assert!(
-        s.from_far_end(&model_audio("it1", 160))
-            .to_caller
-            .is_empty(),
-        "audio of the item cut at the barge-in never reaches the carrier"
+        String::from_utf8_lossy(&barge.audit).contains("truncate on gemini_live"),
+        "the cut Live has no frame for is recorded as dropped"
     );
+    // The carrier echoes the cleared audio's mark: it measures nothing.
+    assert_eq!(
+        s.from_caller(&echo_of(&second.to_caller[1])),
+        Plan::default()
+    );
+    let _ = s.from_far_end(br#"{"serverContent":{"turnComplete":true}}"#);
+
+    let next = s.from_far_end(&live_audio(480));
+    assert_eq!(next.to_caller.len(), 2, "{}", text(&next.to_caller));
+    let cut_marks = values(&[first.to_caller[1].clone(), second.to_caller[1].clone()]);
+    let next_mark = values(&next.to_caller[1..]);
+    assert_eq!(next_mark[0]["event"], "mark", "{}", text(&next.to_caller));
+    assert!(
+        !cut_marks.contains(&next_mark[0]),
+        "the next audio's mark is not one of the cut audio's"
+    );
+    let again = s.from_far_end(br#"{"serverContent":{"interrupted":true}}"#);
+    assert_eq!(values(&again.to_caller).len(), 1, "the carrier is cleared");
+    assert!(
+        again.to_far_end.is_empty(),
+        "no truncate on a later barge-in either: {}",
+        text(&again.to_far_end)
+    );
+}
+
+/// Live model audio: `samples` samples of 24 kHz PCM in one `modelTurn` part.
+fn live_audio(samples: usize) -> Vec<u8> {
+    json(
+        serde_json::json!({"serverContent":{"modelTurn":{"role":"model","parts":[
+        {"inlineData":{"mimeType":"audio/pcm;rate=24000",
+        "data": crate::media::base64_encode(&32124i16.to_le_bytes().repeat(samples))}}]}}}),
+    )
 }
 
 /// A tool call on a telephony session is filtered: the carrier speaks only media, mark and clear,

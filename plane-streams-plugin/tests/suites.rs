@@ -1523,7 +1523,7 @@ fn published_models_and_doors_open_together() {
         include_bytes!("../../plane-streams/tests/fixtures/streams-model-selection.json");
     let port = h
         .open_plane("streams", settings)
-        .expect("open example with both providers and media migration");
+        .expect("open the canonical example with both providers");
     for (door, entry) in [
         (Door::Realtime, "gpt-realtime-2"),
         (Door::Gemini, "gemini-live"),
