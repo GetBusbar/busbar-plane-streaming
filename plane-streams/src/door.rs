@@ -103,8 +103,8 @@ impl Door {
     /// The door's caller class (`D_ROUTE_CALLER`): who the route admits, never how core verifies
     /// them. The telephony door's caller is a signed sender: the carrier signs each request, and the
     /// route is not served until core config binds it to the auth instances that verify it
-    /// (`streams.routes.<id>.auth_instances`). Every other door admits a credential holder, the
-    /// ticket core issued for the mint door included.
+    /// (`streams.routes.<id>.auth_instances`). Every other door admits a credential holder, and the
+    /// SDP door also accepts the ticket core issued at the mint door.
     #[must_use]
     pub const fn caller(self) -> u32 {
         match self {
