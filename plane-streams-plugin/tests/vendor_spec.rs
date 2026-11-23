@@ -158,6 +158,62 @@ mod vendor_spec {
         assert_none(&failures);
     }
 
+    /// The members the beta Realtime API kept flat on a session; GA nests audio under `audio` and
+    /// renames `modalities` to `output_modalities` (the vendored GA schema has none of these).
+    const BETA_FLAT_SESSION: &[&str] = &[
+        "modalities",
+        "input_audio_format",
+        "output_audio_format",
+        "input_audio_transcription",
+        "turn_detection",
+        "voice",
+        "temperature",
+        "max_response_output_tokens",
+    ];
+
+    /// The same for the `response` of `response.create`.
+    const BETA_FLAT_RESPONSE: &[&str] =
+        &["modalities", "voice", "output_audio_format", "temperature"];
+
+    #[test]
+    fn every_openai_fixture_is_ga_shaped() {
+        let mut failures = Vec::new();
+        // No beta model anywhere in a fixture, as a file:line (a transcript is one record per line).
+        for (name, bytes) in files("openai") {
+            let text = String::from_utf8(bytes).expect("a fixture is UTF-8");
+            for (n, line) in text.lines().enumerate() {
+                if line.contains("realtime-preview") {
+                    failures.push(format!(
+                        "openai/{name}:{}: a beta `realtime-preview` model",
+                        n + 1
+                    ));
+                }
+            }
+        }
+        // No flat beta member on a session or a created response.
+        for case in cases("openai") {
+            for (key, beta) in [
+                ("session", BETA_FLAT_SESSION),
+                ("response", BETA_FLAT_RESPONSE),
+            ] {
+                let is_session_event = case.message["type"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("session."));
+                let is_response_create = case.message["type"].as_str() == Some("response.create");
+                if (key == "session" && !is_session_event)
+                    || (key == "response" && !is_response_create)
+                {
+                    continue;
+                }
+                for member in beta {
+                    if case.message[key].get(*member).is_some() {
+                        failures.push(format!("{}: flat beta `{key}.{member}`", case.at));
+                    }
+                }
+            }
+        }
+        assert_none(&failures);
+    }
     #[test]
     fn the_openai_checker_refuses_what_the_document_does_not_say() {
         let openai = OpenAi::new();

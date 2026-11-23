@@ -140,7 +140,6 @@ where
                     unreadable |= u.floor;
                     sink.turn_closed(Some(&u), self.turn.close());
                 }
-                Metered::Error => sink.turn_closed(None, self.turn.close()),
                 Metered::ToolOpen => self.turn.open_tool_call(),
             }
         }
