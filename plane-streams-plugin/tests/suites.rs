@@ -247,3 +247,151 @@ fn a_canonical_bag_converts_nothing() {
         },
     );
 }
+
+/// Exercise the real request, attempt and caller-update path through the admitted image.
+fn voice_updates(flags: u32, dialect: &str, updates: &[&[u8]]) -> Vec<serde_json::Value> {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let port = harness
+        .open_plane("voice-gate", SETTINGS)
+        .expect("open streaming");
+    let mut input = case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101);
+    input.req.flags = flags;
+    let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        dialect,
+        model: "gemini-live",
+        base_path: "",
+        upstream: "voice",
+        provider: "{}",
+        params: &[],
+        admission: &[],
+    };
+    port.upstream(&mut session, &target, &mut |_| {})
+        .expect("attempt");
+    // Accept the socket so the real unit owes its initial locked setup.
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101 })
+        .expect("status");
+    port.piece(
+        &mut session,
+        p::FROM_UPSTREAM,
+        0,
+        p::P_HEAD,
+        head.as_bytes(),
+        &mut |_| {},
+    )
+    .expect("accepted socket");
+    let mut frames = Vec::new();
+
+    for update in updates {
+        port.piece(
+            &mut session,
+            p::FROM_CLIENT,
+            0,
+            p::P_TEXT,
+            update,
+            &mut |out| {
+                if let PlaneOut::UpMsg { bytes, .. } = out {
+                    frames.push(serde_json::from_slice(bytes).expect("JSON setup"));
+                }
+            },
+        )
+        .expect("caller update");
+    }
+    frames
+}
+
+#[test]
+fn gated_voice_forces_output_transcription_on_every_setup() {
+    // RQ_OUTPUT = 8, engine's additive output-gate ABI flag (kinds/plane.rs).
+    let frames = voice_updates(
+        8,
+        "gemini_live",
+        &[
+            br#"{"setup":{"model":"models/gemini-live"}}"#,
+            br#"{"setup":{"outputAudioTranscription":null}}"#,
+            br#"{"setup":{"output_audio_transcription":null}}"#,
+            br#"{"setup":{"outputAudioTranscription":null,"output_audio_transcription":null}}"#,
+        ],
+    );
+    assert_eq!(frames.len(), 4);
+    for frame in frames {
+        assert_eq!(
+            frame["setup"]["outputAudioTranscription"],
+            serde_json::json!({})
+        );
+        assert_eq!(frame["setup"].get("output_audio_transcription"), None);
+    }
+}
+
+#[test]
+fn ungated_voice_keeps_the_callers_transcription_setting() {
+    let frames = voice_updates(
+        0,
+        "gemini_live",
+        &[
+            br#"{"setup":{"model":"models/gemini-live"}}"#,
+            br#"{"setup":{"outputAudioTranscription":null}}"#,
+        ],
+    );
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["setup"].get("outputAudioTranscription"), None);
+    assert_eq!(
+        frames[1]["setup"]["outputAudioTranscription"],
+        serde_json::Value::Null
+    );
+}
+
+#[test]
+fn gated_voice_authors_transcription_in_the_initial_setup() {
+    let frames = voice_updates(8, "gemini_live", &[
+        br#"{"clientContent":{"turns":[{"role":"user","parts":[{"text":"hello"}]}],"turnComplete":true}}"#,
+    ]);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        frames[0]["setup"]["outputAudioTranscription"],
+        serde_json::json!({})
+    );
+    assert_eq!(frames[1]["clientContent"]["turnComplete"], true);
+}
+
+#[test]
+fn gated_voice_refuses_a_far_end_without_transcription_capability() {
+    use busbar_plugin_abi::fail::refused;
+    use busbar_plugin_test::{PortError, TargetIn};
+    for dialect in ["", "unknown_voice", "openai_realtime"] {
+        let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+        let port = harness
+            .open_plane("voice-gate", SETTINGS)
+            .expect("open streaming");
+        let mut input = case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101);
+        input.req.flags = 8; // Engine RQ_OUTPUT.
+        let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect,
+            model: "voice",
+            base_path: "",
+            upstream: "voice",
+            provider: "{}",
+            params: &[],
+            admission: &[],
+        };
+        let mut dialled = false;
+        let result = port.upstream(&mut session, &target, &mut |_| dialled = true);
+        assert!(matches!(
+            result,
+            Err(PortError::Refused {
+                code: refused::R_UNSUPPORTED,
+                ..
+            })
+        ));
+        assert!(!dialled);
+    }
+}
