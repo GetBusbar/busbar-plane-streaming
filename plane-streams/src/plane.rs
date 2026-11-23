@@ -1397,7 +1397,7 @@ impl Streaming {
                 out.put(t::UP_BODY, &form)?;
                 out.put(t::UP_END, &[])?;
             }
-            p::FROM_UPSTREAM if exchange == CALL_EXCHANGE => {
+            p::FROM_UPSTREAM if exchange == CALL_EXCHANGE && !call.told.accepted => {
                 if flags & p::P_HEAD != 0 {
                     let (status, location) = read_head(bytes);
                     call.status = status;
