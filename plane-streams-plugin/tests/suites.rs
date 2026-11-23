@@ -14,7 +14,7 @@
 
 use busbar_plane_streams::door::Door;
 use busbar_plane_streams::PLUGIN;
-use busbar_plugin_abi::plane::tag::{D_DIALECT, D_PROVIDER_SCHEMA, D_UPSTREAM_PATH};
+use busbar_plugin_abi::plane::tag::{D_PROVIDER_PROTOCOL, D_PROVIDER_SCHEMA, D_UPSTREAM_PATH};
 use busbar_plugin_abi::records::core_cfg::ROUTE_MEDIA;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::suites::harness::Harness;
@@ -42,7 +42,7 @@ fn case<'a>(
         req: PlaneIn {
             route: door.route(),
             flags: 0,
-            auth: 1,
+            auth: busbar_plugin_abi::plane::CALLER_HOLDER,
             method: if door.methods() == busbar_plane_streams::door::POST {
                 "POST"
             } else {
@@ -232,7 +232,7 @@ fn the_admitted_images_describe_states_its_provider_schema_and_a_realtime_model_
         .described(identity)
         .expect("the admitted image has a describe");
     assert_eq!(described.paths(D_PROVIDER_SCHEMA).count(), 1);
-    let dialects: Vec<&str> = described.paths(D_DIALECT).collect();
+    let dialects: Vec<&str> = described.paths(D_PROVIDER_PROTOCOL).collect();
     assert_eq!(
         dialects,
         ["openai_realtime", "gemini_live"],
