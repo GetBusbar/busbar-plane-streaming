@@ -352,12 +352,13 @@ impl LiveDuplex {
                     self.interrupt(to)
                 }
             }
-            Up::ActivityEnd => {
+            // Live takes activity signals only with its automatic detection disabled; the member's
+            // own detection ends an automatic turn.
+            Up::ActivityEnd if self.manual => {
                 to.far_end(dial::COMMIT);
-                if self.manual {
-                    to.far_end(dial::RESPOND)
-                }
+                to.far_end(dial::RESPOND)
             }
+            Up::ActivityEnd => self.loss("realtimeInput.activityEnd", Direction::Request, to),
             Up::AudioStreamEnd => self.loss("realtimeInput.audioStreamEnd", Direction::Request, to),
             Up::Text(text) => {
                 dial::item(&dial::Item::UserText(*text), &mut self.buf, to);

@@ -74,7 +74,8 @@ The plane speaks three caller dialects:
 It dials the member of `streams.models` the session names. The Twilio door dials an
 `openai_realtime` or a `gemini_live` member. The OpenAI Realtime door dials either: an
 `openai_realtime` member natively, a `gemini_live` member through the event bridge (below). The
-Gemini door needs `gemini_live`. Any other pairing is refused at the door before any dial.
+Gemini door likewise dials a `gemini_live` member natively and an `openai_realtime` member through
+the event bridge. Any other pairing is refused at the door before any dial.
 
 ### Selecting a model for a call
 
@@ -83,7 +84,7 @@ For a support line, set `streams.session.model` to the name of a configured `str
 | Socket door | OpenAI Realtime backend | Gemini Live backend |
 | --- | --- | --- |
 | OpenAI Realtime | Native | Translated through the event bridge (below) |
-| Gemini Live | Refused | Native |
+| Gemini Live | Translated through the event bridge (below) | Native |
 | Twilio Media Streams | 8 kHz µ-law passthrough | 16 kHz PCM input, 24 kHz PCM output |
 
 The session configuration and usage have a plane-owned intermediate representation (IR). On the Twilio bridge, audio and playback acknowledgements have mappings. A keypad digit has no equivalent OpenAI Realtime event: the first such loss in a session produces a warning and an `AUDIT_DEGRADED` record with action `streams.request_unrepresentable` and detail `dtmf on openai_realtime`. A repeated digit does not produce another warning for that path. A missing dialect pairing is a refusal before dialing, never permission to drop an entire conversation.
@@ -400,4 +401,69 @@ The bridge ends the session in the caller's dialect: an OpenAI Realtime `error` 
 `bridge_unavailable` (7111) when the member refuses or closes before `setupComplete`,
 `session_expired` (7112) when the member closes after a `goAway`, `bridge_queue_overflow` (7117)
 when a `streams.bridge` bound is exceeded, and core's own cuts (budget, drain, ceiling) as on a
+native socket (7113).
+
+### Gemini Live caller on an OpenAI Realtime member
+
+The Gemini door bridges an `openai_realtime` member through the plane's event IR. The member is
+dialled before the caller's first message; the caller hears nothing until its own `setup`, which the
+Live API requires first (the bridge has no configure timer for a Live caller). A `setup.model` that
+does not name the admitted entry closes the session with `goAway` before anything reaches the member,
+and no session fee is charged; the fee is owed once the setup has been sent.
+
+The `setup` becomes one `session.update`, merged under the operator's lock by the native OpenAI
+Realtime door's own governed splice: the caller's `systemInstruction` and `tools` are cut exactly as
+on either native door (the operator's instructions and tools stand), its `responseModalities` and
+`maxOutputTokens` are carried under the ceilings, and its `realtimeInputConfig` becomes the member's
+`turn_detection` (`automaticActivityDetection.disabled` is `null`; otherwise `server_vad` with the
+caller's padding and silence windows, `activityHandling: NO_INTERRUPTION` turning barge-in off) unless
+the operator wrote one. Audio is 24 kHz PCM16 both ways on the member: caller audio is resampled from
+the Live API's 16 kHz (24 kHz input passes through), and model audio is sent to the caller as 24 kHz,
+as Live sends it. `audio_seconds_in` counts the caller's audio in the caller's own format. The member's
+own `session.created` is swallowed; its `session.updated` answering the setup is the caller's
+`setupComplete`, and caller input sent before it is held in order (bounded by `streams.bridge`) and
+flushed then. The session counts once on
+`busbar_translations_total{from="gemini_live",to="openai_realtime"}`.
+
+`activityStart` while a response is in progress cancels it (`response.cancel`) and the caller
+receives `serverContent.interrupted`; `activityEnd` becomes `input_audio_buffer.commit` and
+`response.create`. `clientContent.turns` become `conversation.item.create` items in order (user text
+as `input_text`, 16 kHz user audio as `input_audio`, model text as assistant `output_text`, model
+function calls and their responses as `function_call` and `function_call_output`), and
+`turnComplete: true` becomes `response.create`; `realtimeInput.text` is a user item and a
+`response.create`. Each `toolResponse.functionResponses` entry answering an open call becomes a
+`function_call_output` item, followed by one `response.create` (Live continues the turn by itself;
+Realtime is asked to).
+
+The member's output is synthesized as Live server messages: model audio and text as
+`serverContent.modelTurn` parts, transcripts as `serverContent.inputTranscription` and (when the
+caller's setup asked for `outputAudioTranscription`) `serverContent.outputTranscription`, the
+member's detection hearing the caller over a response as `serverContent.interrupted` (what the
+cancelled response still says is not sent), a completed function call as `toolCall` (counted as one
+tool call at the member), and each `response.done` as `serverContent.turnComplete` with its usage as
+`usageMetadata`. A response that ended in a function call reports its `usageMetadata` alone: the turn
+continues with the caller's `toolResponse`. Usage is billed at each `response.done`.
+
+Each loss below raises diagnostic 7110 and one degraded audit row the first time per session and
+path, with text `<path> on openai_realtime` (request) or `<path> from openai_realtime` (response).
+The Live API has no in-band error, so a Live caller is never sent one.
+
+- `setup.generationConfig.speechConfig`: Live voice names are not Realtime voices; the member speaks the operator's `session.voice` for `openai_realtime`.
+- `setup.realtimeInputConfig`: the start and end speech sensitivities and `turnCoverage` have no Realtime peer, or the setting could not be read.
+- `setup.inputAudioTranscription`, `setup.contextWindowCompression`, `setup.sessionResumption`, `setup.proactivity`, `setup.enableAffectiveDialog` and any other `setup` member (`setup.extension`): no Realtime peer, dropped.
+- `audio.input.format` and `audio.output.format`: an operator-written G.711 format; the bridged member always takes 24 kHz PCM16.
+- `setup`: a second `setup` in one session is dropped.
+- `realtimeInput.audioStreamEnd`: the member's own detection ends the turn; dropped.
+- `realtimeInput.activityEnd`: an activity signal while automatic detection is on; dropped.
+- `realtimeInput.audio.rate`: caller audio at a rate other than 16 or 24 kHz; dropped.
+- `realtimeInput.video` and `realtimeInput.mediaResolution`: the member takes no video; dropped.
+- `clientContent.turns.parts`: a history part the member cannot take (model audio, media, a function call with no name); dropped.
+- `toolResponse.functionResponses.id`: a response for a call the member never made, or already answered; dropped.
+- `error`: an error the member reports after setup (other than its session limit); the Live caller is not told.
+- `function_call.arguments`: arguments that are not a JSON object are sent as `{}`.
+
+The bridge ends the session in the caller's dialect, always with Live's `goAway` (`timeLeft: "0s"`,
+or the drain window on a drain): when the member refuses or closes before it took the setup (7111),
+when it closes after reporting its own session limit (`session_expired`, 7112), when a
+`streams.bridge` bound is exceeded (7117), and for core's own cuts (budget, drain, ceiling) as on a
 native socket (7113).
