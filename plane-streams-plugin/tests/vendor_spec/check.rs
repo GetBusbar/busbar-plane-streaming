@@ -127,22 +127,30 @@ impl OpenAi {
             .expect("the closure has components.schemas")
     }
 
-    /// The GA Realtime event schemas of `side` whose `type` can be `event_type`. The pinned
-    /// document gives beta and translation events their own schema prefixes.
+    /// Members of this side's GA event union whose discriminator matches `event_type`.
     pub fn candidates(&self, side: Side, event_type: &str) -> Vec<String> {
-        let prefix = match side {
+        let union = match side {
             Side::Client => "RealtimeClientEvent",
             Side::Server => "RealtimeServerEvent",
         };
-        self.schemas()
+        let schemas = self.schemas();
+        schemas[union]["anyOf"]
+            .as_array()
+            .expect("GA event union has anyOf members")
             .iter()
-            .filter(|(name, _)| name.starts_with(prefix))
-            .filter(|(_, schema)| {
-                schema["properties"]["type"]["enum"]
+            .filter_map(|member| {
+                let name = member["$ref"]
+                    .as_str()
+                    .and_then(|reference| reference.strip_prefix("#/components/schemas/"))
+                    .expect("GA event union member references a local schema");
+                let types = schemas[name]["properties"]["type"]["enum"]
                     .as_array()
-                    .is_some_and(|names| names.iter().any(|n| n == event_type))
+                    .expect("GA event schema enumerates its type");
+                types
+                    .iter()
+                    .any(|t| t == event_type)
+                    .then(|| name.to_owned())
             })
-            .map(|(name, _)| name.clone())
             .collect()
     }
 
