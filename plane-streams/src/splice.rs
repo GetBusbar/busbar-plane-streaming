@@ -232,14 +232,18 @@ impl LockedKeys for OpenAiRealtimeCodec {
         out: &mut BytesMut,
     ) -> Option<Bytes> {
         out.clear();
-        let mut write_error = |message| {
+        let mut write_event = |message: std::fmt::Arguments<'_>| {
             serde_json::to_writer(
                 (&mut *out).writer(),
                 &ErrorEvent {
                     error: ErrorBody {
                         code,
                         message,
-                        kind: "invalid_request_error",
+                        kind: if code == "budget_exhausted" {
+                            crate::reply::QUOTA_EXHAUSTED_TYPE
+                        } else {
+                            "invalid_request_error"
+                        },
                     },
                     event_id: format_args!("evt_{code}"),
                     kind: "error",
@@ -247,10 +251,10 @@ impl LockedKeys for OpenAiRealtimeCodec {
             )
         };
         match code {
-            "session_expired" => write_error(format_args!(
+            "session_expired" => write_event(format_args!(
                 "the session reached its configured ceiling of {ceiling_secs} s (streams.session_max_secs)"
             )),
-            _ => write_error(format_args!("the session ends: {code}")),
+            _ => write_event(format_args!("the session ends: {code}")),
         }
         .ok()?;
         Some(out.split().freeze())

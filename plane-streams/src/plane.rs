@@ -174,6 +174,27 @@ impl Unit {
     }
 }
 
+/// Decode core's fixed ending record without treating unknown reasons as a normal close.
+fn core_ending(bytes: &[u8]) -> Option<(&'static str, u64)> {
+    // The original ABI record includes both reason and reserved word.
+    bytes.get(..8)?;
+    let reason = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+    let code = match reason {
+        p::END_BUDGET_EXHAUSTED => "budget_exhausted",
+        p::END_DRAINING => "server_draining",
+        p::END_REVOKED => "credential_revoked",
+        p::END_DEADLINE => "session_deadline",
+        p::END_POLICY_BLOCKED => "policy_blocked",
+        _ => return None,
+    };
+    let seconds = if reason == p::END_DRAINING && bytes.len() != 8 {
+        u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?) / 1000
+    } else {
+        0
+    };
+    Some((code, seconds))
+}
+
 /// One live duplex session on a socket door.
 #[derive(Debug)]
 struct Live {
@@ -626,6 +647,7 @@ impl Open for Streaming {
         d.methods(p::REQUIRED | p::M_RENDER)
             .schema(SETTINGS_SCHEMA)
             .public_url_path("/public_url");
+        d.item(t::D_ENDING, &[]);
         d.item_text(t::D_ROOT_TERM, settings::ROOT_TERM);
         d.errors(reply::ERRORS);
         for door in Door::ALL {
@@ -1146,6 +1168,30 @@ impl Streaming {
             return Ok(());
         }
         match from {
+            p::FROM_CORE if flags & p::P_ENDING != 0 => {
+                if let Some((code, seconds)) = core_ending(bytes) {
+                    let near = call.client_stream;
+                    let mut writer = PieceWriter::new(
+                        out,
+                        |_, _| Ok(()),
+                        |o, frame| match near {
+                            Some(stream) => on_exchange(o, CLIENT_EXCHANGE, stream, frame),
+                            None => Ok(()),
+                        },
+                    );
+                    each!(&mut call.unit, |u| u.close_with_reason_into(
+                        code,
+                        seconds,
+                        &mut writer
+                    ));
+                    writer.result?;
+                } else {
+                    each!(&mut call.unit, |u| u.end_session());
+                }
+                Self::call_usage(call, out)?;
+                call.ended = true;
+                out.put(t::FINISH, &[])?;
+            }
             p::FROM_CORE if flags & p::P_RV_FAILED != 0 || flags & p::P_EXHAUSTED != 0 => {
                 call.ended = true;
                 respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(0))?;
@@ -1337,6 +1383,25 @@ impl Streaming {
         }
         let message = flags & (p::P_TEXT | p::P_BINARY) != 0;
         match from {
+            p::FROM_CORE if flags & p::P_ENDING != 0 => {
+                if let Some(unit) = live.unit.as_mut() {
+                    if let Some((code, seconds)) = core_ending(bytes) {
+                        let mut writer = PieceWriter::new(out, to_far, to_client);
+                        each!(unit, |u| u.close_with_reason_into(
+                            code,
+                            seconds,
+                            &mut writer
+                        ));
+                        writer.result?;
+                    } else {
+                        each!(unit, |u| u.end_session());
+                    }
+                }
+                Self::live_usage(live, out)?;
+                live.ended = true;
+                // Core owns transport close after the final messages and settlement.
+                out.put(t::FINISH, &[])?;
+            }
             p::FROM_CLIENT if message => {
                 // The locked session is copied only where no attempt has opened the unit yet.
                 if live.unit.is_none() {

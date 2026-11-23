@@ -450,3 +450,12 @@ fn gated_voice_refuses_a_far_end_without_transcription_capability() {
         assert!(!dialled);
     }
 }
+
+#[test]
+fn core_ending_is_declared_by_the_admitted_streaming_plane() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let plane = harness
+        .open_plane("ending", SETTINGS)
+        .expect("open streaming");
+    assert!(plane.ending());
+}
