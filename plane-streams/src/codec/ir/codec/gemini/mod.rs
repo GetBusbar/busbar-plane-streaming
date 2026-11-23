@@ -324,7 +324,7 @@ impl DuplexReader for GeminiLiveCodec {
         }
     }
 
-    /// `realtimeInput`'s GA `audio` blob, else each legacy `mediaChunks[]` blob, at the format its MIME type states.
+    /// `realtimeInput`'s GA `audio` blob or first legacy `mediaChunks[]` blob, at its stated format.
     fn uplink_audio(
         &self,
         top: &Lite<'_>,
@@ -362,15 +362,15 @@ fn realtime_audio(
     let Lite::Obj(members) = ri else {
         return Err(Unmeterable);
     };
-    // The blobs the far end reads: the chunk list and the `audio` blob written last.
+    // The last chunk list and `audio` blob are the ones the far end sees.
     let chunks = match proto_member(ri, &["mediaChunks", "media_chunks"])? {
         Some((_, Lite::Arr(chunks))) => *chunks,
         Some(_) => return Err(Unmeterable),
         None => &[],
     };
     let audio = proto_member(ri, &["audio"])?.map(|(_, blob)| blob);
-    // Every blob written is judged, the ones a later alias replaces included. A blob the far end
-    // reads is judged where it is counted, so its data is walked once.
+    // Every blob written is validated, the ones a later alias replaces included. The selected
+    // list is validated below, so each blob's data is walked once.
     let mut audio_len = None;
     for (key, value) in members.iter() {
         match (key.as_ref(), value) {
@@ -392,13 +392,18 @@ fn realtime_audio(
             _ => {}
         }
     }
-    for chunk in chunks.iter() {
+    for (index, chunk) in chunks.iter().enumerate() {
         let len = validate_blob(chunk)?;
         if is_audio(chunk)? {
             if audio.is_some() {
                 return Err(Unmeterable);
             }
-            count_blob(chunk, len, admit)?;
+            // Gemini consumes only the first element of the legacy array.
+            count_blob(chunk, len, &mut |format, len| {
+                if index == 0 {
+                    admit(format, len);
+                }
+            })?;
         }
     }
     if let Some(audio) = audio {
