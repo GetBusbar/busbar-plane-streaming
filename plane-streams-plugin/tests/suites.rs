@@ -217,7 +217,7 @@ fn the_admitted_image_states_the_outbound_presentation_of_each_far_end_dialect()
         .map(|row| (row.dialect.to_string(), format!("{:?}", row.present)))
         .collect();
     let mut dialects: Vec<&str> = rows.iter().map(|(dialect, _)| dialect.as_str()).collect();
-    dialects.sort_unstable();
+    dialects.sort();
     assert_eq!(
         dialects,
         ["gemini_live", "openai_realtime"],
