@@ -123,10 +123,6 @@ mod far;
 use gemini_live::read::down as far_reader;
 use openai_realtime::read::up as caller_reader;
 
-pub(crate) fn translated(door: Door, dialect: &str) -> bool {
-    door == Door::Realtime && dialect == crate::provider::GEMINI_LIVE
-}
-
 pub(crate) fn far_door(door: Door, dialect: &str) -> Door {
     if matches!(door, Door::Realtime | Door::Twilio) && dialect == crate::provider::GEMINI_LIVE {
         Door::Gemini

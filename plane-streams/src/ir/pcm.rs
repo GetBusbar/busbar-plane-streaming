@@ -414,6 +414,7 @@ impl Resampler {
 
     /// The most output samples `n` input samples can produce: the size a reused output buffer
     /// needs.
+    #[cfg(test)]
     pub(crate) fn max_out(&self, n: usize) -> usize {
         (n * self.kernel.up).div_ceil(self.kernel.down)
     }

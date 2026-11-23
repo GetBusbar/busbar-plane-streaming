@@ -8,5 +8,4 @@ pub mod ir;
 /// Session state connecting the carrier and provider codecs.
 pub mod topology {
     pub mod twilio;
-    pub(crate) use twilio::{CallerStep, TwilioBridge as MediaBridge};
 }

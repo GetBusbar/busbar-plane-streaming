@@ -1586,7 +1586,7 @@ fn published_models_and_doors_open_together() {
 
 /// What one translated piece wrote, in order, as readable labels with any JSON frame.
 macro_rules! translated_piece {
-    ($port:expr, $session:expr, $from:expr, $flags:expr, $bytes:expr) => {{
+    ($port:expr, $session:expr, $from:expr, $flags:expr, $bytes:expr $(,)?) => {{
         use busbar_plugin_test::PlaneOut;
         let mut seen: Vec<(String, serde_json::Value)> = Vec::new();
         let json = |b: &[u8]| serde_json::from_slice(b).unwrap_or(serde_json::Value::Null);
