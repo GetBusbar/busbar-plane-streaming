@@ -39,32 +39,53 @@ struct MintAsk {
 /// # Errors
 /// The reason the mint refuses the body.
 pub fn mint_ttl(body: &[u8], locked: &SessionConfig) -> Result<u64, &'static str> {
-    match body.trim_ascii_start().first().copied() {
-        None => return Ok(TTL_SECS),
-        Some(b'{') => {}
-        Some(_) => return Err(MINT_BODY_UNREAD_TEXT),
-    }
-    let ask: MintAsk = serde_json::from_slice(body).map_err(|_| MINT_BODY_UNREAD_TEXT)?;
-    if let Some(session) = &ask.session {
-        if !said_by(session, &locked.ga_session()) {
-            return Err(MINT_SESSION_CONFLICT_TEXT);
+    let request = MintRequest::parse(body)?;
+    request.validate_session(locked)?;
+    Ok(request.ttl_s)
+}
+
+/// A request whose structure and lifetime can be validated before its member grant arrives.
+pub(crate) struct MintRequest {
+    pub ttl_s: u64,
+    session: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl MintRequest {
+    pub fn parse(body: &[u8]) -> Result<Self, &'static str> {
+        let ask: MintAsk = match body.trim_ascii_start().first().copied() {
+            None => MintAsk::default(),
+            Some(b'{') => serde_json::from_slice(body).map_err(|_| MINT_BODY_UNREAD_TEXT)?,
+            _ => return Err(MINT_BODY_UNREAD_TEXT),
+        };
+        if ask
+            .expires_after
+            .get("anchor")
+            .is_some_and(|anchor| anchor.as_str() != Some("created_at"))
+        {
+            return Err(MINT_ANCHOR_TEXT);
         }
+        let ttl_s = match ask.expires_after.get("seconds") {
+            None => TTL_SECS,
+            Some(seconds) => seconds
+                .as_u64()
+                .filter(|seconds| (10..=7200).contains(seconds))
+                .ok_or(MINT_SECONDS_TEXT)?
+                .min(TTL_SECS),
+        };
+        Ok(Self {
+            ttl_s,
+            session: ask.session,
+        })
     }
-    if ask
-        .expires_after
-        .get("anchor")
-        .is_some_and(|anchor| anchor.as_str() != Some("created_at"))
-    {
-        return Err(MINT_ANCHOR_TEXT);
+
+    pub fn validate_session(&self, locked: &SessionConfig) -> Result<(), &'static str> {
+        if let Some(session) = &self.session {
+            if !session.is_empty() && !said_by(session, &locked.ga_session()) {
+                return Err(MINT_SESSION_CONFLICT_TEXT);
+            }
+        }
+        Ok(())
     }
-    let Some(seconds) = ask.expires_after.get("seconds") else {
-        return Ok(TTL_SECS);
-    };
-    seconds
-        .as_u64()
-        .filter(|seconds| (10..=7200).contains(seconds))
-        .map(|seconds| seconds.min(TTL_SECS))
-        .ok_or(MINT_SECONDS_TEXT)
 }
 
 /// Whether `locked` says every member of `asked`, with the same value (objects member by member).
