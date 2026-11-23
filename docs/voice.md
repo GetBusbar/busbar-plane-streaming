@@ -182,7 +182,11 @@ session with it, and hands that session back to the plane with the call that pre
 its ticket to `/v1/realtime/calls` without a model query. Key-authenticated offers and plain
 realtime sockets take an optional `?model=`. Unknown names return 400 and denied grants
 return 403. Gemini checks its caller’s `setup.model` against the entry already admitted for
-the door. A rejected first setup closes before the plane charges the session fee. The telephony door's caller is a signed sender (below).
+the door. A rejected setup refuses the session before the plane charges the session fee or
+forwards anything upstream: core closes the socket with 1008 and its reason (an unreadable or
+empty `setup.model` is invalid, another model on the door is not permitted, and a name no model
+on the door answers to is not found). Until the engine that writes that close is deployed, the
+caller sees the failure close (1011) instead. The telephony door's caller is a signed sender (below).
 
 A key reaches this plane only through its `allowed_streams` grant, the plane's one grant kind, named
 from its root term `streams`: a list names the members the key may open sessions on, `["*"]` grants
