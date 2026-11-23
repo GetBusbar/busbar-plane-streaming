@@ -102,6 +102,7 @@ impl Carry for Plan {
 #[derive(Debug)]
 pub struct SessionUnit<C> {
     pump: SessionPump<C>,
+    caller: Option<Door>,
     units: CumulativeUnits,
     twilio: Option<TwilioBridge>,
     /// The far end has been sent the locked session the telephony carrier's start called for, or
@@ -141,6 +142,7 @@ where
     pub fn open(codec: C, locked: SessionConfig, telephony: bool) -> Self {
         SessionUnit {
             pump: SessionPump::new(codec, Some(locked)),
+            caller: None,
             units: CumulativeUnits::default(),
             twilio: telephony.then(TwilioBridge::default),
             locked_told: false,
@@ -157,6 +159,7 @@ where
     /// usage report or tool call is never billed twice; docs/voice.md, the sideband door).
     pub fn open_for(codec: C, locked: SessionConfig, door: Door) -> Self {
         let mut session = Self::open(codec, locked, door == Door::Twilio);
+        session.caller = Some(door);
         session.mirrored = door == Door::Sideband;
         session
     }
@@ -291,11 +294,25 @@ where
     /// The session reached the wall-clock ceiling of `ceiling_secs` its host measured: it is
     /// told why, in its dialect, and ends; the frame that tells it goes to `to`.
     pub fn close_at_ceiling_into(&mut self, ceiling_secs: u64, to: &mut dyn Carry) {
+        self.close_with_reason_into(
+            crate::session_pump::SESSION_CEILING_REASON,
+            ceiling_secs,
+            to,
+        );
+    }
+
+    /// Settle usage once, then emit the final control frame in the caller's dialect.
+    /// `seconds` is the remaining drain window for `server_draining`.
+    pub fn close_with_reason_into(&mut self, code: &str, seconds: u64, to: &mut dyn Carry) {
         if self.ended {
             return;
         }
-        let told = self.pump.ceiling_error(ceiling_secs);
         self.end_session();
+        let told = if self.caller.is_none() && code == crate::session_pump::SESSION_CEILING_REASON {
+            self.pump.ceiling_error(seconds)
+        } else {
+            self.pump.end_error(self.caller, code, seconds)
+        };
         // The telephony carrier's envelope has no frame for an error: its caller is told by the
         // close alone.
         if let (Some(told), None) = (told, &self.twilio) {

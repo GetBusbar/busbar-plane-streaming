@@ -136,9 +136,8 @@ pub trait LockedKeys {
     fn locked_frame(&self, locked: &SessionConfig) -> Option<Bytes> {
         self.locked_frame_into(locked, &mut BytesMut::new())
     }
-    /// The error frame that tells the caller the plane ends the session (`code`) because it
-    /// reached its configured ceiling of `ceiling_secs`; `None` for a dialect with no in-band
-    /// error.
+    /// The caller's session-end frame. `ceiling_secs` is the configured ceiling for
+    /// `session_expired`, or the remaining drain window for `server_draining`.
     fn ceiling_frame_into(
         &self,
         code: &str,
@@ -217,9 +216,12 @@ impl LockedKeys for OpenAiRealtimeCodec {
         serde_json::to_writer((&mut *out).writer(), &ErrorEvent {
             error: ErrorBody {
                 code,
-                message: format_args!(
-                    "the session reached its configured ceiling of {ceiling_secs} s (streams.session_max_secs)"
-                ),
+                message: match code {
+                    "session_expired" => format_args!(
+                        "the session reached its configured ceiling of {ceiling_secs} s (streams.session_max_secs)"
+                    ),
+                    _ => format_args!("the session ends: {code}"),
+                },
                 kind: "invalid_request_error",
             },
             event_id: format_args!("evt_{code}"),
@@ -462,12 +464,35 @@ impl LockedKeys for GeminiLiveCodec {
     /// `goAway`, here with no time left, so the cut reads as the server's end, not a drop.
     fn ceiling_frame_into(
         &self,
-        _code: &str,
-        _ceiling_secs: u64,
+        code: &str,
+        ceiling_secs: u64,
         out: &mut BytesMut,
     ) -> Option<Bytes> {
         out.clear();
-        out.extend_from_slice(br#"{"goAway":{"timeLeft":"0s"}}"#);
+        let remaining = if code == "server_draining" {
+            ceiling_secs
+        } else {
+            0
+        };
+        #[derive(Serialize)]
+        struct GoAway<'a> {
+            #[serde(rename = "timeLeft")]
+            time_left: std::fmt::Arguments<'a>,
+        }
+        #[derive(Serialize)]
+        struct Event<'a> {
+            #[serde(rename = "goAway")]
+            go_away: GoAway<'a>,
+        }
+        serde_json::to_writer(
+            (&mut *out).writer(),
+            &Event {
+                go_away: GoAway {
+                    time_left: format_args!("{remaining}s"),
+                },
+            },
+        )
+        .ok()?;
         Some(out.split().freeze())
     }
 
