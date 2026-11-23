@@ -3,8 +3,7 @@
 
 //! Live's borrowed event reader and same-dialect reconstruction writer.
 //!
-//! Stacked with S0-PUMP, which declares the private production modules. The
-//! reconstruction layout retains punctuation and unknown member spans, but removes
+//! The reconstruction layout retains punctuation and unknown member spans, but removes
 //! every bound modeled value: writing those values must consult the event facts.
 
 pub mod read;

@@ -90,75 +90,91 @@ impl Document {
             (None, Some(raw)) => std::str::from_utf8(raw.0).ok()?,
             _ => return None,
         };
-        // Normalize the complete JSON argument object, including escapes, so a
-        // transcript policy reads the same names and string values as a tool.
+        // Keep the object as JSON, including exact numeric lexemes. The hook
+        // can traverse arguments by name without parsing a JSON-encoded string.
         let arena = bumpalo::Bump::new();
         let args = Lite::read_in(arguments.as_bytes(), &arena)?;
-        if !unique(&args) || !matches!(args, Lite::Obj(_)) || args.as_number().is_some() {
+        if !matches!(args, Lite::Obj(_))
+            || !arguments.trim_start().starts_with('{')
+            || !unique(&args)
+        {
             return None;
         }
         #[derive(Serialize)]
         struct Function<'a> {
             kind: &'static str,
             name: &'a str,
-            arguments: Json<'a>,
+            arguments: &'a serde_json::value::RawValue,
         }
         self.record(&Function {
             kind: "function_call",
             name,
-            arguments: Json(&args),
-        })
+            arguments: serde_json::from_str(arguments).ok()?,
+        })?;
+        if arguments.contains('\\') {
+            argument_strings(&args, self)?;
+        }
+        Some(())
     }
 
     pub(super) fn item(&mut self, item: &Item<'_>) -> Option<()> {
+        let mut combined = String::new();
+        if item.parts.is_empty() {
+            return self.text("item", "");
+        }
         for part in item.parts {
             match part {
-                Part::Text { text, kind } => self.text(kind, text)?,
+                Part::Text { text, kind } => {
+                    if matches!(*kind, "audio" | "output_audio") && text.trim().is_empty() {
+                        return None;
+                    }
+                    self.text(kind, text)?;
+                    if item.parts.len() > 1 {
+                        combined.push_str(text);
+                    }
+                }
                 Part::ToolCall(call) => self.call(call)?,
                 _ => return None,
             }
+        }
+        if !combined.is_empty() {
+            self.text("item_text", &combined)?;
         }
         Some(())
     }
 }
 
-/// Serialize the decoded, borrowed tree. Arbitrary precision numbers retain
-/// their original digits through the same Number adapter used by the reader.
-#[derive(Clone, Copy)]
-struct Json<'a>(&'a Lite<'a>);
-impl Serialize for Json<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::{SerializeMap, SerializeSeq};
-        match self.0 {
-            Lite::Null => serializer.serialize_unit(),
-            Lite::Bool(b) => serializer.serialize_bool(*b),
-            Lite::Str(s) => serializer.serialize_str(s),
-            Lite::Num(n) => n.serialize(serializer),
-            Lite::Arr(items) => {
-                let mut array = serializer.serialize_seq(Some(items.len()))?;
-                for value in *items {
-                    array.serialize_element(&Json(value))?;
-                }
-                array.end()
-            }
-            Lite::Obj(members) => {
-                let mut object = serializer.serialize_map(Some(members.len()))?;
-                for (key, value) in *members {
-                    object.serialize_entry(key, &Json(value))?;
-                }
-                object.end()
+// Also state decoded strings when the provider used JSON escapes. This lets a
+// text-only policy see the same words as a hook that reads the argument object.
+fn argument_strings(node: &Lite<'_>, facts: &mut Document) -> Option<()> {
+    match node {
+        Lite::Obj(members) => {
+            for (name, value) in *members {
+                facts.text("argument_key", name)?;
+                argument_strings(value, facts)?;
             }
         }
+        Lite::Arr(items) => {
+            for value in *items {
+                argument_strings(value, facts)?;
+            }
+        }
+        Lite::Str(text) => facts.text("argument_value", text)?,
+        _ => {}
     }
+    Some(())
 }
 
 // Check uniqueness before a gated reader or writer chooses a member. This also
 // protects coexisting and nested members in a same-dialect relay.
 pub(super) fn unique(node: &Lite<'_>) -> bool {
     match node {
-        Lite::Obj(members) => members
-            .iter()
-            .all(|(k, v)| node.only(k).is_ok() && unique(v)),
+        Lite::Obj(members) => {
+            let mut names = std::collections::BTreeSet::<&str>::new();
+            members
+                .iter()
+                .all(|(key, value)| names.insert(key.as_ref()) && unique(value))
+        }
         Lite::Arr(items) => items.iter().all(unique),
         _ => true,
     }

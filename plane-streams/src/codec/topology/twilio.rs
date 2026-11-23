@@ -534,9 +534,6 @@ impl TwilioBridge {
             {
                 Mark::read(name).map_or(CallerStep::Nothing, CallerStep::Played)
             }
-            Ok(Event::Mark {
-                name: "transcript", ..
-            }) => CallerStep::Nothing,
             // One of this plane's marks on another stream: not this call's echo.
             Ok(Event::Mark { name, .. }) if Mark::read(name).is_some() => CallerStep::Nothing,
             // A mark this plane never wrote, and every keypress: no OpenAI Realtime peer.
@@ -663,13 +660,14 @@ impl TwilioBridge {
     }
 
     /// A playback checkpoint carries a completed output item's screening facts.
-    /// Its echo carries no audio position.
-    pub(crate) fn output_mark(&mut self, to: &mut dyn Carry) {
+    /// Its echo acknowledges the current playback position.
+    pub(crate) fn output_mark(&mut self, mark: Mark, to: &mut dyn Carry) {
         if let Some(envelope) = &self.envelope {
             self.out.put_slice(&envelope.mark_prefix);
-            self.out.put_slice(b"transcript");
-            self.out.put_slice(MARK_SUFFIX);
-            to.caller(&self.out);
+            if write!(self.out, "{mark}").is_ok() {
+                self.out.put_slice(MARK_SUFFIX);
+                to.caller(&self.out);
+            }
             self.out.clear();
         }
     }
@@ -714,12 +712,7 @@ impl TwilioBridge {
         to.caller(&self.out);
         self.out.clear();
         if let Some(mark) = mark {
-            self.out.put_slice(&envelope.mark_prefix);
-            if write!(self.out, "{mark}").is_ok() {
-                self.out.put_slice(MARK_SUFFIX);
-                to.caller(&self.out);
-            }
-            self.out.clear();
+            self.output_mark(mark, to);
         }
     }
 }

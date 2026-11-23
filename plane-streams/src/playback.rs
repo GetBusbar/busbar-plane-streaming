@@ -65,6 +65,14 @@ pub struct Cut<'a> {
 }
 
 impl Playback {
+    /// A checkpoint after all audio relayed so far. Repeating the position on
+    /// an item boundary has the same playback semantics as its original mark.
+    pub(crate) fn checkpoint(&self) -> Mark {
+        Mark {
+            item: self.item,
+            sent: self.sent,
+        }
+    }
     /// `bytes` more audio of the item `item_id` go toward the caller: the mark to send after
     /// them, or `None` where the item was cut at a barge-in, so its audio is not relayed. Another
     /// item's audio starts that item's measure from nothing.

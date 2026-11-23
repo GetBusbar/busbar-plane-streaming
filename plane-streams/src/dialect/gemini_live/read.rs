@@ -137,6 +137,26 @@ struct Reader<'f> {
     unknown: ArenaVec<'f, RawMember<'f>>,
 }
 impl<'f> Reader<'f> {
+    fn new(arena: &'f Bump) -> Self {
+        Self {
+            arena,
+            bound: ArenaVec::new_in(arena),
+            unknown: ArenaVec::new_in(arena),
+        }
+    }
+
+    fn transcript(&mut self, node: Node<'f>, index: usize, input: bool) -> Option<Down<'f>> {
+        let text = match node.get("text") {
+            Some(n) => Some(self.text(n, index, Fact::Text)?),
+            None => None,
+        };
+        Some(Down::TranscriptDelta {
+            position: POSITION,
+            text,
+            input,
+        })
+    }
+
     fn bind(&mut self, node: Node<'f>, event: usize, field: Fact) {
         self.bound.push(Bound {
             start: node.offset,
@@ -448,11 +468,7 @@ pub(crate) fn root<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Node<'f>> {
 /// Read caller facts in member/turn/part order. Unknown fields remain borrowed.
 pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
     let root = root(bytes, arena)?;
-    let mut reader = Reader {
-        arena,
-        bound: ArenaVec::new_in(arena),
-        unknown: ArenaVec::new_in(arena),
-    };
+    let mut reader = Reader::new(arena);
     let mut events = ArenaVec::new_in(arena);
     for (key, node) in root.children() {
         match *key {
@@ -558,11 +574,7 @@ const POSITION: Position<'static> = Position {
 /// Read server facts without selecting away coexisting usage or VAD messages.
 pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>> {
     let root = root(bytes, arena)?;
-    let mut reader = Reader {
-        arena,
-        bound: ArenaVec::new_in(arena),
-        unknown: ArenaVec::new_in(arena),
-    };
+    let mut reader = Reader::new(arena);
     let mut events = ArenaVec::new_in(arena);
     for (key, node) in root.children() {
         let index = events.len();
@@ -579,12 +591,12 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
                         "inputTranscription"
                         | "interimInputTranscription"
                         | "outputTranscription" => {
-                            if let Some(text) = node.get("text") {
-                                events.push(Down::TranscriptDelta {
-                                    position: POSITION,
-                                    text: Some(reader.text(text, index, Fact::Text)?),
-                                    input: *key != "outputTranscription",
-                                });
+                            if node.get("text").is_some() {
+                                events.push(reader.transcript(
+                                    *node,
+                                    index,
+                                    *key != "outputTranscription",
+                                )?);
                             }
                         }
                         "generationComplete" if matches!(node.value, Lite::Bool(true)) => {
@@ -717,19 +729,15 @@ fn usage(node: &Lite<'_>) -> Option<IrDuplexUsage> {
 
 /// Borrow the same item and call facts for selective socket delivery.
 pub(crate) fn model_item<'f>(node: Node<'f>, arena: &'f Bump) -> Option<Item<'f>> {
-    let mut reader = Reader {
-        arena,
-        bound: ArenaVec::new_in(arena),
-        unknown: ArenaVec::new_in(arena),
-    };
+    let mut reader = Reader::new(arena);
     reader.item(node, 0)
 }
 
 pub(crate) fn function<'f>(node: Node<'f>, arena: &'f Bump) -> Option<ToolCall<'f>> {
-    let mut reader = Reader {
-        arena,
-        bound: ArenaVec::new_in(arena),
-        unknown: ArenaVec::new_in(arena),
-    };
+    let mut reader = Reader::new(arena);
     reader.call(node, 0, None)
+}
+
+pub(crate) fn transcription<'f>(node: Node<'f>, arena: &'f Bump, input: bool) -> Option<Down<'f>> {
+    Reader::new(arena).transcript(node, 0, input)
 }
