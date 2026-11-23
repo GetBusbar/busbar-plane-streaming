@@ -3,9 +3,8 @@
 
 //! The governed splice: the one edit a same-dialect relay makes to a caller's bytes.
 
-use std::time::Duration;
-
 use std::io::Write as _;
+use std::time::Duration;
 
 use crate::spans::{self, each_element, past_ws, text_of, value_end};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -143,7 +142,7 @@ pub trait LockedKeys {
     fn locked_frame(&self, locked: &SessionConfig) -> Option<Bytes> {
         self.locked_frame_into(locked, &mut BytesMut::new())
     }
-    /// The caller's session-end frame. `ceiling_secs` is the configured ceiling for
+    /// The caller's session-end frame. `window` is the configured ceiling for
     /// `session_expired`, or the remaining drain window for `server_draining`.
     fn ceiling_frame_into(&self, code: &str, window: Duration, out: &mut BytesMut)
         -> Option<Bytes>;
