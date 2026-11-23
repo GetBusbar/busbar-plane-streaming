@@ -8,9 +8,8 @@ single audio frame moves. Busbar mints the ephemeral credential a browser needs,
 telephony carrier or a realtime client and the provider as a thin proxy. Either way Busbar never
 becomes a second place tool definitions and instructions live: the locked session is the operator's.
 
-The streaming plane is not code in this repository. It is a `kind: plane` plugin, built from
-GetBusbar/busbar-plane-streaming, that the default build links and that can also be dropped in as a
-signed plugin (see [Plugins](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md)). The plane states what bytes mean and reports usage;
+GetBusbar/busbar-plane-streaming contains the `kind: plane` plugin. The default Busbar build links
+it, and deployments can also load it as a signed plugin (see [Plugins](https://github.com/GetBusbar/busbar/blob/main/docs/plugins.md)). The plane states what bytes mean and reports usage;
 Busbar's core authenticates, admits, meters, prices, audits and runs every socket. This page is the
 operator's reference: what `streams:` gets you, its grammar, the doors it mounts, how a session is
 metered, and what the deployment must compose around it.
