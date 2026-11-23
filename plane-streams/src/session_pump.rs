@@ -309,6 +309,7 @@ where
     /// A frame from the far end: its plan.
     #[cfg(test)]
     pub fn on_server_frame(&mut self, frame: WireEvent, sink: &mut dyn TurnSink) -> Outbound {
+        let input = frame.0.clone();
         let mut out = Outbound::default();
         self.server_frame(
             Head::read_naming(&frame.0, C::METERED_MEMBERS).as_ref(),
@@ -318,12 +319,14 @@ where
         if !frame.0.is_empty() {
             out.downlink.push(frame);
         }
+        crate::tests::session_recording::pump_step("far", &input, &out, self.turn);
         out
     }
 
     /// A frame from the caller: its plan.
     #[cfg(test)]
     pub fn on_client_frame(&mut self, frame: WireEvent) -> Outbound {
+        let input = frame.0.clone();
         let mut out = Outbound::default();
         match self.client_frame(&frame.0) {
             None => {}
@@ -332,6 +335,7 @@ where
                 .upstream
                 .push(WireEvent(bytes::Bytes::copy_from_slice(edited))),
         }
+        crate::tests::session_recording::pump_step("caller", &input, &out, self.turn);
         out
     }
 
