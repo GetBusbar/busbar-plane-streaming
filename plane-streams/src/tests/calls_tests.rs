@@ -42,6 +42,55 @@ fn a_subject_is_held_to_its_cap_and_an_ended_call_frees_a_place() {
     assert!(!calls.end("rtc_0"), "ending twice frees nothing twice");
 }
 
+#[test]
+fn an_expired_call_frees_its_subjects_capacity_below_the_instance_limit() {
+    let mut calls = Calls::default();
+    assert!(calls.record("rtc_old", "alice", 0));
+    for n in 1..MAX_CALLS_PER_SUBJECT {
+        assert!(calls.record(&format!("rtc_{n}"), "alice", 1));
+    }
+    calls.named("rtc_1", "rtc_provider");
+
+    assert!(calls.record("rtc_new", "alice", REALTIME_CALL_MAX_MS));
+    assert!(!calls.holds("rtc_old"));
+    assert_eq!(
+        calls
+            .attach("rtc_1", "alice", REALTIME_CALL_MAX_MS)
+            .as_deref(),
+        Some("rtc_provider")
+    );
+    assert_eq!(calls.len(), MAX_CALLS_PER_SUBJECT);
+    assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS));
+}
+
+#[test]
+fn live_subject_cap_refusals_skip_sweeps_until_the_next_possible_expiry() {
+    let mut calls = Calls::default();
+    assert!(calls.record("rtc_first", "bob", 0));
+    assert!(calls.record("rtc_second", "bob", 10));
+    for n in 0..MAX_CALLS_PER_SUBJECT {
+        assert!(calls.record(&format!("rtc_{n}"), "alice", 20));
+    }
+
+    assert!(calls.end("rtc_first"));
+    assert_eq!(calls.oldest_recorded_at, Some(0));
+    assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS));
+    assert_eq!(calls.oldest_recorded_at, Some(10));
+
+    assert!(calls.end("rtc_second"));
+    for advance in 1..10 {
+        assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS + advance));
+        assert_eq!(calls.oldest_recorded_at, Some(10));
+    }
+    assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS + 10));
+    assert_eq!(calls.oldest_recorded_at, Some(20));
+
+    for n in 0..MAX_CALLS_PER_SUBJECT {
+        assert!(calls.end(&format!("rtc_{n}")));
+    }
+    assert_eq!(calls.oldest_recorded_at, None);
+}
+
 /// A call older than the provider's published limit has certainly ended: it no longer attaches, and
 /// at the instance bound its place is reclaimed rather than refusing a new offer.
 #[test]
