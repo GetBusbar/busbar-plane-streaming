@@ -1853,6 +1853,10 @@ impl Plane for Streaming {
                         ));
                     }
                 }
+                // A member can fail partway through placement before the browser sees any reply.
+                call.remote.clear();
+                call.status = 0;
+                call.provider_call = None;
                 if call.grant.is_none() {
                     let wire = target.model.get();
                     call.wire_model = (!wire.is_empty()).then(|| crate::cold::owned(wire));

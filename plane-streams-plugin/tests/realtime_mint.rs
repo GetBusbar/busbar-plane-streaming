@@ -328,6 +328,48 @@ fn direct_sdp_calls_use_each_attempts_wire_model() {
         .expect("provider leg");
         let form = std::str::from_utf8(&output.up_body).expect("form");
         assert!(form.contains(&format!(r#""model":"{expected}""#)), "{form}");
+
+        let mut head = Reply::new();
+        head.put_pod(gt::H_STATUS, &U32Rec { value: 200, _r: 0 })
+            .unwrap();
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_HEAD,
+            head.as_bytes(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let answer = if model.is_empty() {
+            "final SDP answer"
+        } else {
+            "partial answer from an earlier attempt"
+        };
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_BODY,
+            answer.as_bytes(),
+            &mut |_| {},
+        )
+        .unwrap();
+        if model.is_empty() {
+            let mut remote = None;
+            port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, &[], &mut |out| {
+                if let PlaneOut::Rendezvous {
+                    flags: p::RV_REMOTE,
+                    description,
+                    ..
+                } = out
+                {
+                    remote = Some(description.to_owned());
+                }
+            })
+            .unwrap();
+            assert_eq!(remote.as_deref(), Some(answer));
+        }
     }
     port.end(call, &mut |_| {}).expect("end call");
 }
