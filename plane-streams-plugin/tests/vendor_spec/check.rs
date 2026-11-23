@@ -350,8 +350,7 @@ impl GeminiDoc {
         }
     }
 
-    /// `Ok` when `message` is a Live API client or server message every member of which the document
-    /// names; `side` is the side it is sent from.
+    /// Check the documented fields and message union for the side sending the message.
     pub fn check(&self, side: Side, message: &Value) -> Result<(), String> {
         let Some(top) = message.as_object() else {
             return Err("a message is a JSON object".to_owned());
@@ -374,6 +373,17 @@ impl GeminiDoc {
             }
             Side::Server => {
                 let known = self.server_messages();
+                // The reference lists usageMetadata and voiceActivity outside messageType.
+                let message_types = top
+                    .keys()
+                    .filter(|key| {
+                        !matches!(key.as_str(), "usageMetadata" | "voiceActivity")
+                            && known.contains_key(*key)
+                    })
+                    .count();
+                if message_types > 1 {
+                    return Err("a server message carries at most one messageType member".into());
+                }
                 for (key, value) in top {
                     match known.get(key) {
                         Some(Some(id)) => self.undocumented(id, value, key, &mut out),
