@@ -322,7 +322,11 @@ impl ProviderMint {
     /// omit the session type if its object is exactly `realtime.session`. A present type must
     /// explicitly identify a realtime session. A nested credential cannot leave as metadata.
     pub fn read(bytes: &[u8], now_s: u64) -> Result<Self, &'static str> {
-        let minted: Self = serde_json::from_slice(bytes).map_err(|_| "invalid provider mint")?;
+        const INVALID_MINT: &str = "invalid provider mint";
+        if bytes.trim_ascii_start().first() != Some(&b'{') {
+            return Err(INVALID_MINT);
+        }
+        let minted: Self = serde_json::from_slice(bytes).map_err(|_| INVALID_MINT)?;
         if !valid_secret(&minted.value)
             || minted.expires_at <= now_s
             || !minted
@@ -347,7 +351,7 @@ impl ProviderMint {
                 key.contains(&minted.value) || contains_secret(value, &minted.value)
             })
         {
-            return Err("invalid provider mint");
+            return Err(INVALID_MINT);
         }
         Ok(minted)
     }

@@ -75,6 +75,12 @@ fn a_provider_mint_requires_realtime_session_discriminators() {
     }
 }
 
+#[test]
+fn a_provider_mint_requires_a_json_object() {
+    let body = br#"["ek_provider_fixture",120,{"id":"sess_1","object":"realtime.session","type":"realtime"}]"#;
+    assert!(reply::ProviderMint::read(body, 60).is_err());
+}
+
 fn mint_target() -> reply::MintTarget {
     reply::MintTarget {
         provider: "rt".to_owned(),
