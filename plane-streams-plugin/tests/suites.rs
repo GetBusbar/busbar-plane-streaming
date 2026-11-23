@@ -599,3 +599,125 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         plane.end(session, &mut |_| {}).expect("release session");
     }
 }
+
+#[derive(Default)]
+struct Delivery {
+    messages: Vec<Vec<u8>>,
+    output: Vec<u8>,
+    unread: bool,
+    finish: bool,
+}
+
+fn socket_pieces(door: Door, flags: u32, pieces: &[(u32, u32, &[u8])]) -> Vec<Delivery> {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("socket-output", SETTINGS).expect("open");
+    let mut input = case(door, door.pattern(), &[], 101);
+    input.req.flags = flags;
+    let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+    port.upstream(
+        &mut session,
+        &TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: door.provider().unwrap(),
+            model: "voice",
+            base_path: "",
+            upstream: "voice",
+            provider: "{}",
+            params: &[],
+            admission: &[],
+        },
+        &mut |_| {},
+    )
+    .expect("dial");
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
+    port.piece(
+        &mut session,
+        p::FROM_UPSTREAM,
+        0,
+        p::P_HEAD,
+        head.as_bytes(),
+        &mut |_| {},
+    )
+    .expect("upgrade");
+    pieces
+        .iter()
+        .map(|&(from, flags, bytes)| {
+            let mut delivery = Delivery::default();
+            port.piece(
+                &mut session,
+                from,
+                0,
+                flags,
+                bytes,
+                &mut |record| match record {
+                    PlaneOut::Msg { bytes, .. } => delivery.messages.push(bytes.to_vec()),
+                    PlaneOut::Output { bytes, .. } => delivery.output.extend_from_slice(bytes),
+                    PlaneOut::OutputUnread => delivery.unread = true,
+                    PlaneOut::Finish => delivery.finish = true,
+                    _ => {}
+                },
+            )
+            .expect("piece");
+            delivery
+        })
+        .collect()
+}
+
+#[test]
+fn socket_holds_function_frames_until_the_whole_call_can_be_screened() {
+    use busbar_plugin_abi::plane as p;
+    let frames: &[&[u8]] = &[
+        br#"{"type":"response.output_item.added","item":{"id":"i","type":"function_call","call_id":"c","name":"lookup","arguments":""}}"#,
+        br#"{"type":"response.function_call_arguments.delta","item_id":"i","call_id":"c","delta":"{\"city\":"}"#,
+        br#"{"type":"response.function_call_arguments.delta","item_id":"i","call_id":"c","delta":"\"Paris\"}"}"#,
+        br#"{"type":"response.output_item.done","item":{"id":"i","type":"function_call","call_id":"c","name":"lookup","arguments":"{\"city\":\"Paris\"}"}}"#,
+    ];
+    let pieces: Vec<_> = frames
+        .iter()
+        .map(|f| (p::FROM_UPSTREAM, p::P_TEXT | p::P_FIN, *f))
+        .collect();
+    let gated = socket_pieces(Door::Realtime, p::RQ_OUTPUT, &pieces);
+    assert!(gated[..3]
+        .iter()
+        .all(|d| d.messages.is_empty() && d.output.is_empty()));
+    assert_eq!(gated[3].messages, frames);
+    let facts = std::str::from_utf8(&gated[3].output).unwrap();
+    assert!(facts.contains("lookup") && facts.contains("Paris"));
+    assert!(!gated[3].unread);
+    let plain = socket_pieces(Door::Realtime, 0, &pieces);
+    for (actual, frame) in plain.iter().zip(frames) {
+        assert_eq!(actual.messages.as_slice(), &[*frame]);
+        assert!(actual.output.is_empty() && !actual.unread);
+    }
+}
+
+#[test]
+fn socket_hidden_transcript_is_screened_with_turn_completion() {
+    use busbar_plugin_abi::plane as p;
+    let server = p::FROM_UPSTREAM;
+    let text = p::P_TEXT | p::P_FIN;
+    let deliveries = socket_pieces(Door::Gemini, p::RQ_OUTPUT, &[
+        (server, text, br#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAA="}}]}}}"#),
+        (server, text, br#"{"serverContent":{"outputTranscription":{"text":"sec"}}}"#),
+        (server, text, br#"{"serverContent":{"outputTranscription":{"text":"ret"},"turnComplete":true}}"#),
+    ]);
+    assert!(deliveries[0].unread);
+    assert_eq!(deliveries[0].messages.len(), 1);
+    assert!(deliveries[1].messages.is_empty());
+    assert!(std::str::from_utf8(&deliveries[2].output)
+        .unwrap()
+        .contains("secret"));
+    assert_eq!(deliveries[2].messages.len(), 1);
+    let visible: serde_json::Value = serde_json::from_slice(&deliveries[2].messages[0]).unwrap();
+    assert_eq!(
+        visible,
+        serde_json::json!({"serverContent":{"turnComplete":true}})
+    );
+}
