@@ -27,14 +27,7 @@ fn default_max_output_tokens() -> u32 {
 /// The locked session defaults an absent `streams.session:` opens with.
 fn default_session() -> SessionConfig {
     SessionConfig {
-        turn_detection: Some(Some(IrVad::ServerVad {
-            threshold: 0.5,
-            prefix_padding_ms: 300,
-            silence_duration_ms: 500,
-            create_response: true,
-            interrupt_response: true,
-            idle_timeout_ms: None,
-        })),
+        turn_detection: Some(Some(IrVad::default())),
         ..SessionConfig::default()
     }
 }

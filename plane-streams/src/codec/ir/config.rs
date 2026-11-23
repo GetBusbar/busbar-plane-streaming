@@ -357,6 +357,19 @@ fn default_eagerness() -> Eagerness {
     Eagerness::Auto
 }
 
+impl Default for IrVad {
+    fn default() -> Self {
+        Self::ServerVad {
+            threshold: default_threshold(),
+            prefix_padding_ms: default_prefix_padding_ms(),
+            silence_duration_ms: default_silence_duration_ms(),
+            create_response: default_true(),
+            interrupt_response: default_true(),
+            idle_timeout_ms: None,
+        }
+    }
+}
+
 /// VOICE-ACTIVITY-DETECTION config — the plane's neutral VAD surface. Its serde shape IS the GA
 /// `turn_detection` object (tagged on `type`): `server_vad` with the threshold/padding/silence knobs,
 /// or `semantic_vad` with an eagerness. VAD DISABLED is not a variant here — it is the ABSENCE of a

@@ -45,6 +45,7 @@ const _: () = {
     assert!(TICKS_PER_MS.is_multiple_of(AudioFormat::Pcm16.bytes_per_ms()));
     assert!(TICKS_PER_MS.is_multiple_of(AudioFormat::Pcm16At16k.bytes_per_ms()));
     assert!(TICKS_PER_MS.is_multiple_of(AudioFormat::G711Ulaw.bytes_per_ms()));
+    assert!(TICKS_PER_MS.is_multiple_of(AudioFormat::G711Alaw.bytes_per_ms()));
 };
 
 impl TurnCounters {
