@@ -15,7 +15,7 @@ First-party signed kind:plane plugin cdylib: the streaming plane, packaged as a 
 each turn governed and metered as busbar meters a request. It speaks three caller dialects:
 
 - `openai-realtime`: OpenAI Realtime over a WebSocket (`GET /v1/realtime`), the browser's ephemeral
-  secret (`POST /v1/realtime/client_secrets`, minted by busbar itself), the SDP offer of a WebRTC
+  ticket (`POST /v1/realtime/client_secrets`, issued by Busbar after the provider mints a credential), the SDP offer of a WebRTC
   call (`POST /v1/realtime/calls`, terminated by busbar) and its sideband socket
   (`/v1/realtime/sideband/{call_id}`);
 - `gemini-live`: Gemini Live over a WebSocket (`/v1/realtime/gemini/{call_id}`);
@@ -56,8 +56,9 @@ section.
 
 Caller updates cannot replace locked instructions, tools, voice, modality, tool choice, or
 ceilings. Input transcription is refused by removing its configuration because the plane does not
-meter the separate transcription model. Unsupported or malformed uplink audio is dropped with a
-bounded diagnostic. OpenAI response limits are clamped to its supported range, 1–4096 tokens.
+meter the separate transcription model. The native doors drop audio frames they cannot meter.
+Twilio ends the call if its event envelope or media payload is unreadable and ignores otherwise
+valid media for an unrecognized stream. OpenAI response limits are clamped to its supported range, 1–4096 tokens.
 
 A session retains the configuration used for its admission across refreshes. A sideband inherits
 its brokered call's lock and does not bill mirrored provider usage again. Sideband projection exposes
