@@ -120,7 +120,7 @@ impl<'f> Node<'f> {
     fn get(self, name: &str) -> Option<Self> {
         self.children()
             .iter()
-            .find(|(key, _)| *key == name)
+            .rfind(|(key, _)| *key == name)
             .map(|(_, node)| *node)
     }
 }
@@ -385,11 +385,17 @@ impl<'f> Reader<'f> {
                 self.collect_unknown(*child, path);
                 path.pop();
             } else {
+                if array {
+                    path.push(PathPart::Index(index));
+                }
                 self.unknown.push(RawMember {
                     path: self.arena.alloc_slice_copy(path),
                     name: key,
                     value: RawJson(child.raw),
                 });
+                if array {
+                    path.pop();
+                }
             }
         }
     }
