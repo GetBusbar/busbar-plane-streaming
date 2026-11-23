@@ -47,6 +47,7 @@ const HOST_PROVIDERS: &str = "providers";
 pub struct Read {
     /// The section the plane runs on.
     pub cfg: StreamsCfg,
+    pub(crate) selection: crate::selection::Selection,
     /// The canonical bag, when the bag was an older shape (so `settled` can hand it back).
     pub canonical: Option<String>,
     /// The browser media listener an older bag named: core route config now.
@@ -63,6 +64,7 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
     if settings.is_empty() {
         return Ok(Read {
             cfg: StreamsCfg::default(),
+            selection: crate::selection::Selection::default(),
             canonical: None,
             media: None,
         });
@@ -120,7 +122,7 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
         None
     };
     // The section's members are core's: it reads each with its member grammar (MEMBER_PATH), so the
-    // plane holds the map only to its shape and reads only which names it holds.
+    // plane reads the provider, entry name and upstream name for selection.
     let mut members = None;
     if let serde_json::Value::Object(keys) = &mut section {
         if let Some(map) = keys.remove(MEMBERS_KEY) {
@@ -135,31 +137,60 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
             }
         }
     }
+    let doors = section
+        .as_object_mut()
+        .and_then(|keys| keys.remove("doors"));
+    let mut session = section
+        .get_mut("session")
+        .and_then(serde_json::Value::as_object_mut);
+    // Only the legacy reader accepts session.model. The request-time session lock
+    // receives its model from selection or a redeemed ticket.
+    let legacy_model = session.as_deref_mut().and_then(|s| s.remove("model"));
+    if doors.is_some() && legacy_model.is_some() {
+        return Err("streams.session.model has been replaced by streams.doors".into());
+    }
+    let legacy_model: Option<String> = legacy_model
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| format!("streams.session.model: {e}"))?
+        .flatten();
+    let voices = match session.and_then(|s| s.remove("voice")) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) if value.as_object().is_some_and(|m| !m.contains_key("id")) => Some(value),
+        Some(value) if doors.is_none() => {
+            let voice = value
+                .as_str()
+                .or_else(|| {
+                    value
+                        .as_object()
+                        .filter(|m| m.len() == 1)?
+                        .get("id")?
+                        .as_str()
+                })
+                .ok_or("streams.session.voice: expected a voice name")?;
+            Some(crate::selection::legacy_voices(voice))
+        }
+        Some(_) => {
+            return Err(
+                "streams.session.voice: expected a map of provider protocols to voices".into(),
+            )
+        }
+    };
     let cfg = serde_json::from_value::<StreamsCfg>(section).map_err(|e| e.to_string())?;
     if let Some(reason) = cfg.ceilings_conflict() {
         return Err(reason);
     }
-    if let Some(model) = &cfg.session.model {
-        if !members.as_ref().is_some_and(|map| map.contains_key(model)) {
-            return Err(foreign_session_model(model));
-        }
+    let selection =
+        crate::selection::Selection::read(members, doors, voices, legacy_model.as_deref())?;
+    if selection.can_reach_live() {
+        crate::dialect::validate_lock(&cfg.session).map_err(String::from)?;
     }
     Ok(Read {
+        selection,
         cfg,
         canonical,
         media,
     })
-}
-
-/// The refusal of a `session.model` that names no member of the section's own `models`: the plane's
-/// members are its own (a model of another plane's block is not one of them), and streaming is new in
-/// 1.6.0, so there is no older lane to carry over.
-fn foreign_session_model(model: &str) -> String {
-    format!(
-        "streams.session.model: `{model}` is not a member of `{ROOT_TERM}.{MEMBERS_KEY}`: the \
-         session's model must be one of the plane's own members, declared under \
-         `{ROOT_TERM}.{MEMBERS_KEY}` (a model declared in another plane's block is not this plane's)"
-    )
 }
 
 #[cfg(test)]
