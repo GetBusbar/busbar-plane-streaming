@@ -743,3 +743,35 @@ fn a_frame_with_invalid_utf8_inside_a_string_is_not_json_and_is_not_billed_a_flo
     frame.extend_from_slice(br#""}"#);
     assert!(GeminiLiveCodec.meter_down(&frame).is_empty());
 }
+
+#[test]
+fn invalid_turn_boundary_warns_and_retains_the_measured_report() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let writer = Arc::clone(&warnings);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || {
+            writer.fetch_add(1, Ordering::Relaxed);
+            std::io::sink()
+        })
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        for fields in [
+            r#""turnComplete":"true""#,
+            r#""turnComplete":true,"turn_complete":null"#,
+        ] {
+            let frame = format!(
+                r#"{{"serverContent":{{{fields}}},"usageMetadata":{{"responseTokenCount":7}}}}"#
+            );
+            assert!(
+                matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if u.text_out == 7 && !u.floor)
+            );
+        }
+        let aliases = br#"{"server_content":{"turn_complete":false,"turnComplete":true}}"#;
+        assert_eq!(GeminiLiveCodec.meter_down(aliases), vec![Metered::TurnEnd]);
+    });
+    assert_eq!(warnings.load(Ordering::Relaxed), 2);
+}
