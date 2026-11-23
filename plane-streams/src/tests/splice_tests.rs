@@ -7,6 +7,21 @@
 use super::*;
 
 #[test]
+fn discarded_session_fields_do_not_reserve_input_sized_scratch() {
+    let dropped = "x".repeat(8192);
+    let frame = serde_json::to_vec(&serde_json::json!({
+        "type":"session.update", "session":{"instructions":dropped}
+    }))
+    .unwrap();
+    let rule = OpenAiRealtimeCodec.configure_rule(&SessionConfig::default());
+    let mut output = Vec::new();
+    assert_eq!(splice_into(&frame, &rule, &mut output), Some(true));
+    let rewritten: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert!(rewritten["session"].get("instructions").is_none());
+    assert!(output.capacity() < frame.len());
+}
+
+#[test]
 fn gemini_caller_setup_cannot_disable_locked_vad_or_barge_in() {
     let locked = crate::config::StreamsCfg::default().session;
     let rule = GeminiLiveCodec.configure_rule(&locked);
