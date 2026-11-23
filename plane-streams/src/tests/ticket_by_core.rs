@@ -180,6 +180,28 @@ fn the_sdp_door_reads_the_issued_record_whatever_the_caller_presented() {
     );
 }
 
+#[test]
+fn mint_and_sdp_preserve_the_locked_voice_shape_through_ticket_redemption() {
+    use serde_json::{json, Value};
+
+    let cfg = section();
+    for voice in [json!("voice_123"), json!({"id": "voice_123"})] {
+        let base: SessionConfig = serde_json::from_value(json!({"voice": voice})).unwrap();
+        let locked = locked_for(Door::Mint, &cfg, base, None);
+        let mint: Value = serde_json::from_slice(&reply::mint_request(&locked, 60)).unwrap();
+        assert_eq!(mint["session"]["audio"]["output"]["voice"], voice);
+
+        let record =
+            reply::ticket_record(&locked, &provider_mint(&locked), &mint_target()).unwrap();
+        let (base, _) = session_base(&record, &cfg.session).unwrap();
+        let sdp = locked_for(Door::Sdp, &cfg, base, None);
+        let form = String::from_utf8(reply::call_form(&sdp)).unwrap();
+        let session = form.lines().find(|line| line.starts_with('{')).unwrap();
+        let session: Value = serde_json::from_str(session).unwrap();
+        assert_eq!(session["audio"]["output"]["voice"], voice);
+    }
+}
+
 /// D9105: a record with no provider credential cannot be redeemed; the caller must re-mint.
 #[test]
 fn an_unreadable_issued_record_is_refused_as_expired() {

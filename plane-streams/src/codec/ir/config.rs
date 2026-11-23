@@ -71,23 +71,38 @@ impl<'de> Deserialize<'de> for MaxOutputTokens {
     }
 }
 
-/// serde glue for the voice: GA names it a bare string (`marin`) or an `{"id": ".."}` object (a
-/// custom voice); both decode to the id, which is what the IR keeps.
-mod opt_voice {
-    use serde::{Deserialize, Deserializer};
+/// A synthesis voice as OpenAI Realtime names it: a bare name or a custom voice id object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Voice {
+    /// A bare synthesis voice name, such as "marin".
+    Name(String),
+    /// A custom synthesis voice, identified by id.
+    Custom {
+        /// The provider's custom voice id.
+        id: String,
+    },
+}
 
-    /// A voice as the wire states it.
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Wire {
-        Name(String),
-        Object { id: String },
+impl Voice {
+    /// The underlying name or id for providers that take a string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Name(name) | Self::Custom { id: name } => name,
+        }
     }
+}
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-        Ok(Option::<Wire>::deserialize(d)?.map(|w| match w {
-            Wire::Name(id) | Wire::Object { id } => id,
-        }))
+impl From<String> for Voice {
+    fn from(name: String) -> Self {
+        Self::Name(name)
+    }
+}
+
+impl From<&str> for Voice {
+    fn from(name: &str) -> Self {
+        Self::Name(name.to_owned())
     }
 }
 
@@ -144,13 +159,9 @@ pub struct SessionConfig {
     /// System instructions the plane locks (the browser cannot override them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
-    /// The synthesis voice (e.g. `alloy`, `marin`); a wire `{"id": ".."}` object decodes to its id.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "opt_voice::deserialize"
-    )]
-    pub voice: Option<String>,
+    /// The synthesis voice, preserving the configured name or custom object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<Voice>,
     /// Negotiated INPUT (uplink) audio format.
     #[serde(
         default,
@@ -462,7 +473,7 @@ pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> serde_json::Valu
     if let Some(voice) = &cfg.voice {
         gc.insert(
             "speechConfig".into(),
-            json!({ "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice } } }),
+            json!({ "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice.as_str() } } }),
         );
     }
     if let Some(MaxOutputTokens::Limit(n)) = cfg.max_output_tokens {
@@ -581,9 +592,9 @@ const REALTIME_CUT: &[&str] = &["instructions", "tools", "prompt"];
 const TRANSCRIPTION_PATH: &[&str] = &["audio", "input", "transcription"];
 /// The pre-GA spelling of the input transcription.
 const LEGACY_TRANSCRIPTION: &str = "input_audio_transcription";
-/// The members the lock writes whole: a tagged union (`turn_detection`) merged member by member
-/// would mix two variants' members.
-const WHOLE: &[&str] = &["turn_detection"];
+/// The members the lock writes whole. A partial merge can mix VAD variants or preserve
+/// undeclared properties on a custom voice object.
+const WHOLE: &[&str] = &["turn_detection", "voice"];
 /// Gemini Live: the `setup` members the caller cannot author.
 const LIVE_CUT: &[&str] = &["systemInstruction", "tools", "inputAudioTranscription"];
 
@@ -826,7 +837,7 @@ pub(crate) fn realtime_response_rule(locked: &SessionConfig) -> Rule {
     let mut output = Map::new();
     if let Some(voice) = &locked.voice {
         cut.push("voice");
-        output.insert("voice".into(), Value::from(voice.as_str()));
+        output.insert("voice".into(), serde_json::json!(voice));
     }
     if let Some(format) = locked.output_audio_format {
         cut.push("output_audio_format");
