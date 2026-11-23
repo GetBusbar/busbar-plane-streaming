@@ -145,6 +145,15 @@ fn usage_value<'f>(usage: &IrDuplexUsage, field: Fact<'f>) -> Result<Value<'f>, 
     match field {
         Fact::UsageObject(shape) => {
             let original = shape.original;
+            let input_changed = usage.text_in != original.text_in;
+            let cached_changed = usage.cached != original.cached;
+            // A writable input replaces the native prompt or its total-only residual.
+            // Otherwise its original bound excludes tool-use tokens.
+            let prompt_limit = if input_changed {
+                Some(usage.text_in)
+            } else {
+                shape.prompt_limit
+            };
             if usage.floor != original.floor
                 || (
                     usage.audio_in,
@@ -157,9 +166,11 @@ fn usage_value<'f>(usage: &IrDuplexUsage, field: Fact<'f>) -> Result<Value<'f>, 
                     original.image_in,
                     original.video_in,
                 )
-                || (usage.text_in != original.text_in && !shape.editable_input)
+                || (input_changed && !shape.editable_input)
                 || (usage.text_out != original.text_out && !shape.editable_output)
-                || (usage.cached != original.cached && !shape.editable_cached)
+                || (cached_changed && !shape.editable_cached)
+                || ((input_changed || cached_changed)
+                    && prompt_limit.is_some_and(|n| usage.cached > n))
             {
                 return Err(Unrepresentable);
             }
