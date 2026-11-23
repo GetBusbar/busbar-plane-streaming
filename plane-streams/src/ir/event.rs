@@ -363,7 +363,8 @@ pub enum Down<'f> {
     /// A transcript delta, distinguished by input/output direction.
     TranscriptDelta {
         position: Position<'f>,
-        text: &'f str,
+        /// Absent on input-transcription events containing only log probabilities.
+        text: Option<&'f str>,
         input: bool,
     },
     /// A final transcript, available to hooks as borrowed text.
