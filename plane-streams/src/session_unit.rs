@@ -37,13 +37,17 @@ pub const TEXT_TOKENS_OUT: u32 = 3;
 /// The session's units so far, per class: every closed turn adds to them, and the session always
 /// continues (the kernel owns the cut).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CumulativeUnits(pub [u64; CLASSES.len()]);
+pub struct CumulativeUnits {
+    /// Cumulative amounts from all sources in declared class order.
+    pub totals: [u64; CLASSES.len()],
+    /// The portion of the output text total admitted from settled floor reports.
+    pub floor_text_out: u64,
+}
 
 impl CumulativeUnits {
     /// The units as the door reports them: (class index, amount), the zero classes left out.
     pub fn reported_counts(self) -> impl Iterator<Item = (u32, u64)> {
-        let Self(counts) = self;
-        (0u32..).zip(counts).filter(|&(_, n)| n != 0)
+        (0u32..).zip(self.totals).filter(|&(_, n)| n != 0)
     }
 
     /// The units as the door reports them, as a list of their own: the tests' reading.
@@ -56,8 +60,13 @@ impl CumulativeUnits {
 
 impl TurnSink for CumulativeUnits {
     fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters) {
-        for (total, n) in self.0.iter_mut().zip(class_amounts(usage, counters)) {
+        let text_out_before = self.totals[TEXT_TOKENS_OUT as usize];
+        for (total, n) in self.totals.iter_mut().zip(class_amounts(usage, counters)) {
             *total = total.saturating_add(n);
+        }
+        if usage.is_some_and(|report| report.floor) {
+            // Credit only the increment that fit under the class total's saturation limit.
+            self.floor_text_out += self.totals[TEXT_TOKENS_OUT as usize] - text_out_before;
         }
     }
 }
@@ -123,9 +132,6 @@ pub struct SessionUnit<C> {
     lock_owed: bool,
     /// A prepared first-frame prefix, retained if the candidate caller frame is discarded.
     prepared_lock: Option<crate::codec::ir::codec::WireEvent>,
-    /// A turn of the session billed the plane's floor (its output tokens): the far end's usage
-    /// report could not be read.
-    floored: bool,
     ended: bool,
 }
 
@@ -159,7 +165,6 @@ where
             locked_told: false,
             lock_owed: false,
             prepared_lock: None,
-            floored: false,
             ended: false,
         }
     }
@@ -286,8 +291,7 @@ where
         // A mirrored frame is the provider's copy of what the call it mirrors already metered: it
         // closes no turn, opens no tool call and floors nothing here.
         if !self.pump.mirrored {
-            self.floored |= self
-                .pump
+            self.pump
                 .server_frame(head.as_ref(), bytes, &mut self.units);
         }
         match self.twilio.as_mut() {
@@ -316,9 +320,10 @@ where
     }
 
     /// Whether a turn of the session billed the plane's floor: its output tokens are the floor's.
+    #[cfg(test)]
     #[must_use]
     pub fn floored(&self) -> bool {
-        self.floored
+        self.units.floor_text_out != 0
     }
 
     /// The session reached the wall-clock ceiling of `ceiling_secs` its host measured: it is

@@ -1239,3 +1239,170 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         plane.end(session, &mut |_| {}).expect("release session");
     }
 }
+
+/// Core replaces each (class, source) separately on every piece and on the final answer.
+#[test]
+fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+    use std::collections::BTreeMap;
+
+    const COMPLETE: &[u8] = br#"{"serverContent":{"turnComplete":true}}"#;
+    const TEN: &[u8] =
+        br#"{"usageMetadata":{"responseTokenCount":10},"serverContent":{"turnComplete":true}}"#;
+    const FIVE: &[u8] = br#"{"usageMetadata":{"responseTokenCount":5}}"#;
+    const FLOOR: &[u8] = br#"{"usageMetadata":false}"#;
+    const FINAL_FLOOR: &[u8] = br#"{"usageMetadata":false,"serverContent":{"turnComplete":true}}"#;
+    const BARE_FLOOR_TOKENS: u64 = FLOOR.len() as u64 / 4;
+    const FINAL_FLOOR_TOKENS: u64 = FINAL_FLOOR.len() as u64 / 4;
+    type Step = (&'static [u8], u64, u64);
+    // Each row gives every piece's expected reported/floor subtotals and the final end answer.
+    let cases: &[(&[Step], (u64, u64))] = &[
+        (
+            &[
+                (TEN, 10, 0),
+                (FLOOR, 10, 0),
+                (FIVE, 10, 0),
+                (COMPLETE, 15, 0),
+            ],
+            (15, 0),
+        ),
+        (
+            &[
+                (TEN, 10, 0),
+                (FIVE, 10, 0),
+                (FINAL_FLOOR, 10, FINAL_FLOOR_TOKENS),
+                (FIVE, 10, FINAL_FLOOR_TOKENS),
+                (COMPLETE, 15, FINAL_FLOOR_TOKENS),
+                (FLOOR, 15, FINAL_FLOOR_TOKENS),
+                (COMPLETE, 15, FINAL_FLOOR_TOKENS + BARE_FLOOR_TOKENS),
+            ],
+            (15, FINAL_FLOOR_TOKENS + BARE_FLOOR_TOKENS),
+        ),
+        (
+            &[
+                (FINAL_FLOOR, 0, FINAL_FLOOR_TOKENS),
+                (FIVE, 0, FINAL_FLOOR_TOKENS),
+                (COMPLETE, 5, FINAL_FLOOR_TOKENS),
+            ],
+            (5, FINAL_FLOOR_TOKENS),
+        ),
+        (&[(TEN, 10, 0), (FLOOR, 10, 0)], (10, BARE_FLOOR_TOKENS)),
+        (
+            &[
+                (COMPLETE, 0, 0),
+                (FLOOR, 0, BARE_FLOOR_TOKENS),
+                (b"{}", 0, BARE_FLOOR_TOKENS),
+            ],
+            (0, BARE_FLOOR_TOKENS),
+        ),
+    ];
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let plane = harness.open_plane("settlement", SETTINGS).expect("open");
+    let input = case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101);
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        dialect: "gemini_live",
+        model: "gemini-live",
+        base_path: "",
+        upstream: "voice",
+        provider: "{}",
+        params: &[],
+        admission: &[],
+    };
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .expect("status");
+    for &(steps, final_totals) in cases {
+        let mut session = plane
+            .request(&input.req, b"", &mut |_| {})
+            .expect("request");
+        plane
+            .upstream(&mut session, &target, &mut |_| {})
+            .expect("attempt");
+        let mut totals = BTreeMap::new();
+        let observe = |totals: &mut BTreeMap<(String, u32), u64>, out: PlaneOut<'_>| {
+            if let PlaneOut::Usage {
+                class,
+                amount,
+                source,
+                scale,
+            } = out
+            {
+                assert_eq!(scale, 0);
+                assert_ne!(amount, 0);
+                totals.insert((class.to_owned(), source), amount);
+            }
+        };
+        let expected = |reported, floor| {
+            let mut totals = BTreeMap::from([
+                (("session".to_owned(), p::SRC_REPORTED), 1),
+                (("tool_calls".to_owned(), p::SRC_REPORTED), 1),
+            ]);
+            for (source, amount) in [(p::SRC_REPORTED, reported), (p::SRC_FLOOR, floor)] {
+                if amount != 0 {
+                    totals.insert(("text_tokens_out".to_owned(), source), amount);
+                }
+            }
+            totals
+        };
+        plane
+            .piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_HEAD,
+                head.as_bytes(),
+                &mut |out| observe(&mut totals, out),
+            )
+            .expect("accept");
+        plane
+            .piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_TEXT,
+                br#"{"toolCall":{"functionCalls":[{"id":"f"}]}}"#,
+                &mut |out| observe(&mut totals, out),
+            )
+            .expect("tool");
+        assert_eq!(totals, expected(0, 0));
+        for &(frame, reported, floor) in steps {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_UPSTREAM,
+                    0,
+                    p::P_TEXT,
+                    frame,
+                    &mut |out| observe(&mut totals, out),
+                )
+                .expect("upstream frame");
+            assert_eq!(totals, expected(reported, floor), "frame {frame:?}");
+        }
+        // Core can receive both a transport close and the final answer. The final answer
+        // must also stand alone when a pending report first settles there.
+        if final_totals == (0, BARE_FLOOR_TOKENS) {
+            for _ in 0..2 {
+                plane
+                    .piece(
+                        &mut session,
+                        p::FROM_UPSTREAM,
+                        0,
+                        p::P_END,
+                        &[],
+                        &mut |out| observe(&mut totals, out),
+                    )
+                    .expect("close");
+                assert_eq!(totals, expected(final_totals.0, final_totals.1));
+            }
+        }
+        totals.clear();
+        plane
+            .end(session, &mut |out| observe(&mut totals, out))
+            .expect("end");
+        assert_eq!(totals, expected(final_totals.0, final_totals.1));
+    }
+}

@@ -166,16 +166,10 @@ where
     /// A frame from the far end whose head the caller already read as `head` (`None`: it is not
     /// a JSON object), what it meters settled into `sink`: the frame's one head read, shared with
     /// whatever envelope it is relayed in. The frame itself, when it is not empty, is relayed to
-    /// the caller unchanged: the caller of this writes it in that envelope. Answers whether the
-    /// far end reported usage the reader could not read (the turn bills the plane's floor).
-    pub fn server_frame(
-        &mut self,
-        head: Option<&Head<'_>>,
-        frame: &[u8],
-        sink: &mut dyn TurnSink,
-    ) -> bool {
+    /// the caller unchanged: the caller of this writes it in that envelope.
+    pub fn server_frame(&mut self, head: Option<&Head<'_>>, frame: &[u8], sink: &mut dyn TurnSink) {
         if frame.is_empty() {
-            return false;
+            return;
         }
         self.metered.clear();
         self.codec.meter_head(head, frame, &mut self.metered);
@@ -188,7 +182,6 @@ where
                 Metered::ToolOpen => self.turn.open_tool_call(),
             }
         }
-        let unreadable = report.is_some_and(|usage| usage.floor);
         if ends_turn || (C::REPORT_ENDS_TURN && report.is_some()) {
             // A report on the closing frame supersedes any earlier report for this turn.
             let final_report = report.or(self.report.take());
@@ -205,7 +198,6 @@ where
                 self.report = Some(usage);
             }
         }
-        unreadable
     }
 
     /// A FRAME FROM THE CALLER: what the far end is sent for it. `None`: it is not relayed;

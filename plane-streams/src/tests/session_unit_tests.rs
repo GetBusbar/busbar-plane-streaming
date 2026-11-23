@@ -434,14 +434,14 @@ fn a_stop_settles_the_open_turns_counters_once() {
         .iter()
         .position(|c| *c == meta::CLASS_AUDIO_SECONDS_IN)
         .expect("declared");
-    assert_eq!(s.units().0[seconds], 2, "the open turn, running");
+    assert_eq!(s.units().totals[seconds], 2, "the open turn, running");
     assert!(
         s.from_caller(&json(serde_json::json!({"event":"stop"})))
             .end
     );
-    assert_eq!(s.units().0[seconds], 2, "settled once, not twice");
+    assert_eq!(s.units().totals[seconds], 2, "settled once, not twice");
     let _ = s.end();
-    assert_eq!(s.units().0[seconds], 2, "a second end settles nothing");
+    assert_eq!(s.units().totals[seconds], 2, "a second end settles nothing");
 }
 
 #[test]
@@ -455,7 +455,7 @@ fn usage_reports_accumulate_across_turns() {
     let _ = s.from_far_end(&done);
     let _ = s.from_far_end(&done);
     assert_eq!(
-        s.units().0,
+        s.units().totals,
         [20, 40, 6, 8, 0, 0, 0, 0],
         "cached tokens are attribution, never billed"
     );
@@ -495,7 +495,7 @@ fn a_stop_settles_the_open_turns_tool_calls_too() {
         s.from_caller(&json(serde_json::json!({"event":"stop"})))
             .end
     );
-    assert_eq!(s.units().0, [0, 0, 0, 0, 1, 1, 0, 0]);
+    assert_eq!(s.units().totals, [0, 0, 0, 0, 1, 1, 0, 0]);
 }
 
 #[test]
@@ -514,7 +514,7 @@ fn one_full_turn_reports_the_six_classes_the_served_plane_metered() {
         "output_token_details":{"audio_tokens":20,"text_tokens":4}}}}),
     );
     let _ = s.from_far_end(&done);
-    assert_eq!(s.units().0, [10, 20, 3, 4, 1, 1, 0, 0]);
+    assert_eq!(s.units().totals, [10, 20, 3, 4, 1, 1, 0, 0]);
 }
 
 #[test]
@@ -892,4 +892,30 @@ fn session_end_frames_belong_to_the_callers_dialect() {
     assert_eq!(value["goAway"]["timeLeft"], "0s");
     let mut twilio = SessionUnit::open_for(GeminiLiveCodec, SessionConfig::default(), Door::Twilio);
     assert!(twilio.close_at_ceiling(2).to_caller.is_empty());
+}
+
+#[test]
+fn output_text_sources_share_the_class_saturation_limit() {
+    for first_is_floor in [false, true] {
+        let mut units = CumulativeUnits::default();
+        for (text_out, floor) in [
+            (u64::MAX - 2, first_is_floor),
+            (5, !first_is_floor),
+            (3, true),
+        ] {
+            units.turn_closed(
+                Some(&IrDuplexUsage {
+                    text_out,
+                    floor,
+                    ..Default::default()
+                }),
+                TurnCounters::default(),
+            );
+        }
+        assert_eq!(units.totals[TEXT_TOKENS_OUT as usize], u64::MAX);
+        assert_eq!(
+            units.floor_text_out,
+            if first_is_floor { u64::MAX - 2 } else { 2 }
+        );
+    }
 }
