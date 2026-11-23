@@ -1482,11 +1482,14 @@ impl Streaming {
                         Some(None) => return Ok(()),
                         None => return Self::end_live(h, live, Some(("policy_blocked", 0)), out),
                     };
-                    if let Err(reason) =
-                        crate::dialect::check_selection(live.door, &frame, &live.entry, wire)
-                    {
-                        h.log(level::WARN, reason);
-                        return Self::end_live(h, live, Some(("invalid_model", 0)), out);
+                    if let Err(refusal) = crate::dialect::check_selection(
+                        &self.selection,
+                        live.door,
+                        &frame,
+                        &live.entry,
+                        wire,
+                    ) {
+                        return Err(Self::refuse_live(h, unit, &mut live.ended, refusal));
                     }
                     let mut sent = false;
                     let mut writer = PieceWriter::new(
@@ -1504,11 +1507,14 @@ impl Streaming {
                     }
                     ended
                 } else {
-                    if let Err(reason) =
-                        crate::dialect::check_selection(live.door, bytes, &live.entry, wire)
-                    {
-                        h.log(level::WARN, reason);
-                        return Self::end_live(h, live, Some(("invalid_model", 0)), out);
+                    if let Err(refusal) = crate::dialect::check_selection(
+                        &self.selection,
+                        live.door,
+                        bytes,
+                        &live.entry,
+                        wire,
+                    ) {
+                        return Err(Self::refuse_live(h, unit, &mut live.ended, refusal));
                     }
                     let mut writer = PieceWriter::new(out, to_far, to_client);
                     let ended = each!(unit, |u| u.caller_piece_into(bytes, &mut writer));
@@ -1722,6 +1728,17 @@ impl Streaming {
             }
         }
         Ok(true)
+    }
+
+    /// A rejected in-session selector (a Gemini caller's `setup` naming a model the session was not
+    /// admitted to) refuses the committed session: the unit ends with nothing sent to the far end and
+    /// no session fee owed, and the REFUSED answer has core end the caller's side refused in its own
+    /// words (transport-ws: close 1008 with the reason), not as a failure.
+    fn refuse_live(h: &Host, unit: &mut Unit, ended: &mut bool, refusal: Fail) -> Fail {
+        h.log(level::WARN, refusal.text());
+        each!(unit, |u| u.end_session());
+        *ended = true;
+        refusal
     }
 
     fn end_live(

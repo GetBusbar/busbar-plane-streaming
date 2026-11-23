@@ -29,9 +29,20 @@ pub struct GeminiLiveCodec;
 /// the type): a blob of another type is not audio, and is not metered as audio.
 const AUDIO_MIME_PREFIX: &str = "audio/";
 
+/// Why a Live caller's `setup` cannot open the admitted stream model.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SetupRefusal {
+    /// The frame is not a Live message.
+    Unreadable,
+    /// `setup.model` is present but empty.
+    Empty,
+    /// `setup.model` names another model: the name as sent, without its `models/` prefix.
+    Other(String),
+}
+
 /// Validate the caller's selector before any lock splice can overwrite it. Other
 /// message payloads are skipped, including base64 audio.
-pub(crate) fn check_setup_model(frame: &[u8], entry: &str, wire: &str) -> Result<(), &'static str> {
+pub(crate) fn check_setup_model(frame: &[u8], entry: &str, wire: &str) -> Result<(), SetupRefusal> {
     use serde::Deserialize;
     #[derive(Deserialize, Default)]
     struct Setup {
@@ -47,15 +58,16 @@ pub(crate) fn check_setup_model(frame: &[u8], entry: &str, wire: &str) -> Result
         setup: Setup,
     }
 
-    let message: Message =
-        serde_json::from_slice(frame).map_err(|_| "invalid Live setup or message")?;
+    let message: Message = serde_json::from_slice(frame).map_err(|_| SetupRefusal::Unreadable)?;
     if let Some(name) = message.setup.model {
         let name = name.strip_prefix("models/").unwrap_or(&name);
-        if name.is_empty()
-            || (name != entry.strip_prefix("models/").unwrap_or(entry)
-                && name != wire.strip_prefix("models/").unwrap_or(wire))
+        if name.is_empty() {
+            return Err(SetupRefusal::Empty);
+        }
+        if name != entry.strip_prefix("models/").unwrap_or(entry)
+            && name != wire.strip_prefix("models/").unwrap_or(wire)
         {
-            return Err("setup.model does not select the admitted stream model");
+            return Err(SetupRefusal::Other(crate::cold::owned(name)));
         }
     }
     Ok(())
