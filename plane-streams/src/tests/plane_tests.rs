@@ -266,6 +266,7 @@ fn accepted_live(door: Door) -> Live {
     let cfg = StreamsCfg::default();
     let locked = locked_for(door, &cfg, cfg.session.clone(), None);
     Live {
+        entry: "voice".to_owned(),
         output: None,
         configure_at: None,
         ceiling_at: None,

@@ -576,6 +576,18 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         use busbar_plugin_abi::records::{tag, Reply, U32Rec, Writer};
         let is_call = door == Door::Sdp;
         let exchange = u32::from(is_call);
+        if is_call {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CORE,
+                    0,
+                    p::P_ENTITLE,
+                    grant_answer().as_bytes(),
+                    &mut |_| {},
+                )
+                .expect("admit offer");
+        }
         let target = busbar_plugin_test::TargetIn {
             attempt: 0,
             flags: 0,
@@ -1368,12 +1380,13 @@ fn completing_one_response_keeps_another_responses_partial_item_private() {
 }
 
 #[test]
-fn live_setup_must_name_the_admitted_entry_before_the_first_fee() {
+fn live_setup_must_name_the_admitted_entry_or_the_session_is_refused_before_the_first_fee() {
     use busbar_plugin_abi::{
+        fail::refused,
         plane as p,
         records::{tag as gt, Reply, U32Rec, Writer},
     };
-    use busbar_plugin_test::{PlaneOut, TargetIn};
+    use busbar_plugin_test::{PlaneOut, PortError, TargetIn};
     let h = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
     let port = h.open_plane("selection", br#"{"doors":{"gemini":"local"},"models":{"local":{"provider":"g","upstream_model":"wire"},"another":{"provider":"g"}}}"#).expect("open");
     let target = TargetIn {
@@ -1390,84 +1403,116 @@ fn live_setup_must_name_the_admitted_entry_before_the_first_fee() {
     let mut head = Reply::new();
     head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
         .unwrap();
-    for (name, valid) in [
-        ("local", true),
-        ("models/wire", true),
-        ("unknown", false),
-        ("models/another", false),
-        ("", false),
-    ] {
-        let req = case(Door::Gemini, "/v1/realtime/gemini/rtc_s", &[], 101);
-        let mut session = port.request(&req.req, b"", &mut |_| {}).expect("request");
-        port.upstream(&mut session, &target, &mut |_| {})
-            .expect("attempt");
-        let mut upgraded = false;
-        port.piece(
-            &mut session,
-            p::FROM_UPSTREAM,
-            0,
-            p::P_HEAD,
-            head.as_bytes(),
-            &mut |o| match o {
-                PlaneOut::Respond { status: 101 } => upgraded = true,
-                PlaneOut::Usage {
-                    class: busbar_plane_streams::plane::PER_SESSION,
-                    amount,
-                    ..
-                } => assert_eq!(amount, 0),
-                _ => {}
-            },
-        )
-        .expect("accepted far end");
-        assert!(upgraded);
-        let mut fee = 0;
-        let mut finished = false;
-        let mut frames = Vec::new();
-        let mut ended_notice = false;
-        let frame = serde_json::to_vec(&serde_json::json!({"setup":{"model":name}})).unwrap();
-        port.piece(
-            &mut session,
-            p::FROM_CLIENT,
-            0,
-            p::P_TEXT,
-            &frame,
-            &mut |o| match o {
-                PlaneOut::Usage {
-                    class: busbar_plane_streams::plane::PER_SESSION,
-                    amount,
-                    ..
-                } => fee += amount,
-                PlaneOut::UpMsg { bytes, .. } => {
-                    frames.push(serde_json::from_slice::<serde_json::Value>(bytes).unwrap())
+    let named =
+        |name: &str| serde_json::to_vec(&serde_json::json!({"setup":{"model":name}})).unwrap();
+    // `None` opens the admitted model; a rejected setup is the session's REFUSED answer, so core
+    // ends the committed session refused in its words (close 1008 with the reason), not 1011.
+    let cases: [(Vec<u8>, Option<u32>); 6] = [
+        (named("local"), None),
+        (named("models/wire"), None),
+        (named("unknown"), Some(refused::R_NOT_FOUND)),
+        (named("models/another"), Some(refused::R_DENIED)),
+        (named(""), Some(refused::R_INVALID)),
+        (b"not a Live message".to_vec(), Some(refused::R_INVALID)),
+    ];
+    for flags in [0, p::RQ_OUTPUT] {
+        for (frame, refusal) in &cases {
+            let valid = refusal.is_none();
+            let mut req = case(Door::Gemini, "/v1/realtime/gemini/rtc_s", &[], 101);
+            req.req.flags = flags;
+            let mut session = port.request(&req.req, b"", &mut |_| {}).expect("request");
+            port.upstream(&mut session, &target, &mut |_| {})
+                .expect("attempt");
+            let mut upgraded = false;
+            port.piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_HEAD,
+                head.as_bytes(),
+                &mut |o| match o {
+                    PlaneOut::Respond { status: 101 } => upgraded = true,
+                    PlaneOut::Usage {
+                        class: busbar_plane_streams::plane::PER_SESSION,
+                        amount,
+                        ..
+                    } => assert_eq!(amount, 0),
+                    _ => {}
+                },
+            )
+            .expect("accepted far end");
+            assert!(upgraded);
+            let mut fee = 0;
+            let mut finished = false;
+            let mut frames = Vec::new();
+            let mut to_caller = 0;
+            let result = port.piece(
+                &mut session,
+                p::FROM_CLIENT,
+                0,
+                p::P_TEXT | p::P_FIN,
+                frame,
+                &mut |o| match o {
+                    PlaneOut::Usage {
+                        class: busbar_plane_streams::plane::PER_SESSION,
+                        amount,
+                        ..
+                    } => fee += amount,
+                    PlaneOut::UpMsg { bytes, .. } => {
+                        frames.push(serde_json::from_slice::<serde_json::Value>(bytes).unwrap())
+                    }
+                    PlaneOut::Msg { .. } => to_caller += 1,
+                    PlaneOut::Finish => finished = true,
+                    _ => {}
+                },
+            );
+            match refusal {
+                None => {
+                    result.expect("setup opens the admitted model");
+                    assert_eq!(frames.len(), 1);
+                    assert_eq!(frames[0]["setup"]["model"], "models/wire");
                 }
-                PlaneOut::Msg { bytes, .. } => {
-                    ended_notice = serde_json::from_slice::<serde_json::Value>(bytes).unwrap()
-                        ["goAway"]["timeLeft"]
-                        == "0s"
+                Some(expected) => {
+                    assert!(
+                        matches!(&result, Err(PortError::Refused { code, .. }) if code == expected),
+                        "flags {flags}: a rejected setup is REFUSED with {expected}, got {result:?}"
+                    );
+                    assert!(frames.is_empty(), "nothing reaches the far end");
+                    assert_eq!(to_caller, 0, "no goAway: core writes the close");
+                    assert!(!finished, "core ends the refused session, not the plane");
                 }
-                PlaneOut::Finish => finished = true,
-                _ => {}
-            },
-        )
-        .expect("setup decision");
-        assert_eq!(finished, !valid);
-        assert_eq!(ended_notice, !valid);
-        assert_eq!(frames.len(), usize::from(valid));
-        if valid {
-            assert_eq!(frames[0]["setup"]["model"], "models/wire");
-        }
-        assert_eq!(fee, u64::from(valid));
-        port.end(session, &mut |o| {
-            if let PlaneOut::Usage {
-                class: busbar_plane_streams::plane::PER_SESSION,
-                amount,
-                ..
-            } = o
-            {
-                assert_eq!(amount, u64::from(valid));
             }
-        })
-        .expect("settle");
+            assert_eq!(fee, u64::from(valid));
+            // A refused session is over: a later frame reaches neither end.
+            if !valid {
+                let mut later = 0;
+                port.piece(
+                    &mut session,
+                    p::FROM_CLIENT,
+                    0,
+                    p::P_TEXT | p::P_FIN,
+                    &named("local"),
+                    &mut |o| {
+                        if matches!(o, PlaneOut::UpMsg { .. } | PlaneOut::Msg { .. }) {
+                            later += 1;
+                        }
+                    },
+                )
+                .expect("ended session ignores the caller");
+                assert_eq!(later, 0);
+            }
+            port.end(session, &mut |o| {
+                if let PlaneOut::Usage {
+                    class: busbar_plane_streams::plane::PER_SESSION,
+                    amount,
+                    ..
+                } = o
+                {
+                    assert_eq!(amount, u64::from(valid));
+                }
+            })
+            .expect("settle");
+        }
     }
 }
 

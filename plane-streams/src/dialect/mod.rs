@@ -209,16 +209,40 @@ pub(crate) fn selects_in_setup(door: Door) -> bool {
     door == Door::Gemini
 }
 
+/// The caller's in-session selector must name the admitted stream model (`entry`, or its `wire`
+/// name). A rejected setup is the session's REFUSED answer, so core ends the committed session
+/// refused in its own words (transport-ws: close 1008 with the reason), never as a failure:
+/// an unreadable or empty selector is `R_INVALID`, another stream model on this door the session
+/// was not admitted to is `R_DENIED`, and a name no model on this door answers to is
+/// `R_NOT_FOUND`.
 pub(crate) fn check_selection(
+    selection: &crate::selection::Selection,
     door: Door,
     bytes: &[u8],
     entry: &str,
     wire: &str,
-) -> Result<(), &'static str> {
-    if selects_in_setup(door) {
-        crate::codec::ir::codec::gemini::check_setup_model(bytes, entry, wire)?;
+) -> Result<(), busbar_plugin_abi::fail::Fail> {
+    use crate::codec::ir::codec::gemini::{check_setup_model, SetupRefusal};
+    use busbar_plugin_abi::fail::{refused, Fail};
+    if !selects_in_setup(door) {
+        return Ok(());
     }
-    Ok(())
+    check_setup_model(bytes, entry, wire).map_err(|why| match why {
+        SetupRefusal::Unreadable => {
+            Fail::refused_because(refused::R_INVALID, "invalid Live setup or message")
+        }
+        SetupRefusal::Empty => Fail::refused_because(refused::R_INVALID, "setup.model is empty"),
+        SetupRefusal::Other(name) => match selection.resolve(door, &name) {
+            Some(_) => Fail::refused_because(
+                refused::R_DENIED,
+                "setup.model names a stream model this session was not admitted to",
+            ),
+            None => Fail::refused_because(
+                refused::R_NOT_FOUND,
+                "setup.model names no stream model on this door",
+            ),
+        },
+    })
 }
 
 pub(crate) fn refusal(door: Option<Door>, status: u32, code: u32, text: &str) -> Vec<u8> {
