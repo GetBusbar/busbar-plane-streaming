@@ -7,6 +7,5 @@
   "session":{"instructions":"You are a support agent for Acme.",
     "voice":{"openai_realtime":"marin","gemini_live":"Puck"},
     "tools":[{"type":"function","name":"lookup_order","description":"Look up an order",
-      "parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}]},
-  "media":{"listen":"127.0.0.1:0"}
+      "parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}]}
 }

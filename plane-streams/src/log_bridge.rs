@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Coded tracing events forwarded to the host, copied from plane-llm's host bridge.
 use busbar_plugin_abi::host::{level, Host, HostExt};
+use std::cell::RefCell;
 use std::fmt::{self, Write as _};
 /// THE LOG BRIDGE: a `tracing` subscriber over the host the instance was opened with. The plane runs
-/// each call inside it (`tracing::dispatcher::with_default`), so a codec warn reaches core's log under the
-/// calling instance, and a coded one (`diag = <number>`, a number of [`crate::reply::ERRORS`])
-/// carries that number. Spans are not kept.
+/// each call inside it ([`within`]), so a codec warn reaches core's log under the calling instance,
+/// and a coded one (`diag = <number>`, a number of [`crate::reply::ERRORS`]) carries that number.
+/// Spans are not kept.
 pub struct LogBridge {
     host: &'static Host,
 }
@@ -16,6 +17,53 @@ impl LogBridge {
     pub fn dispatch(host: &'static Host) -> tracing::Dispatch {
         tracing::Dispatch::new(LogBridge { host })
     }
+}
+
+thread_local! {
+    /// The dispatcher a plane call displaced, while the call runs under the bridge ([`within`]).
+    static OUTER: RefCell<Option<tracing::Dispatch>> = const { RefCell::new(None) };
+}
+
+/// Puts the previously displaced dispatcher back when a call under the bridge returns or unwinds.
+struct Restore(Option<tracing::Dispatch>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        OUTER.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// Run `f` under `bridge`, the plane's [`LogBridge`]. A linked image shares core's `tracing`, so the
+/// line core's log sink writes for a host log the plane makes during `f` (a rendered cut's 7113,
+/// say) is dispatched to the bridge. The bridge hands such a line, one that is not the plane's own,
+/// to the dispatcher `f` displaced, so it reaches core's log once; sent back to the host it would be
+/// dropped, because `tracing` dispatches nothing from inside a subscriber's event.
+pub fn within<R>(bridge: &tracing::Dispatch, f: impl FnOnce() -> R) -> R {
+    let outer = tracing::dispatcher::get_default(tracing::Dispatch::clone);
+    let _restore = Restore(OUTER.with(|slot| slot.replace(Some(outer))));
+    tracing::dispatcher::with_default(bridge, f)
+}
+
+/// Whether `event` was written by the plane's own crate, not by core.
+fn own(event: &tracing::Event<'_>) -> bool {
+    event
+        .metadata()
+        .target()
+        .strip_prefix(env!("CARGO_CRATE_NAME"))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+}
+
+/// The dispatcher a line that is not the plane's own goes to: the one the running call displaced,
+/// where that is a real one (core's, for a linked image, or a test harness's). `None` in a loaded
+/// image, whose own copy of `tracing` has no dispatcher but the bridge.
+fn displaced() -> Option<tracing::Dispatch> {
+    OUTER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|d| !d.is::<LogBridge>() && !d.is::<tracing::subscriber::NoSubscriber>())
+            .cloned()
+    })
 }
 
 /// The host level of a `tracing` level.
@@ -83,6 +131,14 @@ impl tracing::Subscriber for LogBridge {
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
+        if !own(event) {
+            if let Some(outer) = displaced() {
+                if outer.enabled(event.metadata()) {
+                    outer.event(event);
+                }
+                return;
+            }
+        }
         let mut line = Line::default();
         event.record(&mut line);
         line.message.push_str(&line.fields);
