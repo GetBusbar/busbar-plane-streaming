@@ -34,6 +34,29 @@ impl Object<'_> {
         self.out.extend_from_slice(member.value.0);
         Some(())
     }
+    fn nested(
+        &mut self,
+        name: &str,
+        members: &[RawMember<'_>],
+        replaced: &[&str],
+        fields: impl FnOnce(&mut Object<'_>) -> Option<()>,
+    ) -> Option<()> {
+        self.key(name)?;
+        self.out.extend_from_slice(b"{");
+        let mut object = Object {
+            out: self.out,
+            first: true,
+        };
+        fields(&mut object)?;
+        for member in members {
+            if member.path == [PathPart::Member(name)] && !replaced.contains(&member.name) {
+                object.key(member.name)?;
+                object.out.extend_from_slice(member.value.0);
+            }
+        }
+        object.out.extend_from_slice(b"}");
+        Some(())
+    }
     fn position(&mut self, p: &Position<'_>) -> Option<()> {
         if let Some(id) = p.response_id {
             self.field("response_id", id)?;
@@ -64,6 +87,7 @@ impl std::io::Write for Buffer<'_> {
 fn render<T>(
     event: &Event<'_, T>,
     out: &mut BytesMut,
+    nested: Option<&str>,
     fields: impl FnOnce(&mut Object<'_>) -> Option<()>,
 ) -> Option<()> {
     if event.origin.dialect != Dialect("openai_realtime") {
@@ -72,6 +96,12 @@ fn render<T>(
     if !event.origin.bytes.is_empty() {
         out.extend_from_slice(event.origin.bytes);
         return Some(());
+    }
+    if event.unmodeled.iter().any(|member| {
+        !member.path.is_empty()
+            && !nested.is_some_and(|name| member.path == [PathPart::Member(name)])
+    }) {
+        return None;
     }
     let start = out.len();
     out.extend_from_slice(b"{");
@@ -82,7 +112,11 @@ fn render<T>(
             object.field("event_id", id)?;
         }
         fields(&mut object)?;
-        for member in event.unmodeled {
+        for member in event
+            .unmodeled
+            .iter()
+            .filter(|member| member.path.is_empty())
+        {
             object.raw(member)?;
         }
         Some(())
@@ -97,7 +131,7 @@ fn render<T>(
 
 /// Append a caller event, or refuse a variant this dialect cannot represent.
 pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
-    render(event, out, |object| {
+    render(event, out, None, |object| {
         match &event.kind {
             Up::Commit | Up::Clear => {}
             Up::Audio(chunk) => {
@@ -134,6 +168,53 @@ pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
 pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
     render(event, out, |object| {
         match &event.kind {
+            Down::Error {
+                class,
+                code,
+                message,
+                client_event_id,
+            } => {
+                object.nested(
+                    "error",
+                    event.unmodeled,
+                    &[
+                        "type",
+                        "message",
+                        if code.is_some() { "code" } else { "" },
+                        if client_event_id.is_some() {
+                            "event_id"
+                        } else {
+                            ""
+                        },
+                    ],
+                    |nested| {
+                        if let Some(class) = class {
+                            nested.field("type", class)?;
+                        }
+                        if let Some(code) = code {
+                            nested.field("code", code)?;
+                        }
+                        nested.field("message", message)?;
+                        if let Some(id) = client_event_id {
+                            nested.field("event_id", id)?;
+                        }
+                        Some(())
+                    },
+                )?;
+            }
+            Down::RespStart { id } => {
+                object.nested(
+                    "response",
+                    event.unmodeled,
+                    &[if id.is_some() { "id" } else { "" }],
+                    |nested| {
+                        if let Some(id) = id {
+                            nested.field("id", id)?;
+                        }
+                        Some(())
+                    },
+                )?;
+            }
             Down::TextDelta { position, text } => {
                 object.position(position)?;
                 object.field("delta", text)?;
