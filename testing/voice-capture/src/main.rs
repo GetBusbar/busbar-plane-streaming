@@ -120,7 +120,7 @@ fn set_read_timeout(ws: &mut Ws, d: Duration) -> Result<(), String> {
     .map_err(|_| "could not set WebSocket read timeout".to_owned())
 }
 
-/// A frame matches `spec` when its `type` is `spec` (OpenAI) or the dotted path `spec` exists in it (Gemini).
+/// Match an OpenAI event type or a present Gemini event. A boolean event must be true.
 fn matches(ev: &Value, spec: &str) -> bool {
     if ev.get("type").and_then(Value::as_str) == Some(spec) {
         return true;
@@ -132,7 +132,27 @@ fn matches(ev: &Value, spec: &str) -> bool {
             None => return false,
         }
     }
-    true
+    !matches!(at, Value::Null | Value::Bool(false))
+}
+
+#[cfg(test)]
+mod match_tests {
+    #[test]
+    fn gemini_boolean_waits_require_an_event() {
+        let path = "serverContent.interrupted";
+        assert!(!super::matches(
+            &serde_json::json!({"serverContent":{"interrupted":false}}),
+            path
+        ));
+        assert!(super::matches(
+            &serde_json::json!({"serverContent":{"interrupted":true}}),
+            path
+        ));
+        assert!(super::matches(
+            &serde_json::json!({"setupComplete":{}}),
+            "setupComplete"
+        ));
+    }
 }
 
 /// The call id a tool-call frame carries: Gemini `toolCall.functionCalls[0].id`, OpenAI `call_id` or `item.call_id`.
