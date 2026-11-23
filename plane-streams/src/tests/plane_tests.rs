@@ -77,7 +77,8 @@ fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
         assert!(!speaks(Door::Realtime, word), "{word}");
         assert!(!speaks(Door::Gemini, word), "{word}");
     }
-    assert!(speaks(Door::Mint, "anything"));
+    assert!(!speaks(Door::Mint, "anything"));
+    assert!(speaks(Door::Mint, crate::provider::OPENAI_REALTIME));
 }
 
 /// The telephony door's carrier is physically 8 kHz µ-law both ways: the lock asserts it whatever the
@@ -432,7 +433,7 @@ fn a_spent_budget_is_answered_with_the_dialects_status() {
 #[test]
 fn the_mint_answers_expiry_then_value() {
     assert_eq!(
-        reply::minted_body("abc", 1_800_000_000, &SessionConfig::default()),
+        reply::minted_body("abc", 1_800_000_000, &SessionConfig::default().ga_session()),
         br#"{"expires_at":1800000000,"session":{"type":"realtime"},"value":"ek_abc"}"#
     );
 }

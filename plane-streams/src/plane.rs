@@ -197,6 +197,8 @@ struct Live {
 /// The SDP door's call: busbar terminates the browser's media and places its own call.
 struct Call {
     locked: SessionConfig,
+    /// Core-redeemed provider credential, presented only on the matching provider leg.
+    grant: Option<reply::ProviderGrant>,
     unit: Unit,
     /// The calls this instance holds: the row of this call is freed when the session is dropped,
     /// whether it ended or core cancelled it.
@@ -236,13 +238,33 @@ impl Drop for Call {
 }
 
 /// The one-request mint door.
-#[derive(Debug)]
 struct Mint {
     locked: SessionConfig,
     /// The member the ticket's call will be routed to, when the section names a model.
     entry: Option<String>,
-    /// The lifetime the ticket is asked for: the body's, under the ceiling ([`reply::mint_ttl`]).
+    /// The validated client lifetime, also enforced if the provider returns a longer expiry.
     ttl_s: u64,
+    target: Option<reply::MintTarget>,
+    status: u32,
+    remote: Vec<u8>,
+    minted: Option<reply::ProviderMint>,
+    stage: MintStage,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MintStage {
+    Grant,
+    Upstream,
+    Issue,
+    Done,
+}
+
+impl std::fmt::Debug for Mint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mint")
+            .field("stage", &self.stage)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One request's protocol state (IF §6.5: owned by the shim slots).
@@ -712,7 +734,10 @@ fn ask_issue(
     out: &mut impl Writer,
     locked: &SessionConfig,
     entry: Option<&str>,
-    ttl_s: u64,
+    minted: &reply::ProviderMint,
+    target: &reply::MintTarget,
+    now_s: u64,
+    requested_ttl_s: u64,
 ) -> Result<(), Full> {
     let Some(entry) = entry.filter(|entry| !entry.is_empty()) else {
         return respond_json(
@@ -721,7 +746,15 @@ fn ask_issue(
             &reply::mint_failed(reply::NO_SESSION_MEMBER_TEXT),
         );
     };
-    let record = match reply::ticket_record(locked) {
+    let ttl_s = minted.expires_at.saturating_sub(now_s).min(requested_ttl_s);
+    if ttl_s == 0 {
+        return respond_json(
+            out,
+            reply::MINT_FAILED_STATUS,
+            &reply::mint_failed("provider mint expired"),
+        );
+    }
+    let record = match reply::ticket_record(locked, minted, target) {
         Ok(record) if u64::try_from(record.len()).is_ok_and(|len| len <= p::MAX_ISSUED_RECORD) => {
             record
         }
@@ -767,20 +800,32 @@ fn ask_entitle(out: &mut impl Writer, entry: &str) -> Result<(), Full> {
 
 /// Core's answer to the issue intent (`I_ISSUED`): the credential and its expiry as the dialect's
 /// ephemeral secret, or the dialect's mint failure when core refused or answered nothing readable.
-fn answer_issued(out: &mut impl Writer, locked: &SessionConfig, bytes: &[u8]) -> Result<(), Full> {
+fn answer_issued(
+    out: &mut impl Writer,
+    minted: &reply::ProviderMint,
+    bytes: &[u8],
+) -> Result<(), Full> {
     match first::<p::IssuedRec>(bytes, t::I_ISSUED) {
-        Some((issued, credential)) if issued.status == 0 => match std::str::from_utf8(credential) {
-            Ok(credential) => respond_json(
-                out,
-                200,
-                &reply::minted_body(credential, issued.expires_at_s, locked),
-            ),
-            Err(_) => respond_json(
-                out,
-                reply::MINT_FAILED_STATUS,
-                &reply::mint_failed("the issued ticket is not text"),
-            ),
-        },
+        Some((issued, credential))
+            if issued.status == 0 && issued.check == CHECK && !credential.is_empty() =>
+        {
+            match std::str::from_utf8(credential) {
+                Ok(credential) => respond_json(
+                    out,
+                    200,
+                    &reply::minted_body(
+                        credential,
+                        issued.expires_at_s.min(minted.expires_at),
+                        &minted.session,
+                    ),
+                ),
+                Err(_) => respond_json(
+                    out,
+                    reply::MINT_FAILED_STATUS,
+                    &reply::mint_failed("the issued ticket is not text"),
+                ),
+            }
+        }
         _ => respond_json(
             out,
             reply::MINT_FAILED_STATUS,
@@ -791,14 +836,17 @@ fn answer_issued(out: &mut impl Writer, locked: &SessionConfig, bytes: &[u8]) ->
 
 /// The session the SDP door's call starts from: the record core handed back with the request (the
 /// one the mint door asked core to keep with the ticket) when there is one, else the section's
-/// session. The plane never asks how the caller was authenticated; a record that does not read as
-/// a session is a malformed request (R_INVALID), not a credential failure.
-fn session_base(record: &[u8], section: &SessionConfig) -> Result<SessionConfig, Fail> {
+/// session. Old-format or unreadable records have no redeemable provider credential (D9105).
+fn session_base(
+    record: &[u8],
+    section: &SessionConfig,
+) -> Result<(SessionConfig, Option<reply::ProviderGrant>), Fail> {
     if record.is_empty() {
-        return Ok(section.clone());
+        return Ok((section.clone(), None));
     }
-    reply::locked_by(record)
-        .map_err(|_| Fail::refused_because(refused::R_INVALID, reply::TICKET_UNREAD_TEXT))
+    reply::TicketRecord::read(record)
+        .map(|record| (record.locked, Some(record.grant)))
+        .map_err(|_| Fail::refused_because(refused::R_EXPIRED, reply::TICKET_UNREAD_TEXT))
 }
 
 impl Streaming {
@@ -813,15 +861,24 @@ impl Streaming {
             .map_err(|reason| Fail::refused_because(refused::R_INVALID, reason))?;
         let entry = self.cfg.session.model.clone();
         match &entry {
-            // The key's grant of the session's model, asked before the mint (a mint routes nowhere).
+            // Nothing is dialled or issued until the caller's grant has been checked.
             Some(entry) => ask_entitle(out, entry)?,
-            None => ask_issue(out, &locked, None, ttl_s)?,
+            None => respond_json(
+                out,
+                reply::MINT_FAILED_STATUS,
+                &reply::mint_failed(reply::NO_SESSION_MEMBER_TEXT),
+            )?,
         }
         Ok(Session {
             state: State::Mint(Box::new(Mint {
                 locked,
                 entry,
                 ttl_s,
+                target: None,
+                status: 0,
+                remote: Vec::new(),
+                minted: None,
+                stage: MintStage::Grant,
             })),
         })
     }
@@ -834,12 +891,22 @@ impl Streaming {
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
         let subject = subject_of(req.identity);
-        let base = session_base(req.ticket_record.get(), &self.cfg.session).inspect_err(|_| {
-            h.log(
-                level::WARN,
-                "the realtime call's ticket could not be read: its record is not a session config",
-            );
-        })?;
+        let (base, grant) =
+            session_base(req.ticket_record.get(), &self.cfg.session).inspect_err(|_| {
+                h.log(
+                    level::WARN,
+                    "the realtime call's ticket could not be redeemed",
+                );
+            })?;
+        if grant
+            .as_ref()
+            .is_some_and(|grant| grant.expires_at <= h.now_s())
+        {
+            return Err(Fail::refused_because(
+                refused::R_EXPIRED,
+                reply::TICKET_UNREAD_TEXT,
+            ));
+        }
         let locked = locked_for(Door::Sdp, &self.cfg, base, None);
         let offer = std::str::from_utf8(body.get())
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
@@ -863,6 +930,7 @@ impl Streaming {
             state: State::Call(Box::new(Call {
                 unit: Unit::open(Door::Sdp, locked.clone()),
                 locked,
+                grant,
                 id,
                 calls: std::sync::Arc::clone(&self.calls),
                 base_path: String::new(),
@@ -936,14 +1004,26 @@ impl Streaming {
         })
     }
 
-    /// A mint door's piece from core: the grant answer, then the ticket core issued.
-    fn piece_mint(m: &Mint, flags: u32, bytes: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
-        if flags & p::P_ENTITLE != 0 {
+    /// Grant, provider mint, then core-sealed issuance. Provider bytes never go to the client.
+    fn piece_mint(
+        m: &mut Mint,
+        from: u32,
+        flags: u32,
+        bytes: &[u8],
+        now_s: u64,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if from == p::FROM_CORE && flags & p::P_ENTITLE != 0 && m.stage == MintStage::Grant {
             let granted = first::<p::EntitleAns>(bytes, t::ENTITLE_ANS)
-                .is_some_and(|(ans, _)| ans.granted == 1);
+                .is_some_and(|(ans, _)| ans.check == CHECK && ans.granted == 1);
             if granted {
-                ask_issue(out, &m.locked, m.entry.as_deref(), m.ttl_s)?;
+                m.stage = MintStage::Upstream;
+                out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
+                if let Some(entry) = &m.entry {
+                    out.put_fact_text(p::W_MODEL, entry)?;
+                }
             } else {
+                m.stage = MintStage::Done;
                 let entry = m.entry.as_deref().unwrap_or_default();
                 let resource = reply::entry_resource(entry);
                 out.put_pod_tail(
@@ -961,8 +1041,63 @@ impl Streaming {
                     &reply::mint_not_granted(entry),
                 )?;
             }
-        } else if flags & p::P_ISSUED != 0 {
-            answer_issued(out, &m.locked, bytes)?;
+        } else if from == p::FROM_CORE && flags & p::P_ISSUED != 0 && m.stage == MintStage::Issue {
+            m.stage = MintStage::Done;
+            let minted = m.minted.take().ok_or_else(internal)?;
+            if minted.expires_at <= now_s {
+                respond_json(
+                    out,
+                    reply::MINT_FAILED_STATUS,
+                    &reply::mint_failed("provider mint expired"),
+                )?;
+            } else {
+                answer_issued(out, &minted, bytes)?;
+            }
+        } else if from == p::FROM_UPSTREAM && m.stage == MintStage::Upstream {
+            if flags & p::P_HEAD != 0 {
+                m.status = read_head(bytes).0;
+            }
+            if flags & p::P_BODY != 0 && (200..300).contains(&m.status) {
+                m.remote.extend_from_slice(bytes);
+            }
+            if flags & (p::P_END | p::P_ERROR) != 0 {
+                m.stage = MintStage::Done;
+                let body = std::mem::take(&mut m.remote);
+                let minted = if flags & p::P_ERROR == 0 && (200..300).contains(&m.status) {
+                    reply::ProviderMint::read(&body, now_s)
+                } else {
+                    Err("the provider did not accept the mint")
+                };
+                match minted {
+                    Ok(minted) => {
+                        let target = m.target.as_ref().ok_or_else(internal)?;
+                        ask_issue(
+                            out,
+                            &m.locked,
+                            m.entry.as_deref(),
+                            &minted,
+                            target,
+                            now_s,
+                            m.ttl_s,
+                        )?;
+                        m.minted = Some(minted);
+                        m.stage = MintStage::Issue;
+                    }
+                    Err(reason) => {
+                        respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(reason))?
+                    }
+                }
+            }
+        } else if from == p::FROM_CORE
+            && flags & p::P_EXHAUSTED != 0
+            && m.stage == MintStage::Upstream
+        {
+            m.stage = MintStage::Done;
+            respond_json(
+                out,
+                reply::MINT_FAILED_STATUS,
+                &reply::mint_failed("no provider accepted the mint"),
+            )?;
         }
         Ok(())
     }
@@ -1007,7 +1142,11 @@ impl Streaming {
                     &p::UpNew {
                         exchange: CALL_EXCHANGE,
                         carrier: p::CARRIER_HTTP,
-                        outbound: p::OUTBOUND_DEFAULT,
+                        outbound: if call.grant.is_some() {
+                            p::OUTBOUND_NONE
+                        } else {
+                            p::OUTBOUND_DEFAULT
+                        },
                         _r: 0,
                     },
                 )?;
@@ -1018,6 +1157,11 @@ impl Streaming {
                     crate::door::CALLS_PATH
                 ));
                 out.put_text(gt::H_PATH, &path)?;
+                if let Some(grant) = &call.grant {
+                    let bearer =
+                        crate::cold::words(format_args!("Bearer {}", grant.provider_secret));
+                    out.put_pair(gt::PAIR, "authorization", bearer.as_bytes())?;
+                }
                 out.put_pair(gt::PAIR, "content-type", reply::CALL_FORM_TYPE.as_bytes())?;
                 out.put(t::UP_BODY, &form)?;
                 out.put(t::UP_END, &[])?;
@@ -1328,7 +1472,7 @@ impl Plane for Streaming {
 
     fn upstream(
         &self,
-        _h: &Host,
+        h: &Host,
         s: &mut Session,
         target: &p::Target<'_>,
         out: &mut Out<'_>,
@@ -1336,7 +1480,7 @@ impl Plane for Streaming {
         let door = match &s.state {
             State::Live(live) => live.door,
             State::Call(_) => Door::Sdp,
-            State::Mint(_) => return Err(Fail::unsupported()),
+            State::Mint(_) => Door::Mint,
         };
         if decline_foreign(door, target.dialect.get(), out)? {
             return Ok(());
@@ -1367,6 +1511,18 @@ impl Plane for Streaming {
                 Ok(())
             }
             State::Call(call) => {
+                if let Some(grant) = &call.grant {
+                    if grant.expires_at <= h.now_s()
+                        || grant.target.provider != target.provider.get()
+                        || grant.target.upstream != target.upstream.get()
+                        || grant.target.base_path != target.base_path.get()
+                    {
+                        return Err(Fail::refused_because(
+                            refused::R_EXPIRED,
+                            reply::TICKET_UNREAD_TEXT,
+                        ));
+                    }
+                }
                 call.base_path = crate::cold::owned(target.base_path.get());
                 // Exchange 0 is the RTC leg busbar dials, mirroring the browser's accepted leg.
                 out.put_pod(
@@ -1379,7 +1535,42 @@ impl Plane for Streaming {
                 out.put_pair(gt::PAIR, "mirror", CLIENT_EXCHANGE.to_string().as_bytes())?;
                 Ok(())
             }
-            State::Mint(_) => Err(Fail::unsupported()),
+            State::Mint(m) => {
+                if m.stage != MintStage::Upstream {
+                    return Err(internal());
+                }
+                let wire = Some(target.model.get()).filter(|model| !model.is_empty());
+                m.locked = self.cfg.wire_session(std::mem::take(&mut m.locked), wire);
+                m.target = Some(reply::MintTarget {
+                    provider: crate::cold::owned(target.provider.get()),
+                    upstream: crate::cold::owned(target.upstream.get()),
+                    base_path: crate::cold::owned(target.base_path.get()),
+                });
+                m.status = 0;
+                m.remote.clear();
+                out.put_pod(
+                    t::UP_CARRIER,
+                    &p::UpCarrier {
+                        carrier: p::CARRIER_HTTP,
+                        outbound: p::OUTBOUND_DEFAULT,
+                    },
+                )?;
+                out.put_text(gt::H_METHOD, "POST")?;
+                let path = crate::cold::words(format_args!(
+                    "{}{}",
+                    target.base_path.get().trim_end_matches('/'),
+                    Door::Mint.pattern()
+                ));
+                out.put_text(gt::H_PATH, &path)?;
+                out.put_pair(
+                    gt::PAIR,
+                    "content-type",
+                    reply::JSON_CONTENT_TYPE.as_bytes(),
+                )?;
+                out.put(t::UP_BODY, &reply::mint_request(&m.locked, m.ttl_s))?;
+                out.put(t::UP_END, &[])?;
+                Ok(())
+            }
         }
     }
 
@@ -1395,8 +1586,23 @@ impl Plane for Streaming {
     ) -> Result<(), Fail> {
         let bytes = bytes.get();
         match &mut s.state {
-            State::Mint(m) => Self::piece_mint(m, flags, bytes, out),
-            State::Call(call) => self.piece_call(call, from, exchange, flags, bytes, out),
+            State::Mint(m) => Self::piece_mint(m, from, flags, bytes, h.now_s(), out),
+            State::Call(call) => {
+                if from == p::FROM_CORE
+                    && exchange == RTC_EXCHANGE
+                    && flags & p::P_RENDEZVOUS != 0
+                    && call
+                        .grant
+                        .as_ref()
+                        .is_some_and(|grant| grant.expires_at <= h.now_s())
+                {
+                    return Err(Fail::refused_because(
+                        refused::R_EXPIRED,
+                        reply::TICKET_UNREAD_TEXT,
+                    ));
+                }
+                self.piece_call(call, from, exchange, flags, bytes, out)
+            }
             State::Live(live) => self.piece_live(h, live, from, flags, bytes, out),
         }
     }
@@ -1484,7 +1690,27 @@ mod root_term {
         cfg.session.model = Some("voice-eu".to_owned());
         let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
         let mut out = Reply::new();
-        assert!(ask_issue(&mut out, &locked, Some("voice-eu"), reply::TTL_SECS).is_ok());
+        let minted = reply::ProviderMint {
+            value: "ek_provider_fixture".to_owned(),
+            expires_at: 1_800_000_000,
+            session: locked.ga_session(),
+        };
+        let target = reply::MintTarget {
+            provider: "rt".to_owned(),
+            upstream: "rt-upstream".to_owned(),
+            base_path: String::new(),
+        };
+        assert!(ask_issue(
+            &mut out,
+            &locked,
+            Some("voice-eu"),
+            &minted,
+            &target,
+            1_799_999_400,
+            reply::TTL_SECS
+        )
+        .is_ok());
+
         let intent = Records::new(out.as_bytes())
             .filter_map(Result::ok)
             .find(|rec| rec.tag == t::I_ISSUE_FOR_RESOURCE)
