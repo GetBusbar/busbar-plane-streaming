@@ -108,11 +108,16 @@ impl Calls {
         true
     }
 
-    /// The provider named busbar's call `call` `upstream`.
-    pub fn named(&mut self, call: &str, upstream: &str) {
-        if let Some(row) = self.rows.get_mut(call) {
-            row.upstream = Some(crate::cold::owned(upstream));
+    /// Associate `upstream` with a live call that its owner can attach to.
+    pub fn named(&mut self, call: &str, upstream: &str, now_ms: u64) -> bool {
+        let Some(row) = self.rows.get_mut(call) else {
+            return false;
+        };
+        if row.owner.is_empty() || now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS {
+            return false;
         }
+        row.upstream = Some(crate::cold::owned(upstream));
+        true
     }
 
     /// The provider's call busbar's call `call` resolves to, when `call` is live at `now_ms` and
