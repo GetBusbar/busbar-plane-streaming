@@ -281,14 +281,39 @@ fn the_dropped_facts_of_the_translated_pair_name_a_documentation_line_and_an_aud
         .expect("a tool call on a telephony session is filtered, and the case says so");
     assert_eq!(tool.doc, "docs/voice.md");
     assert_eq!(tool.audit, "streams.response_unrepresentable");
-    let relayed = case
+    // The bridged pairs drop exactly the tool result: the case answers the call id its own scripted member
+    // issues, which the bridge never asked the caller about (it relays the other dialect's id), so the
+    // answer is a loss with one request row (XD-DEGRADED-CHECK holds the rows to these entries).
+    let socket: BTreeSet<(&str, &str, &str, &str)> = case
         .dropped
         .iter()
         .filter(|d| d.caller != "twilio_media_streams")
-        .count();
+        .map(|d| {
+            (
+                d.fact.as_str(),
+                d.caller.as_str(),
+                d.upstream.as_str(),
+                d.audit.as_str(),
+            )
+        })
+        .collect();
     assert_eq!(
-        relayed, 0,
-        "neither a relayed pair nor the bridged pair drops anything this case sends"
+        socket,
+        BTreeSet::from([
+            (
+                "tool_result",
+                "openai_realtime",
+                "gemini_live",
+                "streams.request_unrepresentable"
+            ),
+            (
+                "tool_result",
+                "gemini_live",
+                "openai_realtime",
+                "streams.request_unrepresentable"
+            ),
+        ]),
+        "a relayed pair drops nothing this case sends; a bridged pair drops only the unanswerable tool result"
     );
     assert_eq!(
         case.units
