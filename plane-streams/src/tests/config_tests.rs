@@ -96,7 +96,7 @@ fn the_strict_key_lists_are_the_session_objects_own_members() {
         sorted(SESSION_KEYS)
     );
     let server = IrVad::ServerVad {
-        threshold: 0.5,
+        threshold: crate::codec::ir::config::default_threshold(),
         prefix_padding_ms: 1,
         silence_duration_ms: 1,
         create_response: true,

@@ -53,7 +53,7 @@ fn locked_sessions() -> Vec<SessionConfig> {
             input_audio_format: Some(AudioFormat::G711Ulaw),
             output_audio_format: Some(AudioFormat::G711Ulaw),
             turn_detection: Some(Some(IrVad::ServerVad {
-                threshold: 0.5,
+                threshold: crate::codec::ir::config::default_threshold(),
                 prefix_padding_ms: 300,
                 silence_duration_ms: 500,
                 create_response: true,

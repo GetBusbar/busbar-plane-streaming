@@ -698,8 +698,11 @@ fn object(b: &[u8], open: usize, node: &Node, proto: bool, out: &mut Vec<u8>) ->
         each_member(b, open, |key, m| {
             if named(key, proto, c.key) {
                 written = true;
-                asked =
-                    asked.min(serde_json::from_slice::<u64>(&b[m.at..m.end]).unwrap_or(c.ceiling));
+                let cap = std::str::from_utf8(&b[m.at..m.end])
+                    .ok()
+                    .and_then(crate::codec::ir::codec::peek::decimal::Decimal::parse)
+                    .and_then(|n| n.as_u64());
+                asked = asked.min(cap.unwrap_or(c.ceiling));
             }
             Ok::<(), Unmeterable>(())
         })?

@@ -169,7 +169,7 @@ fn the_vad_knobs_gemini_cannot_carry_are_named() {
     };
     assert!(gemini_dropped_vad(&server(default_threshold(), true, None)).is_empty());
     assert_eq!(
-        gemini_dropped_vad(&server(0.9, false, Some(1000))),
+        gemini_dropped_vad(&server("0.9".parse().unwrap(), false, Some(1000))),
         ["threshold", "create_response", "idle_timeout_ms"]
     );
     let semantic = SessionConfig {
@@ -211,4 +211,75 @@ fn seam_gemini_reports_explicit_defaults_but_never_implicit_defaults() {
     );
     let implicit: crate::config::StreamsCfg = serde_json::from_str(r#"{"session":{}}"#).unwrap();
     assert_eq!(gemini_dropped_vad(&implicit.session), Vec::<&str>::new());
+}
+
+#[test]
+fn gemini_checks_its_signed_vad_durations_at_admission() {
+    for key in ["prefix_padding_ms", "silence_duration_ms"] {
+        let cfg = |n| {
+            serde_json::from_value::<SessionConfig>(serde_json::json!({
+                "turn_detection":{"type":"server_vad",(key):n}
+            }))
+            .unwrap()
+        };
+        let limit = i32::MAX as u32;
+        let valid = cfg(limit);
+        assert!(valid.validate_gemini().is_ok());
+        let field = if key == "prefix_padding_ms" {
+            "prefixPaddingMs"
+        } else {
+            "silenceDurationMs"
+        };
+        assert_eq!(
+            setup_from_session_config(&valid)["setup"]["realtimeInputConfig"]
+                ["automaticActivityDetection"][field],
+            limit
+        );
+        let invalid = cfg(limit + 1);
+        assert!(invalid.validate_gemini().unwrap_err().contains(key));
+        assert!(invalid.validate_openai().is_ok());
+    }
+}
+
+#[test]
+fn locked_vad_thresholds_survive_settings_mint_and_projection() {
+    for (raw, equivalent, different) in [
+        ("0.99999999", "99999999e-8", "1.0"),
+        ("0.50000000000000000001", "50000000000000000001e-20", "0.5"),
+        ("0.000000001", "1e-9", "0"),
+    ] {
+        let settings = format!(
+            r#"{{"session":{{"turn_detection":{{"type":"server_vad","threshold":{raw}}}}}}}"#
+        );
+        let session = crate::settings::read(settings.as_bytes())
+            .unwrap()
+            .cfg
+            .session;
+        assert!(session.validate_openai().is_ok());
+        let value = session.ga_session();
+        let held = value["audio"]["input"]["turn_detection"]["threshold"]
+            .as_number()
+            .unwrap();
+        assert!(Decimal::equivalent(held, &raw.parse().unwrap()));
+        let request = |n| {
+            format!(
+                r#"{{"session":{{"audio":{{"input":{{"turn_detection":{{"threshold":{n}}}}}}}}}}}"#
+            )
+        };
+        for n in [raw, equivalent] {
+            assert!(
+                crate::reply::mint_ttl(request(n).as_bytes(), &session).is_ok(),
+                "{n}"
+            );
+        }
+        assert!(
+            crate::reply::mint_ttl(request(different).as_bytes(), &session).is_err(),
+            "{different}"
+        );
+    }
+    for outside in ["1.00000000000000000001", "-1e-999"] {
+        let raw = format!(r#"{{"turn_detection":{{"type":"server_vad","threshold":{outside}}}}}"#);
+        let cfg: SessionConfig = serde_json::from_str(&raw).unwrap();
+        assert!(cfg.validate_openai().unwrap_err().contains("threshold"));
+    }
 }
