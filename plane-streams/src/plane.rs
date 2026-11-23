@@ -56,6 +56,10 @@ use crate::settings;
 /// `check` accepts: the canonical section and the older ones `open` converts.
 const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
+/// Engine OUTPUT-GATE additive ABI flag, kinds/plane.rs: RQ_OUTPUT = 8.
+/// Like D_SESSION_CEILING_S, read the assigned bit against the older pinned SDK.
+const RQ_OUTPUT: u32 = 8;
+
 /// The per-session fee unit: a count of 0 or 1, reported 1 once the far end first answers the session.
 pub const PER_SESSION: &str = meta::CLASS_SESSION;
 
@@ -917,7 +921,8 @@ impl Streaming {
                 reply::TICKET_UNREAD_TEXT,
             ));
         }
-        let locked = locked_for(Door::Sdp, &self.cfg, base, None);
+        let mut locked = locked_for(Door::Sdp, &self.cfg, base, None);
+        locked.output_transcription = req.flags & RQ_OUTPUT != 0;
         let offer = std::str::from_utf8(body.get())
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
         let random = h.random::<16>().map_err(|_| internal())?;
@@ -979,7 +984,8 @@ impl Streaming {
         } else {
             None
         };
-        let locked = locked_for(door, &self.cfg, self.cfg.session.clone(), None);
+        let mut locked = locked_for(door, &self.cfg, self.cfg.session.clone(), None);
+        locked.output_transcription = req.flags & RQ_OUTPUT != 0;
         if door == Door::Gemini {
             if let Err(why) = locked.validate_gemini() {
                 return Err(Fail::refused_because(refused::R_CONFIG, why.to_owned()));
@@ -1500,6 +1506,20 @@ impl Plane for Streaming {
             State::Call(_) => Door::Sdp,
             State::Mint(_) => Door::Mint,
         };
+        let gated = match &s.state {
+            State::Live(live) => live.locked.output_transcription,
+            State::Call(call) => call.locked.output_transcription,
+            State::Mint(_) => false,
+        };
+        // An unstated dialect establishes no transcription capability. Both supported
+        // dialects supply output transcripts: OpenAI intrinsically, Gemini by the forced
+        // setup setting. A provider unable to honor that setup must refuse the session.
+        if gated && door.provider() != Some(target.dialect.get()) {
+            return Err(Fail::refused_because(
+                refused::R_UNSUPPORTED,
+                "the gated voice session requires a far end with output transcription",
+            ));
+        }
         if decline_foreign(door, target.dialect.get(), out)? {
             return Ok(());
         }

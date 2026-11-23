@@ -200,6 +200,11 @@ pub struct SessionConfig {
     /// OpenAI Realtime `truncation` limit, the Gemini Live `contextWindowCompression` trigger).
     #[serde(skip)]
     pub context_window_tokens: Option<u32>,
+    /// Core attached an output gate to this request. This is runtime authority, never a
+    /// caller session key or a ticket claim. OpenAI audio responses always carry transcripts;
+    /// Gemini requires the explicit setup member emitted below.
+    #[serde(skip)]
+    pub output_transcription: bool,
 }
 
 impl SessionConfig {
@@ -438,6 +443,9 @@ pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> serde_json::Valu
             format!("models/{model}")
         };
         setup.insert("model".into(), json!(model));
+    }
+    if cfg.output_transcription {
+        setup.insert("outputAudioTranscription".into(), json!({}));
     }
     let mut gc = serde_json::Map::new();
     if !cfg.modalities.is_empty() {
