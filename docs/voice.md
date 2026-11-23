@@ -438,9 +438,9 @@ Realtime is asked to).
 The member's output is synthesized as Live server messages: model audio and text as
 `serverContent.modelTurn` parts, transcripts as `serverContent.inputTranscription` and (when the
 caller's setup asked for `outputAudioTranscription`) `serverContent.outputTranscription`, the
-member's detection hearing the caller over a response as `serverContent.interrupted` (what the
-cancelled response still says is not sent), a completed function call as `toolCall` (counted as one
-tool call at the member), and each `response.done` as `serverContent.turnComplete` with its usage as
+member's detection hearing the caller as `serverContent.interrupted` (the caller stops playing the
+model; what a response still in progress says is not sent), a completed function call as `toolCall`
+once, at the end of its arguments (counted as one tool call at the member), and each `response.done` as `serverContent.turnComplete` with its usage as
 `usageMetadata`. A response that ended in a function call reports its `usageMetadata` alone: the turn
 continues with the caller's `toolResponse`. Usage is billed at each `response.done`.
 

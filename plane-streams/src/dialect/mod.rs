@@ -137,9 +137,9 @@ use openai_realtime::read::down as member_reader;
 #[derive(Debug)]
 pub(crate) enum Bridge {
     /// An OpenAI Realtime caller on a Gemini Live member.
-    Realtime(Duplex),
+    Realtime(Box<Duplex>),
     /// A Gemini Live caller on an OpenAI Realtime member.
-    Live(LiveDuplex),
+    Live(Box<LiveDuplex>),
 }
 
 macro_rules! either {
@@ -275,12 +275,12 @@ impl crate::plane::Unit {
         use crate::codec::ir::codec::{gemini::GeminiLiveCodec, OpenAiRealtimeCodec};
         use crate::session_unit::SessionUnit;
         match far {
-            Door::Gemini if door == Door::Realtime => {
-                Self::Translated(Box::new(Bridge::Realtime(Duplex::new(locked, limits))))
-            }
-            Door::Realtime if door == Door::Gemini => {
-                Self::Translated(Box::new(Bridge::Live(LiveDuplex::new(locked, limits))))
-            }
+            Door::Gemini if door == Door::Realtime => Self::Translated(Box::new(Bridge::Realtime(
+                Box::new(Duplex::new(locked, limits)),
+            ))),
+            Door::Realtime if door == Door::Gemini => Self::Translated(Box::new(Bridge::Live(
+                Box::new(LiveDuplex::new(locked, limits)),
+            ))),
             Door::Gemini => {
                 let mut unit = SessionUnit::open_for(GeminiLiveCodec, locked, door);
                 unit.set_carrier_limits(limits);
