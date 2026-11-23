@@ -3,7 +3,7 @@
 
 //! The meter's frame reads answer as the whole-frame reads they stand in for: the base64 length is
 
-use super::peek::{base64_len, head_of, member, Head, Lite, MAX_LITE_NODES};
+use super::peek::{base64_len, head_of, member, Head, Lite, Spelled, MAX_LITE_NODES};
 use serde_json::Value;
 
 /// The string member `key` of `v`, as a whole-frame read answers it; empty where there is none.
@@ -246,6 +246,22 @@ fn the_member_read_answers_what_a_whole_frame_read_answers_for_that_member() {
                     "{shown} / {key}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn bounded_spelling_preserves_compact_json_prefixes() {
+    for json in [
+        serde_json::json!(["é😀", "more", {"stop": true}]),
+        serde_json::json!({"z": null, "b": "é\n\t😀\u{1f}\\\"", "a": [1, 2]}),
+    ] {
+        let full = serde_json::to_string(&json).expect("compact JSON");
+        let arena = bumpalo::Bump::new();
+        let value = Lite::read_in(full.as_bytes(), &arena).expect("read compact JSON");
+        for limit in 0..=full.chars().count() + 1 {
+            let prefix: String = full.chars().take(limit).collect();
+            assert_eq!(Spelled(&value, limit).to_string(), prefix, "limit {limit}");
         }
     }
 }

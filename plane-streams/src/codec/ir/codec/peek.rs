@@ -217,6 +217,9 @@ fn spell(v: &Lite<'_>, w: &mut Cut<'_, '_>) -> fmt::Result {
         Lite::Arr(items) => {
             w.write_char('[')?;
             for (i, item) in items.iter().enumerate() {
+                if w.left == 0 {
+                    return Ok(());
+                }
                 if i > 0 {
                     w.write_char(',')?;
                 }
@@ -230,7 +233,7 @@ fn spell(v: &Lite<'_>, w: &mut Cut<'_, '_>) -> fmt::Result {
             }
             w.write_char('{')?;
             let mut prev: Option<&str> = None;
-            loop {
+            while w.left > 0 {
                 // The least name past `prev`, and the last member written under it.
                 let mut next: Option<(&str, &Lite<'_>)> = None;
                 for (k, value) in members.iter() {
@@ -252,9 +255,6 @@ fn spell(v: &Lite<'_>, w: &mut Cut<'_, '_>) -> fmt::Result {
                 spell_str(k, w)?;
                 w.write_char(':')?;
                 spell(value, w)?;
-                if w.left == 0 {
-                    return Ok(());
-                }
                 prev = Some(k);
             }
             w.write_char('}')
@@ -266,28 +266,22 @@ fn spell(v: &Lite<'_>, w: &mut Cut<'_, '_>) -> fmt::Result {
 fn spell_str(s: &str, w: &mut Cut<'_, '_>) -> fmt::Result {
     use fmt::Write as _;
     w.write_char('"')?;
-    let mut from = 0;
-    for (i, b) in s.bytes().enumerate() {
-        let escape = match b {
-            b'"' => "\\\"",
-            b'\\' => "\\\\",
-            0x08 => "\\b",
-            0x09 => "\\t",
-            0x0a => "\\n",
-            0x0c => "\\f",
-            0x0d => "\\r",
-            0x00..=0x1f => "",
-            _ => continue,
-        };
-        w.write_str(&s[from..i])?;
-        if escape.is_empty() {
-            write!(w, "\\u00{b:02x}")?;
-        } else {
-            w.write_str(escape)?;
+    for c in s.chars() {
+        if w.left == 0 {
+            return Ok(());
         }
-        from = i + 1;
+        match c {
+            '"' => w.write_str("\\\"")?,
+            '\\' => w.write_str("\\\\")?,
+            '\u{08}' => w.write_str("\\b")?,
+            '\t' => w.write_str("\\t")?,
+            '\n' => w.write_str("\\n")?,
+            '\u{0c}' => w.write_str("\\f")?,
+            '\r' => w.write_str("\\r")?,
+            '\u{00}'..='\u{1f}' => write!(w, "\\u00{:02x}", u32::from(c))?,
+            _ => w.write_char(c)?,
+        }
     }
-    w.write_str(&s[from..])?;
     w.write_char('"')
 }
 
