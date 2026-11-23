@@ -90,7 +90,7 @@ fn a_gemini_session_cut_at_its_ceiling_is_told_go_away_now() {
 }
 
 #[test]
-fn realtime_input_audio_counts_each_blob_at_its_stated_rate() {
+fn realtime_input_audio_counts_the_dedicated_blob_or_first_legacy_chunk() {
     let payload = b"pretend-uplink-audio-bytes";
 
     assert_eq!(
@@ -99,12 +99,14 @@ fn realtime_input_audio_counts_each_blob_at_its_stated_rate() {
             { "mimeType": "audio/pcm;rate=24000", "data": b64(b"b") },
             { "mimeType": "image/png", "data": b64(b"c") }
         ] } })),
-        vec![
-            (Some(AudioFormat::Pcm16At16k), payload.len()),
-            (Some(AudioFormat::Pcm16), 1)
-        ],
-        "each audio chunk at its own rate; a non-audio chunk is not audio"
+        vec![(Some(AudioFormat::Pcm16At16k), payload.len())]
     );
+
+    assert!(up(&json!({ "realtimeInput": { "mediaChunks": [
+        { "mimeType": "image/png", "data": b64(b"frame") },
+        { "mimeType": "audio/pcm;rate=24000", "data": b64(payload) }
+    ] } }))
+    .is_empty());
 
     assert_eq!(
         up(
