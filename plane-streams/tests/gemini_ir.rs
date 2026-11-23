@@ -342,3 +342,20 @@ fn empty_gemini_blobs_preserve_their_shape_and_sibling_facts() {
         }
     }
 }
+
+#[test]
+fn staged_gemini_usage_accepts_only_counts_that_fit_the_wire_type() {
+    let arena = Bump::new();
+    for metadata in [
+        json!({"responseTokenCount":2147483648u64}),
+        json!({"promptTokensDetails":[{"modality":"AUDIO", "tokenCount":2147483648u64}]}),
+    ] {
+        let frame = serde_json::to_vec(&json!({"usageMetadata":metadata})).unwrap();
+        assert!(gemini_live::read::down(&frame, &arena).is_none());
+    }
+    let frame = br#"{"usageMetadata":{"responseTokenCount":2147483647.0}}"#;
+    let read = gemini_live::read::down(frame, &arena).unwrap();
+    assert!(
+        matches!(read.event.kind, Down::Batch([Down::Usage(u)]) if u.text_out == i32::MAX as u64)
+    );
+}

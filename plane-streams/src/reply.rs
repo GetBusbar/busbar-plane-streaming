@@ -80,7 +80,13 @@ impl MintRequest {
 
     pub fn validate_session(&self, locked: &SessionConfig) -> Result<(), &'static str> {
         if let Some(session) = &self.session {
-            if !session.is_empty() && !said_by(session, &locked.ga_session()) {
+            if !session.is_empty()
+                && !said_by(
+                    session,
+                    &locked.ga_session(),
+                    &["audio", "input", "turn_detection", "threshold"],
+                )
+            {
                 return Err(MINT_SESSION_CONFLICT_TEXT);
             }
         }
@@ -92,11 +98,18 @@ impl MintRequest {
 fn said_by(
     asked: &serde_json::Map<String, serde_json::Value>,
     locked: &serde_json::Map<String, serde_json::Value>,
+    threshold_path: &[&str],
 ) -> bool {
     asked.iter().all(|(key, value)| {
         locked.get(key).is_some_and(|held| match (value, held) {
             (serde_json::Value::Object(asked), serde_json::Value::Object(held)) => {
-                said_by(asked, held)
+                let tail = threshold_path.strip_prefix(&[key.as_str()]).unwrap_or(&[]);
+                said_by(asked, held, tail)
+            }
+            (serde_json::Value::Number(asked), serde_json::Value::Number(held))
+                if threshold_path == [key.as_str()] =>
+            {
+                crate::codec::ir::codec::peek::decimal::Decimal::equivalent(asked, held)
             }
             _ => value == held,
         })
@@ -443,7 +456,7 @@ impl std::fmt::Debug for ProviderGrant {
 
 impl TicketRecord {
     pub fn read(bytes: &[u8]) -> Result<Self, &'static str> {
-        // Decode through Value for the locked session's tagged floating-point VAD settings.
+        // Decode through Value for the locked session's tagged VAD settings.
         let mut ticket: Self = serde_json::from_slice::<serde_json::Value>(bytes)
             .and_then(serde_json::from_value)
             .map_err(|_| TICKET_UNREAD_TEXT)?;

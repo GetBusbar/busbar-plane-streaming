@@ -7,6 +7,9 @@
 //! arrays and escaped strings are laid out there in one block, and the arena is released when
 //! the read is dropped. Nothing is kept from one frame to the next, on a thread or anywhere else.
 
+#[path = "decimal.rs"]
+pub(crate) mod decimal;
+
 use bumpalo::Bump;
 use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
@@ -33,39 +36,45 @@ pub enum Lite<'a> {
     Null,
     /// A boolean.
     Bool(bool),
-    /// A number, where the reader hands it as one (a reader with `serde_json/arbitrary_precision`
-    /// hands it as its one-member token object instead: [`Lite::as_number`] reads both).
-    Num(Num),
+    /// A JSON number, including the exact digits produced by the arbitrary-precision reader.
+    Num(Num<'a>),
 }
 
 /// A number a reader handed as one, as the `serde_json::Number` it would read it into holds it.
 #[derive(Debug, Clone, Copy)]
-pub enum Num {
+pub enum Num<'a> {
     /// A whole number of no sign.
     Unsigned(u64),
     /// A whole number that may be negative.
     Signed(i64),
     /// A finite float.
     Float(f64),
+    /// Exact digits of a JSON number, supplied by the parser.
+    Decimal(&'a str),
 }
 
-impl Num {
+impl Num<'_> {
     /// `serde_json::Number`'s `as_u64` and `as_f64` of this number.
     fn readings(self) -> (Option<u64>, Option<f64>) {
         match self {
             Num::Unsigned(u) => (Some(u), Some(u as f64)),
             Num::Signed(i) => (u64::try_from(i).ok(), Some(i as f64)),
             Num::Float(f) => (None, Some(f)),
+            Num::Decimal(raw) => (
+                raw.parse().ok(),
+                raw.parse::<f64>().ok().filter(|f| f.is_finite()),
+            ),
         }
     }
 }
 
-impl fmt::Display for Num {
+impl fmt::Display for Num<'_> {
     /// As `serde_json::Number` prints it.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Num::Unsigned(u) => write!(f, "{u}"),
             Num::Signed(i) => write!(f, "{i}"),
+            Num::Decimal(raw) => f.write_str(raw),
             Num::Float(x) => match serde_json::Number::from_f64(x) {
                 Some(n) => write!(f, "{n}"),
                 None => f.write_str("null"),
@@ -141,37 +150,18 @@ impl<'a> Lite<'a> {
         }
     }
 
-    /// The two readings a whole-frame `serde_json::Value` read gives this value as a number
-    /// (`as_u64`, `as_f64`); `None` when it is no number. A reader with
-    /// `serde_json/arbitrary_precision` hands a number as its one-member token object, whose
-    /// digits are read here as that feature's `Number` reads them.
+    /// The unsigned integer and floating-point readings of a JSON number.
     #[must_use]
     pub fn as_number(&self) -> Option<(Option<u64>, Option<f64>)> {
         match self {
             Lite::Num(n) => Some(n.readings()),
-            _ => self.token_digits().map(|digits| {
-                (
-                    digits.parse::<u64>().ok(),
-                    digits.parse::<f64>().ok().filter(|f| f.is_finite()),
-                )
-            }),
-        }
-    }
-
-    /// The digits of a number an `arbitrary_precision` reader handed as its token object.
-    fn token_digits(&self) -> Option<&str> {
-        match self {
-            Lite::Obj(members) => match members.first() {
-                Some((k, Lite::Str(digits))) if k == NUMBER_TOKEN => Some(digits.as_ref()),
-                _ => None,
-            },
             _ => None,
         }
     }
 }
 
 /// The member name `serde_json/arbitrary_precision` hands a number under, as a one-member object.
-const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+pub(super) const NUMBER_TOKEN: &str = "$serde_json::private::Number";
 
 /// A value as a whole-frame `serde_json::Value` read would print it (compact; an object's members
 /// in name order, the last one written under each name), cut at `.1` characters: the spelling a
@@ -228,9 +218,6 @@ fn spell(v: &Lite<'_>, w: &mut Cut<'_, '_>) -> fmt::Result {
             w.write_char(']')
         }
         Lite::Obj(members) => {
-            if let Some(digits) = v.token_digits() {
-                return w.write_str(digits);
-            }
             w.write_char('{')?;
             let mut prev: Option<&str> = None;
             while w.left > 0 {
@@ -388,14 +375,57 @@ impl<'a> Visitor<'a> for LiteVisitor<'_, 'a> {
     fn visit_map<A: MapAccess<'a>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         self.spend::<A::Error>()?;
         let mut members = bumpalo::collections::Vec::new_in(self.0.arena);
-        while let Some(k) = map.next_key_seed(self.0)? {
-            let Lite::Str(k) = k else {
-                return Err(A::Error::custom("a member name that is not a string"));
-            };
-            let v = map.next_value_seed(self.0)?;
-            members.push((k, v));
+        while let Some(key) = map.next_key_seed(ObjectKey(self.0))? {
+            let value = map.next_value_seed(self.0)?;
+            match key {
+                Some(name) => members.push((name, value)),
+                None => match value {
+                    Lite::Str(Cow::Borrowed(digits)) if members.is_empty() => {
+                        return Ok(Lite::Num(Num::Decimal(digits)));
+                    }
+                    _ => return Err(A::Error::custom("invalid JSON parser number token")),
+                },
+            }
         }
         Ok(Lite::Obj(members.into_bump_slice()))
+    }
+}
+
+/// Ask the JSON parser for an optional map key to distinguish a source object from its
+/// arbitrary-precision number adapter. serde_json's MapKey wraps every wire key in Some,
+/// including a literal or escaped spelling of NUMBER_TOKEN. Its NumberFieldDeserializer
+/// delivers the internal marker directly as a borrowed string.
+struct ObjectKey<'b, 'a>(LiteSeed<'b, 'a>);
+
+impl<'a> DeserializeSeed<'a> for ObjectKey<'_, 'a> {
+    type Value = Option<Cow<'a, str>>;
+
+    fn deserialize<D: Deserializer<'a>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_option(self)
+    }
+}
+
+impl<'a> Visitor<'a> for ObjectKey<'_, 'a> {
+    type Value = Option<Cow<'a, str>>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object key or an internal number token")
+    }
+
+    fn visit_some<D: Deserializer<'a>>(self, de: D) -> Result<Self::Value, D::Error> {
+        match self.0.deserialize(de)? {
+            Lite::Str(key) => Ok(Some(key)),
+            _ => Err(D::Error::custom("a member name that is not a string")),
+        }
+    }
+
+    fn visit_borrowed_str<E: Error>(self, marker: &'a str) -> Result<Self::Value, E> {
+        spend::<E>(self.0.budget)?;
+        if marker == NUMBER_TOKEN {
+            Ok(None)
+        } else {
+            Err(E::custom("unrecognized JSON parser token"))
+        }
     }
 }
 

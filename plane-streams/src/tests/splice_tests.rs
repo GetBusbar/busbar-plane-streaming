@@ -561,3 +561,19 @@ fn gemini_drain_notice_preserves_millisecond_precision() {
         assert_eq!(value["goAway"]["timeLeft"], expected);
     }
 }
+
+#[test]
+fn whole_decimal_response_caps_keep_the_callers_lower_ceiling() {
+    for (raw, expected) in [
+        ("64.0", 64),
+        ("64e0", 64),
+        ("640e-1", 64),
+        ("64.00000000000000000001", 512),
+        ("0e8", 1),
+        ("1e999999999999999999999", 512),
+    ] {
+        let frame =
+            format!(r#"{{"type":"response.create","response":{{"max_output_tokens":{raw}}}}}"#);
+        assert_eq!(asked(frame.as_bytes(), 512), expected, "{raw}");
+    }
+}

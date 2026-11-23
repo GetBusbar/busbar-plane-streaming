@@ -95,9 +95,8 @@ fn billed_count<'l, 'a>(
 ) -> Result<u64, Unreadable<'l, 'a>> {
     match proto_value(object, &[camel, snake])? {
         None => Ok(0),
-        Some(value) => {
-            crate::codec::ir::usage::read_count_u64(value).ok_or(Unreadable::NotCount(camel, value))
-        }
+        Some(value) => crate::codec::ir::usage::read_gemini_count(value)
+            .ok_or(Unreadable::NotCount(camel, value)),
     }
 }
 

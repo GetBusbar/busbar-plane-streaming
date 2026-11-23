@@ -265,3 +265,23 @@ fn bounded_spelling_preserves_compact_json_prefixes() {
         }
     }
 }
+
+#[test]
+fn only_the_parser_can_supply_exact_number_digits() {
+    use super::peek::Num;
+
+    let source = serde_json::to_vec(&std::collections::BTreeMap::from([(
+        super::peek::NUMBER_TOKEN,
+        "17",
+    )]))
+    .unwrap();
+    let object = Lite::read(&source).unwrap();
+    assert!(matches!(object, Lite::Obj(_)));
+    assert!(object.as_number().is_none());
+    assert!(crate::codec::ir::usage::read_count_u64(&object).is_none());
+    assert_eq!(object.str_at(super::peek::NUMBER_TOKEN), "17");
+
+    let number = Lite::read(b"17.00").unwrap();
+    assert!(matches!(number, Lite::Num(Num::Decimal("17.00"))));
+    assert_eq!(crate::codec::ir::usage::read_count_u64(&number), Some(17));
+}
