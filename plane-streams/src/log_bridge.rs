@@ -22,15 +22,63 @@ impl LogBridge {
 thread_local! {
     /// The dispatcher a plane call displaced, while the call runs under the bridge ([`within`]).
     static OUTER: RefCell<Option<tracing::Dispatch>> = const { RefCell::new(None) };
+    /// The plane's own lines a piece raised on a linked image, held until the piece returns
+    /// ([`within`]). `None` outside a piece, and in a loaded image, whose lines go to the host as
+    /// they are raised.
+    static HELD: RefCell<Option<Vec<Held>>> = const { RefCell::new(None) };
 }
 
-/// Puts the previously displaced dispatcher back when a call under the bridge returns or unwinds.
-struct Restore(Option<tracing::Dispatch>);
+/// One of the plane's own lines, as the host takes it.
+struct Held {
+    host: &'static Host,
+    at: u32,
+    number: Option<u16>,
+    message: String,
+}
+
+impl Held {
+    /// Hand the line to the host: with its declared number, where it has one.
+    fn send(self) {
+        match self.number {
+            Some(number) => self.host.log_error(self.at, number, &self.message),
+            None => self.host.log(self.at, &self.message),
+        }
+    }
+
+    /// Hold the line where the running piece holds the plane's own lines, or send it now where
+    /// none does (a loaded image, or a line raised outside a piece).
+    fn hold_or_send(self) {
+        let unheld = HELD.with(|slot| match slot.borrow_mut().as_mut() {
+            Some(held) => {
+                held.push(self);
+                None
+            }
+            None => Some(self),
+        });
+        if let Some(line) = unheld {
+            line.send();
+        }
+    }
+}
+
+/// Puts the previously displaced dispatcher back when a call under the bridge returns or unwinds,
+/// then, for the piece that opened the hold, sends the plane's own lines it held.
+struct Restore {
+    outer: Option<tracing::Dispatch>,
+    /// Whether this call opened the hold ([`HELD`]): it, not a call nested in it, releases it.
+    holds: bool,
+}
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        let previous = self.0.take();
+        let previous = self.outer.take();
         OUTER.with(|slot| *slot.borrow_mut() = previous);
+        if self.holds {
+            let held = HELD.with(|slot| slot.borrow_mut().take());
+            for line in held.into_iter().flatten() {
+                line.send();
+            }
+        }
     }
 }
 
@@ -39,9 +87,23 @@ impl Drop for Restore {
 /// say) is dispatched to the bridge. The bridge hands such a line, one that is not the plane's own,
 /// to the dispatcher `f` displaced, so it reaches core's log once; sent back to the host it would be
 /// dropped, because `tracing` dispatches nothing from inside a subscriber's event.
+///
+/// For the same reason the plane's own lines (a bridge's 7111 or 7117) cannot be sent to the host
+/// from inside the bridge's event on a linked image: core's log sink would write them from inside
+/// it, and `tracing` would drop them. So a piece on a linked image holds them, and they go to the
+/// host once `f` has returned (or unwound) and the displaced dispatcher is the default again. The
+/// hold is the piece's own: opened here, released here, and never outliving the call. A loaded
+/// image, whose own copy of `tracing` displaced no real dispatcher, sends them as they are raised.
 pub fn within<R>(bridge: &tracing::Dispatch, f: impl FnOnce() -> R) -> R {
     let outer = tracing::dispatcher::get_default(tracing::Dispatch::clone);
-    let _restore = Restore(OUTER.with(|slot| slot.replace(Some(outer))));
+    let holds = real(&outer) && HELD.with(|slot| slot.borrow().is_none());
+    if holds {
+        HELD.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    }
+    let _restore = Restore {
+        outer: OUTER.with(|slot| slot.replace(Some(outer))),
+        holds,
+    };
     tracing::dispatcher::with_default(bridge, f)
 }
 
@@ -54,16 +116,17 @@ fn own(event: &tracing::Event<'_>) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
 }
 
+/// Whether `dispatch` is a real dispatcher: core's, for a linked image, or a test harness's. Not
+/// the bridge, and not the no-op one a loaded image's own copy of `tracing` defaults to.
+fn real(dispatch: &tracing::Dispatch) -> bool {
+    !dispatch.is::<LogBridge>() && !dispatch.is::<tracing::subscriber::NoSubscriber>()
+}
+
 /// The dispatcher a line that is not the plane's own goes to: the one the running call displaced,
 /// where that is a real one (core's, for a linked image, or a test harness's). `None` in a loaded
 /// image, whose own copy of `tracing` has no dispatcher but the bridge.
 fn displaced() -> Option<tracing::Dispatch> {
-    OUTER.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .filter(|d| !d.is::<LogBridge>() && !d.is::<tracing::subscriber::NoSubscriber>())
-            .cloned()
-    })
+    OUTER.with(|slot| slot.borrow().as_ref().filter(|d| real(d)).cloned())
 }
 
 /// The host level of a `tracing` level.
@@ -147,10 +210,13 @@ impl tracing::Subscriber for LogBridge {
             .diag
             .and_then(|n| u16::try_from(n).ok())
             .filter(|n| crate::reply::ERRORS.binary_search(n).is_ok());
-        match declared {
-            Some(number) => self.host.log_error(at, number, &line.message),
-            None => self.host.log(at, &line.message),
+        Held {
+            host: self.host,
+            at,
+            number: declared,
+            message: line.message,
         }
+        .hold_or_send();
     }
 
     fn enter(&self, _: &tracing::span::Id) {}
