@@ -225,32 +225,51 @@ fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unread
     })
 }
 
-/// What a Gemini server message `top` says that a session meters, pushed onto `out`.
-fn read_server<'l, 'a>(
-    top: &'l Lite<'a>,
+/// Usage metadata is independent of the message kind. A malformed tool list with no
+/// report uses the established frame floor. A readable report always keeps its own classes.
+fn emit_usage_and_tools(
+    usage: Result<Option<IrDuplexUsage>, Unreadable<'_, '_>>,
+    tools: Result<usize, Unreadable<'_, '_>>,
     len: usize,
     out: &mut Vec<Metered>,
-) -> Result<(), Unreadable<'l, 'a>> {
-    let kind = oneof(top, SERVER_KINDS).map_err(|_| {
-        Unreadable::Said("a Gemini message that is not an object, or names more than one kind")
-    })?;
-    if let Some((_, tc)) = kind.filter(|(k, _)| matches!(*k, "toolCall" | "tool_call")) {
-        if let Some(calls) = proto_value(tc, &["functionCalls", "function_calls"])? {
-            let Lite::Arr(calls) = calls else {
-                return Err(Unreadable::Said("Gemini functionCalls is not an array"));
-            };
-            out.resize(out.len() + calls.len(), Metered::ToolOpen);
+) {
+    match tools {
+        Ok(count) => out.resize(out.len() + count, Metered::ToolOpen),
+        Err(error) if matches!(usage, Ok(None)) => {
+            out.push(Metered::Usage(usage_floor(len, error)));
+            return;
         }
+        Err(error) => tracing::warn!(delivered = len, "{error}: Gemini tool calls are unreadable"),
     }
-    // Usage metadata is read separately so a malformed report does not discard tool-open
-    // entries already accumulated above: the floor covers only the usage, not the tools.
+    match usage {
+        Ok(Some(report)) => out.push(Metered::Usage(report)),
+        Ok(None) => {}
+        Err(error) => out.push(Metered::Usage(usage_floor(len, error))),
+    }
+}
+
+const INVALID_KIND: Unreadable<'static, 'static> =
+    Unreadable::Said("a Gemini message that is not an object, or names more than one kind");
+
+/// What a Gemini server message `top` says that a session meters, pushed onto `out`.
+fn read_server(top: &Lite<'_>, len: usize, out: &mut Vec<Metered>) {
+    let Ok(kind) = oneof(top, SERVER_KINDS) else {
+        out.push(Metered::Usage(usage_floor(len, INVALID_KIND)));
+        return;
+    };
+    let tools = match kind {
+        Some(("toolCall" | "tool_call", tc)) => {
+            proto_value(tc, &["functionCalls", "function_calls"]).and_then(|calls| match calls {
+                Some(Lite::Arr(calls)) => Ok(calls.len()),
+                None => Ok(0),
+                Some(_) => Err(Unreadable::Said("Gemini functionCalls is not an array")),
+            })
+        }
+        _ => Ok(0),
+    };
     let usage = proto_value(top, &["usageMetadata", "usage_metadata"])
         .and_then(|um| um.map(usage_from_metadata).transpose());
-    match usage {
-        Ok(Some(u)) => out.push(Metered::Usage(u)),
-        Ok(None) => {}
-        Err(message) => out.push(Metered::Usage(usage_floor(len, message))),
-    }
+    emit_usage_and_tools(usage, tools, len, out);
     // The turn ends after the usage read above: a report riding on the frame that ends the turn
     // is that turn's last. Only an explicit `true` ends it, so no turn is ever ended early and
     // billed twice.
@@ -261,7 +280,6 @@ fn read_server<'l, 'a>(
             _ => tracing::warn!(delivered = len, "Gemini turnComplete is unreadable"),
         }
     }
-    Ok(())
 }
 
 impl DuplexReader for GeminiLiveCodec {
@@ -309,11 +327,7 @@ impl DuplexReader for GeminiLiveCodec {
         if !matches!(top, Lite::Obj(_)) || top.as_number().is_some() {
             return;
         }
-        let start = out.len();
-        if let Err(message) = read_server(&top, frame.len(), out) {
-            out.truncate(start);
-            out.push(Metered::Usage(usage_floor(frame.len(), message)));
-        }
+        read_server(&top, frame.len(), out);
     }
 
     /// `realtimeInput`'s GA `audio` blob or first legacy `mediaChunks[]` blob, at its stated format.

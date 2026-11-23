@@ -775,3 +775,25 @@ fn invalid_turn_boundary_warns_and_retains_the_measured_report() {
     });
     assert_eq!(warnings.load(Ordering::Relaxed), 2);
 }
+
+#[test]
+fn usage_and_tool_counts_survive_each_others_errors() {
+    let usage = json!({"responseTokenCount":9,"responseTokensDetails":[{"modality":"AUDIO","tokenCount":4}]});
+    let good_tools = json!({"functionCalls":[{},{}]});
+    let bad_tools = json!({"functionCalls":"unavailable"});
+    let bad_usage = json!({"responseTokenCount":false});
+    assert!(
+        matches!(down(&json!({"usageMetadata":usage,"toolCall":bad_tools})).as_slice(),
+        [Metered::Usage(u)] if !u.floor && u.audio_out == 4 && u.text_out == 5)
+    );
+    assert!(
+        matches!(down(&json!({"usageMetadata":bad_usage,"toolCall":good_tools})).as_slice(),
+        [Metered::ToolOpen, Metered::ToolOpen, Metered::Usage(u)] if u.floor)
+    );
+    for frame in [
+        json!({"toolCall":bad_tools}),
+        json!({"toolCall":bad_tools,"usageMetadata":bad_usage}),
+    ] {
+        assert!(matches!(down(&frame).as_slice(), [Metered::Usage(u)] if u.floor));
+    }
+}
