@@ -257,15 +257,19 @@ pub fn call_failed(status: u32) -> Vec<u8> {
 pub const EPHEMERAL_KEY_PREFIX: &str = "ek_";
 
 /// The caller's answer to a mint: core's credential presented as the dialect's ephemeral key and
-/// its expiry, members in name order: the secret, its expiry and the session it is bound to (the locked one,
-/// in the specification's `session` shape).
+/// its expiry and the provider's native session metadata, without reconstructing a session response
+/// from request configuration.
 #[must_use]
-pub fn minted_body(credential: &str, expires_at: u64, locked: &SessionConfig) -> Vec<u8> {
+pub fn minted_body(
+    credential: &str,
+    expires_at: u64,
+    session: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<u8> {
     /// The answer.
     #[derive(serde::Serialize)]
     struct Minted<'a> {
         expires_at: u64,
-        session: serde_json::Map<String, serde_json::Value>,
+        session: &'a serde_json::Map<String, serde_json::Value>,
         value: EphemeralKey<'a>,
     }
     /// Core's credential under the dialect's prefix, written as one JSON string with no copy.
@@ -277,23 +281,163 @@ pub fn minted_body(credential: &str, expires_at: u64, locked: &SessionConfig) ->
     }
     crate::cold::json(&Minted {
         expires_at,
-        session: locked.ga_session(),
+        session,
         value: EphemeralKey(credential),
     })
     .unwrap_or_default()
 }
 
-/// The record stored with a ticket: the session config its session is locked to, serialized once
-/// per mint.
-///
-/// # Errors
-/// The words a session that did not serialize is told in.
-pub fn ticket_record(locked: &SessionConfig) -> Result<Vec<u8>, String> {
-    crate::cold::locked_record(locked)
+/// Native metadata from the provider, kept apart from the credential sealed by core.
+/// No Debug implementation: neither the raw provider answer nor its secret is diagnostic data.
+#[derive(serde::Deserialize)]
+pub(crate) struct ProviderMint {
+    pub value: String,
+    pub expires_at: u64,
+    pub session: serde_json::Map<String, serde_json::Value>,
 }
 
-/// The session config a ticket's record locks: read as session config is read.
-pub use crate::codec::ir::config::locked_by;
+impl ProviderMint {
+    /// Read only a complete native mint. The nested legacy credential is not metadata and cannot
+    /// leave with the session; the GA endpoint's credential is the top-level `value`.
+    pub fn read(bytes: &[u8], now_s: u64) -> Result<Self, &'static str> {
+        let minted: Self = serde_json::from_slice(bytes).map_err(|_| "invalid provider mint")?;
+        if !valid_secret(&minted.value)
+            || minted.expires_at <= now_s
+            || !minted
+                .session
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            || !minted
+                .session
+                .get("object")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            || minted
+                .session
+                .get("client_secret")
+                .is_some_and(|value| !value.is_null())
+            || minted.session.iter().any(|(key, value)| {
+                key.contains(&minted.value) || contains_secret(value, &minted.value)
+            })
+        {
+            return Err("invalid provider mint");
+        }
+        Ok(minted)
+    }
+}
+
+/// A provider response containing its credential in metadata is not safe to publish. Refuse it
+/// without copying, logging or rewriting native metadata.
+fn contains_secret(value: &serde_json::Value, secret: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.contains(secret),
+        serde_json::Value::Array(values) => {
+            values.iter().any(|value| contains_secret(value, secret))
+        }
+        serde_json::Value::Object(values) => values
+            .iter()
+            .any(|(key, value)| key.contains(secret) || contains_secret(value, secret)),
+        _ => false,
+    }
+}
+
+/// A provider credential can only be presented as one HTTP bearer value.
+fn valid_secret(secret: &str) -> bool {
+    !secret.is_empty() && secret.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// The exact provider leg to which a minted secret belongs. A later walk cannot disclose it to
+/// another provider, even if both providers serve the same public model name.
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct MintTarget {
+    pub provider: String,
+    pub upstream: String,
+    pub base_path: String,
+}
+
+/// Version two of the plane's opaque record, stored only through core's sealed ticket service.
+/// Version one was a bare SessionConfig and had no provider credential; it cannot be redeemed.
+#[derive(serde::Deserialize)]
+pub(crate) struct TicketRecord {
+    version: u32,
+    pub locked: SessionConfig,
+    #[serde(flatten)]
+    pub grant: ProviderGrant,
+}
+
+/// Provider-leg custody after core has redeemed a ticket. Never formatted or logged.
+#[derive(serde::Deserialize)]
+pub(crate) struct ProviderGrant {
+    pub provider_secret: String,
+    pub expires_at: u64,
+    pub target: MintTarget,
+}
+
+impl std::fmt::Debug for ProviderGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderGrant").finish_non_exhaustive()
+    }
+}
+
+impl TicketRecord {
+    pub fn read(bytes: &[u8]) -> Result<Self, &'static str> {
+        // Decode through Value for the locked session's tagged floating-point VAD settings.
+        let ticket: Self = serde_json::from_slice::<serde_json::Value>(bytes)
+            .and_then(serde_json::from_value)
+            .map_err(|_| TICKET_UNREAD_TEXT)?;
+        if ticket.version != 2 || !valid_secret(&ticket.grant.provider_secret) {
+            return Err(TICKET_UNREAD_TEXT);
+        }
+        Ok(ticket)
+    }
+}
+
+/// Serialize once into the existing core sealing intent; no provider credential appears in the
+/// public mint answer, describe, metrics or logs (D9105).
+pub(crate) fn ticket_record(
+    locked: &SessionConfig,
+    minted: &ProviderMint,
+    target: &MintTarget,
+) -> Result<Vec<u8>, String> {
+    #[derive(serde::Serialize)]
+    struct Record<'a> {
+        version: u32,
+        locked: &'a SessionConfig,
+        provider_secret: &'a str,
+        expires_at: u64,
+        target: &'a MintTarget,
+    }
+    crate::cold::locked_record(&Record {
+        version: 2,
+        locked,
+        provider_secret: &minted.value,
+        expires_at: minted.expires_at,
+        target,
+    })
+}
+
+/// The provider mint receives the governed session, with the selected provider's wire model.
+pub(crate) fn mint_request(locked: &SessionConfig, ttl_s: u64) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct Expiry {
+        anchor: &'static str,
+        seconds: u64,
+    }
+    #[derive(serde::Serialize)]
+    struct Request {
+        expires_after: Expiry,
+        session: serde_json::Map<String, serde_json::Value>,
+    }
+    crate::cold::json(&Request {
+        expires_after: Expiry {
+            anchor: "created_at",
+            seconds: ttl_s,
+        },
+        session: locked.ga_session(),
+    })
+    .unwrap_or_default()
+}
 
 /// The upstream call's form ([`CALL_FORM_TYPE`]): its body up to the opened part busbar's own
 /// description fills, written once per placed call.

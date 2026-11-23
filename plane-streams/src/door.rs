@@ -127,8 +127,8 @@ impl Door {
 
     /// The door's record (`route_record`): what the key is judged against, and whether money moves.
     ///
-    /// The mint door answers one request from core's ticket book and dials nothing: scope none,
-    /// money none. The SDP door is entered with a key or with the ticket the mint door sold: scope
+    /// The mint door checks its grant explicitly, mints at the provider, then asks core to seal
+    /// the result: scope none, money none. The SDP door is entered with a key or with the ticket the mint door sold: scope
     /// none (a ticket names its own session) and a unit. Each socket door opens a live session on
     /// a member core's walk picks: the member's name is judged against the key under the plane's
     /// one grant kind, its root term ([`crate::settings::ROOT_TERM`]: a key granted
@@ -165,7 +165,6 @@ impl Door {
     #[must_use]
     pub const fn provider(self) -> Option<&'static str> {
         match self {
-            Door::Mint => None,
             Door::Gemini => Some(crate::provider::GEMINI_LIVE),
             _ => Some(crate::provider::OPENAI_REALTIME),
         }

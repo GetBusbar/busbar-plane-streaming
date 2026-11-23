@@ -17,6 +17,23 @@ fn recs(answer: &Reply) -> Vec<Rec<'_>> {
         .collect()
 }
 
+/// A provider response already validated by the mint codec; these unit tests isolate core issuance.
+fn provider_mint(locked: &SessionConfig) -> reply::ProviderMint {
+    reply::ProviderMint {
+        value: "ek_provider_fixture".to_owned(),
+        expires_at: 1_800_000_000,
+        session: locked.ga_session(),
+    }
+}
+
+fn mint_target() -> reply::MintTarget {
+    reply::MintTarget {
+        provider: "rt".to_owned(),
+        upstream: "rt-upstream".to_owned(),
+        base_path: String::new(),
+    }
+}
+
 /// The section's session, as the mint door and the SDP door read it.
 fn section() -> StreamsCfg {
     let mut cfg = StreamsCfg::default();
@@ -36,6 +53,9 @@ fn the_mint_asks_core_to_issue_a_single_use_credential_for_the_sessions_member()
         &mut out,
         &locked,
         cfg.session.model.as_deref(),
+        &provider_mint(&locked),
+        &mint_target(),
+        1_799_999_400,
         reply::TTL_SECS
     )
     .is_ok());
@@ -57,7 +77,7 @@ fn the_mint_asks_core_to_issue_a_single_use_credential_for_the_sessions_member()
     );
     assert_eq!(
         nested[1].body,
-        reply::ticket_record(&locked)
+        reply::ticket_record(&locked, &provider_mint(&locked), &mint_target())
             .expect("serializes")
             .as_slice(),
         "the record is the locked session, as the SDP door reads it back"
@@ -72,7 +92,16 @@ fn a_mint_with_no_session_member_asks_core_for_nothing() {
     let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
     for entry in [None, Some("")] {
         let mut out = Reply::new();
-        assert!(ask_issue(&mut out, &locked, entry, reply::TTL_SECS).is_ok());
+        assert!(ask_issue(
+            &mut out,
+            &locked,
+            entry,
+            &provider_mint(&locked),
+            &mint_target(),
+            1_799_999_400,
+            reply::TTL_SECS
+        )
+        .is_ok());
         let tags: Vec<u16> = recs(&out).iter().map(|rec| rec.tag).collect();
         assert!(!tags.contains(&t::I_ISSUE_FOR_RESOURCE), "{entry:?}");
         assert_eq!(tags.first(), Some(&t::RESPOND), "{entry:?}");
@@ -109,7 +138,7 @@ fn core_issued_credential_is_answered_as_the_dialects_ephemeral_secret() {
     let mut out = Reply::new();
     assert!(answer_issued(
         &mut out,
-        &SessionConfig::default(),
+        &provider_mint(&SessionConfig::default()),
         issued(0, b"bbt1.cred_abc").as_bytes(),
     )
     .is_ok());
@@ -122,7 +151,7 @@ fn core_issued_credential_is_answered_as_the_dialects_ephemeral_secret() {
     let mut out = Reply::new();
     assert!(answer_issued(
         &mut out,
-        &SessionConfig::default(),
+        &provider_mint(&SessionConfig::default()),
         issued(refused::R_POLICY, b"").as_bytes(),
     )
     .is_ok());
@@ -130,7 +159,7 @@ fn core_issued_credential_is_answered_as_the_dialects_ephemeral_secret() {
     assert_eq!(refused["error"]["code"], "mint_failed");
 
     let mut out = Reply::new();
-    assert!(answer_issued(&mut out, &SessionConfig::default(), &[]).is_ok());
+    assert!(answer_issued(&mut out, &provider_mint(&SessionConfig::default()), &[]).is_ok());
     let missing: serde_json::Value = serde_json::from_slice(&body_of(&out)).expect("JSON");
     assert_eq!(missing["error"]["code"], "mint_failed");
 }
@@ -142,18 +171,21 @@ fn the_sdp_door_reads_the_issued_record_whatever_the_caller_presented() {
     let cfg = section();
     let mut locked = cfg.session.clone();
     locked.instructions = Some("issued for this call".to_owned());
-    let record = reply::ticket_record(&locked).expect("serializes");
-    assert_eq!(session_base(&record, &cfg.session).expect("read"), locked);
-    assert_eq!(session_base(&[], &cfg.session).expect("read"), cfg.session);
+    let record =
+        reply::ticket_record(&locked, &provider_mint(&locked), &mint_target()).expect("serializes");
+    assert_eq!(session_base(&record, &cfg.session).expect("read").0, locked);
+    assert_eq!(
+        session_base(&[], &cfg.session).expect("read").0,
+        cfg.session
+    );
 }
 
-/// A record core handed back that does not read as a session is a malformed request, refused
-/// R_INVALID: it says nothing about the caller's credential.
+/// D9105: a record with no provider credential cannot be redeemed; the caller must re-mint.
 #[test]
-fn an_unreadable_issued_record_is_refused_invalid_not_as_a_credential_failure() {
+fn an_unreadable_issued_record_is_refused_as_expired() {
     let cfg = section();
     let fail = session_base(b"not a session", &cfg.session).expect_err("refused");
-    assert_eq!(fail.code(), refused::R_INVALID);
+    assert_eq!(fail.code(), refused::R_EXPIRED);
     assert_ne!(fail.code(), refused::R_BAD_CREDENTIAL);
     assert_eq!(fail.text(), reply::TICKET_UNREAD_TEXT);
 }
@@ -210,7 +242,7 @@ fn the_mint_answer_carries_the_session_the_ticket_is_bound_to() {
         )
         .is_ok());
     let mut out = Reply::new();
-    assert!(answer_issued(&mut out, &locked, r.as_bytes()).is_ok());
+    assert!(answer_issued(&mut out, &provider_mint(&locked), r.as_bytes()).is_ok());
     let body = recs(&out)
         .iter()
         .find(|rec| rec.tag == t::BODY)
