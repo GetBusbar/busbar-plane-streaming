@@ -284,17 +284,8 @@ where
         )
     }
 
-    /// A caller frame known to be the dialect's plain uplink append
-    /// (`{"type":"input_audio_buffer.append","audio":"…"}`, no governed member) whose audio its
-    /// writer already counted as `audio_len` decoded bytes ([`DuplexReader::KNOWN_APPEND`]): the
-    /// tail [`Self::client_frame`] runs for such a frame (nothing to splice, nothing to refuse,
-    /// the audio counted in the session's format), without reading the frame again. The frame
-    /// is relayed as it came.
+    /// Bill the carrier's admitted bytes in the negotiated source format.
     pub fn client_append(&mut self, audio_len: usize) {
-        debug_assert!(
-            C::KNOWN_APPEND,
-            "only a dialect whose append the writer knows"
-        );
         self.turn.admit_audio(self.audio_in, audio_len);
     }
 

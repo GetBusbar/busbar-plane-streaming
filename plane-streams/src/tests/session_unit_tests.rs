@@ -73,11 +73,9 @@ fn media_for_another_stream_and_unmodelled_events_reach_no_one() {
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
     assert_eq!(s.from_caller(&media("MZ-forged", &[1; 8])), Plan::default());
-    assert_eq!(
-        s.from_caller(&json(serde_json::json!({"event":"something-new"}))),
-        Plan::default(),
-        "an event this reader does not model is dropped, not a session end"
-    );
+    let unknown = s.from_caller(&json(serde_json::json!({"event":"something-new"})));
+    assert!(!unknown.audit.is_empty());
+    assert!(unknown.to_caller.is_empty() && unknown.to_far_end.is_empty());
     assert!(!s.ended());
 }
 
@@ -802,4 +800,167 @@ fn ungated_native_text_delta_relays_with_only_the_meter_head_read() {
     assert_eq!(get(&LITE_READS), deep);
     assert_eq!(plan.to_caller.len(), 1);
     assert_eq!(plan.to_caller[0].as_ref(), delta.as_slice());
+}
+
+#[test]
+fn telephony_transcript_emits_exactly_the_declared_degraded_rows() {
+    compare_carrier_audit(
+        telephony(),
+        "openai_realtime",
+        include_str!("../../../plane-streams-plugin/tests/vendor_spec/xdialect/cases/session.json"),
+    );
+    compare_carrier_audit(
+        SessionUnit::open_for(
+            crate::codec::ir::codec::gemini::GeminiLiveCodec,
+            SessionConfig::default(),
+            Door::Twilio,
+        ),
+        "gemini_live",
+        include_str!(
+            "../../../plane-streams-plugin/tests/vendor_spec/xdialect/cases/carrier_live.json"
+        ),
+    );
+}
+
+fn compare_carrier_audit<C: DuplexReader + LockedKeys>(
+    mut session: SessionUnit<C>,
+    far: &str,
+    fixture: &str,
+) {
+    use busbar_plugin_abi::plane::{self as p, tag};
+    use busbar_plugin_abi::records::Records;
+    let case: serde_json::Value = serde_json::from_str(fixture).unwrap();
+    let mut audit = Vec::new();
+    for (side, dialect) in [("caller", "twilio_media_streams"), ("upstream", far)] {
+        for step in case[side][dialect]["whole"]["session"].as_array().unwrap() {
+            if let Some(send) = step.get("send") {
+                let wire = serde_json::to_vec(send).unwrap();
+                let plan = if side == "caller" {
+                    session.from_caller(&wire)
+                } else {
+                    session.from_far_end(&wire)
+                };
+                audit.extend_from_slice(&plan.audit);
+            }
+        }
+    }
+    let mut actual = Vec::new();
+    for record in Records::new(&audit) {
+        let record = record.unwrap();
+        assert_eq!(record.tag, tag::AUDIT);
+        let (row, tail) = record.pod_tail::<p::AuditRec>().unwrap();
+        assert_eq!(row.verdict, p::AUDIT_DEGRADED);
+        let (action, detail) = tail.split_at(row.action_len as usize);
+        actual.push((
+            std::str::from_utf8(action).unwrap().to_owned(),
+            std::str::from_utf8(detail).unwrap().to_owned(),
+        ));
+    }
+    let mut declared = Vec::new();
+    for drop in case["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|drop| drop["caller"] == "twilio_media_streams" && drop["upstream"] == far)
+    {
+        let action = drop["audit"].as_str().unwrap();
+        let path = drop["fact"].as_str().unwrap();
+        let direction = match action {
+            "streams.request_unrepresentable" => "on",
+            "streams.response_unrepresentable" => "from",
+            other => panic!("unexpected action {other}"),
+        };
+        declared.push((action.to_owned(), format!("{path} {direction} {far}")));
+    }
+    actual.sort();
+    declared.sort();
+    assert_eq!(actual, declared);
+}
+
+#[test]
+fn carrier_audio_crosses_live_in_both_directions_and_only_playout_reaches_the_phone() {
+    use crate::codec::ir::codec::gemini::GeminiLiveCodec;
+    use crate::media::{base64_decode, base64_encode};
+    use serde_json::{json, Value};
+
+    let locked = SessionConfig {
+        model: Some("live".into()),
+        input_audio_format: Some(AudioFormat::G711Ulaw),
+        ..SessionConfig::default()
+    };
+    let mut session = SessionUnit::open_for(GeminiLiveCodec, locked, Door::Twilio);
+    let setup = session.from_caller(&start("audio/x-mulaw"));
+    let setup: Value = serde_json::from_slice(&setup.to_far_end[0]).unwrap();
+    assert_eq!(setup["setup"]["model"], "models/live");
+
+    // 0x80 is the G.711 positive full-scale reconstruction value, +32124.
+    // Prime the FIR, then check every sample of the following chunk against DC.
+    for size in [160, 80] {
+        let held = session.from_caller(&media("MZ1", &vec![0x80; size]));
+        assert!(held.to_far_end.is_empty());
+    }
+    assert_eq!(session.units().0[4], 0);
+    let flushed = session.from_far_end(br#"{"setupComplete":{}}"#);
+    assert_eq!(flushed.to_far_end.len(), 2);
+    assert!(flushed.to_caller.is_empty());
+    let up: Value = serde_json::from_slice(&flushed.to_far_end[1]).unwrap();
+    let audio = &up["realtimeInput"]["audio"];
+    assert_eq!(audio["mimeType"], "audio/pcm;rate=16000");
+    assert_eq!(
+        base64_decode(audio["data"].as_str().unwrap()).unwrap(),
+        32124i16.to_le_bytes().repeat(160)
+    );
+    assert_eq!(session.units().0[4], 1);
+
+    let part = json!({"inlineData":{"mimeType":"audio/pcm;rate=24000",
+        "data":base64_encode(&32124i16.to_le_bytes().repeat(480))}});
+    let burst = serde_json::to_vec(&json!({"serverContent":{"modelTurn":{"role":"model",
+        "parts":[&part,&part]}}}))
+    .unwrap();
+    let interrupt = br#"{"serverContent":{"interrupted":true}}"#;
+    for turn in 0..2 {
+        let down = session.from_far_end(&burst);
+        let frames: Vec<Value> = down
+            .to_caller
+            .iter()
+            .map(|f| serde_json::from_slice(f).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 4);
+        for pair in frames.chunks_exact(2) {
+            assert_eq!(pair[0]["event"], "media");
+            assert_eq!(pair[1]["event"], "mark");
+            assert_eq!(pair[0]["streamSid"], "MZ1");
+        }
+        assert_ne!(frames[1]["mark"], frames[3]["mark"]);
+        assert_eq!(
+            base64_decode(frames[2]["media"]["payload"].as_str().unwrap()).unwrap(),
+            vec![0x80; 160]
+        );
+        session.from_caller(&serde_json::to_vec(&frames[1]).unwrap());
+        let cleared = session.from_far_end(interrupt);
+        assert_eq!(
+            cleared.to_caller.as_slice(),
+            &[Bytes::from_static(
+                br#"{"event":"clear","streamSid":"MZ1"}"#
+            )]
+        );
+        assert!(cleared.to_far_end.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&cleared.audit).contains("truncate on gemini_live"),
+            turn == 0
+        );
+        if turn == 0 {
+            session.from_far_end(br#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":0,"responseTokenCount":0}}"#);
+        }
+    }
+    session.from_far_end(
+        br#"{"usageMetadata":{"promptTokenCount":9,"responseTokenCount":5,"totalTokenCount":14}}"#,
+    );
+    session.from_far_end(
+        br#"{"usageMetadata":{"promptTokenCount":11,"responseTokenCount":7,"totalTokenCount":18}}"#,
+    );
+    let ended = session.close_at_ceiling(60);
+    assert!(ended.end && ended.to_caller.is_empty() && ended.to_far_end.is_empty());
+    assert_eq!(&session.units().0[2..4], &[11, 7]);
+    assert!(session.from_far_end(&burst).to_caller.is_empty());
 }

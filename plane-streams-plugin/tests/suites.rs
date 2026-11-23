@@ -831,22 +831,36 @@ struct Delivery {
 }
 
 fn socket_pieces(door: Door, flags: u32, pieces: &[(u32, u32, &[u8])]) -> Vec<Delivery> {
+    socket_pieces_to(door, door.provider().unwrap(), flags, pieces)
+}
+
+/// `pieces` on a session of `door` whose attempt dials the `far` dialect.
+fn socket_pieces_to(
+    door: Door,
+    far: &'static str,
+    flags: u32,
+    pieces: &[(u32, u32, &[u8])],
+) -> Vec<Delivery> {
     use busbar_plugin_abi::plane as p;
     use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
     use busbar_plugin_test::{PlaneOut, TargetIn};
 
+    let live = far == "gemini_live";
+    let mut settings: serde_json::Value = serde_json::from_slice(SETTINGS).unwrap();
+    if live && door == Door::Twilio {
+        settings["doors"]["twilio"] = "live".into();
+    }
+    let settings = serde_json::to_vec(&settings).unwrap();
     let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
-    let port = harness.open_plane("socket-output", SETTINGS).expect("open");
+    let port = harness
+        .open_plane("socket-output", &settings)
+        .expect("open");
     assert_eq!(port.output_content_type(), Some("streams.output+json-seq"));
     let target = TargetIn {
         attempt: 0,
         flags: 0,
-        dialect: door.provider().unwrap(),
-        model: if door == Door::Gemini {
-            "gemini-live"
-        } else {
-            "realtime"
-        },
+        dialect: far,
+        model: if live { "gemini-live" } else { "realtime" },
         base_path: "",
         upstream: "voice",
         provider: "{}",
@@ -1098,6 +1112,44 @@ fn carrier_screens_the_transcript_at_a_playback_checkpoint() {
         checkpoint,
         serde_json::json!({"event":"mark","streamSid":"MZ1","mark":{"name":"1:2"}})
     );
+}
+
+/// A gated call carried to Gemini Live is screened in the far end's dialect: its audio reaches the
+/// carrier as media, and the turn's transcript is stated at a playback checkpoint the carrier echoes.
+#[test]
+fn carrier_bridged_to_live_screens_the_turn_transcript_at_a_playback_checkpoint() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    // 100 ms of 24 kHz PCM silence, enough to leave the downlink filter as 8 kHz media.
+    let audio = format!(
+        r#"{{"serverContent":{{"modelTurn":{{"parts":[{{"inlineData":{{"mimeType":"audio/pcm;rate=24000","data":"{}"}}}}]}}}}}}"#,
+        "A".repeat(6400)
+    );
+    let deliveries = socket_pieces_to(Door::Twilio, "gemini_live", p::RQ_OUTPUT, &[
+        (p::FROM_CLIENT, fin, br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#),
+        (p::FROM_UPSTREAM, fin, br#"{"setupComplete":{}}"#),
+        (p::FROM_UPSTREAM, fin, audio.as_bytes()),
+        (p::FROM_UPSTREAM, fin, br#"{"serverContent":{"outputTranscription":{"text":"sensitive"},"turnComplete":true}}"#),
+    ]);
+    assert!(deliveries.iter().all(|d| !d.finish));
+    let events = |d: &Delivery| -> Vec<serde_json::Value> {
+        d.messages
+            .iter()
+            .map(|m| serde_json::from_slice(m).unwrap())
+            .collect()
+    };
+    assert!(deliveries[..2].iter().all(|d| d.messages.is_empty()));
+    assert!(deliveries[2].unread);
+    assert!(events(&deliveries[2])
+        .iter()
+        .any(|e| e["event"] == "media" && e["streamSid"] == "MZ1"));
+    assert!(std::str::from_utf8(&deliveries[3].output)
+        .unwrap()
+        .contains("sensitive"));
+    let checkpoint = events(&deliveries[3]);
+    assert_eq!(checkpoint.len(), 1, "{checkpoint:?}");
+    assert_eq!(checkpoint[0]["event"], "mark");
+    assert_eq!(checkpoint[0]["streamSid"], "MZ1");
 }
 
 #[test]
@@ -1685,4 +1737,86 @@ fn a_gated_realtime_session_is_not_bridged() {
         })
     ));
     assert!(!dialled);
+}
+
+#[test]
+fn twilio_dials_the_live_endpoint_and_drops_configured_tools_once_per_session() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).unwrap();
+    let mut settings: serde_json::Value = serde_json::from_slice(SETTINGS).unwrap();
+    settings["doors"]["twilio"] = "live".into();
+    settings["session"]["voice"] =
+        serde_json::json!({"openai_realtime":"alloy","gemini_live":"Kore"});
+    settings["session"]["tools"] = serde_json::json!([{"type":"function","name":"lookup"}]);
+    let port = harness
+        .open_plane("voice", &serde_json::to_vec(&settings).unwrap())
+        .unwrap();
+    let mut head = Reply::new();
+    head.put_pod(tag::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
+    for _ in 0..2 {
+        let input = case(Door::Twilio, "/twilio/call", &[], 101);
+        let mut session = port.request(&input.req, b"", &mut |_| {}).unwrap();
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: "gemini_live",
+            model: "gemini-live",
+            base_path: "/proxy",
+            upstream: "live",
+            provider: "{}",
+            params: &[],
+            admission: &[],
+        };
+        let mut path = String::new();
+        port.upstream(&mut session, &target, &mut |output| {
+            if let PlaneOut::UpPath(p) = output {
+                path.push_str(p);
+            }
+        })
+        .unwrap();
+        assert_eq!(path, format!("/proxy{}", Door::Gemini.dial_path()));
+        let mut losses = 0;
+        for _ in 0..2 {
+            port.piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_HEAD,
+                head.as_bytes(),
+                &mut |output| {
+                    if let PlaneOut::Audit {
+                        verdict,
+                        action,
+                        resource,
+                    } = output
+                    {
+                        if resource == "tools on gemini_live" {
+                            assert_eq!(verdict, p::AUDIT_DEGRADED);
+                            assert_eq!(action, "streams.request_unrepresentable");
+                            losses += 1;
+                        }
+                    }
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(losses, 1);
+        let mut setup = Vec::new();
+        port.piece(&mut session,p::FROM_CLIENT,0,p::P_TEXT,
+            br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#,
+            &mut |output| if let PlaneOut::UpMsg { bytes,.. }=output {setup.extend_from_slice(bytes);}
+        ).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&setup).unwrap();
+        assert_eq!(value["setup"]["model"], "models/gemini-live");
+        assert!(value["setup"].get("tools").is_none());
+        assert_eq!(
+            value["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]
+                ["prebuiltVoiceConfig"]["voiceName"],
+            "Kore"
+        );
+        port.end(session, &mut |_| {}).unwrap();
+    }
 }

@@ -271,6 +271,7 @@ fn accepted_live(door: Door) -> Live {
         ceiling_at: None,
         entry: "realtime".to_owned(),
         drops: crate::ir::seam::Drops::default(),
+        far: door,
         door,
         unit: Some(Unit::open(door, locked.clone())),
         locked,

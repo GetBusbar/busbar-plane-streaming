@@ -116,10 +116,8 @@ pub(crate) fn usage_floor(report_len: usize, message: impl fmt::Display) -> IrDu
 
 /// THE METER'S READS of one dialect, both directions. Stateless: nothing a frame says changes how another frame is interpreted.
 pub trait DuplexReader {
-    /// Whether the caller-side append this plane writes for a carrier's audio
-    /// (`{"type":"input_audio_buffer.append","audio":"…"}`, no governed member) is this dialect's
-    /// uplink append, so the carrier's own count of its audio is the count a re-read would make.
-    const KNOWN_APPEND: bool = false;
+    /// The provider protocol represented by this codec.
+    const DIALECT: &'static str;
 
     /// The top-level member names a far-end frame's head is read for ([`Head::read_naming`]):
     /// a frame that names one is one [`Self::meter_head`] may meter.
@@ -168,7 +166,7 @@ impl<R: DuplexReader + ?Sized> MeterDown for R {
 pub struct OpenAiRealtimeCodec;
 
 impl DuplexReader for OpenAiRealtimeCodec {
-    const KNOWN_APPEND: bool = true;
+    const DIALECT: &'static str = crate::provider::OPENAI_REALTIME;
 
     /// A `response.done` (its usage) and a `response.output_item.added` that adds a function call are the billable events.
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {

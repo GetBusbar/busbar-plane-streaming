@@ -6,11 +6,11 @@
 # /v1/realtime/gemini/{call_id}, twilio_media_streams GET /twilio/{call_id}. An upstream dialect is the provider protocol of the
 # member the session dials (openai_realtime: provider protocol `openai`; gemini_live: provider protocol `gemini`). Every door x
 # every upstream dialect is a row (xdialect_table.rs guards it): 3 x 2 = 6.
-# SERVED (four): openai_realtime->openai_realtime and gemini_live->gemini_live are relayed under the governed splice;
-# twilio_media_streams->openai_realtime is TRANSLATED (the carrier's media and clear envelope to and from Realtime events).
+# SERVED (five): openai_realtime->openai_realtime and gemini_live->gemini_live are relayed under the governed splice;
+# twilio_media_streams translates carrier frames for either provider (openai_realtime and gemini_live);
 # openai_realtime->gemini_live is TRANSLATED through the event bridge (docs/voice.md, OpenAI Realtime caller on a Gemini Live member).
-# REFUSED (two): Live and Twilio use their configured
-# defaults, which the foreign cell's key is not granted. Refusals precede both the dial and the client upgrade.
+# REFUSED (one): a Live caller uses its configured default, which the foreign cell's key is not granted. Refusals precede both
+# the dial and the client upgrade.
 # MODE: every row is `whole`. A session is the whole exchange, frames both ways; the runner holds a WebSocket session as a whole
 # row (its events are its frames) and refuses `stream` for a ws caller or far end.
 # `# ...` lines are what the code is expected to do, read from the code. Only the XDIALECT lines of a real run say PASS or FAIL.
@@ -21,6 +21,6 @@ openai_realtime	gemini_live	session	whole	session	served	-	-
 # gemini_live door: RELAYED to a Gemini Live member, REFUSED for an OpenAI Realtime member
 gemini_live	gemini_live	session	whole	session	served	-	-
 gemini_live	openai_realtime	session	whole	session	refused	403 PERMISSION_DENIED Your API key does not have permission to access this resource.	-
-# twilio_media_streams door: TRANSLATED to an OpenAI Realtime member, REFUSED for a Gemini Live member
+# The carrier keeps 8 kHz mono µ-law with either provider.
 twilio_media_streams	openai_realtime	session	whole	session	served	-	-
-twilio_media_streams	gemini_live	session	whole	session	refused	403 permission_error Your API key does not have permission to access this resource.	-
+twilio_media_streams	gemini_live	session	whole	carrier_live	served	-	-
