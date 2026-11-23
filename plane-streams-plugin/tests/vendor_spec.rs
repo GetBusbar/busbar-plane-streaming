@@ -171,7 +171,7 @@ mod vendor_spec {
         "max_response_output_tokens",
     ];
 
-    /// The same for the `response` of `response.create`.
+    /// The corresponding retired members of a client or server response object.
     const BETA_FLAT_RESPONSE: &[&str] =
         &["modalities", "voice", "output_audio_format", "temperature"];
 
@@ -190,30 +190,55 @@ mod vendor_spec {
                 }
             }
         }
-        // No flat beta member on a session or a created response.
         for case in cases("openai") {
-            for (key, beta) in [
-                ("session", BETA_FLAT_SESSION),
-                ("response", BETA_FLAT_RESPONSE),
-            ] {
-                let is_session_event = case.message["type"]
-                    .as_str()
-                    .is_some_and(|t| t.starts_with("session."));
-                let is_response_create = case.message["type"].as_str() == Some("response.create");
-                if (key == "session" && !is_session_event)
-                    || (key == "response" && !is_response_create)
-                {
-                    continue;
+            let (key, retired_members) = match case.message["type"].as_str() {
+                Some(t) if t.starts_with("session.") => ("session", BETA_FLAT_SESSION),
+                Some("response.create" | "response.created" | "response.done") => {
+                    ("response", BETA_FLAT_RESPONSE)
                 }
-                for member in beta {
-                    if case.message[key].get(*member).is_some() {
-                        failures.push(format!("{}: flat beta `{key}.{member}`", case.at));
-                    }
+                _ => continue,
+            };
+            for member in retired_members {
+                if case.message[key].get(*member).is_some() {
+                    failures.push(format!("{}: flat beta `{key}.{member}`", case.at));
                 }
             }
         }
         assert_none(&failures);
     }
+
+    #[test]
+    fn openai_append_uses_the_ga_event_id_limit() {
+        let openai = OpenAi::new();
+        let mut append = json!({
+            "type": "input_audio_buffer.append",
+            "audio": "AQID",
+            "event_id": "a".repeat(512),
+        });
+        assert_eq!(
+            openai
+                .check(Side::Client, &append)
+                .expect("512-character event ID"),
+            "RealtimeClientEventInputAudioBufferAppend"
+        );
+        append["event_id"] = json!("a".repeat(513));
+        assert!(openai.check(Side::Client, &append).is_err());
+    }
+
+    #[test]
+    fn the_ga_event_unions_exclude_legacy_transcription_session_events() {
+        let openai = OpenAi::new();
+        for (side, event_type) in [
+            (Side::Client, "transcription_session.update"),
+            (Side::Server, "transcription_session.updated"),
+        ] {
+            assert!(
+                openai.candidates(side, event_type).is_empty(),
+                "{event_type}"
+            );
+        }
+    }
+
     #[test]
     fn the_openai_checker_refuses_what_the_document_does_not_say() {
         let openai = OpenAi::new();
