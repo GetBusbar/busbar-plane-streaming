@@ -1,6 +1,6 @@
 # voice-capture (STREAMS-P3-GEMINI-CAPTURE)
 
-A manual capture kit. Nothing here runs in CI except `plane-streaming-plugin/tests/voice_capture.rs`, which checks the
+A manual capture kit. CI compiles the driver example and runs `plane-streams-plugin/tests/voice_capture.rs`, which checks the
 scenario scripts, the transcript schema and every `transcript.jsonl` under `transcripts/`. A capture needs keys and
 fails without them (nothing skips and reports success). No key is ever printed or stored.
 
@@ -17,10 +17,16 @@ Gemini: `tools`, `cancel`, `greet-first`, `barge-in`, run once per family (2.5 a
 OpenAI GA through busbar: `tools`, `barge-in`.
 
 ## Run (operator, with keys)
-The driver is NOT in this repo yet. A websocket client is in neither busbar's `[workspace.dependencies]` nor
-`fleet/deps.toml` [plugin-deps], and a crate outside the plugin workspace is never built or linted by CI (review 22 Nov).
-It returns once a websocket-client row exists in busbar's `fleet/deps.toml`; until then the scenarios above are the
-script an operator or a driver follows, and a captured `transcript.jsonl` is committed under `transcripts/` as below.
+The driver is the `voice-capture` binary example in `busbar-plane-streams-plugin`, using the pinned core's
+`tungstenite` workspace dependency version. It is a dev dependency and is compiled with workspace examples;
+the live capture runs only when an operator supplies credentials. From the repository root:
+
+```sh
+cargo run -p busbar-plane-streams-plugin --example voice-capture -- --scenario testing/voice-capture/scenarios/gemini/tools.json --family 2.5 --out CAPTURE_DIR
+```
+
+Run each Gemini scenario with both `--family 2.5` and `--family 3`. For the OpenAI scenarios use their path and omit
+`--family`. Commit the resulting `transcript.jsonl` under `transcripts/` only after checking it contains no credentials.
 Env the capture uses: `GEMINI_API_KEY`, `BUSBAR_CAPTURE_GEMINI_25_MODEL`, `BUSBAR_CAPTURE_GEMINI_3_MODEL`; for OpenAI
 through busbar `BUSBAR_CAPTURE_URL`, `BUSBAR_CAPTURE_TOKEN`. Check the result is free of keys before committing it.
 

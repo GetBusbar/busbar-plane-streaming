@@ -30,3 +30,10 @@ busbar-plugin-test = { workspace = true }
 ring = { workspace = true }
 serde_json = { workspace = true }
 jsonschema = { workspace = true }
+tungstenite = { workspace = true, features = ["handshake", "rustls-tls-webpki-roots"] }
+rustls = { workspace = true, features = ["ring"] }
+
+# Manual, credential-gated tool; built with the workspace examples by CI.
+[[example]]
+name = "voice-capture"
+path = "../testing/voice-capture/src/main.rs"
