@@ -267,6 +267,8 @@ fn accepted_live(door: Door) -> Live {
     let cfg = StreamsCfg::default();
     let locked = locked_for(door, &cfg, cfg.session.clone(), None);
     Live {
+        configure_at: None,
+        ceiling_at: None,
         drops: crate::ir::seam::Drops::default(),
         door,
         unit: Some(Unit::open(door, locked.clone())),

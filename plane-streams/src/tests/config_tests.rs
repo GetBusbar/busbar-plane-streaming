@@ -65,6 +65,7 @@ fn the_strict_key_lists_are_the_session_objects_own_members() {
     };
     let full = SessionConfig {
         authored_vad: None,
+        written: Vec::new(),
         model: Some("m".into()),
         modalities: vec!["audio".into()],
         instructions: Some("i".into()),

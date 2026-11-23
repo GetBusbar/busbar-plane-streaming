@@ -46,3 +46,48 @@ pub(crate) fn note_locked(
     }
     Ok(())
 }
+
+mod duplex;
+mod negotiated;
+mod wire;
+pub(crate) use duplex::Duplex;
+#[path = "openai_realtime/render.rs"]
+mod caller;
+#[path = "gemini_live/render.rs"]
+mod far;
+mod gemini_live;
+mod openai_realtime;
+
+pub(crate) fn translated(door: Door, dialect: &str) -> bool {
+    door == Door::Realtime && dialect == crate::provider::GEMINI_LIVE
+}
+
+pub(crate) fn far_door(door: Door, dialect: &str) -> Door {
+    if translated(door, dialect) {
+        Door::Gemini
+    } else {
+        door
+    }
+}
+
+/// Additive engine facts assigned in STREAMS-P3-ENGINE-PROBE-S1, plane ABI.
+pub(crate) fn translation(out: &mut impl Writer) -> Result<(), Full> {
+    out.put_fact_text(0x20c, crate::provider::OPENAI_REALTIME)?;
+    out.put_fact_text(0x20d, crate::provider::GEMINI_LIVE)
+}
+
+pub(crate) fn project_lock(
+    lock: &mut SessionConfig,
+    _cfg: &crate::config::StreamsCfg,
+) -> Result<(), busbar_plugin_abi::fail::Fail> {
+    lock.validate_gemini().map_err(|why| {
+        busbar_plugin_abi::fail::Fail::refused_because(
+            busbar_plugin_abi::fail::refused::R_CONFIG,
+            why,
+        )
+    })?;
+    if !lock.written.contains(&"turn_detection") {
+        lock.turn_detection = None
+    }
+    Ok(())
+}
