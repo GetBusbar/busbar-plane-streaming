@@ -57,11 +57,11 @@
       "whole": {
         "route": "GET /v1/realtime",
         "session": [
-          {"send": {"event_id": "evt_server_0001", "type": "session.created", "session": {"id": "sess_ABC123", "object": "realtime.session", "model": "gpt-realtime-test", "modalities": ["audio"], "voice": "alloy", "input_audio_format": "pcm16", "output_audio_format": "pcm16"}}},
+          {"send": {"event_id": "evt_server_0001", "type": "session.created", "session": {"type": "realtime", "id": "sess_ABC123", "object": "realtime.session", "model": "gpt-realtime-test", "output_modalities": ["audio"], "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}}, "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "alloy"}}}}},
           {"await": {"pointer": "/type", "value": "session.update"}},
           {"send": {"event_id": "evt_server_0002", "type": "session.updated", "session": {"id": "sess_ABC123", "object": "realtime.session", "tool_choice": "auto"}}},
           {"await": {"pointer": "/type", "value": "input_audio_buffer.append"}},
-          {"send": {"event_id": "evt_server_0010", "type": "response.output_audio.delta", "response_id": "resp_001", "item_id": "item_asst_002", "output_index": 0, "content_index": 0, "delta": "UklGRhwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="}},
+          {"send": {"event_id": "evt_server_0010", "type": "response.output_audio.delta", "response_id": "resp_001", "item_id": "item_asst_002", "output_index": 0, "content_index": 0, "delta": "Sk9UWV5jaG1yd3yBhouQlZqfpKmus7i9wsfM0dbb4OXq7/T5/gMIDRIXHCEmKzA1Oj9ESU5TWF1iZ2xxdnuAhYqPlJmeo6itsre8wcbL0NXa3+Tp7vP4/QIHDBEWGyAlKi80OT5DSE1SV1xhZmtwdXp/hImOk5idoqessba7wMXKz9TZ3uPo7fL3/AEGCxAVGh8kKS4zOD1CR0xRVltgZQ=="}},
           {"send": {"event_id": "evt_server_0009", "type": "response.function_call_arguments.done", "response_id": "resp_001", "item_id": "item_fncall_001", "output_index": 1, "call_id": "call_weather_abc", "name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}},
           {"send": {"event_id": "evt_server_0016", "type": "response.done", "response": {"id": "resp_001", "object": "realtime.response", "status": "completed", "output": [{"id": "item_fncall_001", "object": "realtime.item", "type": "function_call", "name": "get_weather", "call_id": "call_weather_abc", "arguments": "{\"city\":\"Paris\"}"}], "usage": {"total_tokens": 220, "input_tokens": 140, "output_tokens": 80, "input_token_details": {"text_tokens": 40, "audio_tokens": 100}, "output_token_details": {"text_tokens": 0, "audio_tokens": 80}}}}},
           {"send": {"event_id": "evt_server_0004", "type": "input_audio_buffer.speech_started", "audio_start_ms": 210, "item_id": "item_user_002"}}
