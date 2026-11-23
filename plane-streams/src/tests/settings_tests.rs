@@ -75,7 +75,10 @@ fn the_wrapped_section_is_lifted_and_handed_back_canonical() {
     let again = super::read(canonical.as_bytes()).unwrap();
     assert_eq!(again.canonical, None, "canonical is a fixed point");
     assert_eq!(again.cfg, read.cfg);
-    assert_eq!(read.cfg.session.model.as_deref(), Some("realtime"));
+    assert_eq!(
+        read.selection.default_entry(crate::door::Door::Mint),
+        Some("realtime")
+    );
     assert!(!canonical.contains("providers"), "{canonical}");
 }
 
@@ -101,7 +104,10 @@ fn the_sections_members_are_core_s_and_stay_in_the_bag() {
         read(br#"{"models":{"realtime":{"provider":"openai"}},"session":{"model":"realtime"}}"#)
             .expect("a section holding its members opens");
     assert_eq!(read.canonical, None);
-    assert_eq!(read.cfg.session.model.as_deref(), Some("realtime"));
+    assert_eq!(
+        read.selection.default_entry(crate::door::Door::Mint),
+        Some("realtime")
+    );
     // Converted for its media listener, the section keeps its members in the bag handed back.
     let read = super::read(
         br#"{"models":{"realtime":{"provider":"openai"}},"media":{"listen":"203.0.113.5:4000"}}"#,
@@ -149,6 +155,13 @@ fn the_schema_and_the_reader_agree() {
             true,
         ),
         (r#"{"models":null}"#, true),
+        (r#"{"doors":{},"session":{"model":"voice"}}"#, false),
+        (r#"{"doors":{},"session":{"voice":"marin"}}"#, false),
+        (r#"{"doors":{},"session":{"voice":{"id":"Puck"}}}"#, false),
+        (
+            r#"{"doors":{},"session":{"voice":{"gemini_live":"Puck"}}}"#,
+            true,
+        ),
         (r#"{"models":5}"#, false),
         (r#"{"session_max_secs":0}"#, false),
         // The operator may shorten the plane's stated ceiling, never lift it past it.
@@ -166,4 +179,55 @@ fn the_schema_and_the_reader_agree() {
             assert!(read(bag.as_bytes()).is_err(), "reader: {bag}");
         }
     }
+}
+
+const EXAMPLE: &[u8] = include_bytes!("../../tests/fixtures/streams-model-selection.json");
+
+#[test]
+fn example_selects_its_own_members_and_far_voices() {
+    use crate::door::Door;
+    let read = read(EXAMPLE).expect("P2 example");
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../settings.schema.json")).unwrap();
+    assert!(jsonschema::validator_for(&schema)
+        .unwrap()
+        .is_valid(&serde_json::from_slice(EXAMPLE).unwrap()));
+    for (door, entry, voice) in [
+        (Door::Realtime, "gpt-realtime-2", "marin"),
+        (Door::Twilio, "gpt-realtime-2", "marin"),
+        (Door::Gemini, "gemini-live", "Puck"),
+        (Door::Mint, "gpt-realtime-2", "marin"),
+        (Door::Sdp, "gpt-realtime-2", "marin"),
+        (Door::Sideband, "gpt-realtime-2", "marin"),
+    ] {
+        assert_eq!(read.selection.default_entry(door), Some(entry));
+        assert_eq!(read.selection.voice(door), Some(voice));
+    }
+    for name in [
+        "gemini-live",
+        "gemini-live-2.5-flash",
+        "models/gemini-live-2.5-flash",
+    ] {
+        assert_eq!(
+            read.selection.resolve(Door::Gemini, name),
+            Some("gemini-live")
+        );
+    }
+    assert!(read.selection.resolve(Door::Realtime, "missing").is_none());
+}
+
+#[test]
+fn defaults_and_aliases_are_checked_at_load() {
+    for bag in [
+        r#"{"doors":{"other":"a"}}"#,
+        r#"{"doors":{"realtime":"missing"}}"#,
+        r#"{"doors":{"sdp":"a"},"models":{"a":{"provider":"p","protocol":"gemini_live"}}}"#,
+        r#"{"models":{"a":{"provider":"p","upstream_model":"m"},"b":{"provider":"p","upstream_model":"m"}}}"#,
+        r#"{"models":{"a":{"provider":"p","upstream_model":"b"},"b":{"provider":"q"}}}"#,
+        r#"{"models":{"a":{"provider":"p","protocol":"gemini_live","upstream_model":"models/m"},"b":{"provider":"q","protocol":"gemini_live","upstream_model":"m"}}}"#,
+        r#"{"doors":{"gemini":"a"},"models":{"a":{"provider":"p"}},"session":{"voice":{"openai_realtime":"marin"}}}"#,
+    ] {
+        assert!(read(bag.as_bytes()).is_err(), "{bag}");
+    }
+    assert!(read(br#"{"models":{"a":{"provider":"p","protocol":"gemini_live","upstream_model":"m"},"b":{"provider":"q","protocol":"openai_realtime","upstream_model":"m"}}}"#).is_ok());
 }
