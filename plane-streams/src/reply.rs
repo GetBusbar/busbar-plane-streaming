@@ -11,14 +11,14 @@ use crate::codec::ir::config::SessionConfig;
 pub const TTL_SECS: u64 = 600;
 
 /// The mint's refusal of a body that is not the client-secrets request.
-pub const MINT_BODY_UNREAD_TEXT: &str =
+const MINT_BODY_UNREAD_TEXT: &str =
     "the client secret request body is not a JSON object with expires_after and session";
 
 /// The mint's refusal of a lifetime of no time at all.
-pub const MINT_NO_LIFETIME_TEXT: &str = "expires_after.seconds must be greater than 0";
+const MINT_NO_LIFETIME_TEXT: &str = "expires_after.seconds must be greater than 0";
 
 /// The mint's refusal of a body session the locked session does not say.
-pub const MINT_SESSION_CONFLICT_TEXT: &str =
+const MINT_SESSION_CONFLICT_TEXT: &str =
     "the requested session conflicts with the session this endpoint is locked to";
 
 /// The client-secrets request body: the ticket's lifetime and the session it should sell.

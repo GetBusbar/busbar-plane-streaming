@@ -24,27 +24,25 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 /// openai-openapi `openapi.yaml` at 91cc0564f0e7ea0c53890061f1847162cf93cea7: the Realtime schema closure.
-pub const OPENAI_SCHEMAS: &[u8] = include_bytes!("openai-realtime-schemas.json");
+const OPENAI_SCHEMAS: &[u8] = include_bytes!("openai-realtime-schemas.json");
 /// Its SHA-256 (the extraction's own digest, recorded in `openai-realtime-extraction.txt`).
-pub const OPENAI_SCHEMAS_SHA256: &str =
+const OPENAI_SCHEMAS_SHA256: &str =
     "f6a13a4f10e39d834753563fe50fe506cdc019fce56795cf3c9067d2aec7a27d";
 /// The openai-openapi document the closure was extracted from: the SHA-256 plane-llm pins for it.
-pub const OPENAI_SOURCE_SHA256: &str =
+const OPENAI_SOURCE_SHA256: &str =
     "5f2358ee412d4220e5673068c02fc34c36653cdc60e18f72bddc707caec587ae";
 /// The extraction record kept beside the closure.
-pub const OPENAI_EXTRACTION: &[u8] = include_bytes!("openai-realtime-extraction.txt");
+const OPENAI_EXTRACTION: &[u8] = include_bytes!("openai-realtime-extraction.txt");
 
 /// ai.google.dev/api/live, as served on 19 Nov 2026.
-pub const GEMINI_DOC: &[u8] = include_bytes!("gemini-live-websockets-api.md");
+const GEMINI_DOC: &[u8] = include_bytes!("gemini-live-websockets-api.md");
 /// Its SHA-256, taken when it was fetched.
-pub const GEMINI_DOC_SHA256: &str =
-    "9064b020b88a8aca0e435761ece7ab740bc9a12191570a8033949e62bcce7689";
+const GEMINI_DOC_SHA256: &str = "9064b020b88a8aca0e435761ece7ab740bc9a12191570a8033949e62bcce7689";
 
 /// twilio.com/docs/voice/media-streams/websocket-messages, as served on 19 Nov 2026.
 pub const TWILIO_DOC: &[u8] = include_bytes!("twilio-media-streams-websocket-messages.md");
 /// Its SHA-256, taken when it was fetched.
-pub const TWILIO_DOC_SHA256: &str =
-    "d0a0e79629f3cebd1484558f22e5f872e392dea6a93d05e3587fe897c0e22b2c";
+const TWILIO_DOC_SHA256: &str = "d0a0e79629f3cebd1484558f22e5f872e392dea6a93d05e3587fe897c0e22b2c";
 
 /// The SHA-256 of `bytes`, in lower-case hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {
