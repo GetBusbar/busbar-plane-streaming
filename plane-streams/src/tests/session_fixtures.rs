@@ -20,18 +20,22 @@ const XDIALECT: &str =
     include_str!("../../../plane-streams-plugin/tests/vendor_spec/xdialect/cases/session.json");
 
 fn accepted(door: Door, cfg: &StreamsCfg, model: Option<&str>) -> Unit {
+    accepted_on(door, door, cfg, model)
+}
+
+fn accepted_on(door: Door, far: Door, cfg: &StreamsCfg, model: Option<&str>) -> Unit {
     let locked = locked_for(door, cfg, cfg.session.clone(), model);
     let mut audit = Reply::new();
     crate::dialect::note_locked(
         door,
-        door.provider().unwrap(),
+        far.provider().unwrap(),
         &cfg.session,
         &locked,
         &mut Default::default(),
         &mut audit,
     )
     .expect("opening audit fits");
-    let mut unit = Unit::open(door, locked);
+    let mut unit = Unit::for_provider(door, far, locked);
     if matches!(door, Door::Realtime | Door::Gemini) {
         each!(&mut unit, |u| u.owe_lock());
     }
@@ -197,8 +201,8 @@ impl<'a> Peer<'a> {
     }
 }
 
-fn xdialect(door: Door, caller: &str, far: &str, model: &str) {
-    let case: Value = serde_json::from_str(XDIALECT).expect("xdialect case");
+fn xdialect(door: Door, caller: &str, far: &str, model: &str, script: &str) {
+    let case: Value = serde_json::from_str(script).expect("xdialect case");
     let mut caller = Peer::new(&case["caller"][caller]);
     let mut far_end = Peer::new(&case["upstream"][far]);
     // The lock and window from the xdialect deployment, resolved to the cell's member.
@@ -207,7 +211,7 @@ fn xdialect(door: Door, caller: &str, far: &str, model: &str) {
         "session": {"model": far, "modalities": ["audio"], "instructions": "Answer in one word."}
     }))
     .expect("xdialect configuration");
-    let mut unit = accepted(door, &cfg, Some(model));
+    let mut unit = accepted_on(door, crate::dialect::far_door(door, far), &cfg, Some(model));
     while !(caller.steps.is_empty() && far_end.steps.is_empty()) {
         let from_caller = caller.advance(&mut far_end, &mut unit, true);
         let from_far = far_end.advance(&mut caller, &mut unit, false);
@@ -267,6 +271,7 @@ fn openai_xdialect_session() {
         "openai_realtime",
         "openai_realtime",
         "gpt-realtime-test",
+        XDIALECT,
     );
 }
 
@@ -278,6 +283,7 @@ fn gemini_xdialect_session() {
         "gemini_live",
         "gemini_live",
         "gemini-live-test",
+        XDIALECT,
     );
 }
 
@@ -289,5 +295,19 @@ fn twilio_xdialect_session() {
         "twilio_media_streams",
         "openai_realtime",
         "gpt-realtime-test",
+        XDIALECT,
+    );
+}
+
+#[test]
+fn twilio_live_xdialect_session() {
+    xdialect(
+        Door::Twilio,
+        "twilio_media_streams",
+        "gemini_live",
+        "gemini-live-test",
+        include_str!(
+            "../../../plane-streams-plugin/tests/vendor_spec/xdialect/cases/carrier_live.json"
+        ),
     );
 }

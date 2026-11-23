@@ -6,12 +6,7 @@
 # /v1/realtime/gemini/{call_id}, twilio_media_streams GET /twilio/{call_id}. An upstream dialect is the provider protocol of the
 # member the session dials (openai_realtime: provider protocol `openai`; gemini_live: provider protocol `gemini`). Every door x
 # every upstream dialect is a row (xdialect_table.rs guards it): 3 x 2 = 6.
-# SERVED (three): openai_realtime->openai_realtime and gemini_live->gemini_live are relayed under the governed splice;
-# twilio_media_streams->openai_realtime is TRANSLATED (the carrier's media and clear envelope to and from Realtime events).
-# REFUSED (three): a member whose provider speaks another dialect than the door's is declined before any 101 (plane.rs
-# `speaks`, plane.rs `upstream`: "the member does not speak this door's provider protocol"). No translation between OpenAI
-# Realtime and Gemini Live is built or carded (design flag 10). The sideband and SDP doors ride the OpenAI rows; they get rows of
-# their own when WebRTC is required (it is not in 1.6.0).
+# The two native socket pairs relay their provider format. Twilio translates carrier frames for either provider.
 # MODE: every row is `whole`. A session is the whole exchange, frames both ways; the runner holds a WebSocket session as a whole
 # row (its events are its frames) and refuses `stream` for a ws caller or far end.
 # `# ...` lines are what the code is expected to do, read from the code. Only the XDIALECT lines of a real run say PASS or FAIL.
@@ -24,6 +19,6 @@ openai_realtime	gemini_live	session	whole	session	refused	502 server_error the m
 # gemini_live door: RELAYED to a Gemini Live member, REFUSED for an OpenAI Realtime member
 gemini_live	gemini_live	session	whole	session	served	-	-
 gemini_live	openai_realtime	session	whole	session	refused	502 server_error the member does not speak this door's provider protocol	-
-# twilio_media_streams door: TRANSLATED to an OpenAI Realtime member, REFUSED for a Gemini Live member
+# The carrier keeps 8 kHz µ-law on its socket with either provider.
 twilio_media_streams	openai_realtime	session	whole	session	served	-	-
-twilio_media_streams	gemini_live	session	whole	session	refused	502 server_error Twilio g711_ulaw/8000Hz/mono cannot be relayed to Gemini Live PCM16	-
+twilio_media_streams	gemini_live	session	whole	carrier_live	served	-	-
