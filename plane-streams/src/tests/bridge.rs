@@ -406,3 +406,51 @@ fn open_tool_calls_beyond_the_bound_overflow() {
         .iter()
         .any(|e| e["error"]["code"] == "bridge_queue_overflow"));
 }
+
+// End rendering in the caller's dialect: a cut (budget, 7113 at the plane) or the ceiling closes the
+// active response once, then tells the caller why, and nothing follows.
+#[test]
+fn a_cut_or_the_ceiling_is_rendered_to_the_openai_caller_once() {
+    for (code, kind) in [
+        ("budget_exhausted", "insufficient_quota"),
+        ("session_expired", "invalid_request_error"),
+    ] {
+        let mut u = bridge();
+        ready(&mut u);
+        send(
+            &mut u,
+            false,
+            json!({"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"hi"}]}}}),
+        );
+        let mut p = Plan::default();
+        if code == "session_expired" {
+            u.close_at_ceiling_into(60, &mut p);
+        } else {
+            u.close_with_reason_into(code, 0, &mut p);
+        }
+        let out = frames(&p, true);
+        let done = out
+            .iter()
+            .position(|e| e["type"] == "response.done")
+            .unwrap();
+        let error = out.iter().position(|e| e["type"] == "error").unwrap();
+        assert!(
+            done < error,
+            "{code}: the response closes before the reason"
+        );
+        assert_eq!(out[done]["response"]["status"], "cancelled");
+        assert_eq!(out[error]["error"]["code"], code);
+        assert_eq!(out[error]["error"]["type"], kind);
+        assert!(u.closed());
+        let mut again = Plan::default();
+        u.close_with_reason_into(code, 0, &mut again);
+        assert!(again.to_caller.is_empty(), "{code}: rendered once");
+        assert!(send(
+            &mut u,
+            false,
+            json!({"serverContent":{"turnComplete":true}})
+        )
+        .to_caller
+        .is_empty());
+    }
+}
