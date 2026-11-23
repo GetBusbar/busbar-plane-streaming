@@ -131,9 +131,10 @@ streams:
 Caller updates cannot replace the locked instructions, tools, voice, modality, tool choice or
 ceilings. Input transcription is refused by removing its configuration, because the plane does not
 meter the separate transcription model. The native OpenAI and Gemini doors drop an uplink frame
-whose audio they cannot meter and log a bounded diagnostic. The Twilio bridge ends the call on a
-malformed media envelope or invalid audio payload. OpenAI response limits are clamped to the provider's supported range of 1 to 4096
-tokens.
+whose audio they cannot meter and log a bounded diagnostic. The Twilio bridge ends the call if
+it cannot read the event envelope or its media payload. It ignores an otherwise valid media
+payload unless the event names the admitted stream. OpenAI response limits are clamped to
+the provider's supported range of 1 to 4096 tokens.
 
 `streams:` carries no credential field. The realtime provider is its own `providers:` entry, whose
 `protocol` is `openai_realtime` or `gemini_live` (this plane's words; the model plane's `openai` and
