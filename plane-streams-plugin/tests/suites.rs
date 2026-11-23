@@ -184,7 +184,14 @@ fn sideband_checks_call_ownership_before_openai_vad_settings() {
         "target": {"provider": "rt", "upstream": "rt-upstream", "base_path": ""}
     }))
     .unwrap();
+    let mut identity = Reply::new();
+    identity.put_text(gt::ID_SUBJECT, "alice").unwrap();
+    identity
+        .put_pair(gt::ID_CLAIM, "scope", b"streams:realtime")
+        .unwrap();
     let mut input = case(Door::Sdp, "/v1/realtime/calls", &[], 201);
+    input.req.auth = p::AUTH_TICKET;
+    input.req.identity = identity.as_bytes();
     input.req.ticket_record = &record;
     let mut call = port
         .request(&input.req, b"v=0\r\n", &mut |_| {})
