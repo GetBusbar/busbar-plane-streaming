@@ -745,6 +745,7 @@ impl<'de, K: HeadKeys<'de>> Visitor<'de> for KeySeed<'_, K> {
 /// the same budget of values), `Some(None)` where the frame names no such member or is not an
 /// object. Only the member is kept, laid out in `arena`: every other value is walked and held
 /// nowhere.
+#[cfg(test)]
 #[must_use]
 pub fn member_in<'a>(frame: &'a [u8], key: &str, arena: &'a Bump) -> Option<Option<Lite<'a>>> {
     let budget = Cell::new(MAX_LITE_NODES);
@@ -768,12 +769,14 @@ pub fn member<'a>(frame: &'a [u8], key: &str) -> Option<Option<Lite<'a>>> {
 }
 
 /// One whole frame read under [`Lite::read_in`]'s budget, keeping only its top-level member `key`.
+#[cfg(test)]
 struct MemberSeed<'b, 'k, 'a> {
     budget: &'b Cell<usize>,
     key: &'k str,
     arena: &'a Bump,
 }
 
+#[cfg(test)]
 impl<'a> DeserializeSeed<'a> for MemberSeed<'_, '_, 'a> {
     type Value = Option<Lite<'a>>;
 
@@ -793,6 +796,7 @@ macro_rules! not_an_object {
     };
 }
 
+#[cfg(test)]
 impl<'a> Visitor<'a> for MemberSeed<'_, '_, 'a> {
     type Value = Option<Lite<'a>>;
 
@@ -836,12 +840,14 @@ impl<'a> Visitor<'a> for MemberSeed<'_, '_, 'a> {
 
 /// A member name read under a budget of values as [`LiteSeed`] reads one, answering whether it
 /// is `key`, and kept nowhere. Anything but a string is refused.
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct NameIs<'b, 'k> {
     budget: &'b Cell<usize>,
     key: &'k str,
 }
 
+#[cfg(test)]
 impl<'de> DeserializeSeed<'de> for NameIs<'_, '_> {
     type Value = bool;
 
@@ -850,6 +856,7 @@ impl<'de> DeserializeSeed<'de> for NameIs<'_, '_> {
     }
 }
 
+#[cfg(test)]
 impl<'de> Visitor<'de> for NameIs<'_, '_> {
     type Value = bool;
 
