@@ -87,7 +87,9 @@ fn billed_count_at<'l, 'a>(
 ) -> Result<u64, Unreadable<'l, 'a>> {
     match value {
         None | Some(Lite::Null) => Ok(0),
-        Some(v) => crate::codec::ir::usage::read_count_u64(v).ok_or(Unreadable::NotCount(key, v)),
+        Some(v) => {
+            crate::codec::ir::usage::read_gemini_count(v).ok_or(Unreadable::NotCount(key, v))
+        }
     }
 }
 

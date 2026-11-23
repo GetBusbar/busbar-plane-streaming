@@ -28,21 +28,29 @@ pub struct IrDuplexUsage {
     pub floor: bool,
 }
 
-/// The one seam every billed count read in this crate goes through: a count is the number a
-/// whole-frame `serde_json::Value` read reads it as (a whole number, or a float with no fraction
-/// below 2^53), read off the borrowed frame.
+/// Read an exact nonnegative count. Integer tokens span all of u64. Counts in decimal
+/// or exponent notation must be integral and below 2^53.
 #[must_use]
 pub fn read_count_u64(v: &crate::codec::ir::codec::peek::Lite<'_>) -> Option<u64> {
-    let (as_u64, as_f64) = v.as_number()?;
-    if let Some(u) = as_u64 {
-        return Some(u);
-    }
-    let f = as_f64?;
+    use crate::codec::ir::codec::peek::{decimal::Decimal, Lite, Num};
 
-    const EXACT_INTEGER_LIMIT: f64 = 9_007_199_254_740_992.0;
-    if (0.0..EXACT_INTEGER_LIMIT).contains(&f) && f.fract() == 0.0 {
-        Some(f as u64)
-    } else {
-        None
+    const FLOAT_LIMIT: u64 = 1 << 53;
+    match v {
+        Lite::Num(Num::Unsigned(n)) => Some(*n),
+        Lite::Num(Num::Signed(n)) => u64::try_from(*n).ok(),
+        Lite::Num(Num::Float(n)) => {
+            ((0.0..FLOAT_LIMIT as f64).contains(n) && n.fract() == 0.0).then_some(*n as u64)
+        }
+        _ => {
+            let raw = v.token_digits()?;
+            let value = Decimal::parse(raw)?.as_u64()?;
+            (value < FLOAT_LIMIT || !raw.contains(['.', 'e', 'E'])).then_some(value)
+        }
     }
+}
+
+/// Nonnegative ProtoJSON int32 count, widened only after checking the wire field.
+#[must_use]
+pub fn read_gemini_count(v: &crate::codec::ir::codec::peek::Lite<'_>) -> Option<u64> {
+    read_count_u64(v).filter(|&n| i32::try_from(n).is_ok())
 }

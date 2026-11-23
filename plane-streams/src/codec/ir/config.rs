@@ -3,6 +3,7 @@
 
 //! Flat, dialect-neutral session configuration, translated to GA wire objects by `ga_session`.
 
+use crate::codec::ir::codec::peek::decimal::Decimal;
 use crate::codec::ir::media::AudioFormat;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -222,19 +223,31 @@ pub struct SessionConfig {
 
 impl SessionConfig {
     /// Refuse policies Gemini Live cannot express rather than silently dropping the lock.
-    /// Its setup has a tool list but no tool-choice policy field.
+    /// Its setup has no tool-choice policy and uses signed 32-bit VAD durations.
     pub fn validate_gemini(&self) -> Result<(), &'static str> {
         if self.tool_choice.is_some() {
-            Err("streams.session.tool_choice is not supported by Gemini Live; omit it")
-        } else {
-            Ok(())
+            return Err("streams.session.tool_choice is not supported by Gemini Live; omit it");
         }
+        if let Some(Some(IrVad::ServerVad {
+            prefix_padding_ms,
+            silence_duration_ms,
+            ..
+        })) = &self.turn_detection
+        {
+            if i32::try_from(*prefix_padding_ms).is_err() {
+                return Err("streams.session.turn_detection.prefix_padding_ms must fit int32 for Gemini Live");
+            }
+            if i32::try_from(*silence_duration_ms).is_err() {
+                return Err("streams.session.turn_detection.silence_duration_ms must fit int32 for Gemini Live");
+            }
+        }
+        Ok(())
     }
 
     /// Validate the turn detector the operator locked for OpenAI Realtime.
     pub(crate) fn validate_openai(&self) -> Result<(), &'static str> {
         match self.turn_detection.as_ref().and_then(Option::as_ref) {
-            Some(IrVad::ServerVad { threshold, .. }) if !(0.0..=1.0).contains(threshold) => {
+            Some(IrVad::ServerVad { threshold, .. }) if !Decimal::parse(threshold.as_str()).is_some_and(|n| n.in_unit_interval()) => {
                 Err("streams.session.turn_detection.threshold must be between 0.0 and 1.0 for OpenAI Realtime")
             }
             Some(IrVad::ServerVad { idle_timeout_ms: Some(timeout), .. })
@@ -339,8 +352,8 @@ pub enum Eagerness {
     Auto,
 }
 
-fn default_threshold() -> f32 {
-    0.5
+pub(crate) fn default_threshold() -> serde_json::Number {
+    serde_json::Number::from_f64(0.5).expect("0.5 is finite")
 }
 fn default_prefix_padding_ms() -> u32 {
     300
@@ -368,7 +381,7 @@ pub enum IrVad {
     ServerVad {
         /// Activation threshold (0.0–1.0).
         #[serde(default = "default_threshold")]
-        threshold: f32,
+        threshold: serde_json::Number,
         /// Audio (ms) retained BEFORE detected speech, folded into the turn.
         #[serde(default = "default_prefix_padding_ms")]
         prefix_padding_ms: u32,
@@ -431,7 +444,7 @@ pub(crate) fn gemini_dropped_vad(cfg: &SessionConfig) -> Vec<&'static str> {
             idle_timeout_ms,
             ..
         })) => {
-            if (*threshold - default_threshold()).abs() > f32::EPSILON {
+            if !Decimal::equivalent(threshold, &default_threshold()) {
                 dropped.push("threshold");
             }
             if !*create_response {

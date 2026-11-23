@@ -28,7 +28,7 @@ fn default_max_output_tokens() -> u32 {
 fn default_session() -> SessionConfig {
     SessionConfig {
         turn_detection: Some(Some(IrVad::ServerVad {
-            threshold: 0.5,
+            threshold: crate::codec::ir::config::default_threshold(),
             prefix_padding_ms: 300,
             silence_duration_ms: 500,
             create_response: true,

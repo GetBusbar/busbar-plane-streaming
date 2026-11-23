@@ -7,6 +7,9 @@
 //! arrays and escaped strings are laid out there in one block, and the arena is released when
 //! the read is dropped. Nothing is kept from one frame to the next, on a thread or anywhere else.
 
+#[path = "decimal.rs"]
+pub(crate) mod decimal;
+
 use bumpalo::Bump;
 use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
@@ -159,7 +162,7 @@ impl<'a> Lite<'a> {
     }
 
     /// The digits of a number an `arbitrary_precision` reader handed as its token object.
-    fn token_digits(&self) -> Option<&str> {
+    pub(crate) fn token_digits(&self) -> Option<&str> {
         match self {
             Lite::Obj(members) => match members.first() {
                 Some((k, Lite::Str(digits))) if k == NUMBER_TOKEN => Some(digits.as_ref()),

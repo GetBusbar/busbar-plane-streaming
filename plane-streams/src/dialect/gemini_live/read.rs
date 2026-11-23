@@ -5,7 +5,7 @@
 
 use super::{Fact, Frame, Piece, SourceMime};
 use crate::codec::ir::codec::peek::Lite;
-use crate::codec::ir::usage::{read_count_u64, IrDuplexUsage};
+use crate::codec::ir::usage::{read_gemini_count, IrDuplexUsage};
 use crate::ir::event::*;
 use bumpalo::{collections::Vec as ArenaVec, Bump};
 
@@ -695,7 +695,7 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
 fn count(node: &Lite<'_>, name: &str) -> Option<u64> {
     match node.get(name) {
         None | Some(Lite::Null) => Some(0),
-        Some(n) => read_count_u64(n),
+        Some(n) => read_gemini_count(n),
     }
 }
 fn split(node: &Lite<'_>, key: &str) -> Option<(u64, u64, u64, u64)> {
