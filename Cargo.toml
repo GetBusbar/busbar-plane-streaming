@@ -61,9 +61,9 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "fe6e5ecd8343b2c7f510146dc9573f8212d659f7" }
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "fe6e5ecd8343b2c7f510146dc9573f8212d659f7" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "fe6e5ecd8343b2c7f510146dc9573f8212d659f7" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "9cf90a5ae66b2ac07c6566af4cdfb07f25abf1fa" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "9cf90a5ae66b2ac07c6566af4cdfb07f25abf1fa" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "9cf90a5ae66b2ac07c6566af4cdfb07f25abf1fa" }
 # busbar's root [workspace.dependencies], third-party rows the members use, at 767e236d8b98e04805366b11dac31446d7723dba
 base64 = "0.22"
 bumpalo = "3"
@@ -82,12 +82,12 @@ url = "2"
 
 # The one crypto backend: core's busbar-crypto names it by its github rev; the pinned core's own crates/busbar-crypto-backend replaces it (as core's root patch does).
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "fe6e5ecd8343b2c7f510146dc9573f8212d659f7", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "9cf90a5ae66b2ac07c6566af4cdfb07f25abf1fa", version = "=1.6.0" }
 
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar cd197d58219f573fa55505d22ccc37a435809ea0 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 6712a83e9e233b1f0d55435b9a25eb7a3aabb53d Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
-rustls = { git = "https://github.com/MattJackson/rustls", rev = "02181ad51e81f9cb33a0648117b03039274716a3" }
+rustls = { git = "https://github.com/MattJackson/rustls", rev = "2530617844d44178c1cdf68b7e856146d7cd9eef" }
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
 http = { git = "https://github.com/MattJackson/http", rev = "7e71322105371bae475f8e68d86324e73f4a11c9" }
 # YAML: serde-saphyr and granit-parser carry busbar's opt-in serde_yaml-compatibility options
