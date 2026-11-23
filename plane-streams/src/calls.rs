@@ -56,9 +56,14 @@ impl Calls {
     /// Whether a new call may be brokered for `subject` at `now_ms`: the instance holds fewer than
     /// [`MAX_BROKERED_CALLS`] unexpired rows and the subject fewer than [`MAX_CALLS_PER_SUBJECT`].
     fn admits(&mut self, now_ms: u64, subject: &str) -> bool {
-        if self.rows.len() >= MAX_BROKERED_CALLS {
-            self.expire(now_ms);
+        if self.has_capacity(subject) {
+            return true;
         }
+        self.expire(now_ms);
+        self.has_capacity(subject)
+    }
+
+    fn has_capacity(&self, subject: &str) -> bool {
         self.rows.len() < MAX_BROKERED_CALLS
             && self
                 .per_subject
