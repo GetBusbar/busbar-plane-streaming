@@ -236,9 +236,6 @@ fn read_server<'l, 'a>(
     let kind = oneof(top, SERVER_KINDS).map_err(|_| {
         Unreadable::Said("a Gemini message that is not an object, or names more than one kind")
     })?;
-    if kind.is_some_and(|(k, _)| matches!(k, "setupComplete" | "setup_complete")) {
-        return Ok(());
-    }
     if let Some((_, tc)) = kind.filter(|(k, _)| matches!(*k, "toolCall" | "tool_call")) {
         if let Some(calls) = proto_value(tc, &["functionCalls", "function_calls"])? {
             let Lite::Arr(calls) = calls else {
