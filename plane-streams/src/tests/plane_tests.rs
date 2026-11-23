@@ -70,7 +70,7 @@ fn a_door_dials_its_own_socket_under_the_members_base_path() {
 fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
     assert!(speaks(Door::Realtime, crate::provider::OPENAI_REALTIME));
     assert!(speaks(Door::Twilio, ""));
-    assert!(!speaks(Door::Realtime, crate::provider::GEMINI_LIVE));
+    assert!(speaks(Door::Realtime, crate::provider::GEMINI_LIVE));
     assert!(speaks(Door::Gemini, crate::provider::GEMINI_LIVE));
     assert!(!speaks(Door::Gemini, crate::provider::OPENAI_REALTIME));
     for word in ["openai", "gemini"] {

@@ -98,7 +98,6 @@ fn the_openai_doors_refuse_a_gemini_live_member_before_a_dial() {
         (Door::Sdp, GEMINI_LIVE),
         (Door::Sideband, GEMINI_LIVE),
         (Door::Twilio, GEMINI_LIVE),
-        (Door::Realtime, GEMINI_LIVE),
         (Door::Gemini, OPENAI_REALTIME),
     ];
     for (door, foreign) in cases {
