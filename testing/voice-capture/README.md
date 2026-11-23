@@ -35,3 +35,25 @@ Not scripted here (it needs the Python Agents SDK and real keys). Steps: point a
 (tools and one interruption) at busbar's realtime door with a busbar token, record every frame the SDK sends and
 receives with timestamps into the schema above, and save it as `transcripts/agents-sdk/transcript.jsonl`. The test
 fails if that file is present and does not parse.
+
+## Third-party conformance
+
+The shared GitLab conformance job runs the registered suite `streams-third-party-conformance`.
+It installs the hash-locked wheels for openai-python and OpenAI Agents SDK in an isolated
+environment. The SDK replay uses an in-memory WebSocket sink and the captured playback offset.
+It requires no provider credentials. The suite fails on a missing dependency, replay or recording.
+
+STREAMS-P3-S3-COVERAGE supplies its **emitted OpenAI frames** under
+`testing/voice-capture/replays/openai/`. Its `index.json` maps each OpenAI-facing pair
+(`openai-gemini`, `gemini-openai`, `twilio-openai`, `openai-openai`, caller first)
+to a nonempty list of session names. Each entry names
+`<pair>/<session>/transcript.jsonl` relative to that directory. Use the transcript schema above
+and retain emission order. Use `dir: client` for a frame the bridge writes to an OpenAI backend
+and `dir: server` for a frame it writes to an OpenAI caller. Every listed transcript must
+exist, and every JSONL export must be listed. The synthetic capture examples are inputs to the
+Rust suite and cannot substitute for these bridge outputs.
+
+The recorded `transcripts/agents-sdk/transcript.jsonl` supplies the tool and interruption
+scenarios. Additional `transcript.jsonl` files under that slot are replayed too. Each session
+gets a fresh Agents SDK realtime model. The suite checks its outgoing frames against the
+recording, correlates tool results by call ID, and fails on SDK error or exception events.

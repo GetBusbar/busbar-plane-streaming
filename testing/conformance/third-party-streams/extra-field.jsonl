@@ -1,0 +1,2 @@
+{"dir":"server","t_ms":0,"event":{"type":"response.output_audio.done","event_id":"e1","response_id":"r1","item_id":"i1","output_index":0,"content_index":0}}
+{"dir":"server","t_ms":1,"event":{"type":"response.output_audio.done","event_id":"e2","response_id":"r1","item_id":"i2","output_index":1,"content_index":0,"undeclared":"extra"}}
