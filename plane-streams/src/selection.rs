@@ -126,7 +126,7 @@ impl Selection {
         if legacy.is_none() {
             for door in Door::ALL {
                 // A translating door no longer establishes which protocol its provider speaks.
-                if matches!(door, Door::Realtime | Door::Twilio) {
+                if matches!(door, Door::Realtime | Door::Twilio | Door::Gemini) {
                     continue;
                 }
                 if let Some((provider, protocol)) = doors

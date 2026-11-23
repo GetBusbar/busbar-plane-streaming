@@ -43,22 +43,22 @@ const UPSTREAMS: [(&str, &str); 2] = [
     ("gemini_live", "gemini_live"),
 ];
 
-/// The (caller, upstream) pairs the plane translates rather than relays: the realtime door's Gemini Live member
-/// through the event bridge (`dialect::translated`), and the telephony carrier for either provider.
-const TRANSLATED: [(&str, &str); 3] = [
+/// The (caller, upstream) pairs the plane translates rather than relays: the two socket doors' cross pairs through
+/// the event bridge (`dialect::translated`), and the telephony carrier for either provider.
+const TRANSLATED: [(&str, &str); 4] = [
     ("openai_realtime", "gemini_live"),
+    ("gemini_live", "openai_realtime"),
     ("twilio_media_streams", "openai_realtime"),
     ("twilio_media_streams", "gemini_live"),
 ];
 
-/// Each cell grants only its named upstream. Live selects its fixed default; the Realtime and
-/// telephony doors serve both upstream dialects, so they refuse no cell.
+/// What a refused cell of `door` would read: its key is granted only the cell's upstream. Every door now serves both
+/// upstream dialects, so no cell is refused; a refused row is checked against this dialect's own denial.
 fn refusal_for(door: Door) -> (u16, &'static str, &'static str) {
     let denied = "Your API key does not have permission to access this resource.";
     match door {
         Door::Gemini => (403, "PERMISSION_DENIED", denied),
-        Door::Twilio => (403, "permission_error", denied),
-        _ => unreachable!("only the Gemini and telephony doors have refused cells"),
+        _ => (403, "permission_error", denied),
     }
 }
 
@@ -203,7 +203,7 @@ fn the_served_rows_cover_the_native_and_carrier_protocols() {
             }
         }
     }
-    // The five served pairs, written out: the two relayed pairs and the three translated pairs.
+    // The six served pairs, written out: the two relayed pairs and the four translated pairs.
     let served: BTreeSet<(&str, &str)> = cells
         .iter()
         .filter(|c| c.expect == Expect::Served)
@@ -217,6 +217,7 @@ fn the_served_rows_cover_the_native_and_carrier_protocols() {
             ("twilio_media_streams", "openai_realtime"),
             ("openai_realtime", "gemini_live"),
             ("twilio_media_streams", "gemini_live"),
+            ("gemini_live", "openai_realtime"),
         ])
     );
 }

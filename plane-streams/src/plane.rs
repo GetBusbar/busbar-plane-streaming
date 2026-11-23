@@ -157,7 +157,7 @@ pub fn locked_for(
 /// The session over its door's codec.
 #[derive(Debug)]
 pub(crate) enum Unit {
-    Translated(Box<crate::dialect::Duplex>),
+    Translated(Box<crate::dialect::Bridge>),
     /// The OpenAI Realtime far end (the sideband, telephony and plain realtime sockets, and the
     /// browser's call busbar terminates, its events on the call's data channel).
     Realtime(SessionUnit<OpenAiRealtimeCodec>),
@@ -1611,7 +1611,7 @@ impl Streaming {
                         let mut writer = PieceWriter::new(out, to_far, to_client);
                         bridge.opened(&mut writer);
                         writer.result?;
-                        crate::dialect::translation(out)?;
+                        crate::dialect::translation(live.door, live.far, out)?;
                     }
                     live.committed = true;
                 }
@@ -1953,7 +1953,7 @@ impl Plane for Streaming {
                 let mut lock = live.locked.clone();
                 lock.voice = self.selection.voice(far).map(crate::cold::owned);
                 if far != live.door {
-                    crate::dialect::project_lock(&mut lock)?;
+                    crate::dialect::project_lock(&mut lock, far)?;
                 }
                 live.unit = Some(Unit::for_provider(live.door, far, lock, self.cfg.bridge));
                 // Each attempt screens its own far end's output: a translated unit hands the

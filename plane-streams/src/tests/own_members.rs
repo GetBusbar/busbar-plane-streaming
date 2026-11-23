@@ -85,11 +85,23 @@ fn the_openai_doors_refuse_a_gemini_live_member_before_a_dial() {
         (Door::Sdp, GEMINI_LIVE),
         (Door::Mint, GEMINI_LIVE),
         (Door::Sideband, GEMINI_LIVE),
-        (Door::Gemini, OPENAI_REALTIME),
     ] {
         let failure = require_protocol(door, foreign).expect_err("foreign model");
         assert_eq!(failure.code(), refused::R_INVALID);
         assert!(require_protocol(door, door.provider().unwrap()).is_ok());
+    }
+}
+
+/// The two socket doors bridge to each other's members through the event IR.
+#[test]
+fn the_socket_doors_dial_both_audio_providers() {
+    for door in [Door::Realtime, Door::Gemini] {
+        for protocol in [OPENAI_REALTIME, GEMINI_LIVE] {
+            assert!(
+                require_protocol(door, protocol).is_ok(),
+                "{door:?} {protocol}"
+            );
+        }
     }
 }
 
