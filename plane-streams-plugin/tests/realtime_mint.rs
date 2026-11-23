@@ -79,8 +79,16 @@ struct Output {
     path: String,
     headers: Vec<(String, Vec<u8>)>,
     outbound: Option<u32>,
+    /// Every carrier an opened upstream exchange stated, in order.
+    carriers: Vec<u32>,
+    /// Every T_PROTOCOL word stated, in order.
+    protocols: Vec<String>,
     status: Option<u16>,
 }
+
+/// The carrier numbers 1.6.0 retires (E01 phase 2): HTTP 1, GRPC 2, WEBSOCKET 3. A plane names a
+/// protocol by its T_PROTOCOL word on CARRIER_DEFAULT instead.
+const RETIRED_CARRIERS: [u32; 3] = [1, 2, 3];
 
 impl Output {
     fn take(&mut self, out: PlaneOut<'_>) {
@@ -103,9 +111,18 @@ impl Output {
             PlaneOut::UpBody(b) => self.up_body.extend_from_slice(b),
             PlaneOut::UpPath(path) => self.path = path.to_owned(),
             PlaneOut::Header(name, value) => self.headers.push((name.to_owned(), value.to_vec())),
-            PlaneOut::UpCarrier { outbound, .. } | PlaneOut::UpNew { outbound, .. } => {
+            PlaneOut::UpCarrier { carrier, outbound }
+            | PlaneOut::UpNew {
+                carrier, outbound, ..
+            } => {
+                assert!(
+                    !RETIRED_CARRIERS.contains(&carrier),
+                    "an upstream exchange states retired carrier {carrier}"
+                );
+                self.carriers.push(carrier);
                 self.outbound = Some(outbound)
             }
+            PlaneOut::UpProtocol(word) => self.protocols.push(word.to_owned()),
             PlaneOut::Respond { status } => self.status = Some(status),
             _ => {}
         }
@@ -144,6 +161,9 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
         .expect("upstream");
     assert_eq!(output.path, "/proxy/v1/realtime/client_secrets");
     assert_eq!(output.outbound, Some(p::OUTBOUND_DEFAULT));
+    // An HTTP request far end names no protocol: CARRIER_DEFAULT rides the member URL's carrier.
+    assert_eq!(output.carriers, [p::CARRIER_DEFAULT]);
+    assert!(output.protocols.is_empty(), "{:?}", output.protocols);
     let sent: serde_json::Value = serde_json::from_slice(&output.up_body).expect("mint request");
     assert_eq!(sent["session"]["model"], "gpt-realtime");
     let now = std::time::SystemTime::now()
@@ -253,8 +273,12 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     )
     .expect("client leg");
     assert_eq!(walked.as_deref(), Some(r#"Text("voice")"#));
-    port.upstream(&mut call, &target(), &mut |_| {})
+    let mut rtc_leg = Output::default();
+    port.upstream(&mut call, &target(), &mut |o| rtc_leg.take(o))
         .expect("same provider");
+    // The RTC leg rides the datagram carrier (number 4, kept), naming no protocol.
+    assert_eq!(rtc_leg.carriers, [p::CARRIER_DATAGRAM]);
+    assert!(rtc_leg.protocols.is_empty(), "{:?}", rtc_leg.protocols);
     let mut redemption = Output::default();
     port.piece(
         &mut call,
@@ -266,6 +290,13 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     )
     .expect("provider leg");
     assert_eq!(redemption.outbound, Some(p::OUTBOUND_NONE));
+    // The provider call is an HTTP request: CARRIER_DEFAULT, no protocol word.
+    assert_eq!(redemption.carriers, [p::CARRIER_DEFAULT]);
+    assert!(
+        redemption.protocols.is_empty(),
+        "{:?}",
+        redemption.protocols
+    );
     assert_eq!(
         redemption
             .headers
@@ -320,13 +351,13 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
         })
         .expect("sideband attaches to its owner");
     assert_eq!(walked.as_deref(), Some(r#"Text("voice")"#));
-    let mut sideband_path = String::new();
-    port.upstream(&mut sideband, &target(), &mut |o| {
-        if let PlaneOut::UpPath(path) = o {
-            path.clone_into(&mut sideband_path);
-        }
-    })
-    .expect("sideband provider");
+    let mut socket = Output::default();
+    port.upstream(&mut sideband, &target(), &mut |o| socket.take(o))
+        .expect("sideband provider");
+    let sideband_path = socket.path.clone();
+    // A socket far end: CARRIER_DEFAULT and the protocol word core's transports are named by.
+    assert_eq!(socket.carriers, [p::CARRIER_DEFAULT]);
+    assert_eq!(socket.protocols, ["websocket"]);
     assert_eq!(sideband_path, "/proxy/v1/realtime?call_id=rtc_provider");
     port.end(sideband, &mut |_| {}).expect("end sideband");
     port.end(call, &mut |_| {}).expect("end call");
