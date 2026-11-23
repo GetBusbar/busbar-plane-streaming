@@ -124,9 +124,6 @@ pub struct SessionUnit<C> {
     /// A turn of the session billed the plane's floor (its output tokens): the far end's usage
     /// report could not be read.
     floored: bool,
-    /// The far end's frames mirror a call another session already meters (the browser sideband):
-    /// they are relayed and bill nothing. What the session's own caller sends is still metered.
-    mirrored: bool,
     ended: bool,
 }
 
@@ -160,7 +157,6 @@ where
             locked_told: false,
             lock_owed: false,
             floored: false,
-            mirrored: false,
             ended: false,
         }
     }
@@ -172,7 +168,7 @@ where
     pub fn open_for(codec: C, locked: SessionConfig, door: Door) -> Self {
         let mut session = Self::open(codec, locked, door == Door::Twilio);
         session.caller = Some(door);
-        session.mirrored = door == Door::Sideband;
+        session.pump.mirrored = door == Door::Sideband;
         session
     }
     /// The session's cumulative units, per class in [`CLASSES`] order: every closed turn's, and
@@ -279,7 +275,7 @@ where
         }
         // A mirrored frame is the provider's copy of what the call it mirrors already metered: it
         // closes no turn, opens no tool call and floors nothing here.
-        if !self.mirrored {
+        if !self.pump.mirrored {
             self.floored |= self
                 .pump
                 .server_frame(head.as_ref(), bytes, &mut self.units);
@@ -306,7 +302,7 @@ where
     /// which already paid it, so it owes none; the units its own caller sends are still its own.
     #[must_use]
     pub fn owes_session_fee(&self) -> bool {
-        !self.mirrored
+        !self.pump.mirrored
     }
 
     /// Whether a turn of the session billed the plane's floor: its output tokens are the floor's.
