@@ -22,8 +22,21 @@ pub struct Playback {
     sent: u64,
     /// The bytes of the item the carrier's newest echoed mark says it played.
     played: u64,
-    /// The item was cut at a barge-in.
-    cut: bool,
+    state: PlaybackState,
+}
+
+#[derive(Debug, Default)]
+enum PlaybackState {
+    #[default]
+    Playing,
+    /// The item can send no more audio to the carrier. An offset is held until the first
+    /// unheard delta when the caller had heard all the audio available at barge-in.
+    Suppressed(Option<u64>),
+}
+
+pub enum Relay<'a> {
+    Send(Mark),
+    Suppress(Option<Cut<'a>>),
 }
 
 /// A mark sent after model audio: the item it follows (its number on the call) and the bytes of
@@ -65,48 +78,62 @@ pub struct Cut<'a> {
 }
 
 impl Playback {
-    /// `bytes` more audio of the item `item_id` go toward the caller: the mark to send after
-    /// them, or `None` where the item was cut at a barge-in, so its audio is not relayed. Another
-    /// item's audio starts that item's measure from nothing.
-    pub fn relay(&mut self, item_id: &str, bytes: usize) -> Option<Mark> {
+    /// A delta either goes to the carrier with a mark or stays suppressed. The first
+    /// unheard delta after a fully played barge-in also supplies a truncate.
+    pub fn relay(&mut self, item_id: &str, bytes: usize) -> Relay<'_> {
         if self.item == 0 || self.item_id != item_id {
             self.item_id.clear();
             self.item_id.push_str(item_id);
             self.item += 1;
             self.sent = 0;
             self.played = 0;
-            self.cut = false;
+            self.state = PlaybackState::Playing;
         }
-        if self.cut {
-            return None;
+        if let PlaybackState::Suppressed(pending) = &mut self.state {
+            let cut = if bytes > 0 {
+                pending.take().map(|audio_end_ms| Cut {
+                    item_id: &self.item_id,
+                    audio_end_ms,
+                })
+            } else {
+                None
+            };
+            return Relay::Suppress(cut);
         }
         self.sent = self.sent.saturating_add(bytes as u64);
-        Some(Mark {
+        Relay::Send(Mark {
             item: self.item,
             sent: self.sent,
         })
     }
 
-    /// The carrier played (or, at a clear, discarded) the audio sent before `mark`: where the
-    /// mark follows the item still playing, that much of it was heard. An earlier item's mark,
-    /// a cut item's, or one past what was sent moves nothing.
+    /// The carrier played (or, at a clear, discarded) the audio before the mark. Only a
+    /// mark for the item still playing and within the sent bytes updates the heard offset.
     pub fn echoed(&mut self, mark: Mark) {
-        if self.item != 0 && !self.cut && mark.item == self.item && mark.sent <= self.sent {
+        if self.item != 0
+            && matches!(self.state, PlaybackState::Playing)
+            && mark.item == self.item
+            && mark.sent <= self.sent
+        {
             self.played = mark.sent;
         }
     }
 
-    /// The caller started to speak over the item playing, its audio in `format`: where the caller
-    /// had not yet heard all of it, it is cut at what they heard. An item is cut once; none of its
-    /// later audio is relayed.
+    /// A barge-in freezes the heard offset. Truncate immediately if unplayed audio is
+    /// already known, or hold the offset until an unheard delta arrives for the item.
     pub fn barge_in(&mut self, format: AudioFormat) -> Option<Cut<'_>> {
-        if self.item == 0 || self.cut || self.played >= self.sent {
+        if self.item == 0 || !matches!(self.state, PlaybackState::Playing) {
             return None;
         }
-        self.cut = true;
+        let audio_end_ms = self.played / format.bytes_per_ms();
+        if self.played >= self.sent {
+            self.state = PlaybackState::Suppressed(Some(audio_end_ms));
+            return None;
+        }
+        self.state = PlaybackState::Suppressed(None);
         Some(Cut {
             item_id: &self.item_id,
-            audio_end_ms: self.played / format.bytes_per_ms(),
+            audio_end_ms,
         })
     }
 }
