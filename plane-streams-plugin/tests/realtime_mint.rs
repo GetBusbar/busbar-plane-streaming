@@ -1,0 +1,326 @@
+// SPDX-License-Identifier: Apache-2.0
+//! D9105: provider mint, sealed record custody and fail-closed redemption.
+
+use busbar_plane_streams::{door::Door, PLUGIN};
+use busbar_plugin_abi::{
+    fail::refused,
+    plane::{self as p, tag as t},
+    records::{tag as gt, Reply, U32Rec, Writer},
+};
+use busbar_plugin_test::{
+    suites::{harness::Harness, PlaneIn},
+    FakeNeeds, PlaneOut, PortError, TargetIn,
+};
+
+const SETTINGS: &[u8] = br#"{"models":{"voice":{"provider":"rt"}},"session":{"model":"voice"}}"#;
+const PROVIDER_SECRET: &str = "ek_provider_only_custody_test";
+
+fn request(door: Door, record: &[u8]) -> PlaneIn<'_> {
+    PlaneIn {
+        route: door.route(),
+        flags: 0,
+        auth: 1,
+        method: "POST",
+        path: door.pattern(),
+        query: "",
+        headers: &[],
+        identity: &[],
+        request_id: 1,
+        carrier: 0,
+        work: "",
+        ticket_record: record,
+    }
+}
+
+fn target() -> TargetIn<'static> {
+    TargetIn {
+        attempt: 0,
+        flags: 0,
+        dialect: "openai_realtime",
+        model: "gpt-realtime",
+        base_path: "/proxy",
+        upstream: "rt-upstream",
+        provider: "rt",
+        params: &[],
+        admission: &[],
+    }
+}
+
+fn entitled(granted: u32) -> Reply {
+    let mut reply = Reply::new();
+    reply
+        .put_pod(t::ENTITLE_ANS, &p::EntitleAns { check: 1, granted })
+        .expect("entitle");
+    reply
+}
+
+#[derive(Default)]
+struct Output {
+    forward: bool,
+    issues: usize,
+    record: Vec<u8>,
+    ttl: u64,
+    body: Vec<u8>,
+    up_body: Vec<u8>,
+    path: String,
+    headers: Vec<(String, Vec<u8>)>,
+    outbound: Option<u32>,
+    status: Option<u16>,
+}
+
+impl Output {
+    fn take(&mut self, out: PlaneOut<'_>) {
+        match out {
+            PlaneOut::Forward { .. } => self.forward = true,
+            PlaneOut::IssueForResource {
+                flags,
+                resource,
+                record,
+                ttl_s,
+                ..
+            } => {
+                assert_eq!(flags, p::ISSUE_ONCE);
+                assert_eq!(resource, "streams:voice");
+                self.issues += 1;
+                self.record = record.expect("sealed record").to_vec();
+                self.ttl = ttl_s;
+            }
+            PlaneOut::Body(b) => self.body.extend_from_slice(b),
+            PlaneOut::UpBody(b) => self.up_body.extend_from_slice(b),
+            PlaneOut::UpPath(path) => self.path = path.to_owned(),
+            PlaneOut::Header(name, value) => self.headers.push((name.to_owned(), value.to_vec())),
+            PlaneOut::UpCarrier { outbound, .. } | PlaneOut::UpNew { outbound, .. } => {
+                self.outbound = Some(outbound)
+            }
+            PlaneOut::Respond { status } => self.status = Some(status),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("realtime", SETTINGS).expect("open");
+    let mut output = Output::default();
+    let mut session = port
+        .request(&request(Door::Mint, &[]), b"{}", &mut |o| output.take(o))
+        .expect("request");
+    assert!(!output.forward);
+    assert_eq!(output.issues, 0);
+    port.piece(
+        &mut session,
+        p::FROM_CORE,
+        0,
+        p::P_ENTITLE,
+        entitled(1).as_bytes(),
+        &mut |o| output.take(o),
+    )
+    .expect("grant");
+    assert!(
+        output.forward,
+        "a grant must mint at the actual provider before local issuance"
+    );
+    assert_eq!(output.issues, 0);
+    port.upstream(&mut session, &target(), &mut |o| output.take(o))
+        .expect("upstream");
+    assert_eq!(output.path, "/proxy/v1/realtime/client_secrets");
+    assert_eq!(output.outbound, Some(p::OUTBOUND_DEFAULT));
+    let sent: serde_json::Value = serde_json::from_slice(&output.up_body).expect("mint request");
+    assert_eq!(sent["session"]["model"], "gpt-realtime");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let expires = now + 120;
+    let native = serde_json::json!({"id":"sess_native_123", "object":"realtime.session",
+        "type":"realtime", "model":"gpt-realtime", "instructions":"provider defaults",
+        "audio":{"output":{"voice":"marin"}}});
+    let upstream = serde_json::to_vec(&serde_json::json!({"value":PROVIDER_SECRET,
+        "expires_at":expires, "session":native}))
+    .expect("provider body");
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 200 })
+        .expect("head");
+    port.piece(
+        &mut session,
+        p::FROM_UPSTREAM,
+        0,
+        p::P_HEAD,
+        head.as_bytes(),
+        &mut |o| output.take(o),
+    )
+    .expect("head");
+    for chunk in upstream.chunks(17) {
+        port.piece(
+            &mut session,
+            p::FROM_UPSTREAM,
+            0,
+            p::P_BODY,
+            chunk,
+            &mut |o| output.take(o),
+        )
+        .expect("body");
+    }
+    assert_eq!(
+        output.issues, 0,
+        "no record before the whole provider answer"
+    );
+    port.piece(&mut session, p::FROM_UPSTREAM, 0, p::P_END, &[], &mut |o| {
+        output.take(o)
+    })
+    .expect("end");
+    assert_eq!(output.issues, 1);
+    assert!(output.ttl > 0 && output.ttl <= 120);
+    assert!(
+        output.body.is_empty(),
+        "provider secret must not be forwarded"
+    );
+    let record: serde_json::Value = serde_json::from_slice(&output.record).expect("record");
+    assert_eq!(record["version"], 2);
+    assert_eq!(record["provider_secret"], PROVIDER_SECRET);
+    assert_eq!(record["expires_at"], expires);
+    let mut issued = Reply::new();
+    issued
+        .put_pod_tail(
+            t::I_ISSUED,
+            &p::IssuedRec {
+                check: 1,
+                status: 0,
+                expires_at_s: expires - 10,
+            },
+            b"bbt1.local",
+        )
+        .expect("issued");
+    port.piece(
+        &mut session,
+        p::FROM_CORE,
+        0,
+        p::P_ISSUED,
+        issued.as_bytes(),
+        &mut |o| output.take(o),
+    )
+    .expect("local issue");
+    let answer: serde_json::Value = serde_json::from_slice(&output.body).expect("answer");
+    assert_eq!(answer["session"], native);
+    assert_eq!(answer["value"], "ek_bbt1.local");
+    assert_eq!(answer["expires_at"], expires - 10);
+    assert!(!String::from_utf8_lossy(&output.body).contains(PROVIDER_SECRET));
+    assert!(!format!("{:?}", harness.logs()).contains(PROVIDER_SECRET));
+    port.end(session, &mut |_| {}).expect("end mint");
+
+    let mut call = port
+        .request(&request(Door::Sdp, &output.record), b"v=0\r\n", &mut |_| {})
+        .expect("record round-trip");
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        1,
+        p::P_RENDEZVOUS,
+        b"local answer",
+        &mut |_| {},
+    )
+    .expect("client leg");
+    port.upstream(&mut call, &target(), &mut |_| {})
+        .expect("same provider");
+    let mut redemption = Output::default();
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        0,
+        p::P_RENDEZVOUS,
+        b"local offer",
+        &mut |o| redemption.take(o),
+    )
+    .expect("provider leg");
+    assert_eq!(redemption.outbound, Some(p::OUTBOUND_NONE));
+    assert_eq!(
+        redemption
+            .headers
+            .iter()
+            .find(|(n, _)| n == "authorization")
+            .map(|(_, v)| v.as_slice()),
+        Some(format!("Bearer {PROVIDER_SECRET}").as_bytes())
+    );
+    assert!(redemption.body.is_empty());
+    port.end(call, &mut |_| {}).expect("end call");
+
+    let mut wrong = target();
+    wrong.provider = "another-provider";
+    let mut call = port
+        .request(&request(Door::Sdp, &output.record), b"v=0\r\n", &mut |_| {})
+        .expect("sealed record");
+    let result = port.upstream(&mut call, &wrong, &mut |_| {});
+    assert!(matches!(result, Err(PortError::Refused { code, .. }) if code == refused::R_EXPIRED));
+    port.end(call, &mut |_| {}).expect("end mismatched call");
+}
+
+#[test]
+fn old_or_unknown_ticket_record_formats_fail_closed() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("realtime", SETTINGS).expect("open");
+    for record in [
+        br#"{"model":"voice"}"#.as_slice(),
+        br#"{"version":1,"locked":{"model":"voice"}}"#,
+        br#"{"version":99,"locked":{"model":"voice"}}"#,
+    ] {
+        let result = port.request(&request(Door::Sdp, record), b"v=0\r\n", &mut |_| {});
+        assert!(
+            matches!(result, Err(PortError::Refused { code, .. }) if code == refused::R_EXPIRED)
+        );
+    }
+}
+
+#[test]
+fn denied_grants_and_failed_provider_mints_issue_no_ticket() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("realtime", SETTINGS).expect("open");
+    for granted in [0, 1] {
+        let mut output = Output::default();
+        let mut session = port
+            .request(&request(Door::Mint, &[]), b"{}", &mut |o| output.take(o))
+            .expect("request");
+        port.piece(
+            &mut session,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            entitled(granted).as_bytes(),
+            &mut |o| output.take(o),
+        )
+        .expect("grant");
+        assert_eq!(output.forward, granted == 1);
+        assert_eq!(output.issues, 0);
+        if granted == 1 {
+            port.upstream(&mut session, &target(), &mut |o| output.take(o))
+                .expect("upstream");
+            let mut head = Reply::new();
+            head.put_pod(gt::H_STATUS, &U32Rec { value: 401 })
+                .expect("head");
+            port.piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_HEAD,
+                head.as_bytes(),
+                &mut |o| output.take(o),
+            )
+            .expect("head");
+            port.piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_BODY | p::P_END,
+                PROVIDER_SECRET.as_bytes(),
+                &mut |o| output.take(o),
+            )
+            .expect("rejection");
+            assert_eq!(output.status, Some(502));
+        } else {
+            assert_eq!(output.status, Some(403));
+        }
+        assert_eq!(output.issues, 0);
+        assert!(!String::from_utf8_lossy(&output.body).contains(PROVIDER_SECRET));
+        port.end(session, &mut |_| {}).expect("end");
+    }
+}
