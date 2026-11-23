@@ -268,22 +268,29 @@ spend appears on the key's usage and the admin usage series exactly like a model
 priced against the plane's `streams.rate_card`; a class with no rate is unpriced rather than free
 (see [per-plane rate cards](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#per-plane-rate-cards-toolsrate_card-agentsrate_card-streamsrate_card-decisionsrate_card)).
 
-A turn's usage is the provider's own report. On OpenAI Realtime, each `response.done` usage closes its
-turn. On Gemini Live, a turn bills its last `usageMetadata` report once, when `serverContent.turnComplete`
-ends it (a report that comes right after `turnComplete` belongs to that turn, and a session that ends
-mid-turn bills its open turn's last report). Gemini does not document whether `usageMetadata` covers one
-turn, a running total within the turn, or the whole session so far, and no recorded session has shown it
-yet. If it covers the whole session, this rule over-bills. A turn with no report, followed by a turn that
-reports running totals, is also billed that next turn's first report.
+OpenAI Realtime reports tokens on `response.done`. On Gemini Live, Busbar keeps the latest
+`usageMetadata` for the open turn. When `serverContent.turnComplete` is true, Busbar settles that
+report once. Usage on the completion frame belongs to the turn ending there. If a turn completes
+without a report, Busbar settles its audio and tool counts immediately. Busbar attributes the next
+usage report without a completion to that turn, unless another completion intervenes. At session
+end, Busbar settles any report still pending. Only the report selected for settlement contributes
+provider tokens or, if unreadable, a byte-based output-text estimate. Core receives separate cumulative
+amounts for provider-reported and estimated output text.
 
-The session's ceiling is the tightest remaining budget across the key's own bucket and every ancestor
-group. A caller with nothing capped opens an uncapped session; a caller whose tightest bucket is
-already spent is denied at the reserve; a caller with budget opens. A budget is a hard ceiling for a
-live session: the session is cut at the usage report whose priced usage dries any budget limit of the
-key's group chain, so it overshoots by at most that one report, and what it used is metered and
-settled. A budget limit that declares `on_exhaustion: finish` lets the sessions on it run on after it
-dries (see [groups](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#groups)).
-`session_max_secs` additionally closes a session at a wall-clock ceiling, `finish` or not.
+Gemini's reference gives `usageMetadata` no turn identifier and does not specify whether successive
+reports cover a turn or the session so far. A standalone report after an already billed completion
+starts a new pending report under Busbar's rule. If the provider intended it as a revision, or
+reports session-wide totals across turns, the resulting charge can exceed provider usage.
+
+Core checks the presenting key's budget and each ancestor group's budget. An exhausted applicable
+budget prevents admission. A caller with no applicable cap opens an uncapped session. During a
+live session, core evaluates the priced cumulative usage the plane has exposed. Admitted uplink
+audio seconds and opened tool calls contribute while the turn is open. Provider tokens contribute when their report settles. Work since the last checkpoint
+can take spend over the remaining budget before core sees it. Core cuts the session when a
+checkpoint exhausts a budget configured to cut. A budget with `on_exhaustion: finish` lets its
+sessions continue after exhaustion (see [groups](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#groups)).
+`session_max_secs` also closes a session at its wall-clock ceiling, including sessions on a
+`finish` budget.
 
 Session-end control frames use the caller's dialect, including when the far end speaks another
 dialect. OpenAI Realtime receives an `error` event, Gemini Live receives `goAway`, and Twilio
