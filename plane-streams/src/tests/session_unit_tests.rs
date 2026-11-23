@@ -178,6 +178,29 @@ fn values(frames: &[Bytes]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+#[test]
+fn a_repeated_older_mark_preserves_the_latest_heard_offset() {
+    let mut session = telephony();
+    session.from_caller(&start("audio/x-mulaw"));
+    let first = session.from_far_end(&model_audio("it1", 160));
+    let second = session.from_far_end(&model_audio("it1", 160));
+    session.from_far_end(&model_audio("it1", 160));
+    for mark in [
+        &first.to_caller[1],
+        &second.to_caller[1],
+        &first.to_caller[1],
+    ] {
+        session.from_caller(&echo_of(mark));
+    }
+    let interrupted = session.from_far_end(&speech_started());
+    assert_eq!(
+        values(&interrupted.to_far_end),
+        [serde_json::json!({
+            "type":"conversation.item.truncate","item_id":"it1","content_index":0,"audio_end_ms":40
+        })]
+    );
+}
+
 /// O12/T3: each chunk of model audio relayed to the carrier is followed by a mark; the marks the
 /// carrier echoes say how much of the item the caller heard; a barge-in clears the carrier and
 /// truncates the item at that point, so the model does not believe the caller heard what was cut.
