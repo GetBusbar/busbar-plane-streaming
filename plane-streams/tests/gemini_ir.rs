@@ -1,41 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-// Compile the stacked dialect with its real borrowed arena and event model until
-// S0-PUMP supplies the production module declarations.
-pub mod counts {
-    use std::cell::Cell;
-    thread_local! {
-        pub static HEAD_READS: Cell<usize> = const { Cell::new(0) };
-        pub static LITE_READS: Cell<usize> = const { Cell::new(0) };
-        pub static BASE64_LENS: Cell<usize> = const { Cell::new(0) };
-        pub static BLOB_LENS: Cell<usize> = const { Cell::new(0) };
-    }
-    pub fn bump(counter: &'static std::thread::LocalKey<Cell<usize>>) {
-        counter.with(|value| value.set(value.get() + 1));
-    }
-}
-#[path = "../src/codec/ir/codec/peek.rs"]
-pub mod peek;
-#[path = "../src/codec/ir/usage.rs"]
-pub mod usage;
-pub mod codec {
-    pub mod ir {
-        pub use crate::usage;
-        pub mod codec {
-            pub use crate::peek;
-        }
-    }
-}
-#[path = "../src/ir/event.rs"]
-pub mod event;
-pub mod ir {
-    pub use crate::event;
-}
-#[path = "../src/dialect/gemini_live/mod.rs"]
-pub mod gemini_live;
-
 use bumpalo::Bump;
+use busbar_plane_streams::ir::{event, gemini_live};
 use event::{Down, Up};
 use serde_json::{json, Value};
 
@@ -95,7 +62,7 @@ fn gemini_coexisting_fields_and_parts_are_ordered_borrowed_facts() {
     assert!(matches!(
         &events[1],
         Down::TranscriptDelta {
-            text: "heard",
+            text: Some("heard"),
             input: true,
             ..
         }
@@ -103,7 +70,7 @@ fn gemini_coexisting_fields_and_parts_are_ordered_borrowed_facts() {
     assert!(matches!(
         &events[2],
         Down::TranscriptDelta {
-            text: "said",
+            text: Some("said"),
             input: false,
             ..
         }

@@ -659,6 +659,19 @@ impl TwilioBridge {
         }
     }
 
+    /// A playback checkpoint carries a completed output item's screening facts.
+    /// Its echo acknowledges the current playback position.
+    pub(crate) fn output_mark(&mut self, mark: Mark, to: &mut dyn Carry) {
+        if let Some(envelope) = &self.envelope {
+            self.out.put_slice(&envelope.mark_prefix);
+            if write!(self.out, "{mark}").is_ok() {
+                self.out.put_slice(MARK_SUFFIX);
+                to.caller(&self.out);
+            }
+            self.out.clear();
+        }
+    }
+
     /// Model audio relayed to the carrier as a media event; where the far end names the item it
     /// belongs to, the mark `playback` names for it follows, so the carrier's echo of the mark
     /// says how much the caller heard. The audio of an item cut at a barge-in is not relayed.
@@ -699,12 +712,7 @@ impl TwilioBridge {
         to.caller(&self.out);
         self.out.clear();
         if let Some(mark) = mark {
-            self.out.put_slice(&envelope.mark_prefix);
-            if write!(self.out, "{mark}").is_ok() {
-                self.out.put_slice(MARK_SUFFIX);
-                to.caller(&self.out);
-            }
-            self.out.clear();
+            self.output_mark(mark, to);
         }
     }
 }

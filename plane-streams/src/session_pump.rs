@@ -110,21 +110,13 @@ where
         code: &str,
         seconds: u64,
     ) -> Option<WireEvent> {
-        use crate::codec::ir::codec::{gemini::GeminiLiveCodec, OpenAiRealtimeCodec};
-        use crate::door::Door;
         match door {
-            Some(Door::Twilio | Door::Mint) => None,
-            Some(Door::Gemini) => GeminiLiveCodec
-                .ceiling_frame_into(code, seconds, &mut self.authored)
-                .map(WireEvent),
-            Some(Door::Realtime | Door::Sideband | Door::Sdp) => OpenAiRealtimeCodec
-                .ceiling_frame_into(code, seconds, &mut self.authored)
-                .map(WireEvent),
+            Some(door) => crate::dialect::ending_frame(door, code, seconds, &mut self.authored),
             None => self
                 .codec
-                .ceiling_frame_into(code, seconds, &mut self.authored)
-                .map(WireEvent),
+                .ceiling_frame_into(code, seconds, &mut self.authored),
         }
+        .map(WireEvent)
     }
 
     /// The frame that cuts the far end's model audio item `item_id` at the `audio_end_ms` the
