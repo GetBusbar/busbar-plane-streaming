@@ -37,3 +37,20 @@ Read Transcript
     END
     Should Not Be Empty    ${frames}    Empty transcript: ${path}
     RETURN    ${frames}
+
+Validate Bridge Transcript
+    [Arguments]    ${file}    ${pair}    ${client}    ${server}
+    ${frames}=    Read Transcript    ${file}
+    FOR    ${index}    ${frame}    IN ENUMERATE    @{frames}
+        TRY
+            IF    $frame["dir"] == "client"
+                Should Not Be Equal    ${pair}    openai-gemini
+                Validate OpenAI Event    ${client}    ${frame}[event]
+            ELSE
+                Should Be True    $pair in ("openai-gemini", "openai-openai")
+                Validate OpenAI Event    ${server}    ${frame}[event]
+            END
+        EXCEPT    AS    ${why}
+            Fail    ${file} frame ${index}: ${why}
+        END
+    END

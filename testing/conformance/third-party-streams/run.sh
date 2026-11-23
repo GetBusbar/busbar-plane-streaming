@@ -11,6 +11,6 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 "${CONFORMANCE_PYTHON:?the conformance job requires its pinned Python}" -I -m venv "$work/venv"
 "$work/venv/bin/python" -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes -r "$here/requirements.lock"
-"$work/venv/bin/python" -I -m robot --name 'Streams third-party conformance' --output NONE --log NONE --report NONE \
+OPENAI_AGENTS_DISABLE_TRACING=true "$work/venv/bin/python" -I -m robot --name 'Streams third-party conformance' --output NONE --log NONE --report NONE \
     "$here/controls.robot" "$here/bridge.robot" "$here/agents.robot"
 verdict pass

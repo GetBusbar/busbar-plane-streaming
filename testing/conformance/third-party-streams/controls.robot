@@ -4,11 +4,9 @@ Resource    openai.resource
 *** Test Cases ***
 A synthesized OpenAI event rejects an extra field
     ${server}=    Event Adapter    RealtimeServerEvent
-    &{done}=    Create Dictionary    type=response.output_audio.done    event_id=e1
-    ...    response_id=r1    item_id=i1    output_index=${0}    content_index=${0}
-    Validate OpenAI Event    ${server}    ${done}
-    Set To Dictionary    ${done}    undeclared=extra
-    Run Keyword And Expect Error    *extra_forbidden*    Validate OpenAI Event    ${server}    ${done}
+    ${client}=    Event Adapter    RealtimeClientEvent
+    Run Keyword And Expect Error    *frame 1:*extra_forbidden*
+    ...    Validate Bridge Transcript    ${CURDIR}/extra-field.jsonl    openai-gemini    ${client}    ${server}
 
 A synthesized OpenAI client event rejects a nested extra field
     ${client}=    Event Adapter    RealtimeClientEvent
