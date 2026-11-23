@@ -249,7 +249,8 @@ impl SessionConfig {
         }
     }
 
-    /// The locked session in the GA `session` shape, the shape the GA `/v1/realtime` socket reads on session updates.
+    /// The GA session settings for mint and call creation, including the wire model.
+    /// WebSocket session updates omit the model selected at connection time.
     #[must_use]
     pub fn ga_session(&self) -> serde_json::Map<String, serde_json::Value> {
         use serde_json::{json, Map, Value};

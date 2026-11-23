@@ -34,7 +34,7 @@ pub enum Lite<'a> {
     /// A boolean.
     Bool(bool),
     /// A number, where the reader hands it as one (a reader with `serde_json/arbitrary_precision`
-    /// hands it as its one-member token object instead: [`Lite::count`] reads both).
+    /// hands it as its one-member token object instead: [`Lite::as_number`] reads both).
     Num(Num),
 }
 
