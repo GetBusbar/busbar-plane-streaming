@@ -467,3 +467,25 @@ fn the_call_form_carries_the_locked_session_up_to_the_description() {
         "{form}"
     );
 }
+
+#[test]
+fn core_ending_accepts_the_original_prefix_and_the_additive_drain_window() {
+    let mut record = p::END_DRAINING.to_le_bytes().to_vec();
+    record.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(core_ending(&record), Some(("server_draining", 0)));
+    record.extend_from_slice(&17_999u64.to_le_bytes());
+    assert_eq!(core_ending(&record), Some(("server_draining", 17)));
+    for (reason, code) in [
+        (p::END_BUDGET_EXHAUSTED, "budget_exhausted"),
+        (p::END_REVOKED, "credential_revoked"),
+        (p::END_DEADLINE, "session_deadline"),
+        (p::END_POLICY_BLOCKED, "policy_blocked"),
+    ] {
+        record[..4].copy_from_slice(&reason.to_le_bytes());
+        assert_eq!(core_ending(&record), Some((code, 0)));
+    }
+    assert_eq!(core_ending(&[]), None);
+    assert_eq!(core_ending(&p::END_DRAINING.to_le_bytes()), None);
+    record[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(core_ending(&record), None);
+}
