@@ -172,6 +172,8 @@ impl Unit {
 
 /// Decode core's fixed ending record without treating unknown reasons as a normal close.
 fn core_ending(bytes: &[u8]) -> Option<(&'static str, u64)> {
+    // The original ABI record includes both reason and reserved word.
+    bytes.get(..8)?;
     let reason = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
     let code = match reason {
         p::END_BUDGET_EXHAUSTED => "budget_exhausted",
@@ -181,7 +183,7 @@ fn core_ending(bytes: &[u8]) -> Option<(&'static str, u64)> {
         p::END_POLICY_BLOCKED => "policy_blocked",
         _ => return None,
     };
-    let seconds = if reason == p::END_DRAINING {
+    let seconds = if reason == p::END_DRAINING && bytes.len() != 8 {
         u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?) / 1000
     } else {
         0
