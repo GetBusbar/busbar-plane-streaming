@@ -155,6 +155,11 @@ fn the_schema_and_the_reader_agree() {
             true,
         ),
         (r#"{"models":null}"#, true),
+        // GENERIC-MEMBERS: the member keys the schema owns on a model.
+        (
+            r#"{"models":{"m":{"provider":"p","upstream_model":"m-1","default_max_tokens":64,"reasoning":true,"prompt_caching":false}}}"#,
+            true,
+        ),
         (r#"{"doors":{},"session":{"model":"voice"}}"#, false),
         (r#"{"doors":{},"session":{"voice":"marin"}}"#, false),
         (r#"{"doors":{},"session":{"voice":{"id":"Puck"}}}"#, false),
@@ -235,4 +240,59 @@ fn defaults_and_aliases_are_checked_at_load() {
         assert!(read(bag.as_bytes()).is_err(), "{bag}");
     }
     assert!(read(br#"{"models":{"a":{"provider":"p","protocol":"gemini_live","upstream_model":"m"},"b":{"provider":"q","protocol":"openai_realtime","upstream_model":"m"}}}"#).is_ok());
+}
+
+/// GENERIC-MEMBERS: core keeps, on a member at D_UPSTREAM_PATH `/models/*`, only the keys this plane's
+/// settings schema (D_SCHEMA) states there and refuses any other. Every entry of the section's `models`
+/// is read under `$defs/member`, which owns `upstream_model` (marked as the far-end name,
+/// `"x-busbar-role": "upstream-name"`), and `default_max_tokens`, `reasoning` and `prompt_caching`, which
+/// the plane does not read but a model could carry before. None constrains a value, so no bag the schema
+/// admitted before is refused now.
+#[test]
+fn the_member_schema_owns_the_plane_s_member_keys() {
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../settings.schema.json")).expect("schema JSON");
+    assert_eq!(
+        schema["$defs"]["section"]["properties"]["models"]["anyOf"][0]["additionalProperties"]
+            ["$ref"],
+        "#/$defs/member"
+    );
+    let member = &schema["$defs"]["member"];
+    assert!(
+        member.get("type").is_none(),
+        "a member's value is not constrained"
+    );
+    let properties = member["properties"].as_object().expect("the member keys");
+    let mut owned: Vec<&str> = properties.keys().map(String::as_str).collect();
+    owned.sort_unstable();
+    assert_eq!(
+        owned,
+        [
+            "default_max_tokens",
+            "prompt_caching",
+            "reasoning",
+            "upstream_model"
+        ]
+    );
+    let roles: Vec<(&str, &serde_json::Value)> = properties
+        .iter()
+        .filter_map(|(key, property)| {
+            property
+                .get("x-busbar-role")
+                .map(|role| (key.as_str(), role))
+        })
+        .collect();
+    assert_eq!(
+        roles,
+        [("upstream_model", &serde_json::json!("upstream-name"))]
+    );
+    // Owning is not judging: a value the plane's read judges still passes the schema, as before.
+    let validator = jsonschema::validator_for(&schema).expect("a valid settings schema");
+    for bag in [
+        r#"{"models":{"m":{"provider":"p","default_max_tokens":"many","reasoning":"yes"}}}"#,
+        r#"{"models":{"m":5}}"#,
+    ] {
+        let value: serde_json::Value = serde_json::from_str(bag).unwrap();
+        assert!(validator.is_valid(&value), "{bag}");
+    }
 }
