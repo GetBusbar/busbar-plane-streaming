@@ -178,6 +178,7 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     );
     let record: serde_json::Value = serde_json::from_slice(&output.record).expect("record");
     assert_eq!(record["version"], 2);
+    assert_eq!(record["entry"], "voice");
     assert_eq!(record["provider_secret"], PROVIDER_SECRET);
     assert_eq!(record["expires_at"], expires);
     let mut issued = Reply::new();
@@ -209,6 +210,10 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     assert!(!format!("{:?}", harness.logs()).contains(PROVIDER_SECRET));
     port.end(session, &mut |_| {}).expect("end mint");
 
+    // The SDK posts to /calls without a model. A different default on the redeeming
+    // replica must not change the sealed route.
+    let port = harness.open_plane("redeem", br#"{"models":{"voice":{"provider":"rt"},"other":{"provider":"rt"}},"session":{"model":"other"}}"#).expect("open redeeming instance");
+    let mut walked = None;
     let mut call = port
         .request(&request(Door::Sdp, &output.record), b"v=0\r\n", &mut |_| {})
         .expect("record round-trip");
@@ -218,9 +223,14 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
         1,
         p::P_RENDEZVOUS,
         b"local answer",
-        &mut |_| {},
+        &mut |out| {
+            if let PlaneOut::Want(p::W_MODEL, value) = out {
+                walked = Some(format!("{value:?}"));
+            }
+        },
     )
     .expect("client leg");
+    assert_eq!(walked.as_deref(), Some(r#"Text("voice")"#));
     port.upstream(&mut call, &target(), &mut |_| {})
         .expect("same provider");
     let mut redemption = Output::default();
@@ -244,6 +254,16 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     );
     assert!(redemption.body.is_empty());
     port.end(call, &mut |_| {}).expect("end call");
+
+    let mut changed = target();
+    changed.model = "different-wire-model";
+    let mut call = port
+        .request(&request(Door::Sdp, &output.record), b"v=0", &mut |_| {})
+        .expect("sealed record");
+    assert!(
+        matches!(port.upstream(&mut call, &changed, &mut |_| {}), Err(PortError::Refused { code, .. }) if code == refused::R_EXPIRED)
+    );
+    port.end(call, &mut |_| {}).expect("end changed model");
 
     let mut wrong = target();
     wrong.provider = "another-provider";

@@ -56,10 +56,6 @@ use crate::settings;
 /// `check` accepts: the canonical section and the older ones `open` converts.
 const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
-/// Engine OUTPUT-GATE additive ABI flag, kinds/plane.rs: RQ_OUTPUT = 8.
-/// Like D_SESSION_CEILING_S, read the assigned bit against the older pinned SDK.
-const RQ_OUTPUT: u32 = 8;
-
 fn rendered_cut(h: &Host) {
     h.log_error(
         level::INFO,
@@ -230,6 +226,7 @@ struct Live {
 
 /// The SDP door's call: busbar terminates the browser's media and places its own call.
 struct Call {
+    entry: Option<String>,
     locked: SessionConfig,
     /// Core-redeemed provider credential, presented only on the matching provider leg.
     grant: Option<reply::ProviderGrant>,
@@ -803,7 +800,7 @@ fn ask_issue(
             &reply::mint_failed("provider mint expired"),
         );
     }
-    let record = match reply::ticket_record(locked, minted, target) {
+    let record = match reply::ticket_record(entry, locked, minted, target) {
         Ok(record) if u64::try_from(record.len()).is_ok_and(|len| len <= p::MAX_ISSUED_RECORD) => {
             record
         }
@@ -964,6 +961,10 @@ impl Streaming {
                 reply::TICKET_UNREAD_TEXT,
             ));
         }
+        let entry = grant
+            .as_ref()
+            .and_then(|grant| grant.entry.clone())
+            .or_else(|| self.cfg.session.model.clone());
         let mut locked = locked_for(Door::Sdp, &self.cfg, base, None);
         locked.output_transcription = req.flags & RQ_OUTPUT != 0;
         let offer = std::str::from_utf8(body.get())
@@ -986,6 +987,7 @@ impl Streaming {
         )?;
         Ok(Session {
             state: State::Call(Box::new(Call {
+                entry,
                 unit: Unit::open(Door::Sdp, locked.clone()),
                 locked,
                 grant,
@@ -1217,7 +1219,7 @@ impl Streaming {
                 // Busbar's answer to the browser's offer is held until the provider's call is up.
                 call.answer = std::str::from_utf8(bytes).ok().map(crate::cold::owned);
                 out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
-                if let Some(model) = &self.cfg.session.model {
+                if let Some(model) = &call.entry {
                     out.put_fact_text(p::W_MODEL, model)?;
                 }
             }
@@ -1652,6 +1654,7 @@ impl Plane for Streaming {
             State::Call(call) => {
                 if let Some(grant) = &call.grant {
                     if grant.expires_at <= h.now_s()
+                        || call.locked.model.as_deref() != Some(target.model.get())
                         || grant.target.provider != target.provider.get()
                         || grant.target.upstream != target.upstream.get()
                         || grant.target.base_path != target.base_path.get()
