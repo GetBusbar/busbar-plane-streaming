@@ -288,11 +288,10 @@ where
         false
     }
 
-    /// A piece from the far end: what it owes the caller goes to `to`. The session always
-    /// continues after it (the kernel owns the cut).
-    pub fn far_end_piece_into(&mut self, bytes: &[u8], to: &mut dyn Carry) {
+    /// Carry a far-end piece and report whether it ended the session.
+    pub fn far_end_piece_into(&mut self, bytes: &[u8], to: &mut dyn Carry) -> bool {
         if self.ended || bytes.is_empty() {
-            return;
+            return false;
         }
         // The frame's head is read once: the meter and the carrier's envelope both read it. Its
         // arena is this piece's own, and holds nothing unless the head's `type` holds an escape.
@@ -302,7 +301,7 @@ where
         if head.as_ref().and_then(|h| h.ty)
             == Some(crate::codec::ir::codec::wire::RATE_LIMITS_UPDATED)
         {
-            return;
+            return false;
         }
         // A mirrored frame is the provider's copy of what the call it mirrors already metered: it
         // closes no turn, opens no tool call and floors nothing here.
@@ -313,18 +312,23 @@ where
         match self.twilio.as_mut() {
             Some(bridge) => {
                 let Some(h) = head.as_ref() else {
-                    return;
+                    return false;
                 };
-                // The item the caller spoke over is cut, in the far end's dialect, at what they
-                // heard; a dialect with no such frame cuts its own turn.
-                if let Some(cut) = bridge.rewrite_for_caller(h, bytes, &mut self.playback, to) {
-                    if let Some(w) = self.pump.truncate(cut.item_id, cut.audio_end_ms) {
-                        to.far_end(&w.0);
-                    }
+                let result =
+                    bridge.rewrite_for_caller(h, bytes, &mut self.playback, to, |cut, to| {
+                        if let Some(w) = self.pump.truncate(cut.item_id, cut.audio_end_ms) {
+                            to.far_end(&w.0);
+                        }
+                    });
+                if result.is_err() {
+                    tracing::warn!("Twilio playback accounting limit reached; ending the call");
+                    self.end_session();
+                    return true;
                 }
             }
             None => to.caller(bytes),
         }
+        false
     }
 
     /// Whether the session owes the per-session fee once its far end accepts it. One call bills one
@@ -398,7 +402,7 @@ where
     #[allow(clippy::wrong_self_convention)]
     pub fn from_far_end(&mut self, bytes: &[u8]) -> Plan {
         let mut plan = Plan::default();
-        self.far_end_piece_into(bytes, &mut plan);
+        plan.end = self.far_end_piece_into(bytes, &mut plan);
         plan
     }
 
