@@ -40,6 +40,26 @@ fn media(sid: &str, bytes: &[u8]) -> Vec<u8> {
         "media":{"payload": crate::media::base64_encode(bytes)}}))
 }
 
+fn append_audio(bytes: usize) -> Vec<u8> {
+    json(serde_json::json!({
+        "type": "input_audio_buffer.append",
+        "audio": crate::media::base64_encode(&vec![0; bytes])
+    }))
+}
+
+#[test]
+fn sideband_controls_do_not_choose_the_input_meter_format() {
+    let mut sideband = SessionUnit::open_for(
+        OpenAiRealtimeCodec,
+        SessionConfig::default(),
+        Door::Sideband,
+    );
+    let control = br#"{"type":"response.cancel","session":{"input_audio_format":"g711_ulaw"}}"#;
+    assert_eq!(sideband.from_caller(control).to_far_end.len(), 1);
+    assert_eq!(sideband.from_caller(&append_audio(480)).to_far_end.len(), 1);
+    assert_eq!(sideband.pump.open_turn().audio_ms_in, 10);
+}
+
 fn telephony() -> SessionUnit<OpenAiRealtimeCodec> {
     let g711 = SessionConfig {
         input_audio_format: Some(AudioFormat::G711Ulaw),
