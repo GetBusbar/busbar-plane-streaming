@@ -69,6 +69,55 @@ fn semantic_vad_carries_create_response_interrupt_response_and_idle_timeout() {
 }
 
 #[test]
+fn openai_vad_checks_only_the_provider_supported_ranges() {
+    use serde_json::json;
+
+    for (threshold, timeout, field) in [
+        (0.0, 5000, None),
+        (1.0, 30000, None),
+        (-0.01, 5000, Some("threshold")),
+        (1.01, 30000, Some("threshold")),
+        (0.5, 4999, Some("idle_timeout_ms")),
+        (0.5, 30001, Some("idle_timeout_ms")),
+    ] {
+        let cfg: SessionConfig = serde_json::from_value(json!({
+            "turn_detection": {
+                "type": "server_vad",
+                "threshold": threshold,
+                "idle_timeout_ms": timeout,
+                "prefix_padding_ms": 0,
+                "silence_duration_ms": u32::MAX
+            }
+        }))
+        .unwrap();
+        match field {
+            Some(field) => assert!(cfg.validate_openai().unwrap_err().contains(field)),
+            None => assert!(cfg.validate_openai().is_ok()),
+        }
+    }
+}
+
+#[test]
+fn semantic_vad_timeout_stays_in_the_ir_but_is_unsupported_by_openai() {
+    let input = serde_json::json!({
+        "turn_detection": {"type": "semantic_vad", "idle_timeout_ms": 5000}
+    });
+    let cfg: SessionConfig = serde_json::from_value(input).unwrap();
+    assert!(cfg
+        .validate_openai()
+        .unwrap_err()
+        .contains("requires server_vad"));
+    assert_eq!(
+        serde_json::to_value(&cfg).unwrap()["turn_detection"]["idle_timeout_ms"],
+        5000
+    );
+    let ga = cfg.ga_session();
+    let vad = &ga["audio"]["input"]["turn_detection"];
+    assert_eq!(vad["type"], "semantic_vad");
+    assert!(vad.get("idle_timeout_ms").is_none());
+}
+
+#[test]
 fn g711_alaw_is_a_negotiable_telephony_format() {
     assert_eq!(
         AudioFormat::from_wire("g711_alaw"),

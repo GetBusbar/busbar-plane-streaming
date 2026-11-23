@@ -153,6 +153,17 @@ pub fn locked_for(
     with_ceilings(base, cfg)
 }
 
+/// The effective lock admitted for a new session, including an SDP ticket's recovered settings.
+fn admit_lock(door: Door, cfg: &StreamsCfg, base: SessionConfig) -> Result<SessionConfig, Fail> {
+    let locked = locked_for(door, cfg, base, None);
+    let validation = match door {
+        Door::Gemini => locked.validate_gemini(),
+        _ => locked.validate_openai(),
+    };
+    validation.map_err(|why| config_refusal(why.to_owned()))?;
+    Ok(locked)
+}
+
 /// The session over its door's codec.
 #[derive(Debug)]
 enum Unit {
@@ -907,7 +918,7 @@ impl Streaming {
     }
 
     fn open_mint(&self, body: &[u8], out: &mut Out<'_>) -> Result<Session, Fail> {
-        let locked = locked_for(Door::Mint, &self.cfg, self.cfg.session.clone(), None);
+        let locked = admit_lock(Door::Mint, &self.cfg, self.cfg.session.clone())?;
         let ttl_s = reply::mint_ttl(body, &locked)
             .map_err(|reason| Fail::refused_because(refused::R_INVALID, reason))?;
         let entry = self.cfg.session.model.clone();
@@ -966,7 +977,7 @@ impl Streaming {
                 reply::TICKET_UNREAD_TEXT,
             ));
         }
-        let mut locked = locked_for(Door::Sdp, &self.cfg, base, None);
+        let mut locked = admit_lock(Door::Sdp, &self.cfg, base)?;
         locked.output_transcription = req.flags & RQ_OUTPUT != 0;
         let offer = std::str::from_utf8(body.get())
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
@@ -1039,6 +1050,7 @@ impl Streaming {
         req: &p::PlaneReq<'_>,
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
+        // Resolve ownership before reading the sideband's session settings.
         let attach = if door == Door::Sideband {
             let call = sideband_call_id(req.path.get())
                 .ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
@@ -1053,13 +1065,8 @@ impl Streaming {
         } else {
             None
         };
-        let mut locked = locked_for(door, &self.cfg, self.cfg.session.clone(), None);
+        let mut locked = admit_lock(door, &self.cfg, self.cfg.session.clone())?;
         locked.output_transcription = req.flags & RQ_OUTPUT != 0;
-        if door == Door::Gemini {
-            if let Err(why) = locked.validate_gemini() {
-                return Err(Fail::refused_because(refused::R_CONFIG, why.to_owned()));
-            }
-        }
         // FORWARD: core picks the member and calls `upstream`. The upgrade route's commit, RESPOND(101),
         // is the answer to the far end's acceptance (the attempt rule): a request answer never carries
         // both a FORWARD and a to-client record (IF §8.6, FAULT BadRecords naming FORWARD).
