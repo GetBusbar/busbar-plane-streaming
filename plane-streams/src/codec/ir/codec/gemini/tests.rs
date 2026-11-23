@@ -743,3 +743,132 @@ fn a_frame_with_invalid_utf8_inside_a_string_is_not_json_and_is_not_billed_a_flo
     frame.extend_from_slice(br#""}"#);
     assert!(GeminiLiveCodec.meter_down(&frame).is_empty());
 }
+
+#[test]
+fn invalid_turn_boundary_warns_and_retains_the_measured_report() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let writer = Arc::clone(&warnings);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || {
+            writer.fetch_add(1, Ordering::Relaxed);
+            std::io::sink()
+        })
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        for fields in [
+            r#""turnComplete":"true""#,
+            r#""turnComplete":true,"turn_complete":null"#,
+        ] {
+            let frame = format!(
+                r#"{{"serverContent":{{{fields}}},"usageMetadata":{{"responseTokenCount":7}}}}"#
+            );
+            assert!(
+                matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if u.text_out == 7 && !u.floor)
+            );
+        }
+        let aliases = br#"{"server_content":{"turn_complete":false,"turnComplete":true}}"#;
+        assert_eq!(GeminiLiveCodec.meter_down(aliases), vec![Metered::TurnEnd]);
+    });
+    assert_eq!(warnings.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn usage_and_tool_counts_survive_each_others_errors() {
+    let usage = json!({"responseTokenCount":9,"responseTokensDetails":[{"modality":"AUDIO","tokenCount":4}]});
+    let good_tools = json!({"functionCalls":[{},{}]});
+    let bad_tools = json!({"functionCalls":"unavailable"});
+    let bad_usage = json!({"responseTokenCount":false});
+    assert!(
+        matches!(down(&json!({"usageMetadata":usage,"toolCall":bad_tools})).as_slice(),
+        [Metered::Usage(u)] if !u.floor && u.audio_out == 4 && u.text_out == 5)
+    );
+    assert!(
+        matches!(down(&json!({"usageMetadata":bad_usage,"toolCall":good_tools})).as_slice(),
+        [Metered::ToolOpen, Metered::ToolOpen, Metered::Usage(u)] if u.floor)
+    );
+    for frame in [
+        json!({"toolCall":bad_tools}),
+        json!({"toolCall":bad_tools,"usageMetadata":bad_usage}),
+    ] {
+        assert!(matches!(down(&frame).as_slice(), [Metered::Usage(u)] if u.floor));
+    }
+}
+
+fn large_parts() -> String {
+    // Each text part contributes three Lite nodes (object, key, string).
+    vec![r#"{"text":"hello"}"#; super::super::peek::MAX_LITE_NODES / 3 + 1].join(",")
+}
+
+#[test]
+fn opaque_model_content_preserves_reports_boundaries_and_alias_order() {
+    let parts = large_parts();
+    let content = r#""modelTurn":{"parts":[PARTS]}"#;
+    let middle = format!(r#"{{"serverContent":{{{content}}}}}"#);
+    let end = format!(r#"{{"serverContent":{{{content},"turnComplete":true}}}}"#);
+    let report = r#"{"usageMetadata":{"responseTokenCount":9}}"#;
+    let mut out = Vec::new();
+    for frame in [middle.as_str(), report, middle.as_str(), end.as_str()] {
+        out.extend(GeminiLiveCodec.meter_down(frame.replace("PARTS", &parts).as_bytes()));
+    }
+    assert!(
+        matches!(out.as_slice(), [Metered::Usage(u), Metered::TurnEnd] if !u.floor && u.text_out == 9)
+    );
+
+    // Compare the same fields on both paths, including overwritten aliases, a null conflict,
+    // an escaped name, independent failed fields and conflicting oneof members.
+    for frame in [
+        r#"{"serverContent":{"modelTurn":{"parts":[PARTS]},"turn_complete":true,"turnComplete":false},"usageMetadata":{"promptTokenCount":1},"usage_metadata":{"prompt_token_count":3}}"#,
+        r#"{"serverContent":{"modelTurn":{"parts":[PARTS]},"turn\u0043omplete":true},"usageMetadata":{"responseTokenCount":2}}"#,
+        r#"{"serverContent":{"modelTurn":{"parts":[PARTS]},"turnComplete":true,"turn_complete":null},"usageMetadata":{"responseTokenCount":2}}"#,
+        r#"{"toolCall":{"functionCalls":[{"name":"describe","args":{"items":[PARTS]}}]},"usageMetadata":{"responseTokenCount":2}}"#,
+    ] {
+        let small = GeminiLiveCodec.meter_down(frame.replace("PARTS", "").as_bytes());
+        let large = GeminiLiveCodec.meter_down(frame.replace("PARTS", &parts).as_bytes());
+        assert_eq!(large, small);
+    }
+    for frame in [
+        r#"{"serverContent":{"modelTurn":{"parts":[PARTS]}},"toolCall":{},"usageMetadata":{"responseTokenCount":2}}"#,
+        r#"{"serverContent":{"modelTurn":{"parts":[PARTS]}},"usageMetadata":null,"usage_metadata":{}}"#,
+    ] {
+        let large = frame.replace("PARTS", &parts);
+        assert!(
+            matches!(GeminiLiveCodec.meter_down(large.as_bytes()).as_slice(), [Metered::Usage(u)] if u.floor)
+        );
+    }
+}
+
+#[test]
+fn oversized_metered_members_preserve_independent_facts() {
+    let calls = vec!["{}"; super::super::peek::MAX_LITE_NODES].join(",");
+    let frame = format!(
+        r#"{{"toolCall":{{"functionCalls":[{calls}]}},"usageMetadata":{{"responseTokenCount":2}}}}"#
+    );
+    assert!(
+        matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if !u.floor && u.text_out == 2)
+    );
+
+    let frame = format!(
+        r#"{{"usageMetadata":{{"promptTokensDetails":[{calls}]}},"serverContent":{{"turnComplete":true}}}}"#
+    );
+    assert!(
+        matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u), Metered::TurnEnd] if u.floor)
+    );
+}
+
+#[test]
+fn projection_validates_the_entire_frame_before_emitting_usage() {
+    let prefix = format!(
+        r#"{{"usageMetadata":{{"promptTokenCount":3}},"serverContent":{{"modelTurn":{{"parts":[{}]}}}},"extra":"#,
+        large_parts()
+    );
+    let depth = busbar_contract::json::MAX_JSON_DEPTH + 1;
+    let too_deep = format!("{}0{}}}", "[".repeat(depth), "]".repeat(depth));
+    for suffix in [&b"[}"[..], b"true} {}", b"\"\xff\"}", too_deep.as_bytes()] {
+        let frame = [prefix.as_bytes(), suffix].concat();
+        assert!(GeminiLiveCodec.meter_down(&frame).is_empty());
+    }
+}

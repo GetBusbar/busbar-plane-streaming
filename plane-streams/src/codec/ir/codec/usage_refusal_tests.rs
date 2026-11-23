@@ -16,6 +16,25 @@ fn floored(ir: &[Metered], src: &Value) -> bool {
 }
 
 #[test]
+fn openai_done_requires_a_response_object_with_optional_usage() {
+    for src in [
+        json!({"type":"response.done"}),
+        json!({"type":"response.done","response":null}),
+        json!({"type":"response.done","response":42}),
+        json!({"type":"response.done","response":[]}),
+    ] {
+        assert!(floored(&OpenAiRealtimeCodec.meter_down(&wire(&src)), &src));
+    }
+    for response in [json!({}), json!({"usage":null})] {
+        let src = json!({"type":"response.done","response":response});
+        assert_eq!(
+            OpenAiRealtimeCodec.meter_down(&wire(&src)),
+            vec![Metered::Usage(IrDuplexUsage::default())]
+        );
+    }
+}
+
+#[test]
 fn openai_realtime_bills_the_floor_for_a_stringified_count() {
     for usage in [
         json!({"input_tokens": "1500", "output_tokens": 9}),
