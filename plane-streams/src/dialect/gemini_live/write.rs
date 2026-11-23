@@ -3,7 +3,8 @@
 
 //! Reconstruct Live frames into the session's reusable output buffer.
 
-use super::{Fact, Frame, Piece, SourceMime};
+use super::{Fact, Frame, Piece, SourceMime, UsageCount};
+use crate::codec::ir::usage::IrDuplexUsage;
 use crate::ir::event::*;
 use bytes::{BufMut, BytesMut};
 
@@ -15,6 +16,7 @@ enum Value<'f> {
     String(&'f str),
     PcmRate { original: &'f str, rate: u32 },
     Raw(&'f [u8]),
+    Count(i32),
 }
 
 fn audio_value<'f>(
@@ -126,10 +128,112 @@ fn part<'f>(item: &'f Item<'f>, field: Fact<'f>, up: bool) -> Result<Value<'f>, 
         _ => Err(Unrepresentable),
     }
 }
-fn patch<'f>(patch: &'f SessionPatch<'f>, field: Fact<'f>) -> Result<Value<'f>, Unrepresentable> {
+fn report_total(usage: &IrDuplexUsage) -> Option<u64> {
+    [
+        usage.text_in,
+        usage.text_out,
+        usage.audio_in,
+        usage.audio_out,
+        usage.image_in,
+        usage.video_in,
+    ]
+    .into_iter()
+    .try_fold(0u64, u64::checked_add)
+}
+
+fn usage_value<'f>(usage: &IrDuplexUsage, field: Fact<'f>) -> Result<Value<'f>, Unrepresentable> {
+    match field {
+        Fact::UsageObject(shape) => {
+            let original = shape.original;
+            if usage.floor != original.floor
+                || (
+                    usage.audio_in,
+                    usage.audio_out,
+                    usage.image_in,
+                    usage.video_in,
+                ) != (
+                    original.audio_in,
+                    original.audio_out,
+                    original.image_in,
+                    original.video_in,
+                )
+                || (usage.text_in != original.text_in && !shape.editable_input)
+                || (usage.text_out != original.text_out && !shape.editable_output)
+                || (usage.cached != original.cached && !shape.editable_cached)
+            {
+                return Err(Unrepresentable);
+            }
+            Ok(Value::Raw(b"{"))
+        }
+        Fact::UsageCount(shape, field, raw) => {
+            let original = &shape.original;
+            let (before, after) = match field {
+                UsageCount::Prompt => (Some(original.text_in), Some(usage.text_in)),
+                UsageCount::Response => (Some(original.text_out), Some(usage.text_out)),
+                UsageCount::Cached => (Some(original.cached), Some(usage.cached)),
+                UsageCount::Total => (report_total(original), report_total(usage)),
+            };
+            if before == after {
+                Ok(Value::Raw(raw))
+            } else {
+                let count =
+                    i32::try_from(after.ok_or(Unrepresentable)?).map_err(|_| Unrepresentable)?;
+                Ok(Value::Count(count))
+            }
+        }
+        Fact::UsageSource(raw) => Ok(Value::Raw(raw)),
+        _ => Err(Unrepresentable),
+    }
+}
+
+// Both render passes visit every paragraph in its original order.
+#[derive(Default)]
+struct InstructionText<'f> {
+    remaining: &'f str,
+    unchanged: bool,
+}
+
+fn patch<'f>(
+    patch: &'f SessionPatch<'f>,
+    field: Fact<'f>,
+    instructions: &mut InstructionText<'f>,
+) -> Result<Value<'f>, Unrepresentable> {
     let text = match field {
         Fact::Model => patch.model,
-        Fact::Instructions => patch.instructions,
+        Fact::AbsentInstructions if matches!(patch.instructions, Field::Absent) => {
+            return Ok(Value::Raw(b"{"))
+        }
+        Fact::Instructions {
+            joined,
+            raw,
+            first,
+            last,
+        } => {
+            let Field::Value(text) = patch.instructions else {
+                return Err(Unrepresentable);
+            };
+            if first {
+                instructions.unchanged = text == joined;
+                instructions.remaining = text;
+            }
+            if instructions.unchanged {
+                return Ok(Value::Raw(raw));
+            }
+            if last {
+                // More than one split fits these native parts. Guessing could
+                // attach an edited paragraph to the wrong part's extensions.
+                if !first && instructions.remaining.contains("\n\n") {
+                    return Err(Unrepresentable);
+                }
+                return Ok(Value::String(instructions.remaining));
+            }
+            let (paragraph, rest) = instructions
+                .remaining
+                .split_once("\n\n")
+                .ok_or(Unrepresentable)?;
+            instructions.remaining = rest;
+            return Ok(Value::String(paragraph));
+        }
         Fact::Voice => patch.voice,
         Fact::Modality(i) => match patch.modalities {
             Field::Value(values) => values
@@ -195,6 +299,7 @@ fn up_value<'f>(
     kind: &'f Up<'f>,
     index: usize,
     field: Fact<'f>,
+    instructions: &mut InstructionText<'f>,
 ) -> Result<Value<'f>, Unrepresentable> {
     let Up::Batch(events) = kind else {
         return Err(Unrepresentable);
@@ -215,7 +320,7 @@ fn up_value<'f>(
             Ok(Value::Raw(b"true"))
         }
         Up::Item(item) => part(item, field, true),
-        Up::Configure(settings) => patch(settings, field),
+        Up::Configure(settings) => patch(settings, field, instructions),
         Up::ToolResult(response) => result(response, field),
         _ => Err(Unrepresentable),
     }
@@ -224,6 +329,7 @@ fn down_value<'f>(
     kind: &'f Down<'f>,
     index: usize,
     field: Fact<'f>,
+    instructions: &mut InstructionText<'f>,
 ) -> Result<Value<'f>, Unrepresentable> {
     let Down::Batch(events) = kind else {
         return Err(Unrepresentable);
@@ -244,7 +350,8 @@ fn down_value<'f>(
             Ok(Value::String("ACTIVITY_END"))
         }
         Down::ItemAdded(item) => part(item, field, false),
-        Down::Ready(settings) => patch(settings, field),
+        Down::Usage(usage) => usage_value(usage, field),
+        Down::Ready(settings) => patch(settings, field, instructions),
         Down::ToolCall { call: function, .. } => call(function, field),
         Down::GoAway { time_left } if matches!(field, Fact::GoAway) => Ok(Value::String(time_left)),
         Down::ToolCancel(ids) => match field {
@@ -273,6 +380,8 @@ fn render<'f>(
             Piece::Raw(raw) => output.extend_from_slice(raw),
             Piece::Fact { event, field } => match fact(*event, *field)? {
                 Value::String(text) => serde_json::to_writer((&mut *output).writer(), text)
+                    .map_err(|_| Unrepresentable)?,
+                Value::Count(count) => serde_json::to_writer((&mut *output).writer(), &count)
                     .map_err(|_| Unrepresentable)?,
                 Value::Raw(raw) => output.extend_from_slice(raw),
                 Value::PcmRate { original, rate } => {
@@ -307,14 +416,33 @@ fn render<'f>(
 /// Write caller facts using the original shape and borrowed unknown members.
 /// The session converts formats before calling the writer; no transcoding here.
 pub fn up(frame: &Frame<'_, Up<'_>>, output: &mut BytesMut) -> Result<(), Unrepresentable> {
+    let mut instructions = InstructionText::default();
     render(frame.pieces, output, |index, field| {
-        up_value(&frame.event.kind, index, field)
+        up_value(&frame.event.kind, index, field, &mut instructions)
     })
 }
 
 /// Write provider facts, including coexisting members, without Origin.bytes.
 pub fn down(frame: &Frame<'_, Down<'_>>, output: &mut BytesMut) -> Result<(), Unrepresentable> {
+    let Down::Batch(events) = &frame.event.kind else {
+        return Err(Unrepresentable);
+    };
+    let reports = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| matches!(event, Down::Usage(_)).then_some(index));
+    let slots = frame.pieces.iter().filter_map(|piece| match piece {
+        Piece::Fact {
+            event,
+            field: Fact::UsageObject(_),
+        } => Some(*event),
+        _ => None,
+    });
+    if !reports.eq(slots) {
+        return Err(Unrepresentable);
+    }
+    let mut instructions = InstructionText::default();
     render(frame.pieces, output, |index, field| {
-        down_value(&frame.event.kind, index, field)
+        down_value(&frame.event.kind, index, field, &mut instructions)
     })
 }
