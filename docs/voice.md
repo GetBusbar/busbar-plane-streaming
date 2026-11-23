@@ -113,7 +113,9 @@ tokens.
 
 `streams:` carries no credential field. The realtime provider is its own `providers:` entry, whose
 `protocol` is `openai_realtime` or `gemini_live` (this plane's words; the model plane's `openai` and
-`gemini` entries are not reachable from `streams:`), with its own `base_url` and its own outbound
+`gemini` entries are not reachable from `streams:`; `twilio_media_streams` is a caller-side word,
+read on the telephony door and never dialled, so it is not a provider protocol and an entry stating
+it is refused), with its own `base_url` and its own outbound
 credential binding (`auth`): `streams.session.model` names a member of `streams.models`, and that
 member names the realtime provider entry.
 How the key is presented upstream is that binding's, not the plane's: OpenAI Realtime takes a
@@ -254,7 +256,7 @@ wall-clock ceiling.
 ## Observability
 
 The plane's front door counts on the shared per-plane request family
-(`busbar_plane_requests_total` / `busbar_plane_request_duration_seconds`) with `plane="streaming"`.
+(`busbar_plane_requests_total` / `busbar_plane_request_duration_seconds`) with `plane="streams"`.
 The outbound provider dial counts on the shared `busbar_upstream_attempts_total` /
 `busbar_upstream_failures_total` families and runs under the same circuit breaker as every other
 plane's egress. See [Observability](/docs/observability/) for the shared metric families.
