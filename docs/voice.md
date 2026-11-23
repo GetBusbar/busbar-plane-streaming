@@ -246,6 +246,14 @@ Each sideband then uses the latest format Busbar has observed there. Audio can a
 while a format change is awaiting confirmation on the primary channel. The two channels have no
 shared delivery order.
 
+An ordinary settings reload preserves live SDP calls, their sideband locks and the existing call
+limits when both generations use the same loaded plugin image in one process. Busbar identifies the
+configured instance through its deployment ID and a private, non-expiring host record containing a
+random marker. Call rows stay in memory until their sessions end or expire. If the host cannot
+provide the deployment ID or marker, the new instance opens with its own empty registry. A process
+restart, a separately loaded plugin image or an older generation without this support also starts a
+separate registry. In those cases a sideband routed to the new registry cannot find an older call.
+
 **Telephony.** The telephony door carries the carrier's envelope to and from OpenAI Realtime events, and
 only a member whose provider speaks OpenAI Realtime serves it (a Gemini Live member is declined).
 What crosses, in each direction:
