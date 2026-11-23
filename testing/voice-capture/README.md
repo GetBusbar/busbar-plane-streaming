@@ -14,7 +14,10 @@ fails without them (nothing skips and reports success). No key is ever printed o
 (frame; the string `"$tool_call_id"` becomes the last call id seen), `silence_ms`, `wait_ms`,
 `wait_for` + `timeout_ms` (an OpenAI `type`, or a dotted path in a Gemini frame).
 Gemini: `tools`, `cancel`, `greet-first`, `barge-in`, run once per family (2.5 and 3).
-OpenAI GA through busbar: `tools`, `barge-in`.
+OpenAI GA through busbar: `tools`, `barge-in`. For `tools`, configure the target streaming
+session with a function named `get_weather` whose parameters require a string `city`. Busbar
+supplies the tool from the operator's locked session. The Gemini cancel scenario records nine
+seconds after the cancellation request so that continued generation is visible too.
 
 ## Run (operator, with keys)
 The driver is the `voice-capture` binary example in `busbar-plane-streams-plugin`, using the pinned core's
