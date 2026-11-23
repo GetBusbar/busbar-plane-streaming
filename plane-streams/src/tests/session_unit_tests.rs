@@ -1169,13 +1169,13 @@ fn session_end_frames_belong_to_the_callers_dialect() {
 }
 
 #[test]
-fn output_text_sources_share_the_class_saturation_limit() {
+fn output_text_sources_each_fit_the_ledger() {
     for first_is_floor in [false, true] {
         let mut units = CumulativeUnits::default();
         for (text_out, floor) in [
-            (u64::MAX - 2, first_is_floor),
+            (MAX_WHOLE_UNITS - 2, first_is_floor),
             (5, !first_is_floor),
-            (3, true),
+            (3, first_is_floor),
         ] {
             units.turn_closed(
                 Some(&IrDuplexUsage {
@@ -1186,10 +1186,34 @@ fn output_text_sources_share_the_class_saturation_limit() {
                 TurnCounters::default(),
             );
         }
-        assert_eq!(units.totals[TEXT_TOKENS_OUT as usize], u64::MAX);
+        assert!(units.overflowed);
+        assert_eq!(units.totals[TEXT_TOKENS_OUT as usize], MAX_WHOLE_UNITS + 5);
         assert_eq!(
             units.floor_text_out,
-            if first_is_floor { u64::MAX - 2 } else { 2 }
+            if first_is_floor { MAX_WHOLE_UNITS } else { 5 }
         );
+    }
+}
+
+#[test]
+fn crossing_the_host_subtotal_limit_ends_once() {
+    let report = |n: u64| {
+        serde_json::to_vec(&serde_json::json!({
+            "type":"response.done","response":{"usage":{"output_tokens":n}}
+        }))
+        .unwrap()
+    };
+    for already_reported in [0, MAX_WHOLE_UNITS] {
+        let mut session = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
+        assert!(!session.from_far_end(&report(already_reported)).end);
+        assert!(
+            session
+                .from_far_end(&report(MAX_WHOLE_UNITS - already_reported + 1))
+                .end
+        );
+        let units = session.units();
+        assert_eq!(units.totals[TEXT_TOKENS_OUT as usize], MAX_WHOLE_UNITS);
+        assert_eq!(units.floor_text_out, 0);
+        assert!(!session.from_far_end(&report(1)).end);
     }
 }
