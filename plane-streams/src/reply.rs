@@ -137,6 +137,11 @@ pub const CALLS_FULL_TEXT: &str =
 /// The words a realtime call whose ticket could not be read is refused with.
 pub const TICKET_UNREAD_TEXT: &str = "the realtime call's ticket could not be read";
 
+/// The refusal of a mint by a caller with no verified credential (the anonymous principal): a client
+/// secret is a credential core issues only to a verified caller, so nothing is minted or dialled.
+pub const MINT_ANONYMOUS_TEXT: &str =
+    "streams.mint_anonymous: a realtime client secret is issued only to a verified caller";
+
 /// Named fail-closed refusal while SDP media cannot provide screened output.
 pub const OUTPUT_GATE_SDP_UNSUPPORTED_TEXT: &str =
     "streams.output_gate_sdp_unsupported: output screening is unavailable for SDP media calls";

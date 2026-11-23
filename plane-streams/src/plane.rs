@@ -382,6 +382,16 @@ fn config_refusal(text: String) -> Fail {
     Fail::refused_because(refused::R_CONFIG, text)
 }
 
+/// The principal core admits a caller of an open chain as when it presents no credential: one
+/// subject every such caller shares (core matches it by this text, fail-closed).
+const ANONYMOUS_SUBJECT: &str = "anonymous";
+
+/// Whether `identity` is no verified caller: the anonymous principal, or no subject at all.
+fn is_anonymous(identity: Bytes<'_>) -> bool {
+    let subject = subject_of(identity);
+    subject.is_empty() || subject == ANONYMOUS_SUBJECT
+}
+
 /// The verified subject of a request (the identity's `ID_SUBJECT`), empty for a public request.
 fn subject_of(identity: Bytes<'_>) -> String {
     Records::new(identity.get())
@@ -1905,7 +1915,19 @@ impl Plane for Streaming {
         let door = Door::of_route(req.route).ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
         self.selection.requested(door, None)?;
         match door {
-            Door::Mint => self.open_mint(body.get(), out),
+            Door::Mint => {
+                // A client secret is a credential core issues only to a verified caller, never to
+                // the anonymous principal. Refuse that caller here, before the grant is asked and
+                // before anything dials the provider: no outbound mint, no provider-side session,
+                // no cost. Core's own ISSUE refusal stays the backstop.
+                if is_anonymous(req.identity) {
+                    return Err(Fail::refused_because(
+                        refused::R_POLICY,
+                        reply::MINT_ANONYMOUS_TEXT,
+                    ));
+                }
+                self.open_mint(body.get(), out)
+            }
             Door::Sdp => self.open_call(h, req, body, out),
             _ => self.open_live(h, door, req, out),
         }

@@ -15,6 +15,12 @@ use busbar_plugin_test::{
 const SETTINGS: &[u8] = br#"{"models":{"voice":{"provider":"rt","upstream_model":"gpt-realtime"},"base":{"provider":"rt"}},"doors":{"sdp":"base"}}"#;
 const PROVIDER_SECRET: &str = "ek_provider_only_custody_test";
 
+/// The verified subject core admits a mint's caller as: one `ID_SUBJECT` record (`alice`). A mint
+/// is refused to the anonymous principal before anything is asked or dialled.
+const SUBJECT: &[u8] = &[
+    0x50, 0, 0, 0, 5, 0, 0, 0, b'a', b'l', b'i', b'c', b'e', 0, 0, 0,
+];
+
 fn request(door: Door, record: &[u8]) -> PlaneIn<'_> {
     PlaneIn {
         route: door.route(),
@@ -32,7 +38,7 @@ fn request(door: Door, record: &[u8]) -> PlaneIn<'_> {
         path: door.pattern(),
         query: "",
         headers: &[],
-        identity: &[],
+        identity: SUBJECT,
         request_id: 1,
         carrier: 0,
         work: "",
@@ -524,5 +530,35 @@ fn key_authenticated_sdp_checks_the_selected_entry_before_accepting_media() {
         assert_eq!(denied.status, Some(403));
         assert!(!denied.forward);
         p.end(session, &mut |_| {}).expect("end");
+    }
+}
+
+/// PM ruling plane-pin-streaming-anon-mint (a): a client secret core would refuse to issue is refused
+/// before anything dials the provider. The anonymous principal (and a request with no subject) is
+/// refused at the request itself: no grant is asked, no FORWARD is stated, nothing is minted.
+#[test]
+fn an_anonymous_mint_is_refused_before_any_grant_or_dial() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("realtime", SETTINGS).expect("open");
+    let mut anonymous = Reply::new();
+    anonymous.put_text(gt::ID_SUBJECT, "anonymous").unwrap();
+    for identity in [anonymous.as_bytes(), &[][..]] {
+        let mut req = request(Door::Mint, &[]);
+        req.identity = identity;
+        let mut output = Output::default();
+        let mut asked = false;
+        let result = port.request(&req, br#"{"session":{"model":"voice"}}"#, &mut |o| {
+            if matches!(o, PlaneOut::Entitle { .. }) {
+                asked = true;
+            }
+            output.take(o);
+        });
+        assert!(
+            matches!(result, Err(PortError::Refused { code, .. }) if code == refused::R_POLICY),
+            "an anonymous mint is refused by policy"
+        );
+        assert!(!asked, "no grant is asked for an anonymous mint");
+        assert!(!output.forward, "nothing is dialled for an anonymous mint");
+        assert_eq!(output.issues, 0, "nothing is issued for an anonymous mint");
     }
 }
