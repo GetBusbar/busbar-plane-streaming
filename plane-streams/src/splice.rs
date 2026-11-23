@@ -213,20 +213,26 @@ impl LockedKeys for OpenAiRealtimeCodec {
         out: &mut BytesMut,
     ) -> Option<Bytes> {
         out.clear();
-        serde_json::to_writer((&mut *out).writer(), &ErrorEvent {
-            error: ErrorBody {
-                code,
-                message: match code {
-                    "session_expired" => format_args!(
-                        "the session reached its configured ceiling of {ceiling_secs} s (streams.session_max_secs)"
-                    ),
-                    _ => format_args!("the session ends: {code}"),
+        let mut write_error = |message| {
+            serde_json::to_writer(
+                (&mut *out).writer(),
+                &ErrorEvent {
+                    error: ErrorBody {
+                        code,
+                        message,
+                        kind: "invalid_request_error",
+                    },
+                    event_id: format_args!("evt_{code}"),
+                    kind: "error",
                 },
-                kind: "invalid_request_error",
-            },
-            event_id: format_args!("evt_{code}"),
-            kind: "error",
-        })
+            )
+        };
+        match code {
+            "session_expired" => write_error(format_args!(
+                "the session reached its configured ceiling of {ceiling_secs} s (streams.session_max_secs)"
+            )),
+            _ => write_error(format_args!("the session ends: {code}")),
+        }
         .ok()?;
         Some(out.split().freeze())
     }
