@@ -53,6 +53,14 @@ pub fn down<'f>(
     let kind = string(value, "type")?;
     let position = position(value);
     let (event, modeled): (Down<'f>, &[&str]) = match kind {
+        "response.output_item.added" => (
+            Down::ItemAdded(output_item(value.only("item").ok()??, arena, false)?),
+            &["item"],
+        ),
+        "response.output_item.done" => (
+            Down::ItemDone(output_item(value.only("item").ok()??, arena, true)?),
+            &["item"],
+        ),
         "response.output_text.delta" => (
             Down::TextDelta {
                 position,
@@ -164,6 +172,71 @@ pub fn down<'f>(
     envelope(frame, arena, value, event, modeled, positioned)
 }
 
+// A completed item is authoritative: never rebuild its tool arguments from a
+// possibly missing delta. Unsupported or ambiguous content is unreadable, so a
+// gated caller must refuse it rather than project only the readable subset.
+fn output_item<'f>(value: &'f Lite<'f>, arena: &'f Bump, done: bool) -> Option<Item<'f>> {
+    let Lite::Obj(members) = value else {
+        return None;
+    };
+    for (name, _) in *members {
+        value.only(name).ok()?;
+    }
+    let mut parts = ArenaVec::new_in(arena);
+    match string(value, "type")? {
+        "function_call" => parts.push(Part::ToolCall(ToolCall {
+            call_id: Some(string(value, "call_id")?),
+            name: Some(string(value, "name")?),
+            arguments: match value.only("arguments").ok()? {
+                Some(Lite::Str(arguments)) => Some(arguments.as_ref()),
+                None if !done => None,
+                _ => return None,
+            },
+            structured_arguments: None,
+            done,
+        })),
+        "message" => {
+            let Lite::Arr(content) = value.only("content").ok()?? else {
+                return None;
+            };
+            for part in *content {
+                let Lite::Obj(members) = part else {
+                    return None;
+                };
+                for (name, _) in *members {
+                    part.only(name).ok()?;
+                }
+                let kind = string(part, "type")?;
+                let text = match kind {
+                    "text" | "output_text" => string(part, "text")?,
+                    // Item audio carries its transcript, not the audio payload
+                    // emitted separately through AudioDelta. This is text for
+                    // screening, retaining its source kind for the projection.
+                    "audio" | "output_audio" => string(part, "transcript")?,
+                    "refusal" => string(part, "refusal")?,
+                    _ => return None,
+                };
+                parts.push(Part::Text { text, kind });
+            }
+        }
+        _ => return None,
+    }
+    Some(Item {
+        id: optional_string(value, "id")?,
+        role: optional_string(value, "role")?,
+        parts: parts.into_bump_slice(),
+        previous_id: Field::Absent,
+    })
+}
+
+fn optional_string<'f>(value: &'f Lite<'f>, name: &str) -> Option<Option<&'f str>> {
+    match value.only(name).ok()? {
+        None => Some(None),
+        Some(Lite::Str(text)) => Some(Some(text.as_ref())),
+        _ => None,
+    }
+}
+
 fn native(direction: &str, kind: &str) -> bool {
     matches!(
         (direction, kind),
@@ -258,6 +331,15 @@ fn envelope<'f, T>(
         cursor = span_end(frame, start)?;
         // Reject duplicates even for unknown members: no first/last ambiguity.
         value.only(name).ok()?;
+        if name == "item" && modeled.contains(&"item") {
+            item_extensions(
+                value.only(name).ok()??,
+                &frame[start..cursor],
+                arena,
+                &[PathPart::Member("item")],
+                &mut raw,
+            )?;
+        }
         if name != "type"
             && name != "event_id"
             && !modeled.contains(&name.as_ref())
@@ -284,6 +366,89 @@ fn envelope<'f, T>(
         kind,
         unmodeled: raw.into_bump_slice(),
     })
+}
+
+// Keep only extensions as raw spans. Modeled item text/name/arguments are
+// rendered from the borrowed facts, even when Origin.bytes is unavailable.
+fn item_extensions<'f>(
+    value: &'f Lite<'f>,
+    frame: &'f [u8],
+    arena: &'f Bump,
+    path: &[PathPart<'f>],
+    raw: &mut ArenaVec<'f, RawMember<'f>>,
+) -> Option<()> {
+    let Lite::Obj(members) = value else {
+        return None;
+    };
+    let mut cursor = frame.iter().position(|b| !b.is_ascii_whitespace())? + 1;
+    for (name, member) in *members {
+        value.only(name).ok()?;
+        while frame
+            .get(cursor)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b',')
+        {
+            cursor += 1;
+        }
+        cursor = span_end(frame, cursor)?;
+        while frame
+            .get(cursor)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b':')
+        {
+            cursor += 1;
+        }
+        let start = cursor;
+        cursor = span_end(frame, start)?;
+        let ty = string(value, "type")?;
+        let known = if path.len() == 1 {
+            matches!(name.as_ref(), "type" | "id" | "role")
+                || (ty == "message" && name == "content")
+                || (ty == "function_call"
+                    && matches!(name.as_ref(), "call_id" | "name" | "arguments"))
+        } else {
+            name == "type"
+                || match ty {
+                    "text" | "output_text" => name == "text",
+                    "audio" | "output_audio" => name == "transcript",
+                    "refusal" => name == "refusal",
+                    _ => false,
+                }
+        };
+        if path.len() == 1 && ty == "message" && name == "content" {
+            let Lite::Arr(parts) = member else {
+                return None;
+            };
+            let bytes = &frame[start..cursor];
+            let mut at = bytes.iter().position(|b| *b == b'[')? + 1;
+            for (index, part) in parts.iter().enumerate() {
+                while bytes
+                    .get(at)
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b',')
+                {
+                    at += 1;
+                }
+                let end = span_end(bytes, at)?;
+                item_extensions(
+                    part,
+                    &bytes[at..end],
+                    arena,
+                    &[
+                        PathPart::Member("item"),
+                        PathPart::Member("content"),
+                        PathPart::Index(index),
+                    ],
+                    raw,
+                )?;
+                at = end;
+            }
+        } else if !known {
+            raw.push(RawMember {
+                path: arena.alloc_slice_copy(path),
+                name: name.as_ref(),
+                value: RawJson(&frame[start..cursor]),
+            });
+        }
+    }
+    Some(())
 }
 
 fn span_end(frame: &[u8], start: usize) -> Option<usize> {
