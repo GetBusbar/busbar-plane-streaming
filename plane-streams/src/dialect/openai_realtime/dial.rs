@@ -224,3 +224,11 @@ pub(super) fn response_done(frame: &[u8]) -> Option<(IrDuplexUsage, bool)> {
     });
     Some((usage.unwrap_or_default(), cancelled))
 }
+
+/// Whether `frame` is a `session.updated` the event reader could not take whole (a session it
+/// does not model): the member's answer to the bridge's `session.update` all the same.
+pub(super) fn session_updated(frame: &[u8]) -> bool {
+    let arena = bumpalo::Bump::new();
+    Head::read_naming_in(frame, OpenAiRealtimeCodec::METERED_MEMBERS, &arena)
+        .is_some_and(|head| head.ty == Some("session.updated"))
+}
