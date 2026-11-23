@@ -1,0 +1,58 @@
+[
+  {
+    "schema": "RealtimeClientEventSessionUpdate",
+    "event": {
+      "type": "session.update",
+      "event_id": "u",
+      "session": {
+        "type": "realtime",
+        "model": "gpt-realtime",
+        "instructions": "Use the weather tool.",
+        "output_modalities": ["audio"],
+        "audio": {
+          "input": {
+            "format": {"type": "audio/pcm", "rate": 24000},
+            "turn_detection": null,
+            "transcription": {"model": "whisper-1"}
+          },
+          "output": {"format": {"type": "audio/pcmu"}, "voice": {"id": "voice_123"}, "speed": 1.25}
+        },
+        "tools": [
+          {"type": "function", "name": "weather", "description": "City forecast", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+          {"type": "mcp", "server_label": "docs", "server_url": "https://example.org/mcp"},
+          {"type": "function", "name": "clock"}
+        ],
+        "tool_choice": {"type": "function", "name": "weather"},
+        "max_output_tokens": 512
+      }
+    }
+  },
+  {
+    "schema": "RealtimeServerEventSessionCreated",
+    "event": {
+      "type": "session.created",
+      "event_id": "c",
+      "session": {
+        "type": "realtime", "object": "realtime.session", "id": "s",
+        "instructions": "", "output_modalities": ["audio"], "tools": [],
+        "audio": {"input": {}, "output": {"voice": "marin", "format": {"type": "audio/pcm"}}},
+        "tool_choice": "auto", "max_output_tokens": "inf"
+      }
+    }
+  },
+  {
+    "schema": "RealtimeServerEventSessionUpdated",
+    "event": {
+      "type": "session.updated",
+      "event_id": "a",
+      "session": {
+        "type": "realtime", "object": "realtime.session", "id": "s",
+        "audio": {"input": {"format": {"type": "audio/pcma"}, "turn_detection": {"type": "semantic_vad"}}}
+      }
+    }
+  },
+  {
+    "schema": "RealtimeClientEventSessionUpdate",
+    "event": {"type": "session.update", "session": {"type": "transcription", "audio": {}}}
+  }
+]
