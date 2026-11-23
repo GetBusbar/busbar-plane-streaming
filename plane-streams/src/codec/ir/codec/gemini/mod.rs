@@ -3,6 +3,8 @@
 
 //! The second dialect, Google **Gemini Live** (`BidiGenerateContent`): what a session meters off each frame.
 
+mod projection;
+
 use super::peek::{base64_len_any_alphabet, Head, Lite};
 use super::{usage_floor, usage_object, DuplexReader, Metered, Unreadable};
 use crate::codec::ir::media::AudioFormat;
@@ -251,15 +253,27 @@ fn emit_usage_and_tools(
 const INVALID_KIND: Unreadable<'static, 'static> =
     Unreadable::Said("a Gemini message that is not an object, or names more than one kind");
 
+const TURN_COMPLETE: [&str; 2] = ["turnComplete", "turn_complete"];
+const FUNCTION_CALLS: [&str; 2] = ["functionCalls", "function_calls"];
+const USAGE_METADATA: [&str; 2] = [wire::USAGE_METADATA, "usage_metadata"];
+
+fn emit_boundary(boundary: Option<bool>, len: usize, out: &mut Vec<Metered>) {
+    match boundary {
+        Some(true) => out.push(Metered::TurnEnd),
+        Some(false) => {}
+        None => tracing::warn!(delivered = len, "Gemini turnComplete is unreadable"),
+    }
+}
+
 /// What a Gemini server message `top` says that a session meters, pushed onto `out`.
 fn read_server(top: &Lite<'_>, len: usize, out: &mut Vec<Metered>) {
-    let Ok(kind) = oneof(top, SERVER_KINDS) else {
+    let Ok(kind) = oneof(top, &SERVER_FIELDS[1..]) else {
         out.push(Metered::Usage(usage_floor(len, INVALID_KIND)));
         return;
     };
     let tools = match kind {
         Some(("toolCall" | "tool_call", tc)) => {
-            proto_value(tc, &["functionCalls", "function_calls"]).and_then(|calls| match calls {
+            proto_value(tc, &FUNCTION_CALLS).and_then(|calls| match calls {
                 Some(Lite::Arr(calls)) => Ok(calls.len()),
                 None => Ok(0),
                 Some(_) => Err(Unreadable::Said("Gemini functionCalls is not an array")),
@@ -267,18 +281,19 @@ fn read_server(top: &Lite<'_>, len: usize, out: &mut Vec<Metered>) {
         }
         _ => Ok(0),
     };
-    let usage = proto_value(top, &["usageMetadata", "usage_metadata"])
-        .and_then(|um| um.map(usage_from_metadata).transpose());
+    let usage =
+        proto_value(top, &USAGE_METADATA).and_then(|um| um.map(usage_from_metadata).transpose());
     emit_usage_and_tools(usage, tools, len, out);
     // The turn ends after the usage read above: a report riding on the frame that ends the turn
     // is that turn's last. Only an explicit `true` ends it, so no turn is ever ended early and
     // billed twice.
     if let Some((_, sc)) = kind.filter(|(k, _)| matches!(*k, "serverContent" | "server_content")) {
-        match proto_value(sc, &["turnComplete", "turn_complete"]) {
-            Ok(Some(Lite::Bool(true))) => out.push(Metered::TurnEnd),
-            Ok(None | Some(Lite::Bool(false))) => {}
-            _ => tracing::warn!(delivered = len, "Gemini turnComplete is unreadable"),
-        }
+        let boundary = match proto_value(sc, &TURN_COMPLETE) {
+            Ok(Some(Lite::Bool(value))) => Some(*value),
+            Ok(None) => Some(false),
+            _ => None,
+        };
+        emit_boundary(boundary, len, out);
     }
 }
 
@@ -307,27 +322,14 @@ impl DuplexReader for GeminiLiveCodec {
             return;
         }
         let arena = bumpalo::Bump::new();
-        let Some(top) = Lite::read_in(frame, &arena) else {
-            // Valid JSON the meter will not read whole (more values than it reads) may carry a
-            // usage report: it bills the floor. Bytes that are not JSON at all are said, once each.
-            if busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(frame).is_ok() {
-                out.push(Metered::Usage(usage_floor(
-                    frame.len(),
-                    "a Gemini frame holds more values than the meter reads",
-                )));
-                return;
+        if let Some(top) = Lite::read_in(frame, &arena) {
+            if matches!(top, Lite::Obj(_)) && top.as_number().is_none() {
+                read_server(&top, frame.len(), out);
             }
-            tracing::warn!(
-                delivered = frame.len(),
-                "a Gemini frame is not JSON: nothing in it is metered"
-            );
-            return;
-        };
-        // A server message is an object: anything else carries nothing the meter reads.
-        if !matches!(top, Lite::Obj(_)) || top.as_number().is_some() {
             return;
         }
-        read_server(&top, frame.len(), out);
+        drop(arena);
+        projection::meter(frame, out);
     }
 
     /// `realtimeInput`'s GA `audio` blob or first legacy `mediaChunks[]` blob, at its stated format.
@@ -472,8 +474,9 @@ fn client_audio(
     Ok(())
 }
 
-/// The `BidiGenerateContentServerMessage` oneof's members, each with its snake_case alias.
-const SERVER_KINDS: &[[&str; 2]] = &[
+/// Usage metadata is independent. Every subsequent group belongs to the server message oneof.
+const SERVER_FIELDS: [[&str; 2]; 7] = [
+    USAGE_METADATA,
     ["setupComplete", "setup_complete"],
     ["serverContent", "server_content"],
     ["toolCall", "tool_call"],
