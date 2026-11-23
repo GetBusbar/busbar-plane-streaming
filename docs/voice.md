@@ -231,7 +231,11 @@ Six doors, all behind the same audience and key check. The four socket doors are
 **Browser sideband.** Because the browser's media terminates at Busbar, the sideband carries control
 and mirrored events; audio injected directly on the sideband still contributes ingress seconds. A
 sideband exposes no new session parameters and cannot rewrite the existing call; ownership is checked
-when attaching.
+when attaching. If the call allows input format negotiation, Busbar meters sideband audio as PCM16
+until the primary provider data channel reports a format in `session.created` or `session.updated`.
+Each sideband then uses the latest format Busbar has observed there. Audio can arrive on the sideband
+while a format change is awaiting confirmation on the primary channel. The two channels have no
+shared delivery order.
 
 **Telephony.** The telephony door carries the carrier's envelope to and from OpenAI Realtime events, and
 only a member whose provider speaks OpenAI Realtime serves it (a Gemini Live member is declined).

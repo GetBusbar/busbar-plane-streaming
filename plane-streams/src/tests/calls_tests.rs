@@ -12,6 +12,7 @@ fn attachment(call_id: &str) -> Attachment {
             base_path: "/v1".into(),
         },
         member: Some("voice".into()),
+        negotiated_input: None,
         locked: SessionConfig {
             model: Some("wire-model".into()),
             ..Default::default()
@@ -24,24 +25,25 @@ fn attachment(call_id: &str) -> Attachment {
 fn a_call_attaches_only_for_its_own_subject_once_named() {
     let mut calls = Calls::default();
     assert!(calls.record("rtc_a", "alice", 0));
-    assert_eq!(calls.attach("rtc_a", "alice", 1), None, "not named yet");
+    assert!(calls.attach("rtc_a", "alice", 1).is_none(), "not named yet");
     assert!(calls.named("rtc_a", attachment("rtc_provider"), 0));
     assert!(!calls.named("rtc_a", attachment("another"), 1));
-    assert_eq!(
-        calls.attach("rtc_a", "alice", 1).as_deref(),
-        Some(&attachment("rtc_provider"))
+    let attached = calls.attach("rtc_a", "alice", 1).expect("owner");
+    let expected = attachment("rtc_provider");
+    assert_eq!(attached.call_id, expected.call_id);
+    assert_eq!(attached.origin, expected.origin);
+    assert_eq!(attached.member, expected.member);
+    assert_eq!(attached.locked, expected.locked);
+    assert!(
+        calls.attach("rtc_a", "bob", 1).is_none(),
+        "another subject's"
     );
-    assert_eq!(calls.attach("rtc_a", "bob", 1), None, "another subject's");
-    assert_eq!(
-        calls.attach("rtc_a", "", 1),
-        None,
+    assert!(
+        calls.attach("rtc_a", "", 1).is_none(),
         "no subject owns nothing"
     );
-    assert_eq!(
-        calls.attach("rtc_a", "alice", 2).as_deref(),
-        Some(&attachment("rtc_provider")),
-        "a sideband may attach again after its first closes"
-    );
+    let again = calls.attach("rtc_a", "alice", 2).expect("reattached");
+    assert!(Arc::ptr_eq(&attached, &again));
 }
 
 /// A subject holds at most `MAX_CALLS_PER_SUBJECT` calls; an ended call frees its place.
@@ -73,8 +75,9 @@ fn an_expired_call_frees_its_subjects_capacity_below_the_instance_limit() {
     assert_eq!(
         calls
             .attach("rtc_1", "alice", REALTIME_CALL_MAX_MS)
-            .as_deref(),
-        Some(&attachment("rtc_provider"))
+            .expect("still live")
+            .call_id,
+        "rtc_provider"
     );
     assert_eq!(calls.len(), MAX_CALLS_PER_SUBJECT);
     assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS));
@@ -116,9 +119,10 @@ fn a_call_older_than_the_provider_limit_is_gone() {
     assert!(calls.record("rtc_a", "alice", 0));
     assert!(calls.named("rtc_a", attachment("rtc_provider"), 0));
     assert!(calls.holds("rtc_a"));
-    assert_eq!(
-        calls.attach("rtc_a", "alice", REALTIME_CALL_MAX_MS),
-        None,
+    assert!(
+        calls
+            .attach("rtc_a", "alice", REALTIME_CALL_MAX_MS)
+            .is_none(),
         "expired on read"
     );
     assert!(!calls.holds("rtc_a"));

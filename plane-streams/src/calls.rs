@@ -10,20 +10,50 @@
 //! record and attach: no tick runs for it. Calls beyond [`MAX_CALLS_PER_SUBJECT`] are refused without
 //! evicting live work, and at [`MAX_BROKERED_CALLS`] unexpired rows a new offer is refused instead.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use foldhash::HashMap;
 
 use crate::codec::ir::config::SessionConfig;
+use crate::codec::ir::media::AudioFormat;
 use crate::reply::MintTarget;
 
+/// Last negotiable format reported on a primary call's provider data channel. This byte is
+/// independent of all other state. Concurrent sideband frames sample it without blocking.
+#[derive(Debug)]
+pub(crate) struct CallInputFormat(AtomicU8);
+
+impl Default for CallInputFormat {
+    fn default() -> Self {
+        Self(AtomicU8::new(AudioFormat::Pcm16 as u8))
+    }
+}
+
+impl CallInputFormat {
+    pub(crate) fn observe(&self, format: AudioFormat) {
+        if format.session_negotiable() {
+            self.0.store(format as u8, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn current(&self) -> AudioFormat {
+        match self.0.load(Ordering::Relaxed) {
+            n if n == AudioFormat::G711Ulaw as u8 => AudioFormat::G711Ulaw,
+            n if n == AudioFormat::G711Alaw as u8 => AudioFormat::G711Alaw,
+            _ => AudioFormat::Pcm16,
+        }
+    }
+}
+
 /// The accepted provider call and policy a sideband inherits after its owner is verified.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct Attachment {
     pub call_id: String,
     pub origin: MintTarget,
     pub member: Option<String>,
     pub locked: SessionConfig,
+    pub negotiated_input: Option<Arc<CallInputFormat>>,
 }
 
 /// The most live calls busbar has placed for its SDP door that an instance keeps the owner of.
