@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Exercise the private stacked modules without exporting them from the library.
+
+#[path = "../src/counts.rs"]
+pub mod counts;
+#[path = "../src/codec/ir/codec/peek.rs"]
+pub mod peek;
+#[path = "../src/codec/ir/usage.rs"]
+pub mod usage;
+/// The existing codec paths used by the shared IR and Lite reader.
+pub mod codec {
+    /// Existing borrowed codec model.
+    pub mod ir {
+        pub use crate::usage;
+        /// Existing Lite arena reader.
+        pub mod codec {
+            pub use crate::peek;
+        }
+    }
+}
+#[path = "../src/ir/event.rs"]
+pub mod event;
+/// The shared event model at its production path.
+pub mod ir {
+    pub use crate::event;
+}
+#[path = "../src/dialect/openai_realtime/mod.rs"]
+pub mod openai;
+
+use bumpalo::Bump;
+use bytes::BytesMut;
+use event::{AudioFormat, Down, PathPart};
+use serde_json::{json, Value};
+
+fn format() -> AudioFormat<'static> {
+    AudioFormat {
+        encoding: "pcm_s16le",
+        rate: 24_000,
+        channels: 1,
+    }
+}
+
+#[test]
+fn openai_nested_events_reconstruct_from_facts_and_match_vendor_schemas() {
+    let document: Value = serde_json::from_str(include_str!(
+        "../../plane-streams-plugin/tests/vendor_spec/openai-realtime-schemas.json"
+    ))
+    .expect("vendor schemas");
+    let cases: Value =
+        serde_json::from_str(include_str!("fixtures/openai_ir_nested.json")).expect("fixtures");
+    for case in cases.as_array().expect("cases") {
+        let input = &case["event"];
+        let mut schema = document["components"]["schemas"]
+            [case["schema"].as_str().expect("schema name")]
+        .clone();
+        schema["components"] = document["components"].clone();
+        jsonschema::validator_for(&schema)
+            .expect("schema compiles")
+            .validate(input)
+            .unwrap_or_else(|e| panic!("{input}: {e}"));
+        let frame = serde_json::to_vec(input).expect("JSON");
+        let arena = Bump::new();
+        let mut event = openai::read::down(&frame, &arena, format())
+            .unwrap_or_else(|| panic!("modeled event: {input}"));
+        match (&event.kind, input["type"].as_str().expect("type")) {
+            (
+                Down::Error {
+                    class,
+                    code,
+                    message,
+                    client_event_id,
+                },
+                "error",
+            ) => {
+                assert_eq!(*class, input["error"]["type"].as_str());
+                assert_eq!(*code, input["error"]["code"].as_str());
+                assert_eq!(
+                    *message,
+                    input["error"]["message"].as_str().expect("message")
+                );
+                assert_eq!(*client_event_id, input["error"]["event_id"].as_str());
+            }
+            (Down::RespStart { id }, "response.created") => {
+                assert_eq!(*id, input["response"]["id"].as_str());
+            }
+            _ => panic!("inventory variant mismatch"),
+        }
+        event.origin.bytes = &[];
+        let mut out = BytesMut::new();
+        openai::write::down(&event, &mut out).expect("reconstruction");
+        assert_eq!(serde_json::from_slice::<Value>(&out).expect("JSON"), *input);
+    }
+}
+
+#[test]
+fn openai_nested_unknown_values_borrow_original_spans_and_typed_edits_are_written() {
+    let frame = br#"{"type":"error","event_id":"server","future":{"v":1},"error":{"type":"server_error","message":"old","code":null,"event_id":null,"future":{"huge":18446744073709551616,"escaped":"\u0061"}}}"#;
+    let arena = Bump::new();
+    let mut event = openai::read::down(frame, &arena, format()).expect("error");
+    let unknown = event
+        .unmodeled
+        .iter()
+        .find(|m| m.name == "future" && !m.path.is_empty())
+        .expect("nested unknown");
+    assert_eq!(unknown.path, [PathPart::Member("error")]);
+    assert_eq!(
+        unknown.value.0,
+        br#"{"huge":18446744073709551616,"escaped":"\u0061"}"#
+    );
+    assert!(frame.as_ptr_range().contains(&unknown.value.0.as_ptr()));
+    assert!(unknown.value.0.as_ptr_range().end <= frame.as_ptr_range().end);
+    let Down::Error { message, .. } = &mut event.kind else {
+        panic!("error facts")
+    };
+    *message = "new";
+    event.origin.bytes = &[];
+    let mut out = BytesMut::new();
+    openai::write::down(&event, &mut out).expect("write changed fact");
+    let mut expected: Value = serde_json::from_slice(frame).expect("JSON");
+    expected["error"]["message"] = json!("new");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out).expect("JSON"),
+        expected
+    );
+
+    let frame =
+        br#"{"type":"response.created","response":{"id":"old","metadata":{"future":true}}}"#;
+    let mut event = openai::read::down(frame, &arena, format()).expect("response start");
+    let Down::RespStart { id } = &mut event.kind else {
+        panic!("response facts")
+    };
+    *id = Some("new");
+    event.origin.bytes = &[];
+    out.clear();
+    openai::write::down(&event, &mut out).expect("write changed id");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out).expect("JSON"),
+        json!({"type":"response.created","response":{"id":"new","metadata":{"future":true}}})
+    );
+}
+
+#[test]
+fn openai_nested_events_refuse_ambiguous_and_malformed_objects() {
+    let arena = Bump::new();
+    for frame in [
+        br#"{"type":"error","error":{"type":"server_error","message":"a","message":"b"}}"#
+            .as_slice(),
+        br#"{"type":"error","error":{"type":"server_error","message":"a","future":1,"future":2}}"#,
+        br#"{"type":"error","error":{"message":"a"}}"#,
+        br#"{"type":"response.created","response":null}"#,
+        br#"{"type":"response.created","response":{"id":"a","id":"b"}}"#,
+    ] {
+        assert!(
+            openai::read::down(frame, &arena, format()).is_none(),
+            "{frame:?}"
+        );
+    }
+}
+
+#[test]
+fn openai_nested_typed_edits_replace_null_without_duplicate_members() {
+    let arena = Bump::new();
+    let frame = br#"{"type":"error","error":{"type":"server_error","message":"m","code":null,"event_id":null}}"#;
+    let mut event = openai::read::down(frame, &arena, format()).expect("error");
+    let Down::Error {
+        code,
+        client_event_id,
+        ..
+    } = &mut event.kind
+    else {
+        panic!("error facts")
+    };
+    *code = Some("new_code");
+    *client_event_id = Some("new_client");
+    event.origin.bytes = &[];
+    let mut out = BytesMut::new();
+    openai::write::down(&event, &mut out).expect("write changed optional facts");
+    let rebuilt = openai::read::down(&out, &arena, format())
+        .expect("reader refuses duplicates, so emitted members must be unique");
+    let Down::Error {
+        code,
+        client_event_id,
+        ..
+    } = rebuilt.kind
+    else {
+        panic!("error facts")
+    };
+    assert_eq!(code, Some("new_code"));
+    assert_eq!(client_event_id, Some("new_client"));
+}
