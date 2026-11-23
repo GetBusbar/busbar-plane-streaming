@@ -158,26 +158,24 @@ fn sdp_without_an_output_gate_still_opens_media() {
     }
 }
 
-/// The generic suite supplies an OpenAI target. Its configured socket doors upgrade,
-/// an omitted Live door returns 404, and a sideband needs a brokered call. The Live
-/// upgrade uses its actual target in live_setup_must_name_the_admitted_entry_before_the_first_fee.
+/// The generic SDK suite exercises refusal routes without manufacturing a provider
+/// model. The published-config test below opens each served door on its actual target.
 #[test]
 fn the_doors_answer_as_declared() {
-    let twilio = [line("x-twilio-signature", "c2lnbmF0dXJl")];
     suites::plane(
         &PLUGIN,
-        br#"{"doors":{"realtime":"voice","sdp":"voice","twilio":"voice"},"models":{"voice":{"provider":"rt"}}}"#,
+        br#"{"doors":{"sdp":"voice"},"models":{"voice":{"provider":"rt"}}}"#,
         FakeNeeds::new(),
         &[
-            case(Door::Realtime, "/v1/realtime", &[], 101),
             case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 404),
-            case(Door::Twilio, "/twilio/rtc_a", &twilio, 101),
             case(
                 Door::Sideband,
                 "/v1/realtime/sideband/rtc_unknown",
                 &[],
                 404,
             ),
+            case(Door::Realtime, "/v1/realtime", &[], 404),
+            case(Door::Twilio, "/twilio/rtc_a", &[], 404),
         ],
     );
 }
@@ -519,6 +517,40 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     &mut |_| {},
                 )
                 .expect("admit offer");
+        } else {
+            use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+            use busbar_plugin_test::TargetIn;
+            let target = TargetIn {
+                attempt: 0,
+                flags: 0,
+                dialect: door.provider().unwrap(),
+                model: if door == Door::Gemini {
+                    "gemini-live"
+                } else {
+                    "realtime"
+                },
+                base_path: "",
+                upstream: "voice",
+                provider: "{}",
+                params: &[],
+                admission: &[],
+            };
+            plane
+                .upstream(&mut session, &target, &mut |_| {})
+                .expect("dial");
+            let mut head = Reply::new();
+            head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+                .unwrap();
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_UPSTREAM,
+                    0,
+                    p::P_HEAD,
+                    head.as_bytes(),
+                    &mut |_| {},
+                )
+                .expect("accept socket");
         }
         let audio = br#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#;
         let frame = if door == Door::Sdp {
@@ -664,7 +696,8 @@ fn live_setup_must_name_the_admitted_entry_before_the_first_fee() {
         admission: &[],
     };
     let mut head = Reply::new();
-    head.put_pod(gt::H_STATUS, &U32Rec { value: 101 }).unwrap();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
     for (name, valid) in [
         ("local", true),
         ("models/wire", true),
@@ -762,7 +795,7 @@ fn published_models_and_doors_open_together() {
         let path = door.pattern().replace("{call_id}", "rtc_example");
         let input = case(door, &path, &[], 101);
         let mut walked = None;
-        let session = port
+        let mut session = port
             .request(&input.req, b"", &mut |o| {
                 if let busbar_plugin_test::PlaneOut::Want(
                     busbar_plugin_abi::plane::W_MODEL,
@@ -774,6 +807,42 @@ fn published_models_and_doors_open_together() {
             })
             .expect("configured door");
         assert_eq!(walked, Some(format!("Text({entry:?})")));
+        use busbar_plugin_abi::{
+            plane as p,
+            records::{tag as gt, Reply, U32Rec, Writer},
+        };
+        use busbar_plugin_test::{PlaneOut, TargetIn};
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: door.provider().unwrap(),
+            model: if door == Door::Gemini {
+                "gemini-live-2.5-flash"
+            } else {
+                "gpt-realtime-2"
+            },
+            base_path: "",
+            upstream: entry,
+            provider: "{}",
+            params: &[],
+            admission: &[],
+        };
+        port.upstream(&mut session, &target, &mut |_| {})
+            .expect("dial selected model");
+        let mut head = Reply::new();
+        head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+            .unwrap();
+        let mut upgraded = false;
+        port.piece(
+            &mut session,
+            p::FROM_UPSTREAM,
+            0,
+            p::P_HEAD,
+            head.as_bytes(),
+            &mut |o| upgraded |= matches!(o, PlaneOut::Respond { status: 101 }),
+        )
+        .expect("provider accepted");
+        assert!(upgraded);
         port.end(session, &mut |_| {}).expect("end");
     }
 }

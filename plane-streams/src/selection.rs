@@ -174,29 +174,43 @@ impl Selection {
     }
 
     fn validate_aliases(&self) -> Result<(), String> {
-        // Track aliases per protocol, or per provider when the protocol lives in core's catalog.
+        let mut names = BTreeMap::new();
+        for (entry, member) in &self.models {
+            let name = name_in(member.protocol.as_deref(), entry);
+            if let Some(other) = names.insert(name, entry) {
+                return Err(format!(
+                    "streams.models: normalized entry names `{entry}` and `{other}` are ambiguous"
+                ));
+            }
+        }
         let mut seen = BTreeMap::new();
         for (entry, member) in &self.models {
             let protocol = member.protocol.as_deref();
             let wire = member.upstream_model.as_ref().unwrap_or(entry);
             let alias = name_in(protocol, wire);
-            let group = (
-                protocol,
-                protocol.is_none().then_some(member.provider.as_deref()),
-                alias,
-            );
-            if let Some(other) = seen.insert(group, entry) {
-                return Err(format!("streams.models: entries `{other}` and `{entry}` share upstream model `{alias}`"));
+            if let Some(other) = names.get(alias).copied().filter(|other| *other != entry) {
+                return Err(format!(
+                    "streams.models: entry `{other}` collides with upstream model of `{entry}`"
+                ));
             }
-            for other in self.models.keys() {
-                if other != entry && name_in(protocol, other) == alias {
-                    return Err(format!(
-                        "streams.models: entry `{other}` collides with upstream model of `{entry}`"
-                    ));
-                }
+            // Protocol scopes a wire name. Where only a provider reference is visible,
+            // two entries naming that provider are necessarily in the same scope.
+            let namespace = match protocol {
+                Some(p) => (Some(p), None),
+                None => (None, member.provider.as_deref()),
+            };
+            if let Some(other) = seen.insert((namespace, alias), entry) {
+                return Err(format!("streams.models: entries `{other}` and `{entry}` share upstream model `{alias}`"));
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn wire_name<'a>(&'a self, entry: &'a str) -> &'a str {
+        self.models
+            .get(entry)
+            .and_then(|m| m.upstream_model.as_deref())
+            .unwrap_or(entry)
     }
 
     pub(crate) fn default_entry(&self, door: Door) -> Option<&str> {
