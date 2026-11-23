@@ -221,7 +221,9 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
         &mut |_| {},
     )
     .expect("client leg");
-    port.upstream(&mut call, &target(), &mut |_| {})
+    let mut same_provider = target();
+    same_provider.model = "gpt-realtime-other";
+    port.upstream(&mut call, &same_provider, &mut |_| {})
         .expect("same provider");
     let mut redemption = Output::default();
     port.piece(
@@ -242,6 +244,8 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
             .map(|(_, v)| v.as_slice()),
         Some(format!("Bearer {PROVIDER_SECRET}").as_bytes())
     );
+    let form = std::str::from_utf8(&redemption.up_body).expect("form");
+    assert!(form.contains(r#""model":"gpt-realtime""#), "{form}");
     assert!(redemption.body.is_empty());
     port.end(call, &mut |_| {}).expect("end call");
 
@@ -253,6 +257,48 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     let result = port.upstream(&mut call, &wrong, &mut |_| {});
     assert!(matches!(result, Err(PortError::Refused { code, .. }) if code == refused::R_EXPIRED));
     port.end(call, &mut |_| {}).expect("end mismatched call");
+}
+
+#[test]
+fn direct_sdp_calls_use_each_attempts_wire_model() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("realtime", SETTINGS).expect("open");
+    let mut call = port
+        .request(&request(Door::Sdp, &[]), b"v=0\r\n", &mut |_| {})
+        .expect("request");
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        1,
+        p::P_RENDEZVOUS,
+        b"local answer",
+        &mut |_| {},
+    )
+    .expect("client leg");
+
+    for (model, expected) in [
+        ("gpt-realtime", "gpt-realtime"),
+        ("gpt-realtime-other", "gpt-realtime-other"),
+        ("", "voice"),
+    ] {
+        let mut next = target();
+        next.model = model;
+        port.upstream(&mut call, &next, &mut |_| {})
+            .expect("upstream");
+        let mut output = Output::default();
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            0,
+            p::P_RENDEZVOUS,
+            b"local offer",
+            &mut |o| output.take(o),
+        )
+        .expect("provider leg");
+        let form = std::str::from_utf8(&output.up_body).expect("form");
+        assert!(form.contains(&format!(r#""model":"{expected}""#)), "{form}");
+    }
+    port.end(call, &mut |_| {}).expect("end call");
 }
 
 #[test]
