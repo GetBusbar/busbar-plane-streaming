@@ -7,6 +7,15 @@ here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$out"
 verdict() { jq -n --arg suite "$suite" --arg status "$1" '{suite:$suite, armed:true, status:$status}' > "$out/verdict.json"; }
 verdict fail
+# These inputs come only from a live Agents SDK capture and the bridge replay export; the suite fails without them.
+missing=()
+for input in voice-capture/replays/openai/index.json voice-capture/transcripts/agents-sdk/transcript.jsonl; do
+    [[ -f "$here/../../$input" ]] || missing+=("testing/$input")
+done
+if ((${#missing[@]})); then
+    printf '%s: FAIL, captured input not committed: %s\n' "$suite" "${missing[@]}" >&2
+    exit 1
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 "${CONFORMANCE_PYTHON:?the conformance job requires its pinned Python}" -I -m venv "$work/venv"
