@@ -35,6 +35,9 @@ pub trait TurnSink {
 #[derive(Debug)]
 pub struct SessionPump<C> {
     codec: C,
+    /// A sideband mirrors an existing call: its session settings are read-only and the call
+    /// meters its own provider events. Audio the sideband injects is metered here.
+    pub(crate) mirrored: bool,
     /// Authored control frames are written here and frozen without an intermediate Vec copy.
     authored: bytes::BytesMut,
     turn: TurnCounters,
@@ -82,6 +85,7 @@ where
         };
         SessionPump {
             codec,
+            mirrored: false,
             authored: bytes::BytesMut::new(),
             configure,
             response,
@@ -208,6 +212,19 @@ where
             self.dropped("it is not a JSON frame the meter reads");
             return None;
         };
+        if self.mirrored {
+            match read.only("type") {
+                Ok(Some(Lite::Str(ty))) if ty.as_ref() == "session.update" => {
+                    self.dropped("a sideband cannot change the call's session settings");
+                    return None;
+                }
+                Err(_) => {
+                    self.dropped("the sideband event type is ambiguous");
+                    return None;
+                }
+                _ => {}
+            }
+        }
         let plain =
             Lite::keys(&read).is_some_and(|mut keys| !keys.any(|k| C::GOVERNED.contains(&k)));
         if !plain {
