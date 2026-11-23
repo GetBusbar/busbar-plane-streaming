@@ -100,6 +100,13 @@ impl Output {
 
 #[test]
 fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
+    // Provider expiry is at 120 seconds. Exercise core expiry on each side of it.
+    for (host_expiry, public_expiry) in [(110, 110), (130, 120)] {
+        assert_upstream_mint(host_expiry, public_expiry);
+    }
+}
+
+fn assert_upstream_mint(host_expiry: u64, public_expiry: u64) {
     let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
     let port = harness.open_plane("realtime", SETTINGS).expect("open");
     let mut output = Output::default();
@@ -176,7 +183,7 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
         output.body.is_empty(),
         "provider secret must not be forwarded"
     );
-    let record: serde_json::Value = serde_json::from_slice(&output.record).expect("record");
+    let mut record: serde_json::Value = serde_json::from_slice(&output.record).expect("record");
     assert_eq!(record["version"], 2);
     assert_eq!(record["provider_secret"], PROVIDER_SECRET);
     assert_eq!(record["expires_at"], expires);
@@ -187,7 +194,7 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
             &p::IssuedRec {
                 check: 1,
                 status: 0,
-                expires_at_s: expires - 10,
+                expires_at_s: now + host_expiry,
             },
             b"bbt1.local",
         )
@@ -204,7 +211,7 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     let answer: serde_json::Value = serde_json::from_slice(&output.body).expect("answer");
     assert_eq!(answer["session"], native);
     assert_eq!(answer["value"], "ek_bbt1.local");
-    assert_eq!(answer["expires_at"], expires - 10);
+    assert_eq!(answer["expires_at"], now + public_expiry);
     assert!(!String::from_utf8_lossy(&output.body).contains(PROVIDER_SECRET));
     assert!(!format!("{:?}", harness.logs()).contains(PROVIDER_SECRET));
     port.end(session, &mut |_| {}).expect("end mint");
@@ -248,6 +255,12 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     assert!(form.contains(r#""model":"gpt-realtime""#), "{form}");
     assert!(redemption.body.is_empty());
     port.end(call, &mut |_| {}).expect("end call");
+
+    // The unmodified record redeemed above. Change only its version.
+    record["version"] = 99.into();
+    let unknown = serde_json::to_vec(&record).expect("unknown version record");
+    let result = port.request(&request(Door::Sdp, &unknown), b"v=0\r\n", &mut |_| {});
+    assert!(matches!(result, Err(PortError::Refused { code, .. }) if code == refused::R_EXPIRED));
 
     let mut wrong = target();
     wrong.provider = "another-provider";
@@ -327,13 +340,12 @@ fn sdp_refuses_unsupported_vad_recovered_from_a_ticket_before_rendezvous() {
 }
 
 #[test]
-fn old_or_unknown_ticket_record_formats_fail_closed() {
+fn old_ticket_record_formats_fail_closed() {
     let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
     let port = harness.open_plane("realtime", SETTINGS).expect("open");
     for record in [
         br#"{"model":"voice"}"#.as_slice(),
         br#"{"version":1,"locked":{"model":"voice"}}"#,
-        br#"{"version":99,"locked":{"model":"voice"}}"#,
     ] {
         let result = port.request(&request(Door::Sdp, record), b"v=0\r\n", &mut |_| {});
         assert!(
