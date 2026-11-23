@@ -678,6 +678,11 @@ impl Open for Streaming {
 /// engine copy that does not name it yet.
 const D_SESSION_CEILING_S: u16 = 0x019C;
 
+/// OUTPUT-GATE's additive PlaneReq flag, as defined by the engine's plane contract.
+/// Like D_SESSION_CEILING_S, this names the existing ABI value while the pinned SDK
+/// predates its symbolic name. It does not declare output projection support.
+const RQ_OUTPUT: u32 = 8;
+
 /// The body of the plane's `D_SESSION_CEILING_S` item: [`crate::config::SESSION_CEILING_SECS`] as
 /// one little-endian `u64`.
 fn session_ceiling_item() -> [u8; 8] {
@@ -904,6 +909,14 @@ impl Streaming {
         body: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
+        // The SDP media path is separate from the socket pump. Until it can state
+        // screened output, refuse before allocating a call or opening either peer.
+        if req.flags & RQ_OUTPUT != 0 {
+            return Err(Fail::refused_because(
+                refused::R_POLICY,
+                reply::OUTPUT_GATE_SDP_UNSUPPORTED_TEXT,
+            ));
+        }
         let subject = subject_of(req.identity);
         let (base, grant) =
             session_base(req.ticket_record.get(), &self.cfg.session).inspect_err(|_| {
