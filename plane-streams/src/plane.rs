@@ -401,6 +401,13 @@ fn to_client(out: &mut Out<'_>, frame: &[u8]) -> Result<(), Full> {
     )
 }
 
+/// A session ending was rendered if its caller frame was written.
+fn to_client_rendered(h: &Host, out: &mut Out<'_>, frame: &[u8]) -> Result<(), Full> {
+    to_client(out, frame)?;
+    rendered_cut(h);
+    Ok(())
+}
+
 /// One message to the upstream on exchange 0.
 fn to_far(out: &mut Out<'_>, frame: &[u8]) -> Result<(), Full> {
     out.put_pod_tail(
@@ -779,14 +786,19 @@ fn first<T: busbar_plugin_abi::records::Pod>(bytes: &[u8], tag: u16) -> Option<(
 fn refusal_answer(out: &mut impl Writer, arg: &[u8]) -> Result<(), Fail> {
     let (refusal, text) =
         first::<p::RefusalRec>(arg, t::REFUSAL).ok_or_else(|| Fail::refused(refused::R_INVALID))?;
+    write_refusal(out, refusal, text)?;
+    Ok(())
+}
+
+/// Write a decoded core refusal with the dialect's status and error body.
+fn write_refusal(out: &mut impl Writer, refusal: p::RefusalRec, text: &[u8]) -> Result<(), Full> {
     let text = std::str::from_utf8(text).unwrap_or_default();
     let status = reply::refusal_status(refusal.status, refusal.code);
     respond_json(
         out,
         status,
         &reply::refusal_render(status, refusal.code, text),
-    )?;
-    Ok(())
+    )
 }
 
 /// The failure of an `Out` that is full, or of a host that cannot draw randomness.
@@ -1518,9 +1530,7 @@ impl Streaming {
                 if let Some(unit) = live.unit.as_mut() {
                     if let Some((code, seconds)) = core_ending(bytes) {
                         let mut writer = PieceWriter::new(out, to_far, |o, frame| {
-                            to_client(o, frame)?;
-                            rendered_cut(h);
-                            Ok(())
+                            to_client_rendered(h, o, frame)
                         });
                         each!(unit, |u| u.close_with_reason_into(
                             code,
@@ -1629,7 +1639,8 @@ impl Streaming {
             }
             p::FROM_CORE if flags & p::P_TIMER != 0 => {
                 if let (Some(secs), Some(unit)) = (self.cfg.session_max_secs, live.unit.as_mut()) {
-                    let mut writer = PieceWriter::new(out, to_far, to_client);
+                    let mut writer =
+                        PieceWriter::new(out, to_far, |o, frame| to_client_rendered(h, o, frame));
                     each!(unit, |u| u
                         .close_at_ceiling_into(u64::from(secs.get()), &mut writer));
                     writer.result?;
@@ -1649,18 +1660,11 @@ impl Streaming {
                 } else {
                     // The client never had its 101: it is told why (core's refusal when core gave
                     // up on every member, else the far end's failure), then the session ends.
-                    let (status, body) = match first::<p::RefusalRec>(bytes, t::REFUSAL) {
-                        Some((refusal, text)) => (
-                            refusal.status,
-                            reply::refusal_render(
-                                refusal.status,
-                                refusal.code,
-                                std::str::from_utf8(text).unwrap_or_default(),
-                            ),
-                        ),
-                        None => (reply::CALL_FAILED_STATUS, reply::call_failed(0)),
-                    };
-                    respond_json(out, status, &body)?;
+                    if let Some((refusal, text)) = first::<p::RefusalRec>(bytes, t::REFUSAL) {
+                        write_refusal(out, refusal, text)?;
+                    } else {
+                        respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(0))?;
+                    }
                     out.put(t::FINISH, &[])?;
                 }
             }
