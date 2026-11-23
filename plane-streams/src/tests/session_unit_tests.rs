@@ -103,9 +103,189 @@ fn model_audio_and_a_barge_in_reach_the_caller_in_the_carriers_envelope() {
     );
     let plan = s.from_far_end(&barge);
     assert!(text(&plan.to_caller).contains("\"event\":\"clear\""));
+    assert_eq!(
+        plan.to_far_end
+            .iter()
+            .map(|f| serde_json::from_slice::<serde_json::Value>(f).expect("json"))
+            .collect::<Vec<_>>(),
+        [
+            serde_json::json!({"type":"conversation.item.truncate","item_id":"it1",
+            "content_index":0,"audio_end_ms":0})
+        ],
+        "the carrier played none of the item before the barge-in: the far end is told so"
+    );
+}
+
+/// The model audio item `item` delivers, `bytes` µ-law bytes of it.
+fn model_audio(item: &str, bytes: usize) -> Vec<u8> {
+    json(serde_json::json!({"type":"response.output_audio.delta",
+        "delta": crate::media::base64_encode(&vec![9; bytes]),
+        "item_id":item,"output_index":0,"content_index":0}))
+}
+
+/// The far end heard the caller start to speak.
+fn speech_started() -> Vec<u8> {
+    json(
+        serde_json::json!({"type":"input_audio_buffer.speech_started",
+        "audio_start_ms":0,"item_id":"in1"}),
+    )
+}
+
+/// The echo the carrier sends once it has played (or cleared) the audio before `mark`, the mark
+/// the bridge sent it: the carrier repeats the mark's name.
+fn echo_of(mark: &Bytes) -> Vec<u8> {
+    let v: serde_json::Value = serde_json::from_slice(mark).expect("json");
+    assert_eq!(v["event"], "mark", "{v}");
+    assert_eq!(v["streamSid"], "MZ1", "{v}");
+    assert!(v["mark"]["name"].is_string(), "{v}");
+    json(
+        serde_json::json!({"event":"mark","sequenceNumber":"4","streamSid":"MZ1",
+        "mark":{"name":v["mark"]["name"]}}),
+    )
+}
+
+/// The far end's frames as JSON values.
+fn values(frames: &[Bytes]) -> Vec<serde_json::Value> {
+    frames
+        .iter()
+        .map(|f| serde_json::from_slice(f).expect("json"))
+        .collect()
+}
+
+/// O12/T3: each chunk of model audio relayed to the carrier is followed by a mark; the marks the
+/// carrier echoes say how much of the item the caller heard; a barge-in clears the carrier and
+/// truncates the item at that point, so the model does not believe the caller heard what was cut.
+#[test]
+fn a_barge_in_truncates_the_model_item_at_the_audio_the_carrier_played() {
+    let mut s = telephony();
+    let _ = s.from_caller(&start("audio/x-mulaw"));
+    // 160 µ-law bytes at 8000 Hz mono are 20 ms of audio.
+    let first = s.from_far_end(&model_audio("it1", 160));
+    assert_eq!(
+        first.to_caller.len(),
+        2,
+        "the media, then its mark: {}",
+        text(&first.to_caller)
+    );
+    assert!(text(&first.to_caller[..1]).contains("\"event\":\"media\""));
+    let second = s.from_far_end(&model_audio("it1", 160));
+    assert_eq!(second.to_caller.len(), 2, "{}", text(&second.to_caller));
+    assert_eq!(
+        s.from_caller(&echo_of(&first.to_caller[1])),
+        Plan::default(),
+        "an echoed mark reaches no one"
+    );
+
+    let barge = s.from_far_end(&speech_started());
+    assert_eq!(
+        values(&barge.to_caller),
+        [serde_json::json!({"event":"clear","streamSid":"MZ1"})]
+    );
+    assert_eq!(
+        values(&barge.to_far_end),
+        [
+            serde_json::json!({"type":"conversation.item.truncate","item_id":"it1",
+            "content_index":0,"audio_end_ms":20})
+        ],
+        "the item is truncated where the carrier's echoes say the caller stopped hearing it"
+    );
+
+    // The carrier hands back the marks its clear discarded: they move nothing.
+    assert_eq!(
+        s.from_caller(&echo_of(&second.to_caller[1])),
+        Plan::default()
+    );
     assert!(
-        plan.to_far_end.is_empty(),
-        "busbar authors nothing upstream on a barge-in (Law 11)"
+        s.from_far_end(&model_audio("it1", 160))
+            .to_caller
+            .is_empty(),
+        "audio of the item cut at the barge-in never reaches the carrier"
+    );
+    let again = s.from_far_end(&speech_started());
+    assert_eq!(values(&again.to_caller).len(), 1, "the carrier is cleared");
+    assert!(again.to_far_end.is_empty(), "the item is truncated once");
+
+    // The next item is measured from its own start.
+    let next = s.from_far_end(&model_audio("it2", 80));
+    assert_eq!(next.to_caller.len(), 2, "{}", text(&next.to_caller));
+    assert_eq!(
+        values(&s.from_far_end(&speech_started()).to_far_end),
+        [
+            serde_json::json!({"type":"conversation.item.truncate","item_id":"it2",
+            "content_index":0,"audio_end_ms":0})
+        ]
+    );
+}
+
+/// A mark the carrier echoes for an earlier item never measures the item playing now, and a
+/// barge-in after the caller heard all of an item truncates nothing.
+#[test]
+fn a_barge_in_after_the_whole_item_played_truncates_nothing() {
+    let mut s = telephony();
+    let _ = s.from_caller(&start("audio/x-mulaw"));
+    let old = s.from_far_end(&model_audio("it1", 160));
+    assert_eq!(old.to_caller.len(), 2, "{}", text(&old.to_caller));
+    let new = s.from_far_end(&model_audio("it2", 240));
+    assert_eq!(new.to_caller.len(), 2, "{}", text(&new.to_caller));
+    assert_eq!(s.from_caller(&echo_of(&old.to_caller[1])), Plan::default());
+    assert_eq!(
+        values(&s.from_far_end(&speech_started()).to_far_end),
+        [
+            serde_json::json!({"type":"conversation.item.truncate","item_id":"it2",
+            "content_index":0,"audio_end_ms":0})
+        ],
+        "the earlier item's echo says nothing of the item playing now"
+    );
+
+    let heard = s.from_far_end(&model_audio("it3", 160));
+    assert_eq!(heard.to_caller.len(), 2, "{}", text(&heard.to_caller));
+    assert_eq!(
+        s.from_caller(&echo_of(&heard.to_caller[1])),
+        Plan::default()
+    );
+    let barge = s.from_far_end(&speech_started());
+    assert_eq!(values(&barge.to_caller).len(), 1, "the carrier is cleared");
+    assert!(
+        barge.to_far_end.is_empty(),
+        "the caller heard all of the item: nothing is truncated"
+    );
+}
+
+/// The truncate is written in the far end's dialect: a far end whose dialect has no way to cut an
+/// item at the audio the caller heard (Gemini Live) is never sent another dialect's truncate. The
+/// carrier is still cleared, and the cut item's later audio still never reaches it.
+#[test]
+fn a_barge_in_sends_no_truncate_to_a_far_end_whose_dialect_has_none() {
+    let g711 = SessionConfig {
+        input_audio_format: Some(AudioFormat::G711Ulaw),
+        output_audio_format: Some(AudioFormat::G711Ulaw),
+        ..SessionConfig::default()
+    };
+    let mut s = SessionUnit::open(crate::codec::ir::codec::gemini::GeminiLiveCodec, g711, true);
+    let _ = s.from_caller(&start("audio/x-mulaw"));
+    let first = s.from_far_end(&model_audio("it1", 160));
+    assert_eq!(first.to_caller.len(), 2, "{}", text(&first.to_caller));
+    let _ = s.from_far_end(&model_audio("it1", 160));
+    assert_eq!(
+        s.from_caller(&echo_of(&first.to_caller[1])),
+        Plan::default()
+    );
+
+    let barge = s.from_far_end(&speech_started());
+    assert_eq!(
+        values(&barge.to_caller),
+        [serde_json::json!({"event":"clear","streamSid":"MZ1"})]
+    );
+    assert!(
+        barge.to_far_end.is_empty(),
+        "no OpenAI frame reaches a Gemini socket: {}",
+        text(&barge.to_far_end)
+    );
+    assert!(
+        s.from_far_end(&model_audio("it1", 160))
+            .to_caller
+            .is_empty(),
+        "audio of the item cut at the barge-in never reaches the carrier"
     );
 }
 

@@ -105,6 +105,15 @@ where
             .map(WireEvent)
     }
 
+    /// The frame that cuts the far end's model audio item `item_id` at the `audio_end_ms` the
+    /// caller heard, in its dialect ([`LockedKeys::truncate_frame_into`]); `None` when the
+    /// dialect has no such frame.
+    pub fn truncate(&mut self, item_id: &str, audio_end_ms: u64) -> Option<WireEvent> {
+        self.codec
+            .truncate_frame_into(item_id, audio_end_ms, &mut self.authored)
+            .map(WireEvent)
+    }
+
     /// The locked session as a frame that configures the far end, in the shape its socket reads
     /// ([`LockedKeys::locked_frame_into`]): what a caller-side envelope that configures nothing
     /// itself (the telephony carrier) is translated into.
