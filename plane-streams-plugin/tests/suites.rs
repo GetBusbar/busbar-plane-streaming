@@ -643,3 +643,106 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         plane.end(session, &mut |_| {}).expect("release session");
     }
 }
+
+#[test]
+fn live_setup_must_name_the_admitted_entry_before_the_first_fee() {
+    use busbar_plugin_abi::{
+        plane as p,
+        records::{tag as gt, Reply, U32Rec, Writer},
+    };
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+    let h = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = h.open_plane("selection", br#"{"doors":{"gemini":"local"},"models":{"local":{"provider":"g","upstream_model":"wire"},"another":{"provider":"g"}}}"#).expect("open");
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        dialect: "gemini_live",
+        model: "wire",
+        base_path: "",
+        upstream: "local",
+        provider: "{}",
+        params: &[],
+        admission: &[],
+    };
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101 }).unwrap();
+    for (name, valid) in [
+        ("local", true),
+        ("models/wire", true),
+        ("unknown", false),
+        ("models/another", false),
+        ("", false),
+    ] {
+        let req = case(Door::Gemini, "/v1/realtime/gemini/rtc_s", &[], 101);
+        let mut session = port.request(&req.req, b"", &mut |_| {}).expect("request");
+        port.upstream(&mut session, &target, &mut |_| {})
+            .expect("attempt");
+        let mut upgraded = false;
+        port.piece(
+            &mut session,
+            p::FROM_UPSTREAM,
+            0,
+            p::P_HEAD,
+            head.as_bytes(),
+            &mut |o| match o {
+                PlaneOut::Respond { status: 101 } => upgraded = true,
+                PlaneOut::Usage {
+                    class: busbar_plane_streams::plane::PER_SESSION,
+                    amount,
+                    ..
+                } => assert_eq!(amount, 0),
+                _ => {}
+            },
+        )
+        .expect("accepted far end");
+        assert!(upgraded);
+        let mut fee = 0;
+        let mut finished = false;
+        let mut frames = Vec::new();
+        let mut ended_notice = false;
+        let frame = serde_json::to_vec(&serde_json::json!({"setup":{"model":name}})).unwrap();
+        port.piece(
+            &mut session,
+            p::FROM_CLIENT,
+            0,
+            p::P_TEXT,
+            &frame,
+            &mut |o| match o {
+                PlaneOut::Usage {
+                    class: busbar_plane_streams::plane::PER_SESSION,
+                    amount,
+                    ..
+                } => fee += amount,
+                PlaneOut::UpMsg { bytes, .. } => {
+                    frames.push(serde_json::from_slice::<serde_json::Value>(bytes).unwrap())
+                }
+                PlaneOut::Msg { bytes, .. } => {
+                    ended_notice = serde_json::from_slice::<serde_json::Value>(bytes).unwrap()
+                        ["goAway"]["timeLeft"]
+                        == "0s"
+                }
+                PlaneOut::Finish => finished = true,
+                _ => {}
+            },
+        )
+        .expect("setup decision");
+        assert_eq!(finished, !valid);
+        assert_eq!(ended_notice, !valid);
+        assert_eq!(frames.len(), usize::from(valid));
+        if valid {
+            assert_eq!(frames[0]["setup"]["model"], "models/wire");
+        }
+        assert_eq!(fee, u64::from(valid));
+        port.end(session, &mut |o| {
+            if let PlaneOut::Usage {
+                class: busbar_plane_streams::plane::PER_SESSION,
+                amount,
+                ..
+            } = o
+            {
+                assert_eq!(amount, u64::from(valid));
+            }
+        })
+        .expect("settle");
+    }
+}

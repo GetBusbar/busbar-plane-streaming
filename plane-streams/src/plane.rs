@@ -202,6 +202,7 @@ fn core_ending(bytes: &[u8]) -> Option<(&'static str, u64)> {
 /// One live duplex session on a socket door.
 #[derive(Debug)]
 struct Live {
+    entry: String,
     drops: crate::ir::seam::Drops,
     door: Door,
     /// The session params, locked at the open (the unit is built per attempt, over the wire model).
@@ -755,7 +756,7 @@ fn first<T: busbar_plugin_abi::records::Pod>(bytes: &[u8], tag: u16) -> Option<(
 
 /// `render(RENDER_REFUSAL)`: core's REFUSAL record in `arg` answered as one JSON refusal in the
 /// realtime dialects' terms.
-fn refusal_answer(out: &mut impl Writer, arg: &[u8]) -> Result<(), Fail> {
+fn refusal_answer(door: Option<Door>, out: &mut impl Writer, arg: &[u8]) -> Result<(), Fail> {
     let (refusal, text) =
         first::<p::RefusalRec>(arg, t::REFUSAL).ok_or_else(|| Fail::refused(refused::R_INVALID))?;
     let text = std::str::from_utf8(text).unwrap_or_default();
@@ -763,7 +764,7 @@ fn refusal_answer(out: &mut impl Writer, arg: &[u8]) -> Result<(), Fail> {
     respond_json(
         out,
         status,
-        &reply::refusal_render(status, refusal.code, text),
+        &crate::dialect::refusal(door, status, refusal.code, text),
     )?;
     Ok(())
 }
@@ -1109,6 +1110,7 @@ impl Streaming {
         out.put_fact(p::W_STREAM, 1)?;
         Ok(Session {
             state: State::Live(Box::new(Live {
+                entry: crate::cold::owned(entry),
                 drops: crate::ir::seam::Drops::default(),
                 door,
                 locked,
@@ -1499,6 +1501,24 @@ impl Streaming {
                 let Some(unit) = live.unit.as_mut() else {
                     return Ok(());
                 };
+                if let Err(reason) = crate::dialect::check_selection(
+                    live.door,
+                    bytes,
+                    &live.entry,
+                    live.locked.model.as_deref().unwrap_or(&live.entry),
+                ) {
+                    h.log(level::WARN, reason);
+                    let mut writer = PieceWriter::new(out, to_far, to_client);
+                    each!(unit, |u| u.close_with_reason_into(
+                        "invalid_model",
+                        0,
+                        &mut writer
+                    ));
+                    writer.result?;
+                    Self::live_usage(live, out)?;
+                    live.ended = true;
+                    return finish(out).map_err(Fail::from);
+                }
                 let mut writer = PieceWriter::new(out, to_far, to_client);
                 let ended = each!(unit, |u| u.caller_piece_into(bytes, &mut writer));
                 writer.result?;
@@ -1612,7 +1632,8 @@ impl Streaming {
                     let (status, body) = match first::<p::RefusalRec>(bytes, t::REFUSAL) {
                         Some((refusal, text)) => (
                             refusal.status,
-                            reply::refusal_render(
+                            crate::dialect::refusal(
+                                Some(live.door),
                                 refusal.status,
                                 refusal.code,
                                 std::str::from_utf8(text).unwrap_or_default(),
@@ -1637,7 +1658,9 @@ impl Streaming {
             units: each!(unit, |u| u.units()),
             floored: each!(unit, |u| u.floored()),
             // A sideband's call already paid the session fee: one call, one fee.
-            accepted: live.accepted && each!(unit, |u| u.owes_session_fee()),
+            accepted: live.accepted
+                && each!(unit, |u| u.owes_session_fee())
+                && (!crate::dialect::selects_in_setup(live.door) || each!(unit, |u| u.lock_sent())),
         };
         usage(out, &mut live.told, now)
     }
@@ -1694,8 +1717,10 @@ impl Plane for Streaming {
         match &mut s.state {
             State::Live(live) => {
                 let wire = Some(target.model.get()).filter(|m| !m.is_empty());
-                let locked = self.cfg.wire_session(live.locked.clone(), wire);
-                live.unit = Some(Unit::open(live.door, locked));
+                if let Some(model) = wire {
+                    live.locked.model = Some(crate::cold::owned(model));
+                }
+                live.unit = Some(Unit::open(live.door, live.locked.clone()));
                 live.accepted = false;
                 live.refused_attempt = false;
                 let model = wire.or(live.locked.model.as_deref());
@@ -1845,7 +1870,7 @@ impl Plane for Streaming {
     fn render(
         &self,
         _h: &Host,
-        _req: &p::PlaneReq<'_>,
+        req: &p::PlaneReq<'_>,
         what: u32,
         arg: Bytes<'_>,
         out: &mut Out<'_>,
@@ -1853,7 +1878,7 @@ impl Plane for Streaming {
         if what != p::RENDER_REFUSAL {
             return Err(Fail::unsupported());
         }
-        refusal_answer(out, arg.get())
+        refusal_answer(Door::of_route(req.route), out, arg.get())
     }
 }
 
