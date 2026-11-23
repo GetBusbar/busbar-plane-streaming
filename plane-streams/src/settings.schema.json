@@ -19,10 +19,10 @@
           ]
         },
         "models": {
-          "description": "Host model catalogue used to resolve session.model."
+          "description": "Former wrapper member, ignored during conversion."
         },
         "providers": {
-          "description": "Host provider catalogue used to resolve provider protocol."
+          "description": "Former wrapper member, owned by core."
         },
         "public_url": {
           "anyOf": [
@@ -56,11 +56,14 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "deprecated": true
             },
             "modalities": {
               "enum": [
-                [],
+                [
+
+                ],
                 [
                   "audio"
                 ],
@@ -68,7 +71,9 @@
                   "text"
                 ]
               ],
-              "default": []
+              "default": [
+
+              ]
             },
             "instructions": {
               "anyOf": [
@@ -99,6 +104,20 @@
                 },
                 {
                   "type": "null"
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "openai_realtime": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "gemini_live": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "additionalProperties": false
                 }
               ]
             },
@@ -215,7 +234,9 @@
             "tools": {
               "type": "array",
               "items": true,
-              "default": []
+              "default": [
+
+              ]
             },
             "tool_choice": {
               "description": "Opaque OpenAI Realtime tool-choice JSON, retained verbatim. Gemini Live refuses an explicit tool_choice policy; omit this field for Gemini."
@@ -261,6 +282,21 @@
               "type": "null"
             }
           ]
+        },
+        "bridge": {
+          "type": "object",
+          "description": "Per-session bounds of a translated (OpenAI Realtime caller, Gemini Live member) session.",
+          "properties": {
+            "configure_secs": {"type": "integer", "minimum": 1, "maximum": 4294967295, "default": 5, "x-busbar-integer-token": "unsigned"},
+            "held_audio_ms": {"type": "integer", "minimum": 1, "maximum": 4294967295, "default": 2000, "x-busbar-integer-token": "unsigned"},
+            "held_events": {"type": "integer", "minimum": 1, "default": 64, "x-busbar-integer-token": "unsigned"},
+            "held_bytes": {"type": "integer", "minimum": 1, "default": 4194304, "x-busbar-integer-token": "unsigned"},
+            "text_items": {"type": "integer", "minimum": 1, "default": 32, "x-busbar-integer-token": "unsigned"},
+            "text_bytes": {"type": "integer", "minimum": 1, "default": 65536, "x-busbar-integer-token": "unsigned"},
+            "calls": {"type": "integer", "minimum": 1, "default": 64, "x-busbar-integer-token": "unsigned"},
+            "item_ids": {"type": "integer", "minimum": 1, "default": 1024, "x-busbar-integer-token": "unsigned"}
+          },
+          "additionalProperties": false
         },
         "context_window_tokens": {
           "type": "integer",
@@ -315,10 +351,71 @@
               "type": "null"
             }
           ]
+        },
+        "doors": {
+          "type": "object",
+          "properties": {
+            "realtime": {
+              "type": "string",
+              "minLength": 1
+            },
+            "gemini": {
+              "type": "string",
+              "minLength": 1
+            },
+            "twilio": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sdp": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false,
-      "description": "The lifecycle additionally requires max_output_tokens < context_window_tokens; JSON Schema cannot compare sibling numeric values."
+      "description": "The lifecycle additionally requires max_output_tokens < context_window_tokens; JSON Schema cannot compare sibling numeric values.",
+      "if": {
+        "required": [
+          "doors"
+        ]
+      },
+      "then": {
+        "properties": {
+          "session": {
+            "not": {
+              "required": [
+                "model"
+              ]
+            },
+            "properties": {
+              "voice": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "openai_realtime": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "gemini_live": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
     }
   },
   "x-busbar-settings-profile": "integer-token-v1"

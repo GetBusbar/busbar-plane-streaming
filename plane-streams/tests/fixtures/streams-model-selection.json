@@ -1,0 +1,12 @@
+{
+  "models":{
+    "gpt-realtime-2":{"provider":"oai-rt","upstream_model":"gpt-realtime-2"},
+    "gemini-live":{"provider":"gem-live","upstream_model":"gemini-live-2.5-flash"}
+  },
+  "doors":{"realtime":"gpt-realtime-2","gemini":"gemini-live","twilio":"gpt-realtime-2","sdp":"gpt-realtime-2"},
+  "session":{"instructions":"You are a support agent for Acme.",
+    "voice":{"openai_realtime":"marin","gemini_live":"Puck"},
+    "tools":[{"type":"function","name":"lookup_order","description":"Look up an order",
+      "parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}]},
+  "media":{"listen":"127.0.0.1:0"}
+}

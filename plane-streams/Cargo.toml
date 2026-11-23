@@ -45,10 +45,9 @@ foldhash = { workspace = true }
 # escaped strings out in one bump arena made for that read and released with it.
 bumpalo = { workspace = true, features = ["collections"] }
 
-[dev-dependencies]
-# Standard base64 as the dialect wires carry audio: the tests' codec (`media`). The plane itself
-# counts a payload's decoded length and never decodes or encodes one.
 base64 = { workspace = true }
+
+[dev-dependencies]
 # The schema test validates the embedded settings schema against representative bags.
 jsonschema = { workspace = true }
 # The SHA-256 of the pinned vendor documents (tests/vendor_spec): ring, already in the lock.

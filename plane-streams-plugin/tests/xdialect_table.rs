@@ -14,7 +14,7 @@
 //!   dialect added without its rows fails here. The doors that ride another door's rows (the SDP door and the sideband
 //!   door ride the OpenAI rows, until WebRTC is required) are named here and nowhere else;
 //! - a row is served exactly when the door's provider protocol is the member's (`Door::provider`, the check the plane
-//!   makes at `upstream`), and every other row is refused;
+//!   makes at `upstream`) or the pair is one the plane translates (`TRANSLATED`), and every other row is refused;
 //! - each caller's spelling opens its own door; `deploy.yaml` holds a far end, a provider and a member for every
 //!   upstream dialect.
 //!
@@ -43,13 +43,20 @@ const UPSTREAMS: [(&str, &str); 2] = [
     ("gemini_live", "gemini_live"),
 ];
 
-/// What a door answers when no member speaks its provider protocol, as the table states it: the plane declines the
-/// member (`the member does not speak this door's provider protocol`) and core answers the caller before any 101.
-const REFUSAL: (u16, &str, &str) = (
-    502,
-    "server_error",
-    "the member does not speak this door's provider protocol",
-);
+/// The (caller, upstream) pairs the plane bridges through its event IR rather than relays: the realtime door's
+/// translated Gemini Live member (`dialect::translated`). Telephony's own translation is its door's provider protocol.
+const TRANSLATED: [(&str, &str); 1] = [("openai_realtime", "gemini_live")];
+
+/// Each cell grants only its named upstream. Live and telephony select their fixed
+/// defaults; the Realtime door serves both upstream dialects, so it refuses no cell.
+fn refusal_for(door: Door) -> (u16, &'static str, &'static str) {
+    let denied = "Your API key does not have permission to access this resource.";
+    match door {
+        Door::Gemini => (403, "PERMISSION_DENIED", denied),
+        Door::Twilio => (403, "permission_error", denied),
+        _ => unreachable!("only the Gemini and telephony doors have refused cells"),
+    }
+}
 
 fn plugin_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -162,13 +169,14 @@ fn a_row_is_served_exactly_when_the_door_and_the_member_speak_one_provider_proto
                 .iter()
                 .find(|c| c.caller == caller && c.upstream == upstream)
                 .unwrap_or_else(|| panic!("no row for {caller}->{upstream}"));
-            let served = door.provider() == Some(protocol);
+            let served =
+                door.provider() == Some(protocol) || TRANSLATED.contains(&(caller, upstream));
             match (&cell.expect, served) {
                 (Expect::Served, true) => {}
                 (Expect::Refused(refusal), false) => {
                     assert_eq!(
                         (refusal.status, refusal.kind.as_str(), refusal.words.as_str()),
-                        REFUSAL,
+                        refusal_for(door),
                         "{}: what the caller reads when every member is declined",
                         cell.label()
                     );
@@ -186,7 +194,7 @@ fn a_row_is_served_exactly_when_the_door_and_the_member_speak_one_provider_proto
             }
         }
     }
-    // The three served pairs, written out: the two relayed pairs and the one translated pair.
+    // The four served pairs, written out: the two relayed pairs and the two translated pairs.
     let served: BTreeSet<(&str, &str)> = cells
         .iter()
         .filter(|c| c.expect == Expect::Served)
@@ -198,6 +206,7 @@ fn a_row_is_served_exactly_when_the_door_and_the_member_speak_one_provider_proto
             ("openai_realtime", "openai_realtime"),
             ("gemini_live", "gemini_live"),
             ("twilio_media_streams", "openai_realtime"),
+            ("openai_realtime", "gemini_live"),
         ])
     );
 }
@@ -266,7 +275,10 @@ fn the_dropped_facts_of_the_translated_pair_name_a_documentation_line_and_an_aud
         .iter()
         .filter(|d| d.caller != "twilio_media_streams")
         .count();
-    assert_eq!(relayed, 0, "a relayed pair drops nothing");
+    assert_eq!(
+        relayed, 0,
+        "neither a relayed pair nor the bridged pair drops anything this case sends"
+    );
     assert_eq!(
         case.units
             .keys()

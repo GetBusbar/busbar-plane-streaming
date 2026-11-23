@@ -142,6 +142,34 @@ fn the_gemini_drop_is_declared_and_audited_under_the_seam_action() {
 }
 
 #[test]
+fn every_declared_diagnostic_has_its_documented_entry() {
+    use crate::reply;
+    let docs: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../docs/diagnostics.json")).unwrap();
+    let documented: Vec<u64> = docs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["number"].as_u64().unwrap())
+        .collect();
+    for code in [
+        reply::BRIDGE_UNAVAILABLE,
+        reply::BACKEND_SESSION_LIMIT,
+        reply::SESSION_END_RENDERED,
+        reply::BRIDGE_OVERFLOW,
+    ] {
+        assert!(reply::ERRORS.contains(&code), "{code} is declared");
+    }
+    for code in reply::ERRORS {
+        assert!(
+            documented.contains(&u64::from(*code)),
+            "{code} is documented"
+        );
+    }
+    assert_eq!(documented.len(), reply::ERRORS.len(), "no undeclared entry");
+}
+
+#[test]
 fn seam_gemini_reports_explicit_defaults_but_never_implicit_defaults() {
     let explicit: crate::config::StreamsCfg = serde_json::from_str(
         r#"{"session":{"turn_detection":{"type":"server_vad","threshold":0.5,"create_response":true}}}"#
