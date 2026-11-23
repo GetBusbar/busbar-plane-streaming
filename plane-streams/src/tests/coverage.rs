@@ -142,10 +142,13 @@ fn short(dialect: &str) -> &'static str {
     }
 }
 
-/// The operator's lock the replays run under: the member's model, nothing else written.
+/// The operator's lock the replays run under: the member's model and locked instructions, so every
+/// pair, relayed or bridged, writes its far end's configuration rather than relaying the caller's.
 fn lock_for(upstream: &str) -> SessionConfig {
     SessionConfig {
         model: (upstream == GEMINI_LIVE).then(|| "gemini-live-test".to_owned()),
+        instructions: Some("Answer briefly.".to_owned()),
+        written: vec!["instructions"],
         ..Default::default()
     }
 }
@@ -803,7 +806,7 @@ fn sources<'t>(
             .find(|t| t.dialect == dialect)
             .expect("the corpus has every dialect")
     };
-    let (caller, far) = (pick(&row.caller), pick(&row.upstream));
+    let (caller, far) = (pick(row.caller.as_str()), pick(row.upstream.as_str()));
     let mut out = vec![(caller, far)];
     for cap in caps {
         if cap.dialect == row.caller {
