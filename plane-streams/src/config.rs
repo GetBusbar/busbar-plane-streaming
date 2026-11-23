@@ -41,7 +41,6 @@ fn default_session() -> SessionConfig {
 
 /// The flat session keys the plane models and translates into provider wire settings.
 pub(crate) const SESSION_KEYS: &[&str] = &[
-    "model",
     "modalities",
     "instructions",
     "voice",
@@ -121,7 +120,13 @@ fn strict_session<'de, D: Deserializer<'de>>(d: D) -> Result<SessionConfig, D::E
             .filter(|key| vad.contains_key(*key) && !vad[*key].is_null())
             .collect()
         });
+    let written = SESSION_KEYS
+        .iter()
+        .copied()
+        .filter(|k| value.get(*k).is_some())
+        .collect();
     let mut session = SessionConfig::deserialize(value).map_err(D::Error::custom)?;
+    session.written = written;
     session.authored_vad = Some(authored_vad.unwrap_or_default());
     if default_vad {
         session.turn_detection = default_session().turn_detection;
@@ -171,6 +176,9 @@ pub struct StreamsCfg {
     /// never lift it past what the provider allows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_max_secs: Option<std::num::NonZeroU32>,
+    /// Per-session bridge bounds and configure timer.
+    #[serde(default)]
+    pub bridge: crate::ir::bridge::Limits,
     /// Context-window ceiling. Default 32768.
     #[serde(default = "default_context_window_tokens")]
     pub context_window_tokens: u32,
@@ -226,6 +234,7 @@ impl Default for StreamsCfg {
         StreamsCfg {
             session: default_session(),
             session_max_secs: None,
+            bridge: Default::default(),
             context_window_tokens: default_context_window_tokens(),
             max_output_tokens: default_max_output_tokens(),
         }
@@ -233,15 +242,11 @@ impl Default for StreamsCfg {
 }
 
 impl StreamsCfg {
-    /// `session` as a provider is told it: a `model` that is the session model this section names
-    /// carries the wire model core chose for the attempt (`Target.model`; a catalog alias never
-    /// reaches a provider). Any other session is unchanged.
+    /// Apply the wire model supplied by core for this provider attempt.
     #[must_use]
     pub fn wire_session(&self, mut session: SessionConfig, wire: Option<&str>) -> SessionConfig {
-        if let (Some(wire), Some(model)) = (wire.filter(|w| !w.is_empty()), &self.session.model) {
-            if session.model.as_ref() == Some(model) {
-                session.model = Some(wire.to_owned());
-            }
+        if let Some(wire) = wire.filter(|wire| !wire.is_empty()) {
+            session.model = Some(wire.to_owned());
         }
         session
     }

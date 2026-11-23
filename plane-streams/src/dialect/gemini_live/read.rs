@@ -584,6 +584,15 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
     for (key, node) in root.children() {
         let index = events.len();
         match *key {
+            "error" => events.push(Down::Error {
+                class: None,
+                code: None,
+                message: node
+                    .get("message")
+                    .and_then(Node::string)
+                    .unwrap_or("provider refused the session"),
+                client_event_id: None,
+            }),
             "setupComplete" => {
                 let patch = reader.patch(*node, index);
                 events.push(Down::Ready(patch));
@@ -626,7 +635,13 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
                             events.push(Down::Native("serverContent.waitingForInput"))
                         }
                         "interactionStatus" => {
-                            events.push(Down::Native("serverContent.interactionStatus"))
+                            if node.string() == Some("IDLE")
+                                || node.get("status").and_then(Node::string) == Some("IDLE")
+                            {
+                                events.push(Down::TurnComplete);
+                            } else {
+                                events.push(Down::Native("serverContent.interactionStatus"));
+                            }
                         }
                         _ => {}
                     }

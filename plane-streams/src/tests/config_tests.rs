@@ -65,7 +65,8 @@ fn the_strict_key_lists_are_the_session_objects_own_members() {
     };
     let full = SessionConfig {
         authored_vad: None,
-        model: Some("m".into()),
+        written: Vec::new(),
+        model: None,
         modalities: vec!["audio".into()],
         instructions: Some("i".into()),
         voice: Some("v".into()),
@@ -143,7 +144,8 @@ fn the_locked_sessions_modalities_name_one_of_audio_or_text() {
 
 #[test]
 fn audit_partial_session_keeps_default_vad_but_explicit_null_disables_it() {
-    let cfg: StreamsCfg = serde_json::from_str(r#"{"session":{"model":"realtime"}}"#).unwrap();
+    let cfg: StreamsCfg =
+        serde_json::from_str(r#"{"session":{"instructions":"be brief"}}"#).unwrap();
     assert_eq!(
         cfg.session.turn_detection,
         StreamsCfg::default().session.turn_detection

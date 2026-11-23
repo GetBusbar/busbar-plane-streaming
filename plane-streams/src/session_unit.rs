@@ -331,6 +331,11 @@ where
         }
     }
 
+    /// The governed configuration has been relayed to the provider.
+    pub(crate) fn lock_sent(&self) -> bool {
+        self.locked_told
+    }
+
     /// Whether the session owes the per-session fee once its far end accepts it. One call bills one
     /// session fee: a mirrored session (the browser sideband) attaches to a call busbar placed,
     /// which already paid it, so it owes none; the units its own caller sends are still its own.
