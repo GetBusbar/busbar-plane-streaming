@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use std::sync::Arc;
 
+use bumpalo::Bump;
+
 use crate::calls::CallInputFormat;
 use crate::codec::ir::codec::peek::{Head, Lite};
 use crate::codec::ir::codec::{DuplexReader, Metered, WireEvent};
@@ -18,6 +20,9 @@ use crate::splice::{splice_into, LockedKeys, Rule};
 
 /// The reason code of the error frame a session past its configured ceiling is closed with.
 pub const SESSION_CEILING_REASON: &str = "session_expired";
+
+/// Maximum heap storage retained for parsing the next caller frame, including chunk metadata.
+const MAX_RETAINED_CALLER_ARENA_BYTES: usize = 4 * 1024;
 
 /// One frame's plan, each frame kept: the tests' reading of [`SessionPump::client_frame`] and
 /// [`SessionPump::server_frame`].
@@ -65,6 +70,8 @@ pub struct SessionPump<C> {
     response: Option<Rule>,
     /// The two buffers a caller frame's splices are written into, in turn, reused frame to frame.
     spliced: [Vec<u8>; 2],
+    /// Empty between frames. Ordinary appends reuse its backing chunk.
+    caller_arena: Bump,
     /// What the far end's frame says that the session meters, reused frame to frame.
     metered: Vec<Metered>,
     /// Whether the session already said, once, that it refused a caller's audio it cannot meter.
@@ -97,6 +104,7 @@ where
             configure,
             response,
             spliced: [Vec::new(), Vec::new()],
+            caller_arena: Bump::new(),
             metered: Vec::new(),
             turn: TurnCounters::default(),
             report: None,
@@ -244,12 +252,28 @@ where
     /// `Some(None)`: the frame itself, as it came; `Some(Some(edited))`: its governed splice,
     /// written into the pump's reused buffer.
     pub fn client_frame(&mut self, frame: &[u8]) -> Option<Option<&[u8]>> {
+        let mut arena = std::mem::take(&mut self.caller_arena);
+        let last = self.prepare_client_frame(frame, &arena);
+        // Reset releases all but the current chunk. Return that chunk only if it fits,
+        // including when parsing or admission refused the frame.
+        arena.reset();
+        if arena.allocated_bytes_including_metadata() <= MAX_RETAINED_CALLER_ARENA_BYTES {
+            self.caller_arena = arena;
+        }
+        Some(
+            last?
+                .map(|i| &self.spliced[i][..])
+                .filter(|bytes| **bytes != *frame),
+        )
+    }
+
+    /// Admit the frame and return the buffer index of its last splice, if any.
+    fn prepare_client_frame(&mut self, frame: &[u8], arena: &Bump) -> Option<Option<usize>> {
         let mut switch = None;
 
         // A frame the meter cannot read (not JSON, or more values than it reads) is never
         // relayed: whatever audio it carries could not be counted.
-        let arena = bumpalo::Bump::new();
-        let Some(read) = Lite::read_in(frame, &arena) else {
+        let Some(read) = Lite::read_in(frame, arena) else {
             self.dropped("it is not a JSON frame the meter reads");
             return None;
         };
@@ -366,10 +390,7 @@ where
             self.audio_in = named;
         }
         self.turn = counted;
-        Some(
-            last.map(|i| &self.spliced[i][..])
-                .filter(|bytes| **bytes != *frame),
-        )
+        Some(last)
     }
 
     /// A caller frame known to be the dialect's plain uplink append

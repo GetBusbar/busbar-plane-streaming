@@ -1160,3 +1160,43 @@ fn delayed_gemini_report_leaves_the_next_turns_counters_open() {
     assert_eq!(sink.closed[2].1.tool_calls, 1);
     assert_eq!(billed_tokens(&sink), (0, 8));
 }
+
+#[test]
+fn ordinary_caller_appends_reuse_reset_scratch() {
+    fn assert_send<T: Send>(_: &T) {}
+
+    let mut p = pump();
+    assert_send(&p);
+    let append = uplink_bytes(48);
+    assert_eq!(p.caller_arena.allocated_bytes(), 0);
+    assert_eq!(p.client_frame(&append.0), Some(None));
+    let capacity = p.caller_arena.chunk_capacity();
+    assert!(capacity > 0);
+    // A distinct allocation limit identifies the warmed arena across moves. The
+    // extra room avoids turning a capacity regression into an allocation failure.
+    let limit = Some(2 * MAX_RETAINED_CALLER_ARENA_BYTES);
+    p.caller_arena.set_allocation_limit(limit);
+    for _ in 0..16 {
+        assert_eq!(p.client_frame(&append.0), Some(None));
+        assert_eq!(p.caller_arena.allocation_limit(), limit);
+        assert_eq!(p.caller_arena.chunk_capacity(), capacity);
+    }
+    assert_eq!(p.open_turn().audio_ms_in, 17);
+}
+
+#[test]
+fn large_caller_parse_chunks_are_released_on_acceptance_and_refusal() {
+    let mut p = pump();
+    // An escaped value needs arena storage even when its name is unmodeled.
+    let escaped = r"\u0061".repeat(MAX_RETAINED_CALLER_ARENA_BYTES + 1);
+    let append = uplink_bytes(48);
+    for (audio, suffix, accepted) in [("AAAA", "", true), ("!", "", false), ("AAAA", "!", false)] {
+        assert_eq!(p.client_frame(&append.0), Some(None));
+        assert!(p.caller_arena.allocated_bytes() > 0);
+        let frame = format!(
+            r#"{{"type":"input_audio_buffer.append","audio":"{audio}","other":"{escaped}"}}{suffix}"#
+        );
+        assert_eq!(p.client_frame(frame.as_bytes()), accepted.then_some(None));
+        assert_eq!(p.caller_arena.allocated_bytes_including_metadata(), 0);
+    }
+}
