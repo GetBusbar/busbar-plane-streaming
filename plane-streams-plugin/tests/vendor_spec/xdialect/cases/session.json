@@ -55,9 +55,9 @@
       "whole": {
         "route": "GET /v1/realtime",
         "session": [
-          {"send": {"event_id": "evt_server_0001", "type": "session.created", "session": {"id": "sess_ABC123", "object": "realtime.session", "model": "gpt-realtime-test", "modalities": ["audio"], "voice": "alloy", "input_audio_format": "pcm16", "output_audio_format": "pcm16"}}},
+          {"send": {"event_id": "evt_server_0001", "type": "session.created", "session": {"type": "realtime", "object": "realtime.session", "id": "sess_ABC123", "model": "gpt-realtime-test", "output_modalities": ["audio"], "audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}}, "output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "alloy"}}}}},
           {"await": {"pointer": "/type", "value": "session.update"}},
-          {"send": {"event_id": "evt_server_0002", "type": "session.updated", "session": {"id": "sess_ABC123", "object": "realtime.session", "tool_choice": "auto"}}},
+          {"send": {"event_id": "evt_server_0002", "type": "session.updated", "session": {"type": "realtime", "object": "realtime.session", "id": "sess_ABC123", "model": "gpt-realtime-test", "tool_choice": "auto"}}},
           {"await": {"pointer": "/type", "value": "input_audio_buffer.append"}},
           {"send": {"event_id": "evt_server_0010", "type": "response.output_audio.delta", "response_id": "resp_001", "item_id": "item_asst_002", "output_index": 0, "content_index": 0, "delta": "UklGRhwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="}},
           {"send": {"event_id": "evt_server_item", "type": "response.output_item.added", "response_id": "resp_001", "output_index": 1, "item": {"id": "item_fncall_001", "type": "function_call", "call_id": "call_weather_abc", "name": "get_weather", "arguments": ""}}},
