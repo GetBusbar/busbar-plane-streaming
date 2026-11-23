@@ -393,6 +393,30 @@ fn audit_response_cannot_override_locked_voice_modality_or_tool_choice() {
 }
 
 #[test]
+fn openai_session_and_response_replace_custom_voices_whole() {
+    let locked: SessionConfig =
+        serde_json::from_str(r#"{"voice":{"id":"voice_operator"}}"#).unwrap();
+    let configure = OpenAiRealtimeCodec.configure_rule(&locked);
+    let response = OpenAiRealtimeCodec.response_rule(&locked).unwrap();
+    for (key, rule) in [("session", configure), ("response", response)] {
+        let src = serde_json::to_vec(&serde_json::json!({
+            (key): {
+                "voice": "caller",
+                "audio": {"output": {"voice": {"id": "voice_caller", "extra": true}}}
+            }
+        }))
+        .unwrap();
+        let out = splice(&src, &rule).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert!(value[key].get("voice").is_none());
+        assert_eq!(
+            value[key]["audio"]["output"]["voice"],
+            serde_json::json!({"id": "voice_operator"}),
+        );
+    }
+}
+
+#[test]
 fn audit_transcription_is_removed_even_without_an_explicit_audio_lock() {
     let rule = OpenAiRealtimeCodec.configure_rule(&SessionConfig::default());
     let frame = br#"{"session":{"input_audio_transcription":{"model":"transcribe"},"audio":{"input":{"transcription":{"model":"transcribe"},"noise_reduction":{"type":"near_field"}}}}}"#;
