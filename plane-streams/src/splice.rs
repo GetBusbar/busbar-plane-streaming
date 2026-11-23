@@ -3,6 +3,8 @@
 
 //! The governed splice: the one edit a same-dialect relay makes to a caller's bytes.
 
+use std::time::Duration;
+
 use std::io::Write as _;
 
 use crate::spans::{self, each_element, past_ws, text_of, value_end};
@@ -143,16 +145,16 @@ pub trait LockedKeys {
     }
     /// The caller's session-end frame. `ceiling_secs` is the configured ceiling for
     /// `session_expired`, or the remaining drain window for `server_draining`.
-    fn ceiling_frame_into(
-        &self,
-        code: &str,
-        ceiling_secs: u64,
-        out: &mut BytesMut,
-    ) -> Option<Bytes>;
+    fn ceiling_frame_into(&self, code: &str, window: Duration, out: &mut BytesMut)
+        -> Option<Bytes>;
     /// The tests' owned reading of the ceiling frame.
     #[cfg(test)]
     fn ceiling_frame(&self, code: &str, ceiling_secs: u64) -> Option<Bytes> {
-        self.ceiling_frame_into(code, ceiling_secs, &mut BytesMut::new())
+        self.ceiling_frame_into(
+            code,
+            Duration::from_secs(ceiling_secs),
+            &mut BytesMut::new(),
+        )
     }
     /// The frame that tells the far end the caller heard only the first `audio_end_ms` of the
     /// model audio item `item_id` before speaking over it, so its conversation keeps only what was
@@ -234,10 +236,11 @@ impl LockedKeys for OpenAiRealtimeCodec {
     fn ceiling_frame_into(
         &self,
         code: &str,
-        ceiling_secs: u64,
+        window: Duration,
         out: &mut BytesMut,
     ) -> Option<Bytes> {
         out.clear();
+        let ceiling_secs = window.as_secs();
         let mut write_event = |message: std::fmt::Arguments<'_>| {
             serde_json::to_writer(
                 (&mut *out).writer(),
@@ -496,14 +499,14 @@ impl LockedKeys for GeminiLiveCodec {
     fn ceiling_frame_into(
         &self,
         code: &str,
-        ceiling_secs: u64,
+        window: Duration,
         out: &mut BytesMut,
     ) -> Option<Bytes> {
         out.clear();
         let remaining = if code == "server_draining" {
-            ceiling_secs
+            window
         } else {
-            0
+            Duration::ZERO
         };
         #[derive(Serialize)]
         struct GoAway<'a> {
@@ -515,14 +518,21 @@ impl LockedKeys for GeminiLiveCodec {
             #[serde(rename = "goAway")]
             go_away: GoAway<'a>,
         }
-        serde_json::to_writer(
-            (&mut *out).writer(),
-            &Event {
-                go_away: GoAway {
-                    time_left: format_args!("{remaining}s"),
+        let seconds = remaining.as_secs();
+        let millis = remaining.subsec_millis();
+        let mut write = |time_left: std::fmt::Arguments<'_>| {
+            serde_json::to_writer(
+                (&mut *out).writer(),
+                &Event {
+                    go_away: GoAway { time_left },
                 },
-            },
-        )
+            )
+        };
+        if millis == 0 {
+            write(format_args!("{seconds}s"))
+        } else {
+            write(format_args!("{seconds}.{millis:03}s"))
+        }
         .ok()?;
         Some(out.split().freeze())
     }
