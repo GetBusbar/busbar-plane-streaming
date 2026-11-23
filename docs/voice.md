@@ -272,9 +272,17 @@ dries (see [groups](https://github.com/GetBusbar/busbar/blob/main/docs/configura
 Session-end control frames use the caller's dialect, including when the far end speaks another
 dialect. OpenAI Realtime receives an `error` event, Gemini Live receives `goAway`, and Twilio
 receives no control frame. The renderer accepts `budget_exhausted`, `server_draining`,
-`credential_revoked`, `session_deadline`, and `policy_blocked`. Gemini's `timeLeft` is the
-remaining drain window for `server_draining`, otherwise `"0s"`. These are renderer capabilities;
-delivery of core's end-reason and low-balance signals requires the engine signal wiring.
+`credential_revoked`, `session_deadline`, and `policy_blocked`. The OpenAI budget error keeps
+`code: "budget_exhausted"` and uses `type: "insufficient_quota"`, matching admission's quota
+error type. Gemini's `timeLeft` is the remaining drain window for `server_draining`, otherwise
+`"0s"`. The original eight-byte core ending record carries no drain window and renders `"0s"`.
+Live socket and call sessions consume core's end-reason signal; actual shutdown and revocation
+delivery depends on the engine producers.
+
+Low-balance notices do not produce an in-band frame. The vendored OpenAI GA
+`rate_limits.updated` event permits only request and token limits, not monetary budgets;
+Gemini Live and Twilio have no monetary-warning event. Core owns the once-per-crossing
+audit, metric and export records. A notice leaves the session and its unsettled turn open.
 
 ---
 
