@@ -3,11 +3,11 @@
 
 //! Call state connecting a carrier's typed events to the provider codec.
 
-use crate::codec::ir::codec::{peek::Head, WireEvent};
+use crate::codec::ir::codec::WireEvent;
 use crate::codec::ir::media::AudioFormat;
 use crate::dialect::twilio_media_streams::{read, write, FORMAT};
-use crate::dialect::{read_model_event, write_model_event};
-use crate::ir::event::{Carrier, Down, Part, Up};
+use crate::dialect::{read_model_event, write_model_audio};
+use crate::ir::event::{Carrier, Up};
 use crate::ir::seam::{Direction, Dropped, Drops, Seam};
 use crate::playback::{Mark, Playback};
 use crate::session_unit::Carry;
@@ -19,13 +19,11 @@ use bytes::BytesMut;
 pub struct TwilioBridge {
     drops: Drops,
     stream: Option<(String, write::Envelope)>,
-    told_unreadable: bool,
     out: BytesMut,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CallerStep {
-    Dropped(Dropped),
     Append { frame: WireEvent, audio_len: usize },
     Stop,
     Refused,
@@ -55,11 +53,13 @@ impl TwilioBridge {
             .note(path)
     }
 
-    pub fn caller_event(&mut self, frame: &[u8]) -> CallerStep {
+    pub fn caller_piece(&mut self, frame: &[u8], to: &mut dyn Carry) -> CallerStep {
         let arena = bumpalo::Bump::new();
-        let read::Frame { stream_sid, event } = match read::up(frame, &arena) {
+        let read::Frame {
+            stream_sid, event, ..
+        } = match read::up(frame, &arena) {
             Ok(frame) => frame,
-            Err(read::Error::Unknown(_)) => return CallerStep::Nothing,
+            Err(read::Error::Unknown(_)) => return self.omitted(to, "event"),
             Err(read::Error::FormatMismatch { .. }) if self.started() => {
                 return CallerStep::Nothing
             }
@@ -71,7 +71,14 @@ impl TwilioBridge {
             .is_some_and(|(sid, _)| sid == stream_sid);
         match &event.kind {
             Up::Carrier(Carrier::Start { .. }) if self.started() => CallerStep::Nothing,
-            Up::Carrier(Carrier::Start { .. }) => {
+            Up::Carrier(Carrier::Start { format, .. }) => {
+                if *format != FORMAT {
+                    return refused(read::Error::FormatMismatch {
+                        encoding: format.encoding,
+                        sample_rate: u64::from(format.rate),
+                        channels: u64::from(format.channels),
+                    });
+                }
                 if stream_sid.is_empty() {
                     return refused(read::Error::Malformed);
                 }
@@ -81,7 +88,7 @@ impl TwilioBridge {
                     stream_sid.to_owned(),
                     write::Envelope::new(stream_sid, &mut self.out),
                 ));
-                CallerStep::Nothing
+                self.omitted(to, "start")
             }
             Up::Audio(chunk) => {
                 let Some((_, audio_len)) = write::audio(*chunk) else {
@@ -90,61 +97,60 @@ impl TwilioBridge {
                 if !bound {
                     return CallerStep::Nothing;
                 }
-                if write_model_event(&event, &mut self.out).is_none() {
+                if write_model_audio(chunk, &mut self.out).is_none() {
                     return CallerStep::Refused;
                 }
+                self.note_request(to, "media.streamSid");
                 CallerStep::Append {
                     frame: WireEvent(self.out.split().freeze()),
                     audio_len,
                 }
             }
+            Up::Carrier(Carrier::Stop) if !stream_sid.is_empty() && !bound => CallerStep::Nothing,
             Up::Carrier(Carrier::Stop) => CallerStep::Stop,
             Up::Carrier(Carrier::Mark(name)) => match Mark::read(name) {
                 Some(mark) if bound => CallerStep::Played(mark),
                 Some(_) => CallerStep::Nothing,
-                None => self
-                    .drop_event(Direction::Request, "mark")
-                    .map_or(CallerStep::Nothing, CallerStep::Dropped),
+                None => self.omitted(to, "mark"),
             },
-            Up::Carrier(Carrier::Dtmf(_)) => self
-                .drop_event(Direction::Request, "dtmf")
-                .map_or(CallerStep::Nothing, CallerStep::Dropped),
-            Up::Carrier(Carrier::Connected) => CallerStep::Nothing,
+            Up::Carrier(Carrier::Dtmf(_)) => self.omitted(to, "dtmf"),
+            Up::Carrier(Carrier::Connected) => self.omitted(to, "connected"),
             _ => CallerStep::Refused,
         }
+    }
+
+    fn note_request(&mut self, to: &mut dyn Carry, path: &'static str) {
+        if let Some(dropped) = self.drop_event(Direction::Request, path) {
+            to.degraded(dropped);
+        }
+    }
+
+    fn omitted(&mut self, to: &mut dyn Carry, path: &'static str) -> CallerStep {
+        self.note_request(to, path);
+        CallerStep::Nothing
+    }
+
+    #[cfg(test)]
+    pub fn caller_event(&mut self, frame: &[u8]) -> CallerStep {
+        self.caller_piece(frame, &mut crate::session_unit::Plan::default())
     }
 
     /// Render the provider's typed event for the carrier. Return true when
     /// playback was interrupted so the session can truncate the provider item.
     pub fn rewrite_for_caller(
         &mut self,
-        head: &Head<'_>,
         frame: &[u8],
         playback: &mut Playback,
         to: &mut dyn Carry,
     ) -> bool {
         let arena = bumpalo::Bump::new();
-        if head.ty.is_none() {
-            return false;
-        }
         let Some(event) = read_model_event(frame, &arena, FORMAT) else {
             return false;
         };
-        match event.kind {
-            Down::AudioDelta { position, chunk } => {
-                let Some((_, envelope)) = &self.stream else {
-                    return false;
-                };
-                let Some(len) = envelope.media(chunk, &mut self.out) else {
-                    if !self.told_unreadable {
-                        self.told_unreadable = true;
-                        tracing::warn!(
-                            "the far end sent unreadable model audio; the carrier hears a gap"
-                        );
-                    }
-                    return false;
-                };
-                let mark = if let Some(item_id) = position.item_id {
+        let envelope = self.stream.as_ref().map(|(_, envelope)| envelope);
+        match write::down(&event.kind, envelope, &mut self.out) {
+            write::Output::Media { item_id, len } => {
+                let mark = if let Some(item_id) = item_id {
                     let Some(mark) = playback.relay(item_id, len) else {
                         self.out.clear();
                         return false;
@@ -155,45 +161,33 @@ impl TwilioBridge {
                 };
                 to.caller(&self.out);
                 self.out.clear();
-                if let Some(mark) = mark {
+                if let (Some(mark), Some(envelope)) = (mark, envelope) {
                     envelope.mark(mark, &mut self.out);
                     to.caller(&self.out);
                     self.out.clear();
                 }
                 false
             }
-            Down::SpeechStarted { .. } | Down::Interrupted => {
-                if let Some((_, envelope)) = &self.stream {
+            write::Output::Clear => {
+                if let Some(envelope) = envelope {
                     to.caller(&envelope.clear);
                 }
                 true
             }
-            Down::ToolCall { .. } => {
-                self.drop_tool_call(to);
+            write::Output::Omitted(path) => {
+                if let Some(dropped) = self.drop_event(Direction::Response, path) {
+                    to.degraded(dropped);
+                }
                 false
             }
-            Down::ItemAdded(item) | Down::ItemDone(item)
-                if item.parts.iter().any(|p| matches!(p, Part::ToolCall(_))) =>
-            {
-                self.drop_tool_call(to);
-                false
-            }
-            _ => false,
-        }
-    }
-
-    fn drop_tool_call(&mut self, to: &mut dyn Carry) {
-        if let Some(dropped) = self.drop_event(Direction::Response, "tool_call") {
-            to.degraded(dropped);
+            write::Output::Nothing => false,
         }
     }
 
     #[cfg(test)]
     pub fn carry(&mut self, frame: &[u8]) -> crate::session_unit::Plan {
         let mut plan = crate::session_unit::Plan::default();
-        if let Some(head) = Head::read(frame) {
-            self.rewrite_for_caller(&head, frame, &mut Playback::default(), &mut plan);
-        }
+        self.rewrite_for_caller(frame, &mut Playback::default(), &mut plan);
         plan
     }
 

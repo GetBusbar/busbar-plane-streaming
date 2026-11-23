@@ -104,3 +104,4 @@ twilio_media_streams	Up	dtmf	Carrier
 twilio_media_streams	Up	stop	Carrier
 twilio_media_streams	Down	media	AudioDelta
 twilio_media_streams	Down	clear	SpeechStarted
+twilio_media_streams	Down	mark	AudioDelta

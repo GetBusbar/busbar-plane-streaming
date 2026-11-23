@@ -66,3 +66,116 @@ impl Envelope {
         out.put_slice(b"}}");
     }
 }
+
+/// Reconstruct a carrier-originated envelope from its typed facts and source
+/// members. A failed conversion leaves the destination buffer untouched.
+pub fn up(frame: &super::read::Frame<'_>, out: &mut BytesMut) -> Option<()> {
+    use super::read::Field;
+    use crate::ir::event::{Carrier, Up};
+    let start = out.len();
+    for binding in frame.fields {
+        out.put_slice(binding.before);
+        let text = match (&frame.event.kind, binding.field) {
+            (kind, Field::Kind) => match kind {
+                Up::Carrier(Carrier::Connected) => "connected",
+                Up::Carrier(Carrier::Start { .. }) => "start",
+                Up::Carrier(Carrier::Stop) => "stop",
+                Up::Carrier(Carrier::Mark(_)) => "mark",
+                Up::Carrier(Carrier::Dtmf(_)) => "dtmf",
+                Up::Audio(_) => "media",
+                _ => {
+                    out.truncate(start);
+                    return None;
+                }
+            },
+            (_, Field::Stream) => frame.stream_sid,
+            (
+                Up::Carrier(Carrier::Start {
+                    call_id: Some(id), ..
+                }),
+                Field::Call,
+            ) => id,
+            (
+                Up::Carrier(Carrier::Start { format, .. }),
+                field @ (Field::Encoding | Field::Rate | Field::Channels),
+            ) if format.encoding == FORMAT.encoding => match field {
+                Field::Rate => {
+                    serde_json::to_writer((&mut *out).writer(), &format.rate)
+                        .expect("numeric rate");
+                    continue;
+                }
+                Field::Channels => {
+                    serde_json::to_writer((&mut *out).writer(), &format.channels)
+                        .expect("numeric channel count");
+                    continue;
+                }
+                _ => "audio/x-mulaw",
+            },
+            (Up::Audio(chunk), Field::Audio) => match audio(*chunk) {
+                Some((data, _)) => data,
+                None => {
+                    out.truncate(start);
+                    return None;
+                }
+            },
+            (Up::Carrier(Carrier::Mark(name)), Field::Mark) => name,
+            (Up::Carrier(Carrier::Dtmf(digit)), Field::Digit) => digit,
+            _ => {
+                out.truncate(start);
+                return None;
+            }
+        };
+        serde_json::to_writer((&mut *out).writer(), text).expect("a string serializes into memory");
+    }
+    out.put_slice(frame.tail);
+    Some(())
+}
+
+/// The effect of rendering one provider event. The bridge owns playback, so it
+/// commits the rendered media only after checking the item has not been cut.
+pub(crate) enum Output<'f> {
+    Media {
+        item_id: Option<&'f str>,
+        len: usize,
+    },
+    Clear,
+    Omitted(&'static str),
+    Nothing,
+}
+
+pub(crate) fn down<'f>(
+    event: &crate::ir::event::Down<'f>,
+    envelope: Option<&Envelope>,
+    out: &mut BytesMut,
+) -> Output<'f> {
+    use crate::ir::event::{Down, Part};
+    match event {
+        Down::AudioDelta { position, chunk } => match envelope {
+            Some(envelope) => match envelope.media(*chunk, out) {
+                Some(len) => Output::Media {
+                    item_id: position.item_id,
+                    len,
+                },
+                None => Output::Omitted("delta"),
+            },
+            None => Output::Nothing,
+        },
+        Down::SpeechStarted { .. } | Down::Interrupted => Output::Clear,
+        Down::ToolCall { .. } => Output::Omitted("function_call"),
+        Down::ItemAdded(item) | Down::ItemDone(item)
+            if item
+                .parts
+                .iter()
+                .any(|part| matches!(part, Part::ToolCall(_))) =>
+        {
+            Output::Omitted("function_call")
+        }
+        Down::TextDelta { .. } | Down::TranscriptDelta { text: Some(_), .. } => {
+            Output::Omitted("delta")
+        }
+        Down::TextDone { .. } => Output::Omitted("text"),
+        Down::TranscriptDone { .. } => Output::Omitted("transcript"),
+        Down::Error { .. } => Output::Omitted("error"),
+        _ => Output::Nothing,
+    }
+}

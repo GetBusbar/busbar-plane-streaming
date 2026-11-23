@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Caller-side Twilio Media Streams envelopes.
 
-pub(crate) mod read;
-pub(crate) mod write;
+pub mod read;
+pub mod write;
 
 use crate::ir::event::AudioFormat;
 

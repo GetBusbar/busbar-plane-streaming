@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! TWILIO ENVELOPE TESTS (behind `runtime`): the JSON Media Streams envelope decodes/encodes to the
+//! Twilio event translation, playback state and wire refusals.
 
 use crate::dialect::twilio_media_streams::{read, write, FORMAT};
 use crate::ir::event::{Carrier, Payload, Up};
@@ -286,8 +286,8 @@ fn seam_twilio_marks_and_keypresses_warn_once_per_session_and_type() {
         }
     });
     let lines = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-    assert_eq!(lines.lines().count(), 4, "{lines}");
-    assert_eq!(lines.matches("diag=7110").count(), 4, "{lines}");
+    assert_eq!(lines.lines().count(), 6, "{lines}");
+    assert_eq!(lines.matches("diag=7110").count(), 6, "{lines}");
     assert_eq!(lines.matches("path=mark").count(), 2, "{lines}");
     assert_eq!(lines.matches("path=dtmf").count(), 2, "{lines}");
 }
@@ -300,4 +300,30 @@ fn model_audio_with_escaped_control_bytes_cannot_write_invalid_carrier_json() {
     assert!(bridge
         .to_caller(br#"{"type":"response.output_audio.delta","delta":"AQ\nID"}"#)
         .is_none());
+}
+
+#[test]
+fn governed_fields_have_one_interpretation_for_both_writers() {
+    let arena = bumpalo::Bump::new();
+    for frame in [
+        br#"{"event":"media","streamSid":"s","media":{"payload":"AAAA","payload":"AQID"}}"#.as_slice(),
+        br#"{"event":"start","streamSid":"other","start":{"streamSid":"s","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#,
+    ] {
+        assert_eq!(read::up(frame, &arena).unwrap_err(), read::Error::Malformed);
+    }
+    let mut read = read::up(br#"{"event":"media","streamSid":"old","media":{"track":"inbound","payload":"AAAA"},"future":{"a":[1,2]}}"#, &arena).unwrap();
+    read.event.origin.bytes = &[];
+    read.stream_sid = "new";
+    let Up::Audio(chunk) = &mut read.event.kind else {
+        panic!("audio chunk")
+    };
+    chunk.payload = Payload::Base64("AQID");
+    let mut out = bytes::BytesMut::new();
+    write::up(&read, &mut out).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+        serde_json::json!({
+            "event":"media","streamSid":"new","media":{"track":"inbound","payload":"AQID"},"future":{"a":[1,2]}
+        })
+    );
 }

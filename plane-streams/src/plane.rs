@@ -222,6 +222,8 @@ struct Live {
     /// The far end refused this attempt's upgrade and the plane told core so (ATTEMPT): the rest of
     /// that attempt's exchange is not the session's, until core dials the next attempt.
     refused_attempt: bool,
+    /// Format refusal to return if the member walk ends without a dial.
+    incompatible_audio: Option<&'static str>,
     /// The session is over: no frame is relayed after it.
     ended: bool,
     /// The usage core was last told.
@@ -596,7 +598,9 @@ fn decline_foreign(door: Door, dialect: &str, out: &mut impl Writer) -> Result<b
             class: p::FC_NONE,
             retry_after_s: 0,
         },
-        crate::dialect::member_refusal(door, dialect),
+        crate::dialect::incompatible_audio(door, dialect)
+            .unwrap_or("the member does not speak this door's provider protocol")
+            .as_bytes(),
     )?;
     Ok(true)
 }
@@ -1058,6 +1062,7 @@ impl Streaming {
                 accepted: false,
                 committed: false,
                 refused_attempt: false,
+                incompatible_audio: None,
                 ended: false,
                 told: Told::default(),
             })),
@@ -1543,17 +1548,33 @@ impl Streaming {
                 } else {
                     // The client never had its 101: it is told why (core's refusal when core gave
                     // up on every member, else the far end's failure), then the session ends.
-                    let (status, body) = match first::<p::RefusalRec>(bytes, t::REFUSAL) {
-                        Some((refusal, text)) => (
-                            refusal.status,
-                            reply::refusal_render(
+                    let format_refusal = live.incompatible_audio.filter(|_| {
+                        from == p::FROM_CORE && flags & p::P_EXHAUSTED != 0 && live.unit.is_none()
+                    });
+                    let (status, body) =
+                        match (first::<p::RefusalRec>(bytes, t::REFUSAL), format_refusal) {
+                            (Some((refusal, _)), Some(reason))
+                                if refusal.code == refused::R_NO_ROUTE =>
+                            {
+                                (
+                                    reply::CALL_FAILED_STATUS,
+                                    reply::refusal_render(
+                                        reply::CALL_FAILED_STATUS,
+                                        refusal.code,
+                                        reason,
+                                    ),
+                                )
+                            }
+                            (Some((refusal, text)), _) => (
                                 refusal.status,
-                                refusal.code,
-                                std::str::from_utf8(text).unwrap_or_default(),
+                                reply::refusal_render(
+                                    refusal.status,
+                                    refusal.code,
+                                    std::str::from_utf8(text).unwrap_or_default(),
+                                ),
                             ),
-                        ),
-                        None => (reply::CALL_FAILED_STATUS, reply::call_failed(0)),
-                    };
+                            (None, _) => (reply::CALL_FAILED_STATUS, reply::call_failed(0)),
+                        };
                     respond_json(out, status, &body)?;
                     out.put(t::FINISH, &[])?;
                 }
@@ -1615,7 +1636,11 @@ impl Plane for Streaming {
         // An unstated dialect establishes no transcription capability. Both supported
         // dialects supply output transcripts: OpenAI intrinsically, Gemini by the forced
         // setup setting. A provider unable to honor that setup must refuse the session.
-        if gated && door.provider() != Some(target.dialect.get()) {
+        let incompatible_audio = crate::dialect::incompatible_audio(door, target.dialect.get());
+        if let State::Live(live) = &mut s.state {
+            live.incompatible_audio = incompatible_audio;
+        }
+        if incompatible_audio.is_none() && gated && door.provider() != Some(target.dialect.get()) {
             return Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 "the gated voice session requires a far end with output transcription",

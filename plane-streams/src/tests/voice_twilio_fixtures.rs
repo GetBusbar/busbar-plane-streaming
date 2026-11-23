@@ -24,7 +24,11 @@ fn codec_fixture(name: &str, v: &Value) {
     let data = bytes(v);
     let arena = bumpalo::Bump::new();
     if name.starts_with("from-twilio.") {
-        let read = read::up(&data, &arena).unwrap();
+        let mut read = read::up(&data, &arena).unwrap();
+        read.event.origin.bytes = &[];
+        let mut out = bytes::BytesMut::new();
+        write::up(&read, &mut out).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), *v);
         assert_eq!(read.stream_sid, sid);
         match (kind, read.event.kind) {
             ("connected", Up::Carrier(Carrier::Connected))

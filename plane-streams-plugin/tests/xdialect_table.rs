@@ -259,7 +259,7 @@ fn the_dropped_facts_of_the_translated_pair_name_a_documentation_line_and_an_aud
     let table = Table::load(&xdialect()).expect("the table loads");
     let case = &table.cases["session"];
     let tool = case
-        .dropped_for("tool_call", "twilio_media_streams", "openai_realtime")
+        .dropped_for("function_call", "twilio_media_streams", "openai_realtime")
         .expect("a tool call on a telephony session is filtered, and the case says so");
     assert_eq!(tool.doc, "docs/voice.md");
     assert_eq!(tool.audit, "streams.response_unrepresentable");

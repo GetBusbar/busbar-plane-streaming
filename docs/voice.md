@@ -317,8 +317,9 @@ interoperability.
 
 The bridge consumes playback acknowledgements. A mark with an unrecognized name emits one `mark on openai_realtime` degraded audit row per session.
 Twilio `dtmf` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.
-The request audit action is `streams.request_unrepresentable`, with text `mark on openai_realtime` or `dtmf on openai_realtime`.
+The request audit action is `streams.request_unrepresentable`. The bridge records the omitted carrier envelopes (`connected`, `start`), media identity (`media.streamSid`), unrecognized marks (`mark`), keypresses (`dtmf`) and unknown event discriminators (`event`) once each, with text `<path> on openai_realtime`.
 Operator-written `tools` and `tool_choice` are omitted on the telephony door and each emits the same warning and audit action once per session.
 Gemini Live cannot carry operator-written VAD `threshold`, `create_response`, `eagerness` or `idle_timeout_ms`; each emits diagnostic 7110 and `streams.request_unrepresentable` once per session, with text `<setting> on gemini_live`.
 Explicit values equal to the OpenAI defaults still count as operator-written; omitted values never warn.
-Response losses use `streams.response_unrepresentable`, with text `<member> from <source dialect>`.
+A filtered function call emits one `streams.response_unrepresentable` row per session with text `function_call from openai_realtime`. Its name and arguments stay off the carrier connection.
+The carrier cannot render provider text, transcripts or errors. An omitted `delta`, `text`, `transcript` or `error` has the same response action, once per path. A model audio delta with an invalid payload also uses `delta from openai_realtime`.
