@@ -291,11 +291,9 @@ where
                 };
                 // The item the caller spoke over is cut, in the far end's dialect, at what they
                 // heard; a dialect with no such frame cuts its own turn.
-                if bridge.rewrite_for_caller(h, bytes, &mut self.playback, to) {
-                    if let Some(cut) = self.playback.barge_in(TwilioBridge::AUDIO) {
-                        if let Some(w) = self.pump.truncate(cut.item_id, cut.audio_end_ms) {
-                            to.far_end(&w.0);
-                        }
+                if let Some(cut) = bridge.rewrite_for_caller(h, bytes, &mut self.playback, to) {
+                    if let Some(w) = self.pump.truncate(cut.item_id, cut.audio_end_ms) {
+                        to.far_end(&w.0);
                     }
                 }
             }
