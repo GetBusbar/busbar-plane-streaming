@@ -24,7 +24,7 @@ use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 use crate::codec::ir::codec::OpenAiRealtimeCodec;
 use crate::codec::ir::config::{Eagerness, IrVad, MaxOutputTokens, SessionConfig};
 use crate::codec::ir::AudioFormat;
-use crate::codec::topology::twilio::{CallerStep, TwilioBridge, TwilioEnvelope};
+use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
 use crate::splice::LockedKeys;
 use check::{GeminiDoc, OpenAi, TwilioDoc};
 
@@ -100,7 +100,7 @@ fn started_bridge() -> TwilioBridge {
         "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1}},
         "streamSid": "MZ1"});
     assert!(matches!(
-        bridge.from_caller(start.to_string().as_bytes()),
+        bridge.caller_event(start.to_string().as_bytes()),
         CallerStep::Nothing
     ));
     assert!(bridge.started());
@@ -153,7 +153,7 @@ fn the_uplink_append_is_a_documented_client_event() {
     let openai = OpenAi::new();
     let mut bridge = started_bridge();
     let media = json!({"event": "media", "streamSid": "MZ1", "media": {"payload": "AQID"}});
-    let CallerStep::Append { frame, .. } = bridge.from_caller(media.to_string().as_bytes()) else {
+    let CallerStep::Append { frame, .. } = bridge.caller_event(media.to_string().as_bytes()) else {
         panic!("the started call's media is appended");
     };
     let frame = parsed(&frame.0);
@@ -203,10 +203,6 @@ fn the_frames_sent_to_twilio_carry_exactly_the_documented_members() {
         bridge
             .to_caller(br#"{"type":"input_audio_buffer.speech_started"}"#)
             .expect("a barge-in clears the carrier's buffer"),
-    ));
-    sent.push((
-        "encode_media",
-        TwilioEnvelope::encode_media("MZ1", &[0, 1, 2]).into(),
     ));
     for (what, frame) in sent {
         let frame = parsed(&frame);

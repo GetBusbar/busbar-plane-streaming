@@ -92,9 +92,11 @@ impl Queue {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct Converter {
     format: AudioFormat,
     filter: Option<Resampler>,
+    compact: Vec<u8>,
     decoded: Vec<u8>,
     pcm: Vec<u8>,
     encoded: String,
@@ -113,14 +115,36 @@ impl Converter {
             } else {
                 Resampler::new(pcm::HZ_24K, rate)
             },
+            compact: Vec::new(),
             decoded: Vec::new(),
             pcm: Vec::new(),
             encoded: String::new(),
         }
     }
+    pub fn reset(&mut self) {
+        if let Some(filter) = &mut self.filter {
+            filter.reset();
+        }
+    }
     pub fn convert<'a>(&'a mut self, data: &'a str, up: bool) -> Option<(&'a str, usize)> {
         self.decoded.clear();
-        STANDARD.decode_vec(data, &mut self.decoded).ok()?;
+        // Carrier readers admit standard base64 with optional padding and spaces.
+        // Keep the same spelling rules at the conversion boundary.
+        const DECODER: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+            &base64::alphabet::STANDARD,
+            base64::engine::GeneralPurposeConfig::new()
+                .with_decode_allow_trailing_bits(true)
+                .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+        );
+        let encoded = if data.bytes().any(|b| b.is_ascii_whitespace()) {
+            self.compact.clear();
+            self.compact
+                .extend(data.bytes().filter(|b| !b.is_ascii_whitespace()));
+            self.compact.as_slice()
+        } else {
+            data.as_bytes()
+        };
+        DECODER.decode_vec(encoded, &mut self.decoded).ok()?;
         let n = self.decoded.len();
         if (!up || self.format == AudioFormat::Pcm16) && !n.is_multiple_of(2) {
             return None;

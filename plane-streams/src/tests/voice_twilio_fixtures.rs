@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Published Twilio fixture and route predicates over the owning private implementation.
 
-use crate::codec::topology::twilio::{assert_g711_ulaw, TwilioEnvelope, TwilioEvent};
+use crate::dialect::twilio_media_streams::{read, write, FORMAT};
+use crate::ir::event::{Carrier, Chunk, Payload, Up};
 use crate::media::base64_decode;
 use serde_json::Value;
 fn fixture(name: &str) -> Value {
@@ -13,78 +14,64 @@ fn fixture(name: &str) -> Value {
 fn bytes(v: &Value) -> Vec<u8> {
     serde_json::to_vec(v).unwrap()
 }
-fn payload(v: &Value) -> String {
-    v["media"]["payload"].as_str().unwrap().to_string()
-}
-fn unb64(s: &str) -> Vec<u8> {
-    base64_decode(s).unwrap().to_vec()
-}
 fn codec_fixture(name: &str, v: &Value) {
-    let event = name
-        .strip_prefix("from-twilio.")
-        .or_else(|| name.strip_prefix("to-twilio."))
-        .unwrap()
-        .strip_suffix(".json")
-        .unwrap();
-    assert_eq!(v["event"], event);
-    assert!(v.get("type").is_none());
-    if event != "connected" {
-        assert!(v["streamSid"].as_str().is_some_and(|s| !s.is_empty()));
+    let kind = v["event"].as_str().unwrap();
+    assert!(name.ends_with(&format!(".{kind}.json")));
+    let sid = v["streamSid"].as_str().unwrap_or_default();
+    if kind != "connected" {
+        assert!(!sid.is_empty());
     }
-    let b = bytes(v);
-    match (name.starts_with("to-twilio."), event) {
-        (_, "connected") => assert!(matches!(
-            TwilioEnvelope::decode(&b),
-            Ok(TwilioEvent::Connected)
-        )),
-        (false, "start") => {
-            let TwilioEvent::Start(s) = TwilioEnvelope::decode(&b).unwrap() else {
-                panic!("start did not decode as Start")
-            };
-            assert_eq!(s.stream_sid, v["start"]["streamSid"]);
-            assert_eq!(s.call_sid, v["start"]["callSid"]);
-            assert_g711_ulaw(&s.media_format).unwrap();
-        }
-        (out, "media") => {
-            let TwilioEvent::Media {
-                stream_sid,
-                payload: audio,
-            } = TwilioEnvelope::decode(&b).unwrap()
-            else {
-                panic!("media did not decode as Media")
-            };
-            assert_eq!(stream_sid, v["streamSid"].as_str().unwrap());
-            assert_eq!(audio, unb64(&payload(v)));
-            assert!(!audio.is_empty());
-            let again = TwilioEnvelope::encode_media(&stream_sid, &audio);
-            let TwilioEvent::Media {
-                stream_sid: sid2,
-                payload: audio2,
-            } = TwilioEnvelope::decode(&again).unwrap()
-            else {
-                panic!("media did not roundtrip")
-            };
-            assert_eq!(sid2, stream_sid);
-            assert_eq!(audio2, audio);
-            if out {
-                assert_eq!(serde_json::from_slice::<Value>(&again).unwrap(), *v);
+    let data = bytes(v);
+    let arena = bumpalo::Bump::new();
+    if name.starts_with("from-twilio.") {
+        let mut read = read::up(&data, &arena).unwrap();
+        read.event.origin.bytes = &[];
+        let mut out = bytes::BytesMut::new();
+        write::up(&read, &mut out).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), *v);
+        assert_eq!(read.stream_sid, sid);
+        match (kind, read.event.kind) {
+            ("connected", Up::Carrier(Carrier::Connected))
+            | ("stop", Up::Carrier(Carrier::Stop)) => {}
+            ("start", Up::Carrier(Carrier::Start { call_id, format })) => {
+                assert_eq!(call_id, v["start"]["callSid"].as_str());
+                assert_eq!(format, FORMAT);
             }
+            ("media", Up::Audio(chunk)) => {
+                let (payload, len) = write::audio(chunk).unwrap();
+                assert_eq!(Some(payload), v["media"]["payload"].as_str());
+                assert_eq!(len, base64_decode(payload).unwrap().len());
+                assert!(len > 0);
+            }
+            ("mark", Up::Carrier(Carrier::Mark(name))) => {
+                assert_eq!(Some(name), v["mark"]["name"].as_str())
+            }
+            ("dtmf", Up::Carrier(Carrier::Dtmf(digit))) => {
+                assert_eq!(Some(digit), v["dtmf"]["digit"].as_str())
+            }
+            other => panic!("wrong IR event {other:?}"),
         }
-        (_, "mark") => {
-            let TwilioEvent::Mark { name, .. } = TwilioEnvelope::decode(&b).unwrap() else {
-                panic!("mark did not decode as Mark")
-            };
-            assert!(!name.is_empty());
+    } else {
+        let mut out = bytes::BytesMut::new();
+        let envelope = write::Envelope::new(sid, &mut out);
+        match kind {
+            "clear" => out.extend_from_slice(&envelope.clear),
+            "mark" => envelope.mark(v["mark"]["name"].as_str().unwrap(), &mut out),
+            "media" => {
+                let payload = Payload::Base64(v["media"]["payload"].as_str().unwrap());
+                envelope
+                    .media(
+                        Chunk {
+                            format: FORMAT,
+                            payload,
+                        },
+                        &mut out,
+                    )
+                    .unwrap();
+            }
+            _ => panic!("unexpected outbound event {kind}"),
         }
-        (false, "dtmf") => {
-            let TwilioEvent::Dtmf { digit, .. } = TwilioEnvelope::decode(&b).unwrap() else {
-                panic!("dtmf did not decode as Dtmf")
-            };
-            assert!(!digit.is_empty());
-        }
-        (false, "stop") => assert!(matches!(TwilioEnvelope::decode(&b), Ok(TwilioEvent::Stop))),
-        (true, "clear") => assert_eq!(v.as_object().unwrap().len(), 2),
-        _ => panic!("unexpected fixture {name}"),
+        assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), *v);
     }
 }
 
@@ -139,6 +126,6 @@ fn published_transcript_inbound_codec_reads() {
         .collect();
     assert_eq!(lines.len(), 11);
     for index in [1, 2, 3, 4, 5, 6, 9, 10] {
-        TwilioEnvelope::decode(&bytes(&lines[index]["event"])).unwrap();
+        read::up(&bytes(&lines[index]["event"]), &bumpalo::Bump::new()).unwrap();
     }
 }

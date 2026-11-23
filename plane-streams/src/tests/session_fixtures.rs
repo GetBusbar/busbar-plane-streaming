@@ -19,18 +19,49 @@ const TWILIO: &str =
 const XDIALECT: &str =
     include_str!("../../../plane-streams-plugin/tests/vendor_spec/xdialect/cases/session.json");
 
+impl Unit {
+    fn caller_step(&mut self, bytes: &[u8]) -> Plan {
+        let mut plan = Plan::default();
+        plan.end = each!(&mut *self, |u| u.caller_piece_into(bytes, &mut plan));
+        session_recording::unit_step("caller", bytes, &plan, each!(&*self, |u| u.units()));
+        plan
+    }
+
+    fn far_step(&mut self, bytes: &[u8]) -> Plan {
+        let mut plan = Plan::default();
+        each!(&mut *self, |u| u.far_end_piece_into(bytes, &mut plan));
+        plan.end = each!(&*self, |u| u.closed());
+        session_recording::unit_step("far", bytes, &plan, each!(&*self, |u| u.units()));
+        plan
+    }
+
+    fn settle(&mut self) {
+        each!(&mut *self, |u| u.end_session());
+        let plan = Plan {
+            end: true,
+            ..Default::default()
+        };
+        session_recording::unit_step("end", &[], &plan, each!(&*self, |u| u.units()));
+    }
+}
+
 fn accepted(door: Door, cfg: &StreamsCfg, model: Option<&str>) -> Unit {
+    accepted_on(door, door, cfg, model)
+}
+
+fn accepted_on(door: Door, far: Door, cfg: &StreamsCfg, model: Option<&str>) -> Unit {
     let locked = locked_for(door, cfg, cfg.session.clone(), model);
     let mut audit = Reply::new();
     crate::dialect::note_locked(
         door,
+        far.provider().unwrap(),
         &cfg.session,
         &locked,
         &mut Default::default(),
         &mut audit,
     )
     .expect("opening audit fits");
-    let mut unit = Unit::open(door, locked);
+    let mut unit = Unit::for_provider(door, far, locked, cfg.bridge);
     if matches!(door, Door::Realtime | Door::Gemini) {
         each!(&mut unit, |u| u.owe_lock());
     }
@@ -74,14 +105,14 @@ fn native_transcript(door: Door, text: &str) {
     let mut unit = accepted(door, &StreamsCfg::default(), None);
     for (direction, event) in events(text) {
         if direction == "client" {
-            each!(&mut unit, |u| u.from_caller(event));
+            unit.caller_step(event);
         } else {
-            let plan = each!(&mut unit, |u| u.from_far_end(event));
+            let plan = unit.far_step(event);
             assert_eq!(plan.to_caller.len(), 1);
             assert_eq!(plan.to_caller[0].as_ref(), event);
         }
     }
-    each!(&mut unit, |u| u.end());
+    unit.settle();
     assert!(each!(&unit, |u| u.units())
         .reported_counts()
         .next()
@@ -115,7 +146,7 @@ fn twilio_transcript() {
         if direction == "client" {
             // Keep even the literal mark name from the transcript. The recording
             // captures the bridge's audit decision for that incoming name.
-            each!(&mut unit, |u| u.from_caller(bytes));
+            unit.caller_step(bytes);
             continue;
         }
         // The server half of this transcript is on the Twilio leg. Supply its audio
@@ -125,7 +156,7 @@ fn twilio_transcript() {
             let delta = json!({"type":"response.output_audio.delta","item_id":"transcript",
                                "delta":event["media"]["payload"]});
             let frame = serde_json::to_vec(&delta).expect("provider audio");
-            produced.extend(each!(&mut unit, |u| u.from_far_end(&frame)).to_caller);
+            produced.extend(unit.far_step(&frame).to_caller);
         }
         let frame = produced.pop_front().expect("frame owed to carrier");
         let actual: Value = serde_json::from_slice(&frame).expect("carrier frame");
@@ -136,7 +167,7 @@ fn twilio_transcript() {
         }
     }
     assert!(produced.is_empty());
-    each!(&mut unit, |u| u.end());
+    unit.settle();
     assert_eq!(
         each!(&unit, |u| u.units())
             .reported_counts()
@@ -167,9 +198,9 @@ impl<'a> Peer<'a> {
         if let Some(event) = step.get("send") {
             let frame = serde_json::to_vec(event).expect("script frame");
             let plan: Plan = if caller {
-                each!(unit, |u| u.from_caller(&frame))
+                unit.caller_step(&frame)
             } else {
-                each!(unit, |u| u.from_far_end(&frame))
+                unit.far_step(&frame)
             };
             let (to_self, to_other) = if caller {
                 (plan.to_caller, plan.to_far_end)
@@ -196,8 +227,8 @@ impl<'a> Peer<'a> {
     }
 }
 
-fn xdialect(door: Door, caller: &str, far: &str, model: &str) {
-    let case: Value = serde_json::from_str(XDIALECT).expect("xdialect case");
+fn xdialect(door: Door, caller: &str, far: &str, model: &str, script: &str) {
+    let case: Value = serde_json::from_str(script).expect("xdialect case");
     let mut caller = Peer::new(&case["caller"][caller]);
     let mut far_end = Peer::new(&case["upstream"][far]);
     // The lock and window from the xdialect deployment, resolved to the cell's member.
@@ -206,7 +237,7 @@ fn xdialect(door: Door, caller: &str, far: &str, model: &str) {
         "session": {"model": far, "modalities": ["audio"], "instructions": "Answer in one word."}
     }))
     .expect("xdialect configuration");
-    let mut unit = accepted(door, &cfg, Some(model));
+    let mut unit = accepted_on(door, crate::dialect::far_door(door, far), &cfg, Some(model));
     while !(caller.steps.is_empty() && far_end.steps.is_empty()) {
         let from_caller = caller.advance(&mut far_end, &mut unit, true);
         let from_far = far_end.advance(&mut caller, &mut unit, false);
@@ -217,7 +248,7 @@ fn xdialect(door: Door, caller: &str, far: &str, model: &str) {
             far_end.steps.first()
         );
     }
-    each!(&mut unit, |u| u.end());
+    unit.settle();
     let units = each!(&unit, |u| u.units());
     // Both provider scripts report the same token split and receive one audio burst.
     // The recording also compares the per-cell tool count and every intermediate turn.
@@ -244,7 +275,7 @@ fn session_end_frames_on_socket_doors() {
             let mut plan = Plan::default();
             each!(&mut unit, |u| u
                 .close_with_reason_into(reason, seconds, &mut plan));
-            plan.end = each!(&unit, |u| u.ended());
+            plan.end = each!(&unit, |u| u.closed());
             session_recording::unit_step(
                 reason,
                 &seconds.to_le_bytes(),
@@ -266,6 +297,7 @@ fn openai_xdialect_session() {
         "openai_realtime",
         "openai_realtime",
         "gpt-realtime-test",
+        XDIALECT,
     );
 }
 
@@ -277,6 +309,7 @@ fn gemini_xdialect_session() {
         "gemini_live",
         "gemini_live",
         "gemini-live-test",
+        XDIALECT,
     );
 }
 
@@ -288,5 +321,19 @@ fn twilio_xdialect_session() {
         "twilio_media_streams",
         "openai_realtime",
         "gpt-realtime-test",
+        XDIALECT,
+    );
+}
+
+#[test]
+fn twilio_live_xdialect_session() {
+    xdialect(
+        Door::Twilio,
+        "twilio_media_streams",
+        "gemini_live",
+        "gemini-live-test",
+        include_str!(
+            "../../../plane-streams-plugin/tests/vendor_spec/xdialect/cases/carrier_live.json"
+        ),
     );
 }
