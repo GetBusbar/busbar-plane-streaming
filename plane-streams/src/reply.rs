@@ -11,14 +11,14 @@ use crate::codec::ir::config::SessionConfig;
 pub const TTL_SECS: u64 = 600;
 
 /// The mint's refusal of a body that is not the client-secrets request.
-pub const MINT_BODY_UNREAD_TEXT: &str =
+const MINT_BODY_UNREAD_TEXT: &str =
     "the client secret request body is not a JSON object with expires_after and session";
 
 /// The mint's refusal of a lifetime of no time at all.
-pub const MINT_NO_LIFETIME_TEXT: &str = "expires_after.seconds must be greater than 0";
+const MINT_NO_LIFETIME_TEXT: &str = "expires_after.seconds must be greater than 0";
 
 /// The mint's refusal of a body session the locked session does not say.
-pub const MINT_SESSION_CONFLICT_TEXT: &str =
+const MINT_SESSION_CONFLICT_TEXT: &str =
     "the requested session conflicts with the session this endpoint is locked to";
 
 /// The client-secrets request body: the ticket's lifetime and the session it should sell.
@@ -254,7 +254,7 @@ pub fn call_failed(status: u32) -> Vec<u8> {
 /// The prefix the OpenAI Realtime dialect presents a client secret under (`ek_...`, the
 /// vendor document's form, which browser SDKs check). Core's credential follows it unchanged, and
 /// core admits a short prefix before its own credential text, so the presented secret redeems.
-pub const EPHEMERAL_KEY_PREFIX: &str = "ek_";
+const EPHEMERAL_KEY_PREFIX: &str = "ek_";
 
 /// The caller's answer to a mint: core's credential presented as the dialect's ephemeral key and
 /// its expiry, members in name order: the secret, its expiry and the session it is bound to (the locked one,
