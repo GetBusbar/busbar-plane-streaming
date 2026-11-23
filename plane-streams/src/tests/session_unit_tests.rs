@@ -1193,3 +1193,18 @@ fn output_text_sources_share_the_class_saturation_limit() {
         );
     }
 }
+
+#[test]
+fn a_second_report_beyond_the_host_amount_limit_ends_once() {
+    let mut session = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
+    let report = |n: u64| {
+        serde_json::to_vec(&serde_json::json!({
+            "type":"response.done","response":{"usage":{"output_tokens":n}}
+        }))
+        .unwrap()
+    };
+    assert!(!session.from_far_end(&report(u64::MAX)).end);
+    assert!(session.from_far_end(&report(1)).end);
+    assert_eq!(session.units().totals[TEXT_TOKENS_OUT as usize], u64::MAX);
+    assert!(!session.from_far_end(&report(1)).end);
+}

@@ -45,6 +45,8 @@ pub struct CumulativeUnits {
     pub totals: [u64; CLASSES.len()],
     /// The portion of the output text total admitted from settled floor reports.
     pub floor_text_out: u64,
+    /// A settled class exceeded the largest cumulative amount the host can record.
+    overflowed: bool,
 }
 
 impl CumulativeUnits {
@@ -65,7 +67,13 @@ impl TurnSink for CumulativeUnits {
     fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters) {
         let text_out_before = self.totals[TEXT_TOKENS_OUT as usize];
         for (total, n) in self.totals.iter_mut().zip(class_amounts(usage, counters)) {
-            *total = total.saturating_add(n);
+            match total.checked_add(n) {
+                Some(sum) => *total = sum,
+                None => {
+                    *total = u64::MAX;
+                    self.overflowed = true;
+                }
+            }
         }
         if usage.is_some_and(|report| report.floor) {
             // Credit only the increment that fit under the class total's saturation limit.
@@ -308,6 +316,10 @@ where
         if !self.pump.mirrored {
             self.pump
                 .server_frame(head.as_ref(), bytes, &mut self.units);
+            if self.units.overflowed {
+                self.end_session();
+                return true;
+            }
         }
         match self.twilio.as_mut() {
             Some(bridge) => {
@@ -380,6 +392,9 @@ where
         if !self.ended {
             self.ended = true;
             self.pump.settle_open_turn(&mut self.units);
+            if self.units.overflowed {
+                tracing::warn!("streaming usage exceeded the host cumulative counter range; ending the session with the largest representable totals");
+            }
         }
     }
 }
