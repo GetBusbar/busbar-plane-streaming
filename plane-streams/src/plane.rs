@@ -971,28 +971,42 @@ impl Streaming {
         let offer = std::str::from_utf8(body.get())
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
         let random = h.random::<16>().map_err(|_| internal())?;
-        let id = reply::call_id(&random);
-        if !lock(&self.calls).record(&id, &subject, Self::now_ms(h)) {
+        Self::accept_call(
+            &self.calls,
+            reply::call_id(&random),
+            &subject,
+            Self::now_ms(h),
+            (locked, grant),
+            offer.as_bytes(),
+            out,
+        )
+    }
+
+    /// Reserve a call and accept its media offer through the output writer.
+    fn accept_call(
+        calls: &std::sync::Arc<Mutex<Calls>>,
+        id: String,
+        subject: &str,
+        now_ms: u64,
+        (locked, grant): (SessionConfig, Option<reply::ProviderGrant>),
+        offer: &[u8],
+        out: &mut impl Writer,
+    ) -> Result<Session, Fail> {
+        let recorded = lock(calls).record(&id, subject, now_ms);
+        if !recorded {
             return Err(Fail::refused_because(
                 refused::R_RATE_LIMITED,
                 reply::CALLS_FULL_TEXT,
             ));
         }
-        out.put_pod_tail(
-            t::RENDEZVOUS,
-            &p::RendezvousRec {
-                exchange: CLIENT_EXCHANGE,
-                flags: p::RV_ACCEPT,
-            },
-            offer.as_bytes(),
-        )?;
-        Ok(Session {
+        // The session owns the reservation before the fallible rendezvous write.
+        let session = Session {
             state: State::Call(Box::new(Call {
                 unit: Unit::open(Door::Sdp, locked.clone()),
                 locked,
                 grant,
                 id,
-                calls: std::sync::Arc::clone(&self.calls),
+                calls: std::sync::Arc::clone(calls),
                 base_path: String::new(),
                 wire_model: None,
                 answer: None,
@@ -1006,7 +1020,16 @@ impl Streaming {
                 ended: false,
                 told: Told::default(),
             })),
-        })
+        };
+        out.put_pod_tail(
+            t::RENDEZVOUS,
+            &p::RendezvousRec {
+                exchange: CLIENT_EXCHANGE,
+                flags: p::RV_ACCEPT,
+            },
+            offer,
+        )?;
+        Ok(session)
     }
 
     fn open_live(
