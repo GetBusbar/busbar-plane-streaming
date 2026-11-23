@@ -16,6 +16,7 @@ pub fn up<'f>(
     let value = arena.alloc(Lite::read_in(frame, arena)?);
     let kind = string(value, "type")?;
     let (event, modeled): (Up<'f>, &[&str]) = match kind {
+        "session.update" => return session_event(frame, arena, value, Up::Configure),
         "input_audio_buffer.append" => (
             Up::Audio(Chunk {
                 format,
@@ -53,6 +54,9 @@ pub fn down<'f>(
     let kind = string(value, "type")?;
     let position = position(value);
     let (event, modeled): (Down<'f>, &[&str]) = match kind {
+        "session.created" | "session.updated" => {
+            return session_event(frame, arena, value, Down::Ready)
+        }
         "error" => {
             let error = value.only("error").ok()??;
             return nested_envelope(
@@ -388,42 +392,15 @@ fn collect_raw<'f>(
     path: &'f [PathPart<'f>],
     projection: Projection<'_>,
 ) -> Option<()> {
-    let Lite::Obj(members) = value else {
-        return None;
-    };
-    let mut cursor = frame.iter().position(|b| !b.is_ascii_whitespace())? + 1;
-    for (name, field) in *members {
-        while frame
-            .get(cursor)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b',')
-        {
-            cursor += 1;
-        }
-        cursor = span_end(frame, cursor)?;
-        while frame
-            .get(cursor)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b':')
-        {
-            cursor += 1;
-        }
-        let start = cursor;
-        cursor = span_end(frame, start)?;
-        // Reject duplicates even for unknown members: no first/last ambiguity.
-        value.only(name).ok()?;
+    members(frame, value, |name, field, span| {
         if path.is_empty() && name == "item" && projection.modeled.contains(&"item") {
-            item_extensions(
-                field,
-                &frame[start..cursor],
-                arena,
-                &[PathPart::Member("item")],
-                raw,
-            )?;
+            item_extensions(field, span, arena, &[PathPart::Member("item")], raw)?;
         }
         if let Some((nested, required, optional)) = projection.nested {
             if name == nested {
                 let nested_path = arena.alloc_slice_copy(&[PathPart::Member(nested)]);
                 collect_raw(
-                    &frame[start..cursor],
+                    span,
                     arena,
                     field,
                     raw,
@@ -435,26 +412,26 @@ fn collect_raw<'f>(
                         nested: None,
                     },
                 )?;
-                continue;
+                return Some(());
             }
         }
-        if !(path.is_empty() && matches!(name.as_ref(), "type" | "event_id"))
-            && !projection.modeled.contains(&name.as_ref())
-            && !(projection.optional.contains(&name.as_ref()) && matches!(field, Lite::Str(_)))
+        if !(path.is_empty() && matches!(name, "type" | "event_id"))
+            && !projection.modeled.contains(&name)
+            && !(projection.optional.contains(&name) && matches!(field, Lite::Str(_)))
             && !(projection.positioned
                 && matches!(
-                    name.as_ref(),
+                    name,
                     "response_id" | "item_id" | "output_index" | "content_index"
                 ))
         {
             raw.push(RawMember {
                 path,
-                name: name.as_ref(),
-                value: RawJson(&frame[start..cursor]),
+                name,
+                value: RawJson(span),
             });
         }
-    }
-    Some(())
+        Some(())
+    })
 }
 
 // Keep only extensions as raw spans. Modeled item text/name/arguments are
@@ -569,4 +546,303 @@ fn nested_envelope<'f, T>(
             nested: Some((name, required, optional)),
         },
     )
+}
+
+// Lite has already validated the JSON. Walk its members in source order,
+// locating each value without allocating another tree or reserializing it.
+struct Spans<'f>(&'f [u8]);
+
+impl<'f> Spans<'f> {
+    fn inside(frame: &'f [u8]) -> Option<Self> {
+        let opening = frame.iter().position(|b| !b.is_ascii_whitespace())?;
+        Some(Self(&frame[opening + 1..]))
+    }
+
+    fn next(&mut self) -> Option<&'f [u8]> {
+        let start = self
+            .0
+            .iter()
+            .position(|b| !b.is_ascii_whitespace() && !matches!(b, b',' | b':'))?;
+        let end = span_end(self.0, start)?;
+        let span = &self.0[start..end];
+        self.0 = &self.0[end..];
+        Some(span)
+    }
+}
+
+fn members<'f>(
+    frame: &'f [u8],
+    value: &'f Lite<'f>,
+    mut visit: impl FnMut(&'f str, &'f Lite<'f>, &'f [u8]) -> Option<()>,
+) -> Option<()> {
+    let Lite::Obj(fields) = value else {
+        return None;
+    };
+    let mut spans = Spans::inside(frame)?;
+    for (name, field) in *fields {
+        value.only(name).ok()?;
+        spans.next()?; // member name
+        visit(name, field, spans.next()?)?;
+    }
+    Some(())
+}
+
+fn supplied<T>(value: &Lite<'_>, read: impl FnOnce() -> Option<T>) -> Option<Field<T>> {
+    if matches!(value, Lite::Null) {
+        Some(Field::Null)
+    } else {
+        read().map(Field::Value)
+    }
+}
+
+fn text<'f>(value: &'f Lite<'f>) -> Option<&'f str> {
+    if let Lite::Str(value) = value {
+        Some(value.as_ref())
+    } else {
+        None
+    }
+}
+
+struct SessionReader<'f> {
+    arena: &'f Bump,
+    patch: SessionPatch<'f>,
+    raw: ArenaVec<'f, RawMember<'f>>,
+    paths: ArenaVec<'f, &'f [PathPart<'f>]>,
+}
+
+impl<'f> SessionReader<'f> {
+    fn extension(&mut self, path: &'f [PathPart<'f>], name: &'f str, span: &'f [u8]) {
+        self.raw.push(RawMember {
+            path,
+            name,
+            value: RawJson(span),
+        });
+    }
+
+    fn session(&mut self, frame: &'f [u8], value: &'f Lite<'f>) -> Option<()> {
+        members(frame, value, |name, field, span| {
+            match name {
+                "model" => self.patch.model = supplied(field, || text(field))?,
+                "instructions" => self.patch.instructions = supplied(field, || text(field))?,
+                "output_modalities" => {
+                    self.patch.modalities = supplied(field, || {
+                        let Lite::Arr(entries) = field else {
+                            return None;
+                        };
+                        let mut modalities = ArenaVec::new_in(self.arena);
+                        for entry in *entries {
+                            modalities.push(text(entry)?);
+                        }
+                        Some(modalities.into_bump_slice())
+                    })?
+                }
+                "tools" => self.patch.tools = supplied(field, || self.tools(span, field))?,
+                "tool_choice" => self.patch.tool_choice = supplied(field, || Some(RawJson(span)))?,
+                "max_output_tokens" => {
+                    self.patch.max_output_tokens = supplied(field, || Some(RawJson(span)))?
+                }
+                "audio" => self.audio(span, field)?,
+                _ => self.extension(super::SESSION, name, span),
+            }
+            Some(())
+        })
+    }
+
+    fn audio(&mut self, frame: &'f [u8], value: &'f Lite<'f>) -> Option<()> {
+        self.paths.push(super::AUDIO);
+        members(frame, value, |name, field, span| {
+            match name {
+                "input" => self.audio_side(span, field, true)?,
+                "output" => self.audio_side(span, field, false)?,
+                _ => self.extension(super::AUDIO, name, span),
+            }
+            Some(())
+        })
+    }
+
+    fn audio_side(&mut self, frame: &'f [u8], value: &'f Lite<'f>, input: bool) -> Option<()> {
+        let path = if input { super::INPUT } else { super::OUTPUT };
+        self.paths.push(path);
+        members(frame, value, |name, field, span| {
+            match (input, name) {
+                (_, "format") => {
+                    let format_path = if input {
+                        super::INPUT_FORMAT
+                    } else {
+                        super::OUTPUT_FORMAT
+                    };
+                    let format = supplied(field, || self.format(span, field, format_path))?;
+                    if input {
+                        self.patch.input_audio = format
+                    } else {
+                        self.patch.output_audio = format
+                    }
+                }
+                (true, "turn_detection") => {
+                    self.patch.turn_detection = supplied(field, || Some(RawJson(span)))?
+                }
+                (false, "voice") => {
+                    self.patch.voice = supplied(field, || {
+                        if matches!(field, Lite::Obj(_)) {
+                            self.paths.push(super::VOICE);
+                            members(span, field, |key, _, raw| {
+                                if key != "id" {
+                                    self.extension(super::VOICE, key, raw);
+                                }
+                                Some(())
+                            })?;
+                            string(field, "id")
+                        } else {
+                            text(field)
+                        }
+                    })?
+                }
+                _ => self.extension(path, name, span),
+            }
+            Some(())
+        })
+    }
+
+    fn format(
+        &mut self,
+        frame: &'f [u8],
+        value: &'f Lite<'f>,
+        path: &'f [PathPart<'f>],
+    ) -> Option<AudioFormat<'f>> {
+        let format = match string(value, "type")? {
+            "audio/pcm" => super::PCM,
+            "audio/pcmu" => super::PCMU,
+            "audio/pcma" => super::PCMA,
+            _ => return None,
+        };
+        // Only PCM declares a rate. Remember whether that optional member
+        // was supplied so a synthesized PCM format can still state its rate.
+        if format == super::PCM {
+            self.paths.push(path);
+        }
+        members(frame, value, |name, field, span| {
+            match name {
+                "type" => {}
+                "rate" if format == super::PCM => {
+                    if !span.first()?.is_ascii_digit()
+                        || field.as_number()?.0? != u64::from(format.rate)
+                    {
+                        return None;
+                    }
+                    self.paths
+                        .push(child_path(self.arena, path, PathPart::Member("rate")));
+                }
+                _ => self.extension(path, name, span),
+            }
+            Some(())
+        })?;
+        Some(format)
+    }
+
+    fn tools(&mut self, frame: &'f [u8], value: &'f Lite<'f>) -> Option<&'f [ToolDeclaration<'f>]> {
+        let Lite::Arr(entries) = value else {
+            return None;
+        };
+        let mut spans = Spans::inside(frame)?;
+        let mut tools = ArenaVec::new_in(self.arena);
+        for (index, entry) in entries.iter().enumerate() {
+            let span = spans.next()?;
+            let Lite::Obj(fields) = entry else {
+                return None;
+            };
+            if !span.starts_with(b"{") {
+                return None;
+            }
+            let kind = optional_string(entry, "type")?;
+            let name = match kind {
+                Some("function") | None => optional_string(entry, "name")?,
+                _ => None,
+            };
+            let declaration = match name {
+                Some(name) => {
+                    let path = self.arena.alloc_slice_copy(&[
+                        PathPart::Member("session"),
+                        PathPart::Member("tools"),
+                        PathPart::Index(index),
+                    ]);
+                    let mut tool = Tool {
+                        name,
+                        description: None,
+                        parameters: None,
+                        source_path: path,
+                    };
+                    members(span, entry, |key, field, raw| {
+                        match key {
+                            "name" => {}
+                            "type" => self.paths.push(child_path(
+                                self.arena,
+                                path,
+                                PathPart::Member("type"),
+                            )),
+                            "description" if text(field).is_some() => {
+                                tool.description = text(field)
+                            }
+                            "parameters" => tool.parameters = Some(RawJson(raw)),
+                            _ => self.extension(path, key, raw),
+                        }
+                        Some(())
+                    })?;
+                    ToolDeclaration::Function(tool)
+                }
+                None => {
+                    for (name, _) in *fields {
+                        entry.only(name).ok()?;
+                    }
+                    ToolDeclaration::Native(RawJson(span))
+                }
+            };
+            tools.push(declaration);
+        }
+        Some(tools.into_bump_slice())
+    }
+}
+
+fn child_path<'f>(
+    arena: &'f Bump,
+    path: &[PathPart<'f>],
+    part: PathPart<'f>,
+) -> &'f [PathPart<'f>] {
+    let mut child = ArenaVec::with_capacity_in(path.len() + 1, arena);
+    child.extend_from_slice(path);
+    child.push(part);
+    child.into_bump_slice()
+}
+
+fn session_event<'f, T>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    value: &'f Lite<'f>,
+    kind: impl FnOnce(SessionPatch<'f>) -> T,
+) -> Option<Event<'f, T>> {
+    let mut reader = SessionReader {
+        arena,
+        patch: SessionPatch::default(),
+        raw: ArenaVec::new_in(arena),
+        paths: ArenaVec::new_in(arena),
+    };
+    value.only("session").ok()??;
+    members(frame, value, |name, field, span| {
+        match name {
+            "type" | "event_id" => {}
+            "session" => reader.session(span, field)?,
+            _ => reader.extension(&[], name, span),
+        }
+        Some(())
+    })?;
+    reader.patch.wire_paths = reader.paths.into_bump_slice();
+    Some(Event {
+        origin: Origin {
+            dialect: Dialect("openai_realtime"),
+            bytes: frame,
+        },
+        wire_kind: string(value, "type")?,
+        event_id: optional_string(value, "event_id")?,
+        kind: kind(reader.patch),
+        unmodeled: reader.raw.into_bump_slice(),
+    })
 }

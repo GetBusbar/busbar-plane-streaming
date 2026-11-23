@@ -337,11 +337,12 @@ impl<'f> Reader<'f> {
                                     self.bind(n, index, Fact::ToolSchema(at));
                                     RawJson(n.raw)
                                 });
-                            functions.push(Tool {
+                            functions.push(ToolDeclaration::Function(Tool {
                                 name,
                                 description,
                                 parameters,
-                            });
+                                source_path: &[],
+                            }));
                         }
                     }
                 }
@@ -359,6 +360,7 @@ impl<'f> Reader<'f> {
             tools,
             tool_choice: Field::Absent,
             max_output_tokens,
+            wire_paths: &[],
         }
     }
     fn collect_unknown(&mut self, node: Node<'f>, path: &mut ArenaVec<'f, PathPart<'f>>) {
