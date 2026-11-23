@@ -231,7 +231,12 @@ What crosses, in each direction:
 - The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.
 - A `media` frame's `streamSid` names the call and is read by the plane; only its `media.payload` is sent to the provider.
 - Model audio reaches the carrier as `media`, each chunk followed by a `mark`; the marks the carrier echoes say how much of the model's item the caller heard.
-- The provider's `input_audio_buffer.speech_started` (barge-in) reaches the carrier as `clear`, and the provider is sent `conversation.item.truncate` for the item the carrier was playing, at the audio the caller heard (`audio_end_ms`), so the model's conversation holds only what was played. None of that item's later audio reaches the carrier.
+- The provider's `input_audio_buffer.speech_started` (barge-in) clears the carrier's queue and
+  suppresses later audio for the item being played. If the queue had unplayed audio, Busbar
+  immediately requests `conversation.item.truncate` at what the caller heard (`audio_end_ms`).
+  If the caller had heard all available audio from the first content part, and further audio
+  from that part is suppressed, Busbar requests the truncate when the provider finishes generating
+  the part.
 - A tool call the model makes on a telephony session is filtered, not relayed: the carrier speaks only media, mark and clear.
 
 ### Every door runs the governed open
