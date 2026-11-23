@@ -126,11 +126,7 @@
     {"fact":"start","caller":"twilio_media_streams","upstream":"openai_realtime","doc":"docs/voice.md","says":"The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.","audit":"streams.request_unrepresentable"},
     {"fact":"media.streamSid","caller":"twilio_media_streams","upstream":"openai_realtime","doc":"docs/voice.md","says":"A `media` frame's `streamSid` names the call and is read by the plane; only its `media.payload` is sent to the provider.","audit":"streams.request_unrepresentable"},
     {"fact": "function_call", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
-     "says": "A filtered function call emits one `streams.response_unrepresentable` row per session with text `function_call from openai_realtime`. Its name and arguments stay off the carrier connection.", "audit": "streams.response_unrepresentable"},
-    {"fact": "tool_result", "caller": "openai_realtime", "upstream": "gemini_live", "doc": "docs/voice.md",
-     "says": "- `function_call_output.unknown_call` (a call id the member never asked for, or already answered): dropped.", "audit": "streams.request_unrepresentable"},
-    {"fact": "tool_result", "caller": "gemini_live", "upstream": "openai_realtime", "doc": "docs/voice.md",
-     "says": "- `toolResponse.functionResponses.id`: a response for a call the member never made, or already answered; dropped.", "audit": "streams.request_unrepresentable"}
+     "says": "A filtered function call emits one `streams.response_unrepresentable` row per session with text `function_call from openai_realtime`. Its name and arguments stay off the carrier connection.", "audit": "streams.response_unrepresentable"}
   ],
   "units": {"audio_tokens_in": 100, "audio_tokens_out": 80, "text_tokens_in": 40, "audio_seconds_in": 1, "tool_calls": 1, "per_session": 1}
 }

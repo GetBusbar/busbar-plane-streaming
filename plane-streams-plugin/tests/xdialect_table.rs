@@ -90,8 +90,9 @@ fn the_table_loads_every_document_verified_and_the_case_read() {
     let cases: BTreeSet<&str> = table.cases.keys().map(String::as_str).collect();
     assert_eq!(
         cases,
-        BTreeSet::from(["session", "carrier_live"]),
-        "the carrier/Live case has its own byte-exact audio expectations"
+        BTreeSet::from(["session", "carrier_live", "bridge_realtime", "bridge_live"]),
+        "the carrier/Live case has its own byte-exact audio expectations, and each bridged pair its own case (its caller \
+         reads the frames the bridge writes)"
     );
     let case = &table.cases["session"];
     for (_, caller) in SESSION_DOORS {
@@ -160,10 +161,11 @@ fn every_door_by_every_provider_dialect_is_a_row_and_no_other() {
             "{}: a WebSocket session is a whole row (the runner refuses `stream` for a socket)",
             cell.label()
         );
-        let case = if cell.caller == "twilio_media_streams" && cell.upstream == "gemini_live" {
-            "carrier_live"
-        } else {
-            "session"
+        let case = match (cell.caller.as_str(), cell.upstream.as_str()) {
+            ("twilio_media_streams", "gemini_live") => "carrier_live",
+            ("openai_realtime", "gemini_live") => "bridge_realtime",
+            ("gemini_live", "openai_realtime") => "bridge_live",
+            _ => "session",
         };
         assert_eq!(cell.case, case, "{}: its case", cell.label());
     }
@@ -281,53 +283,60 @@ fn the_dropped_facts_of_the_translated_pair_name_a_documentation_line_and_an_aud
         .expect("a tool call on a telephony session is filtered, and the case says so");
     assert_eq!(tool.doc, "docs/voice.md");
     assert_eq!(tool.audit, "streams.response_unrepresentable");
-    // The bridged pairs drop exactly the tool result: the case answers the call id its own scripted member
-    // issues, which the bridge never asked the caller about (it relays the other dialect's id), so the
-    // answer is a loss with one request row (XD-DEGRADED-CHECK holds the rows to these entries).
-    let socket: BTreeSet<(&str, &str, &str, &str)> = case
-        .dropped
-        .iter()
-        .filter(|d| d.caller != "twilio_media_streams")
-        .map(|d| {
-            (
-                d.fact.as_str(),
-                d.caller.as_str(),
-                d.upstream.as_str(),
-                d.audit.as_str(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        socket,
-        BTreeSet::from([
-            (
-                "tool_result",
-                "openai_realtime",
-                "gemini_live",
-                "streams.request_unrepresentable"
-            ),
-            (
-                "tool_result",
-                "gemini_live",
-                "openai_realtime",
-                "streams.request_unrepresentable"
-            ),
-        ]),
-        "a relayed pair drops nothing this case sends; a bridged pair drops only the unanswerable tool result"
+    // A relayed pair drops nothing its case sends.
+    assert!(
+        case.dropped
+            .iter()
+            .all(|d| d.caller == "twilio_media_streams"),
+        "a relayed pair drops nothing this case sends"
     );
-    assert_eq!(
-        case.units
-            .keys()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            "audio_seconds_in",
-            "audio_tokens_in",
-            "audio_tokens_out",
-            "per_session",
-            "text_tokens_in",
-            "tool_calls",
-        ]),
-        "the one bill every served pair must settle, the session fee (`per_session`) included"
-    );
+    // Each bridged pair drops exactly the tool result: its case answers the call id its own scripted member issues,
+    // which the bridge never asked the caller about (it relays the other dialect's id), so the answer is a loss with
+    // one request row (XD-DEGRADED-CHECK holds the rows to these entries).
+    for (id, caller, upstream) in [
+        ("bridge_realtime", "openai_realtime", "gemini_live"),
+        ("bridge_live", "gemini_live", "openai_realtime"),
+    ] {
+        let bridged: BTreeSet<(&str, &str, &str, &str)> = table.cases[id]
+            .dropped
+            .iter()
+            .map(|d| {
+                (
+                    d.fact.as_str(),
+                    d.caller.as_str(),
+                    d.upstream.as_str(),
+                    d.audit.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            bridged,
+            BTreeSet::from([(
+                "tool_result",
+                caller,
+                upstream,
+                "streams.request_unrepresentable"
+            )]),
+            "{id}: a bridged pair drops only the unanswerable tool result"
+        );
+    }
+    // Every case settles one bill: the provider's usage, the caller's audio, the tool call and the session fee
+    // (`per_session`, the fee unit core counts for a session the far end answered).
+    for (id, case) in &table.cases {
+        assert_eq!(
+            case.units
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "audio_seconds_in",
+                "audio_tokens_in",
+                "audio_tokens_out",
+                "per_session",
+                "text_tokens_in",
+                "tool_calls",
+            ]),
+            "{id}: the one bill every served pair must settle"
+        );
+    }
 }

@@ -11,16 +11,20 @@
 # Realtime events, or to and from Live frames). openai_realtime->gemini_live and gemini_live->openai_realtime are TRANSLATED
 # through the event bridge (docs/voice.md, OpenAI Realtime caller on a Gemini Live member; Gemini Live caller on an OpenAI
 # Realtime member). No row is refused; a refusal would precede both the dial and the client upgrade.
+# CASES: a relayed pair's caller reads the far end's own frames, a bridged pair's the frames the bridge writes (another count,
+# in another order), so each bridged pair has its own case: bridge_realtime (an OpenAI Realtime caller on a Gemini Live member)
+# and bridge_live (a Live caller on an OpenAI Realtime member). The carrier on a Live member is carrier_live; every other row
+# is `session`. Every case bills the same units, the session fee (`per_session`) included.
 # MODE: every row is `whole`. A session is the whole exchange, frames both ways; the runner holds a WebSocket session as a whole
 # row (its events are its frames) and refuses `stream` for a ws caller or far end.
 # `# ...` lines are what the code is expected to do, read from the code. Only the XDIALECT lines of a real run say PASS or FAIL.
 caller	upstream	op	mode	case	expect	refusal	audit
 # openai_realtime door: RELAYED to an OpenAI Realtime member, TRANSLATED to a Gemini Live member
 openai_realtime	openai_realtime	session	whole	session	served	-	-
-openai_realtime	gemini_live	session	whole	session	served	-	-
+openai_realtime	gemini_live	session	whole	bridge_realtime	served	-	-
 # gemini_live door: RELAYED to a Gemini Live member, TRANSLATED to an OpenAI Realtime member
 gemini_live	gemini_live	session	whole	session	served	-	-
-gemini_live	openai_realtime	session	whole	session	served	-	-
+gemini_live	openai_realtime	session	whole	bridge_live	served	-	-
 # The carrier keeps 8 kHz mono µ-law with either provider.
 twilio_media_streams	openai_realtime	session	whole	session	served	-	-
 twilio_media_streams	gemini_live	session	whole	carrier_live	served	-	-
