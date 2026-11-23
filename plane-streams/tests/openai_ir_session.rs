@@ -60,21 +60,43 @@ fn ga_sessions_reconstruct_without_origin_bytes() {
             .expect("schema compiles")
             .validate(input)
             .expect("schema-valid fixture");
-        let frame = serde_json::to_vec(input).expect("JSON");
-        let arena = Bump::new();
-        let mut out = BytesMut::new();
-        if input["type"] == "session.update" {
-            let mut event = openai::read::up(&frame, &arena, pcm()).expect("caller patch");
-            assert!(matches!(event.kind, Up::Configure(_)));
-            event.origin.bytes = &[];
-            openai::write::up(&event, &mut out).expect("write Configure");
-        } else {
-            let mut event = openai::read::down(&frame, &arena, pcm()).expect("session echo");
-            assert!(matches!(event.kind, Down::Ready(_)));
-            event.origin.bytes = &[];
-            openai::write::down(&event, &mut out).expect("write Ready");
-        }
-        assert_eq!(serde_json::from_slice::<Value>(&out).expect("JSON"), *input);
+        assert_reconstruction(input);
+    }
+}
+
+fn assert_reconstruction(input: &Value) {
+    let frame = serde_json::to_vec(input).expect("JSON");
+    let arena = Bump::new();
+    let mut out = BytesMut::new();
+    let before = counts::get(&counts::LITE_READS);
+    if input["type"] == "session.update" {
+        let mut event = openai::read::up(&frame, &arena, pcm()).expect("caller patch");
+        assert!(matches!(event.kind, Up::Configure(_)));
+        event.origin.bytes = &[];
+        openai::write::up(&event, &mut out).expect("write Configure");
+    } else {
+        let mut event = openai::read::down(&frame, &arena, pcm()).expect("session echo");
+        assert!(matches!(event.kind, Down::Ready(_)));
+        event.origin.bytes = &[];
+        openai::write::down(&event, &mut out).expect("write Ready");
+    }
+    assert_eq!(counts::get(&counts::LITE_READS) - before, 1);
+    assert_eq!(serde_json::from_slice::<Value>(&out).expect("JSON"), *input);
+}
+
+#[test]
+fn voice_conformance_sessions_reconstruct_from_the_patch() {
+    for frame in [
+        include_str!("../../testing/voice-conformance/fixtures/openai/session.update.json"),
+        include_str!(
+            "../../testing/voice-conformance/fixtures/openai/session.update.ga_nested.json"
+        ),
+        include_str!(
+            "../../testing/voice-conformance/fixtures/openai/session.update.semantic_vad.json"
+        ),
+        include_str!("../../testing/voice-conformance/fixtures/openai/session.created.json"),
+    ] {
+        assert_reconstruction(&serde_json::from_str(frame).expect("conformance fixture"));
     }
 }
 

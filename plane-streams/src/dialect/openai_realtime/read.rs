@@ -587,7 +587,7 @@ fn members<'f>(
     Some(())
 }
 
-fn supplied<'f, T>(value: &'f Lite<'f>, read: impl FnOnce() -> Option<T>) -> Option<Field<T>> {
+fn supplied<T>(value: &Lite<'_>, read: impl FnOnce() -> Option<T>) -> Option<Field<T>> {
     if matches!(value, Lite::Null) {
         Some(Field::Null)
     } else {
@@ -724,7 +724,9 @@ impl<'f> SessionReader<'f> {
             match name {
                 "type" => {}
                 "rate" if format == super::PCM => {
-                    if field.as_number()?.0? != u64::from(format.rate) {
+                    if !span.first()?.is_ascii_digit()
+                        || field.as_number()?.0? != u64::from(format.rate)
+                    {
                         return None;
                     }
                     self.paths
