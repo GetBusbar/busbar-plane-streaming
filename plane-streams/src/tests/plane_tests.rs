@@ -223,8 +223,24 @@ fn an_upstream_head_names_its_status_and_location() {
         (201, Some("/v1/realtime/calls/rtc_abc"))
     );
     assert_eq!(read_head(&[]), (0, None));
-    assert!(accepted_status(101) && accepted_status(201));
-    assert!(!accepted_status(0) && !accepted_status(404) && !accepted_status(502));
+    assert!(upgrade_accepted(101));
+    assert!(!upgrade_accepted(200));
+    assert!(sdp_accepted(200) && sdp_accepted(201));
+    for status in [0, 100, 102, 199, 300, 404, 502] {
+        assert!(
+            !upgrade_accepted(status) && !sdp_accepted(status),
+            "{status}"
+        );
+    }
+    assert!(!sdp_accepted(101));
+}
+
+#[test]
+fn sdp_descriptions_require_nonempty_utf8_without_rewriting() {
+    assert_eq!(description(b"v=0\r\n"), Some("v=0\r\n"));
+    for invalid in [b"".as_slice(), b" \r\n", b"v=\xff"] {
+        assert_eq!(description(invalid), None);
+    }
 }
 
 /// The verified subject is the identity's `ID_SUBJECT`, and a request with no identity has none.
