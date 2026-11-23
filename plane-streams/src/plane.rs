@@ -909,7 +909,7 @@ impl Streaming {
 
     fn selected_lock(&self, door: Door, entry: &str) -> SessionConfig {
         let mut base = self.cfg.session.clone();
-        base.model = Some(crate::cold::owned(entry));
+        base.model = Some(crate::cold::owned(self.selection.wire_name(entry)));
         if let Some(voice) = self.selection.voice(door) {
             base.voice = Some(crate::cold::owned(voice));
         }
@@ -1219,7 +1219,13 @@ impl Streaming {
             return Ok(());
         }
         if call.pending_offer.is_some() {
-            if from == p::FROM_CORE && flags & p::P_ENTITLE != 0 {
+            if flags & p::P_CLIENT_GONE != 0
+                || (from == p::FROM_CORE && flags & (p::P_ENDING | p::P_EXHAUSTED) != 0)
+            {
+                call.pending_offer = None;
+                call.ended = true;
+                out.put(t::FINISH, &[])?;
+            } else if from == p::FROM_CORE && flags & p::P_ENTITLE != 0 {
                 let offer = call.pending_offer.take().ok_or_else(internal)?;
                 if granted(bytes) {
                     accept_offer(out, &offer)?;
@@ -1685,36 +1691,39 @@ impl Plane for Streaming {
         target: &p::Target<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        let door = match &s.state {
-            State::Live(live) => live.door,
-            State::Call(_) => Door::Sdp,
-            State::Mint(_) => Door::Mint,
-        };
-        let gated = match &s.state {
-            State::Live(live) => live.locked.output_transcription,
-            State::Call(call) => call.locked.output_transcription,
-            State::Mint(_) => false,
+        let (door, session_lock) = match &s.state {
+            State::Live(live) => (live.door, &live.locked),
+            State::Call(call) => (Door::Sdp, &call.locked),
+            State::Mint(mint) => (Door::Mint, &mint.locked),
         };
         // An unstated dialect establishes no transcription capability. Both supported
         // dialects supply output transcripts: OpenAI intrinsically, Gemini by the forced
         // setup setting. A provider unable to honor that setup must refuse the session.
-        if gated && door.provider() != Some(target.dialect.get()) {
+        if session_lock.output_transcription && door.provider() != Some(target.dialect.get()) {
             return Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 "the gated voice session requires a far end with output transcription",
             ));
         }
         require_protocol(door, target.dialect.get())?;
+        if session_lock.model.as_deref() != Some(target.model.get()) {
+            if matches!(&s.state, State::Call(call) if call.grant.is_some()) {
+                return Err(Fail::refused_because(
+                    refused::R_EXPIRED,
+                    reply::TICKET_UNREAD_TEXT,
+                ));
+            }
+            return Err(Fail::refused_because(
+                refused::R_INVALID,
+                "the upstream attempt does not match the selected model",
+            ));
+        }
         match &mut s.state {
             State::Live(live) => {
-                let wire = Some(target.model.get()).filter(|m| !m.is_empty());
-                if let Some(model) = wire {
-                    live.locked.model = Some(crate::cold::owned(model));
-                }
                 live.unit = Some(Unit::open(live.door, live.locked.clone()));
                 live.accepted = false;
                 live.refused_attempt = false;
-                let model = wire.or(live.locked.model.as_deref());
+                let model = live.locked.model.as_deref();
                 let path = dial_target(
                     target.base_path.get(),
                     live.door,
@@ -1738,7 +1747,6 @@ impl Plane for Streaming {
                 }
                 if let Some(grant) = &call.grant {
                     if grant.expires_at <= h.now_s()
-                        || call.locked.model.as_deref() != Some(target.model.get())
                         || grant.target.provider != target.provider.get()
                         || grant.target.upstream != target.upstream.get()
                         || grant.target.base_path != target.base_path.get()
@@ -1748,12 +1756,6 @@ impl Plane for Streaming {
                             reply::TICKET_UNREAD_TEXT,
                         ));
                     }
-                }
-                if call.grant.is_none() {
-                    call.locked = self
-                        .cfg
-                        .wire_session(std::mem::take(&mut call.locked), Some(target.model.get()));
-                    call.unit = Unit::open(Door::Sdp, call.locked.clone());
                 }
                 call.base_path = crate::cold::owned(target.base_path.get());
                 // Exchange 0 is the RTC leg busbar dials, mirroring the browser's accepted leg.
@@ -1771,8 +1773,6 @@ impl Plane for Streaming {
                 if m.stage != MintStage::Upstream {
                     return Err(internal());
                 }
-                let wire = Some(target.model.get()).filter(|model| !model.is_empty());
-                m.locked = self.cfg.wire_session(std::mem::take(&mut m.locked), wire);
                 m.target = Some(reply::MintTarget {
                     provider: crate::cold::owned(target.provider.get()),
                     upstream: crate::cold::owned(target.upstream.get()),
