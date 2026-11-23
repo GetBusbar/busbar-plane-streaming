@@ -970,21 +970,15 @@ impl Streaming {
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
         let random = h.random::<16>().map_err(|_| internal())?;
         let id = reply::call_id(&random);
-        if !lock(&self.calls).record(&id, &subject, Self::now_ms(h)) {
+        let recorded = lock(&self.calls).record(&id, &subject, Self::now_ms(h));
+        if !recorded {
             return Err(Fail::refused_because(
                 refused::R_RATE_LIMITED,
                 reply::CALLS_FULL_TEXT,
             ));
         }
-        out.put_pod_tail(
-            t::RENDEZVOUS,
-            &p::RendezvousRec {
-                exchange: CLIENT_EXCHANGE,
-                flags: p::RV_ACCEPT,
-            },
-            offer.as_bytes(),
-        )?;
-        Ok(Session {
+        // The session owns the reservation before the fallible rendezvous write.
+        let session = Session {
             state: State::Call(Box::new(Call {
                 unit: Unit::open(Door::Sdp, locked.clone()),
                 locked,
@@ -1003,7 +997,16 @@ impl Streaming {
                 ended: false,
                 told: Told::default(),
             })),
-        })
+        };
+        out.put_pod_tail(
+            t::RENDEZVOUS,
+            &p::RendezvousRec {
+                exchange: CLIENT_EXCHANGE,
+                flags: p::RV_ACCEPT,
+            },
+            offer.as_bytes(),
+        )?;
+        Ok(session)
     }
 
     fn open_live(
