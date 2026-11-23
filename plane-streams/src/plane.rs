@@ -855,7 +855,7 @@ impl Open for Streaming {
         Ok(Self {
             log: crate::log_bridge::LogBridge::dispatch(h),
             cfg: read.cfg,
-            calls: std::sync::Arc::new(Mutex::new(Calls::default())),
+            calls: crate::call_registry::open(h).await,
             canonical: read.canonical,
             media,
         })
