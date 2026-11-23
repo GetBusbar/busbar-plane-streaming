@@ -721,6 +721,21 @@ fn a_canonical_bag_converts_nothing() {
 /// Exercise the real request, attempt and caller-update path through the admitted image.
 fn gemini_frames(settings: &[u8], flags: u32, messages: &[&[u8]]) -> Vec<serde_json::Value> {
     use busbar_plugin_abi::plane as p;
+    gemini_messages(
+        settings,
+        flags,
+        p::FROM_CLIENT,
+        messages.iter().map(|frame| (p::P_TEXT, *frame)),
+    )
+}
+
+fn gemini_messages<'a>(
+    settings: &[u8],
+    flags: u32,
+    from: u32,
+    messages: impl IntoIterator<Item = (u32, &'a [u8])>,
+) -> Vec<serde_json::Value> {
+    use busbar_plugin_abi::plane as p;
     use busbar_plugin_test::{PlaneOut, TargetIn};
     let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
     let port = harness
@@ -748,10 +763,15 @@ fn gemini_frames(settings: &[u8], flags: u32, messages: &[&[u8]]) -> Vec<serde_j
     head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
         .expect("status");
     let mut frames = Vec::new();
-    let mut observe = |out: PlaneOut<'_>| {
-        if let PlaneOut::UpMsg { bytes, .. } = out {
+    let mut observe = |out: PlaneOut<'_>| match out {
+        PlaneOut::UpMsg { bytes, .. } if from == p::FROM_CLIENT => {
             frames.push(serde_json::from_slice(bytes).expect("upstream JSON"));
         }
+        PlaneOut::Msg { flags, bytes } if from == p::FROM_UPSTREAM => {
+            assert_eq!(flags, p::MSG_TEXT | p::MSG_FIN);
+            frames.push(serde_json::from_slice(bytes).expect("caller JSON"));
+        }
+        _ => {}
     };
     port.piece(
         &mut session,
@@ -763,19 +783,30 @@ fn gemini_frames(settings: &[u8], flags: u32, messages: &[&[u8]]) -> Vec<serde_j
     )
     .expect("accepted socket");
 
-    for message in messages {
-        port.piece(
-            &mut session,
-            p::FROM_CLIENT,
-            0,
-            p::P_TEXT,
-            message,
-            &mut observe,
-        )
-        .expect("caller update");
+    for (piece_flags, message) in messages {
+        port.piece(&mut session, from, 0, piece_flags, message, &mut observe)
+            .expect("session frame");
     }
     port.end(session, &mut |_| {}).expect("release session");
     frames
+}
+
+#[test]
+fn gemini_text_and_binary_json_relay_as_text_and_non_text_binary_is_skipped() {
+    use busbar_plugin_abi::plane as p;
+    let event = br#"{"usageMetadata":{"promptTokenCount":3,"responseTokenCount":2}}"#;
+    let frames = gemini_messages(
+        SETTINGS,
+        0,
+        p::FROM_UPSTREAM,
+        [
+            (p::P_TEXT, event.as_slice()),
+            (p::P_BINARY, &[0xff][..]),
+            (p::P_BINARY, event.as_slice()),
+        ],
+    );
+    let expected: serde_json::Value = serde_json::from_slice(event).unwrap();
+    assert_eq!(frames, [expected.clone(), expected]);
 }
 
 #[test]
