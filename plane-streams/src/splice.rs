@@ -605,7 +605,8 @@ pub fn splice_into(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Option<bool>
     };
     #[cfg(test)]
     crate::counts::bump(&crate::counts::SPLICE_COPIES);
-    out.reserve(frame.len() + 64);
+    // Only the bytes outside the governed object are certain to survive this rewrite.
+    out.reserve(frame.len() - (end - start));
     out.extend_from_slice(&frame[..start]);
     object(frame, start, &rule.node, rule.proto_names, out)?;
     out.extend_from_slice(&frame[end..]);
