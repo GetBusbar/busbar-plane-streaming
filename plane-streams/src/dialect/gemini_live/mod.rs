@@ -10,6 +10,7 @@
 pub mod read;
 pub mod write;
 
+use crate::codec::ir::usage::IrDuplexUsage;
 use crate::ir::event::Event;
 
 /// A frame's facts and its borrowed same-dialect reconstruction layout.
@@ -33,6 +34,27 @@ pub(crate) struct SourceMime<'f> {
     has_data: bool,
 }
 
+/// A report with native modality/tool/thought breakdowns cannot in general be
+/// reconstructed from the aggregated IR classes after those classes change.
+#[derive(Debug)]
+pub(crate) struct UsageShape {
+    original: IrDuplexUsage,
+    prompt_limit: u64,
+    // A malformed native breakdown can be relayed but cannot constrain a new prompt.
+    cache_detail_count: Option<u64>,
+    editable_input: bool,
+    editable_output: bool,
+    editable_cached: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UsageCount {
+    Prompt,
+    Response,
+    Cached,
+    Total,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Fact<'f> {
     Text,
@@ -46,11 +68,22 @@ pub(crate) enum Fact<'f> {
     Audio,
     AudioMime(SourceMime<'f>),
     Video,
-    VideoMime { has_data: bool },
+    VideoMime {
+        has_data: bool,
+    },
     PartMedia(usize),
     PartMediaMime(usize, bool),
     Model,
-    Instructions,
+    AbsentInstructions,
+    Instructions {
+        joined: &'f str,
+        raw: &'f [u8],
+        first: bool,
+        last: bool,
+    },
+    UsageObject(&'f UsageShape),
+    UsageCount(&'f UsageShape, UsageCount, &'f [u8]),
+    UsageSource(&'f [u8]),
     Voice,
     Modality(usize),
     ToolName(usize),

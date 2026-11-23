@@ -3,7 +3,7 @@
 
 //! Read once into Lite; all payloads and unknown spans borrow the frame/arena.
 
-use super::{Fact, Frame, Piece, SourceMime};
+use super::{Fact, Frame, Piece, SourceMime, UsageCount, UsageShape};
 use crate::codec::ir::codec::peek::Lite;
 use crate::codec::ir::usage::{read_gemini_count, IrDuplexUsage};
 use crate::ir::event::*;
@@ -120,9 +120,69 @@ impl<'f> Node<'f> {
     fn get(self, name: &str) -> Option<Self> {
         self.children()
             .iter()
-            .rfind(|(key, _)| *key == name)
+            .rfind(|(key, _)| field_matches(key, name))
             .map(|(_, node)| *node)
     }
+    // Blob fields follow the native ProtoJSON string rule: any non-string value
+    // other than a single null invalidates the field, even before a later alias.
+    fn blob_string(self, name: &str) -> Option<Option<Self>> {
+        let mut last: Option<Self> = None;
+        for (_, node) in self
+            .children()
+            .iter()
+            .filter(|(key, _)| field_matches(key, name))
+        {
+            let null = matches!(node.value, Lite::Null);
+            if !(null || matches!(node.value, Lite::Str(_)))
+                || last.is_some_and(|previous| null || matches!(previous.value, Lite::Null))
+            {
+                return None;
+            }
+            last = Some(*node);
+        }
+        Some(last.filter(|node| !matches!(node.value, Lite::Null)))
+    }
+    // Dispatch the last spelling of each schema field in source order. Distinct fields
+    // may coexist. A null and a second occurrence are ambiguous to the native decoder.
+    fn fields<const N: usize>(
+        self,
+        names: [&'static str; N],
+    ) -> Option<impl Iterator<Item = (&'static str, Self)>> {
+        let mut selected = [None::<(&'static str, Self)>; N];
+        for (key, node) in self.children() {
+            if let Some(i) = names.iter().position(|name| field_matches(key, name)) {
+                if selected[i].is_some_and(|(_, old)| {
+                    matches!(old.value, Lite::Null) || matches!(node.value, Lite::Null)
+                }) {
+                    return None;
+                }
+                selected[i] = Some((names[i], *node));
+            }
+        }
+        selected.sort_unstable_by_key(|entry| entry.map(|(_, node)| node.offset));
+        Some(
+            selected
+                .into_iter()
+                .flatten()
+                .filter(|(_, node)| !matches!(node.value, Lite::Null)),
+        )
+    }
+}
+
+// Compare a known lowerCamelCase schema field to either ProtoJSON spelling.
+// Unknown names and arbitrary JSON values never pass through a case conversion.
+fn field_matches(wire: &str, name: &str) -> bool {
+    if wire == name {
+        return true;
+    }
+    if !wire.as_bytes().contains(&b'_') {
+        return false;
+    }
+    let mut bytes = wire.bytes();
+    name.bytes().all(|letter| {
+        (!letter.is_ascii_uppercase() || bytes.next() == Some(b'_'))
+            && bytes.next() == Some(letter.to_ascii_lowercase())
+    }) && bytes.next().is_none()
 }
 
 struct Bound<'f> {
@@ -145,23 +205,28 @@ impl<'f> Reader<'f> {
             field,
         });
     }
+    fn bind_open(&mut self, node: Node<'f>, event: usize, field: Fact<'f>) {
+        self.bound.push(Bound {
+            start: node.offset,
+            end: node.offset + 1,
+            event,
+            field,
+        });
+    }
     fn text(&mut self, node: Node<'f>, event: usize, field: Fact<'f>) -> Option<&'f str> {
         let text = node.string()?;
         self.bind(node, event, field);
         Some(text)
     }
     fn chunk(&mut self, node: Node<'f>, event: usize, field: Fact<'f>) -> Option<Chunk<'f>> {
-        let mime = node.get("mimeType")?;
+        let mime = node.blob_string("mimeType")??;
         let text = mime.string()?;
         let rate = crate::codec::ir::media::pcm_rate_parameter(text)?
             .parse::<u32>()
             .ok()
             .filter(|rate| *rate != 0)?;
-        let (payload, has_data) = match node.get("data") {
-            None
-            | Some(Node {
-                value: Lite::Null, ..
-            }) => ("", false),
+        let (payload, has_data) = match node.blob_string("data")? {
+            None => ("", false),
             Some(data) => (self.text(data, event, field)?, true),
         };
         let source = SourceMime {
@@ -185,16 +250,13 @@ impl<'f> Reader<'f> {
         })
     }
     fn media(&mut self, node: Node<'f>, event: usize, part: Option<usize>) -> Option<Blob<'f>> {
-        let mime = node.get("mimeType")?;
+        let mime = node.blob_string("mimeType")??;
         let mime_type = mime.string()?;
         if super::is_audio(mime_type) {
             return None;
         }
-        let payload = match node.get("data") {
-            None
-            | Some(Node {
-                value: Lite::Null, ..
-            }) => None,
+        let payload = match node.blob_string("data")? {
+            None => None,
             Some(data) => Some(Payload::Base64(self.text(
                 data,
                 event,
@@ -272,8 +334,16 @@ impl<'f> Reader<'f> {
         if let Some(array) = node.get("parts") {
             for (_, part) in array.children() {
                 for (key, value) in part.children() {
+                    let canonical = ["text", "inlineData", "functionCall", "functionResponse"]
+                        .into_iter()
+                        .find(|name| field_matches(key, name));
+                    if canonical.is_some_and(|name| {
+                        part.get(name).is_some_and(|n| n.offset != value.offset)
+                    }) {
+                        continue;
+                    }
                     let at = parts.len();
-                    let fact = match *key {
+                    let fact = match canonical.unwrap_or(key) {
                         "text" => Part::Text {
                             text: self.text(*value, index, Fact::PartText(at))?,
                             kind: "text",
@@ -306,6 +376,49 @@ impl<'f> Reader<'f> {
             parts: parts.into_bump_slice(),
             previous_id: Field::Absent,
         })
+    }
+    fn instructions(&mut self, setup: Node<'f>, event: usize) -> Field<&'f str> {
+        let mut paragraphs = ArenaVec::new_in(self.arena);
+        if let Some(parts) = setup.get("systemInstruction").and_then(|n| n.get("parts")) {
+            for (_, part) in parts.children() {
+                if let Some((node, text)) = part.get("text").and_then(|n| Some((n, n.string()?))) {
+                    paragraphs.push((node, text));
+                }
+            }
+        }
+        let joined = match paragraphs.as_slice() {
+            [] => {
+                if setup.raw.first() == Some(&b'{') {
+                    self.bind_open(setup, event, Fact::AbsentInstructions);
+                }
+                return Field::Absent;
+            }
+            [(_, text)] => *text,
+            _ => {
+                let mut joined = bumpalo::collections::String::new_in(self.arena);
+                for (i, (_, text)) in paragraphs.iter().enumerate() {
+                    if i > 0 {
+                        joined.push_str("\n\n");
+                    }
+                    joined.push_str(text);
+                }
+                joined.into_bump_str()
+            }
+        };
+        let len = paragraphs.len();
+        for (i, (node, _)) in paragraphs.into_iter().enumerate() {
+            self.bind(
+                node,
+                event,
+                Fact::Instructions {
+                    joined,
+                    raw: node.raw,
+                    first: i == 0,
+                    last: i + 1 == len,
+                },
+            );
+        }
+        Field::Value(joined)
     }
     fn patch(&mut self, node: Node<'f>, index: usize) -> SessionPatch<'f> {
         let model = node.get("model").map_or(Field::Absent, |n| {
@@ -345,13 +458,7 @@ impl<'f> Reader<'f> {
                 max_output_tokens = Field::Value(RawJson(n.raw));
             }
         }
-        let instructions = node
-            .get("systemInstruction")
-            .and_then(|n| n.get("parts"))
-            .and_then(|n| n.children().first().map(|(_, n)| *n))
-            .and_then(|n| n.get("text"))
-            .and_then(|n| self.text(n, index, Fact::Instructions))
-            .map_or(Field::Absent, Field::Value);
+        let instructions = self.instructions(node, index);
         let turn_detection = node.get("realtimeInputConfig").map_or(Field::Absent, |n| {
             self.bind(n, index, Fact::TurnDetection);
             Field::Value(RawJson(n.raw))
@@ -500,22 +607,22 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
         unknown: ArenaVec::new_in(arena),
     };
     let mut events = ArenaVec::new_in(arena);
-    for (key, node) in root.children() {
-        match *key {
+    for (key, node) in root.fields(["setup", "clientContent", "realtimeInput", "toolResponse"])? {
+        match key {
             "setup" => {
-                let patch = reader.patch(*node, events.len());
+                let patch = reader.patch(node, events.len());
                 events.push(Up::Configure(patch));
             }
             "clientContent" => {
-                for (key, node) in node.children() {
-                    match *key {
+                for (key, node) in node.fields(["turns", "turnComplete"])? {
+                    match key {
                         "turns" => {
                             for (_, turn) in node.children() {
                                 events.push(Up::Item(reader.item(*turn, events.len())?));
                             }
                         }
                         "turnComplete" if matches!(node.value, Lite::Bool(true)) => {
-                            reader.bind(*node, events.len(), Fact::Flag);
+                            reader.bind(node, events.len(), Fact::Flag);
                             events.push(Up::Respond(ResponseCreate {
                                 out_of_band: false,
                                 overrides: None,
@@ -528,12 +635,21 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
                 }
             }
             "realtimeInput" => {
-                for (key, node) in node.children() {
+                for (key, node) in node.fields([
+                    "text",
+                    "audio",
+                    "mediaChunks",
+                    "video",
+                    "activityStart",
+                    "activityEnd",
+                    "audioStreamEnd",
+                    "mediaResolution",
+                ])? {
                     let index = events.len();
-                    match *key {
-                        "text" => events.push(Up::Text(reader.text(*node, index, Fact::Text)?)),
+                    match key {
+                        "text" => events.push(Up::Text(reader.text(node, index, Fact::Text)?)),
                         "audio" => {
-                            events.push(Up::Audio(reader.chunk(*node, index, Fact::Audio)?))
+                            events.push(Up::Audio(reader.chunk(node, index, Fact::Audio)?))
                         }
                         "mediaChunks" => {
                             for (_, blob) in node.children() {
@@ -550,14 +666,14 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
                             }
                         }
                         "video" => {
-                            let video = reader.media(*node, index, None)?;
+                            let video = reader.media(node, index, None)?;
                             video.payload?;
                             events.push(Up::Video(video));
                         }
                         "activityStart" => events.push(Up::ActivityStart),
                         "activityEnd" => events.push(Up::ActivityEnd),
                         "audioStreamEnd" if matches!(node.value, Lite::Bool(true)) => {
-                            reader.bind(*node, index, Fact::Flag);
+                            reader.bind(node, index, Fact::Flag);
                             events.push(Up::AudioStreamEnd);
                         }
                         "mediaResolution" => {
@@ -600,18 +716,39 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
         unknown: ArenaVec::new_in(arena),
     };
     let mut events = ArenaVec::new_in(arena);
-    for (key, node) in root.children() {
+    for (key, node) in root.fields([
+        "setupComplete",
+        "serverContent",
+        "toolCall",
+        "toolCallCancellation",
+        "goAway",
+        "voiceActivity",
+        "sessionResumptionUpdate",
+        "usageMetadata",
+    ])? {
         let index = events.len();
-        match *key {
+        match key {
             "setupComplete" => {
-                let patch = reader.patch(*node, index);
+                let patch = reader.patch(node, index);
                 events.push(Down::Ready(patch));
             }
             "serverContent" => {
-                for (key, node) in node.children() {
+                for (key, node) in node.fields([
+                    "modelTurn",
+                    "inputTranscription",
+                    "interimInputTranscription",
+                    "outputTranscription",
+                    "generationComplete",
+                    "turnComplete",
+                    "interrupted",
+                    "groundingMetadata",
+                    "urlContextMetadata",
+                    "waitingForInput",
+                    "interactionStatus",
+                ])? {
                     let index = events.len();
-                    match *key {
-                        "modelTurn" => events.push(Down::ItemAdded(reader.item(*node, index)?)),
+                    match key {
+                        "modelTurn" => events.push(Down::ItemAdded(reader.item(node, index)?)),
                         "inputTranscription"
                         | "interimInputTranscription"
                         | "outputTranscription" => {
@@ -619,20 +756,20 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
                                 events.push(Down::TranscriptDelta {
                                     position: POSITION,
                                     text: reader.text(text, index, Fact::Text)?,
-                                    input: *key != "outputTranscription",
+                                    input: key != "outputTranscription",
                                 });
                             }
                         }
                         "generationComplete" if matches!(node.value, Lite::Bool(true)) => {
-                            reader.bind(*node, index, Fact::Flag);
+                            reader.bind(node, index, Fact::Flag);
                             events.push(Down::GenerationComplete);
                         }
                         "turnComplete" if matches!(node.value, Lite::Bool(true)) => {
-                            reader.bind(*node, index, Fact::Flag);
+                            reader.bind(node, index, Fact::Flag);
                             events.push(Down::TurnComplete);
                         }
                         "interrupted" if matches!(node.value, Lite::Bool(true)) => {
-                            reader.bind(*node, index, Fact::Flag);
+                            reader.bind(node, index, Fact::Flag);
                             events.push(Down::Interrupted);
                         }
                         "groundingMetadata" => {
@@ -685,68 +822,192 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
                 _ => {}
             },
             "sessionResumptionUpdate" => events.push(Down::Native("sessionResumptionUpdate")),
-            "usageMetadata" => events.push(Down::Usage(usage(node.value)?)),
+            "usageMetadata" => events.push(Down::Usage(reader.usage(node, index)?)),
             _ => {}
         }
     }
     reader.finish(bytes, root, Down::Batch(events.into_bump_slice()))
 }
 
-fn count(node: &Lite<'_>, name: &str) -> Option<u64> {
-    match node.get(name) {
-        None | Some(Lite::Null) => Some(0),
-        Some(n) => read_gemini_count(n),
-    }
+fn count(node: Node<'_>) -> Option<u64> {
+    read_gemini_count(node.value)
 }
-fn split(node: &Lite<'_>, key: &str) -> Option<(u64, u64, u64, u64)> {
-    let mut out = (0u64, 0u64, 0u64, 0u64);
-    let details = match node.get(key) {
-        None | Some(Lite::Null) => return Some(out),
-        Some(Lite::Arr(details)) => details,
-        _ => return None,
-    };
-    for detail in *details {
-        let n = count(detail, "tokenCount")?;
-        out.3 = out.3.saturating_add(n);
-        let modality = detail.str_at("modality");
-        if modality.eq_ignore_ascii_case("AUDIO") {
-            out.0 = out.0.saturating_add(n);
-        } else if modality.eq_ignore_ascii_case("IMAGE") {
-            out.1 = out.1.saturating_add(n);
-        } else if modality.eq_ignore_ascii_case("VIDEO") {
-            out.2 = out.2.saturating_add(n);
-        }
-    }
-    Some(out)
-}
-fn usage(node: &Lite<'_>) -> Option<IrDuplexUsage> {
-    if !matches!(node, Lite::Obj(_)) || node.as_number().is_some() {
+
+// The production projection only exposes the cached scalar. A same-dialect
+// edit must also respect every cache token that the untouched native rows retain.
+fn cache_detail_count(array: Node<'_>) -> Option<u64> {
+    if !matches!(array.value, Lite::Arr(_)) {
         return None;
     }
-    let prompt = split(node, "promptTokensDetails")?;
-    let tool = split(node, "toolUsePromptTokensDetails")?;
-    let response = split(node, "responseTokensDetails")?;
-    let output = count(node, "responseTokenCount")?
-        .max(response.3)
-        .saturating_add(count(node, "thoughtsTokenCount")?);
-    let input = count(node, "promptTokenCount")?
-        .max(prompt.3)
-        .saturating_add(count(node, "toolUsePromptTokenCount")?.max(tool.3))
-        .max(count(node, "totalTokenCount")?.saturating_sub(output));
-    let audio_in = prompt.0.saturating_add(tool.0);
-    let image_in = prompt.1.saturating_add(tool.1);
-    let video_in = prompt.2.saturating_add(tool.2);
-    Some(IrDuplexUsage {
-        audio_in,
-        audio_out: response.0,
-        text_in: input
-            .saturating_sub(audio_in)
-            .saturating_sub(image_in)
-            .saturating_sub(video_in),
-        text_out: output.saturating_sub(response.0),
-        image_in,
-        video_in,
-        cached: count(node, "cachedContentTokenCount")?,
-        floor: false,
+    array.children().iter().try_fold(0u64, |sum, (_, row)| {
+        let (_, tokens) = row.fields(["tokenCount"])?.next()?;
+        sum.checked_add(count(tokens)?)
     })
+}
+
+#[derive(Default)]
+struct TokenDetails {
+    audio: u64,
+    image: u64,
+    video: u64,
+    total: u64,
+}
+
+impl<'f> Reader<'f> {
+    fn detail_counts(&mut self, array: Node<'f>, event: usize) -> Option<TokenDetails> {
+        if !matches!(array.value, Lite::Arr(_)) {
+            return None;
+        }
+        let mut counts = TokenDetails::default();
+        for (_, row) in array.children() {
+            if !matches!(row.value, Lite::Obj(_)) || row.value.as_number().is_some() {
+                return None;
+            }
+            let mut modality = "";
+            let mut tokens = 0;
+            for (key, node) in row.fields(["modality", "tokenCount"])? {
+                match key {
+                    "modality" => modality = node.string().unwrap_or(""),
+                    _ => tokens = count(node)?,
+                }
+                self.bind(node, event, Fact::UsageSource(node.raw));
+            }
+            counts.total = counts.total.saturating_add(tokens);
+            if modality.eq_ignore_ascii_case("AUDIO") {
+                counts.audio = counts.audio.saturating_add(tokens);
+            } else if modality.eq_ignore_ascii_case("IMAGE") {
+                counts.image = counts.image.saturating_add(tokens);
+            } else if modality.eq_ignore_ascii_case("VIDEO") {
+                counts.video = counts.video.saturating_add(tokens);
+            }
+        }
+        Some(counts)
+    }
+
+    fn usage(&mut self, report: Node<'f>, event: usize) -> Option<IrDuplexUsage> {
+        if !matches!(report.value, Lite::Obj(_)) || report.value.as_number().is_some() {
+            return None;
+        }
+        let mut prompt = TokenDetails::default();
+        let mut has_prompt_details = false;
+        let mut tool = TokenDetails::default();
+        let mut response = TokenDetails::default();
+        let (mut prompt_count, mut response_count, mut cached, mut total) =
+            (None, None, None, None);
+        let (mut tool_count, mut thoughts) = (0, 0);
+        let (mut input_breakdown, mut output_breakdown) = (false, false);
+        let mut scalars = ArenaVec::new_in(self.arena);
+        for (key, node) in report.fields([
+            "promptTokenCount",
+            "responseTokenCount",
+            "cachedContentTokenCount",
+            "totalTokenCount",
+            "toolUsePromptTokenCount",
+            "thoughtsTokenCount",
+            "promptTokensDetails",
+            "toolUsePromptTokensDetails",
+            "responseTokensDetails",
+        ])? {
+            let field = match key {
+                "promptTokensDetails" => {
+                    has_prompt_details = true;
+                    input_breakdown = true;
+                    prompt = self.detail_counts(node, event)?;
+                    continue;
+                }
+                "toolUsePromptTokensDetails" => {
+                    input_breakdown = true;
+                    tool = self.detail_counts(node, event)?;
+                    continue;
+                }
+                "responseTokensDetails" => {
+                    output_breakdown = true;
+                    response = self.detail_counts(node, event)?;
+                    continue;
+                }
+                "toolUsePromptTokenCount" => {
+                    input_breakdown = true;
+                    tool_count = count(node)?;
+                    self.bind(node, event, Fact::UsageSource(node.raw));
+                    continue;
+                }
+                "thoughtsTokenCount" => {
+                    output_breakdown = true;
+                    thoughts = count(node)?;
+                    self.bind(node, event, Fact::UsageSource(node.raw));
+                    continue;
+                }
+                "promptTokenCount" => (&mut prompt_count, UsageCount::Prompt),
+                "responseTokenCount" => (&mut response_count, UsageCount::Response),
+                "cachedContentTokenCount" => (&mut cached, UsageCount::Cached),
+                _ => (&mut total, UsageCount::Total),
+            };
+            *field.0 = Some(count(node)?);
+            scalars.push((node, field.1));
+        }
+        let output = response_count
+            .unwrap_or(0)
+            .max(response.total)
+            .saturating_add(thoughts);
+        let tool_tokens = tool_count.max(tool.total);
+        let input = prompt_count
+            .unwrap_or(0)
+            .max(prompt.total)
+            .saturating_add(tool_tokens)
+            .max(total.unwrap_or(0).saturating_sub(output));
+        let audio_in = prompt.audio.saturating_add(tool.audio);
+        let image_in = prompt.image.saturating_add(tool.image);
+        let video_in = prompt.video.saturating_add(tool.video);
+        let original = IrDuplexUsage {
+            audio_in,
+            image_in,
+            video_in,
+            audio_out: response.audio,
+            text_in: input
+                .saturating_sub(audio_in)
+                .saturating_sub(image_in)
+                .saturating_sub(video_in),
+            text_out: output.saturating_sub(response.audio),
+            cached: cached.unwrap_or(0),
+            floor: false,
+        };
+        let consistent_total = total.is_none() || total == input.checked_add(output);
+        // A native prompt scalar and a total both constrain new cache counts.
+        // In a partial report, use only attributed prompt tokens; the old cache
+        // by itself supports a decrease but says nothing about room for growth.
+        let residual_prompt = total.map(|n| n.saturating_sub(output).saturating_sub(tool_tokens));
+        let reported_prompt = prompt_count.or(has_prompt_details.then_some(prompt.total));
+        let prompt_limit = match (reported_prompt, residual_prompt) {
+            (Some(prompt), Some(residual)) => prompt.min(residual),
+            (Some(limit), None) | (None, Some(limit)) => limit,
+            (None, None) => original.cached,
+        };
+        let (cache_detail_count, editable_cached) = match report
+            .fields(["cacheTokensDetails"])
+            .map(|mut fields| fields.next())
+        {
+            Some(None) => (Some(0), cached.is_some()),
+            Some(Some((_, array))) => (cache_detail_count(array), false),
+            None => (None, false),
+        };
+        let shape = self.arena.alloc(UsageShape {
+            original,
+            prompt_limit,
+            cache_detail_count,
+            // With no prompt count or breakdown the native total itself carries
+            // the residual text input. A conflicting explicit prompt is ambiguous.
+            editable_input: !input_breakdown
+                && consistent_total
+                && (prompt_count == Some(input) || (prompt_count.is_none() && total.is_some())),
+            editable_output: !output_breakdown
+                && consistent_total
+                && response_count == Some(output),
+            editable_cached,
+        });
+        self.bind_open(report, event, Fact::UsageObject(shape));
+        for (node, field) in scalars {
+            self.bind(node, event, Fact::UsageCount(shape, field, node.raw));
+        }
+        Some(original)
+    }
 }
