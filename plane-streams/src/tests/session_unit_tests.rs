@@ -7,6 +7,7 @@ use super::*;
 use crate::codec::ir::codec::{OpenAiRealtimeCodec, WireEvent};
 use crate::codec::ir::media::AudioFormat;
 use crate::session::class_counts;
+use crate::tests::session_recording::session_case;
 use bytes::Bytes;
 
 impl<C> SessionUnit<C> {
@@ -51,6 +52,7 @@ fn telephony() -> SessionUnit<OpenAiRealtimeCodec> {
 
 #[test]
 fn the_callers_audio_on_the_telephony_door_reaches_the_far_end() {
+    let _case = session_case!();
     let mut s = telephony();
     let started = s.from_caller(&start("audio/x-mulaw"));
     assert!(started.to_caller.is_empty() && !started.end, "{started:?}");
@@ -67,6 +69,7 @@ fn the_callers_audio_on_the_telephony_door_reaches_the_far_end() {
 
 #[test]
 fn media_for_another_stream_and_unmodelled_events_reach_no_one() {
+    let _case = session_case!();
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
     assert_eq!(s.from_caller(&media("MZ-forged", &[1; 8])), Plan::default());
@@ -80,6 +83,7 @@ fn media_for_another_stream_and_unmodelled_events_reach_no_one() {
 
 #[test]
 fn a_call_in_another_media_format_ends_the_session() {
+    let _case = session_case!();
     let mut s = telephony();
     assert!(s.from_caller(&start("audio/l16")).end);
     assert!(s.ended());
@@ -87,6 +91,7 @@ fn a_call_in_another_media_format_ends_the_session() {
 
 #[test]
 fn model_audio_and_a_barge_in_reach_the_caller_in_the_carriers_envelope() {
+    let _case = session_case!();
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
     let delta = json(serde_json::json!({"type":"response.output_audio.delta",
@@ -158,6 +163,7 @@ fn values(frames: &[Bytes]) -> Vec<serde_json::Value> {
 /// truncates the item at that point, so the model does not believe the caller heard what was cut.
 #[test]
 fn a_barge_in_truncates_the_model_item_at_the_audio_the_carrier_played() {
+    let _case = session_case!();
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
     // 160 µ-law bytes at 8000 Hz mono are 20 ms of audio.
@@ -222,6 +228,7 @@ fn a_barge_in_truncates_the_model_item_at_the_audio_the_carrier_played() {
 /// barge-in after the caller heard all of an item truncates nothing.
 #[test]
 fn a_barge_in_after_the_whole_item_played_truncates_nothing() {
+    let _case = session_case!();
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
     let old = s.from_far_end(&model_audio("it1", 160));
@@ -257,6 +264,7 @@ fn a_barge_in_after_the_whole_item_played_truncates_nothing() {
 /// carrier is still cleared, and the cut item's later audio still never reaches it.
 #[test]
 fn a_barge_in_sends_no_truncate_to_a_far_end_whose_dialect_has_none() {
+    let _case = session_case!();
     let g711 = SessionConfig {
         input_audio_format: Some(AudioFormat::G711Ulaw),
         output_audio_format: Some(AudioFormat::G711Ulaw),
@@ -294,6 +302,7 @@ fn a_barge_in_sends_no_truncate_to_a_far_end_whose_dialect_has_none() {
 /// and relaying tool names or arguments would leak data to the telephony transport.
 #[test]
 fn a_tool_call_on_a_telephony_session_is_filtered_not_relayed() {
+    let _case = session_case!();
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
     let frames = [
@@ -320,6 +329,7 @@ fn a_tool_call_on_a_telephony_session_is_filtered_not_relayed() {
 
 #[test]
 fn a_stop_settles_the_open_turns_counters_once() {
+    let _case = session_case!();
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
 
@@ -340,6 +350,7 @@ fn a_stop_settles_the_open_turns_counters_once() {
 
 #[test]
 fn usage_reports_accumulate_across_turns() {
+    let _case = session_case!();
     let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
     let done = json(
         serde_json::json!({"type":"response.done","response":{"usage":{
@@ -357,6 +368,7 @@ fn usage_reports_accumulate_across_turns() {
 
 #[test]
 fn a_session_past_its_ceiling_is_told_why_and_ends() {
+    let _case = session_case!();
     let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
     let plan = s.close_at_ceiling(2);
     assert!(plan.end);
@@ -379,6 +391,7 @@ fn admitted_milliseconds_meter_as_whole_seconds_rounded_up() {
 
 #[test]
 fn a_stop_settles_the_open_turns_tool_calls_too() {
+    let _case = session_case!();
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
     let _ = s.from_caller(&media("MZ1", &vec![0; 8_000]));
@@ -394,6 +407,7 @@ fn a_stop_settles_the_open_turns_tool_calls_too() {
 
 #[test]
 fn one_full_turn_reports_the_six_classes_the_served_plane_metered() {
+    let _case = session_case!();
     let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
     let pcm = crate::media::base64_encode(&vec![0u8; 48_000]);
     let _ = s.from_caller(&json(
@@ -413,6 +427,7 @@ fn one_full_turn_reports_the_six_classes_the_served_plane_metered() {
 
 #[test]
 fn a_start_with_no_stream_id_refuses_the_call() {
+    let _case = session_case!();
     let mut s = telephony();
     let empty = json(
         serde_json::json!({"event":"start","start":{"streamSid":"","callSid":"CA1",
@@ -429,6 +444,7 @@ fn a_start_with_no_stream_id_refuses_the_call() {
 
 #[test]
 fn a_media_payload_resuming_after_padding_is_refused_and_never_billed() {
+    let _case = session_case!();
     for payload in ["QQ==QQ==".to_string(), "QQ==".repeat(2_000)] {
         let mut s = telephony();
         let _ = s.from_caller(&start("audio/x-mulaw"));
@@ -444,6 +460,7 @@ fn a_media_payload_resuming_after_padding_is_refused_and_never_billed() {
 /// it in a binary message or as a text message would carry it, reads alike, and is relayed whole.
 #[test]
 fn a_frame_is_read_by_its_bytes_whatever_message_carried_it() {
+    let _case = session_case!();
     let usage = json(serde_json::json!({"serverContent": {"turnComplete": true},
         "usageMetadata": {"promptTokenCount": 3, "responseTokenCount": 2}}));
     let mut units = Vec::new();
@@ -491,6 +508,7 @@ fn the_class_indices_name_the_classes_a_turn_counts() {
 /// An unreadable usage report bills the floor.
 #[test]
 fn an_unreadable_usage_report_bills_the_floor() {
+    let _case = session_case!();
     let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
     let report = serde_json::json!({"type":"response.done","response":{"usage":{
         "input_tokens":"1500","output_tokens":9}}});
@@ -519,6 +537,7 @@ fn an_unreadable_usage_report_bills_the_floor() {
 /// the caller receives are byte-identical either way, also for a sid that needs escaping.
 #[test]
 fn twilio_down_escapes_sid_once_per_call() {
+    let _case = session_case!();
     use crate::counts::{get, HEAD_READS, SID_ESCAPES};
     for (sid, sid_json) in [("MZ1", r#""MZ1""#), ("MZ\"q\\1", r#""MZ\"q\\1""#)] {
         let mut s = telephony();
@@ -566,6 +585,7 @@ fn twilio_down_escapes_sid_once_per_call() {
 /// already made to the pump rather than the pump re-reading the append the bridge just wrote.
 #[test]
 fn twilio_up_reads_each_frame_once() {
+    let _case = session_case!();
     use crate::counts::{get, BASE64_LENS, LITE_READS};
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
@@ -592,6 +612,7 @@ fn twilio_up_reads_each_frame_once() {
 /// bridge wrote, including payloads Twilio wrote with JSON escapes (`\/`) and whitespace.
 #[test]
 fn known_append_counts_match_reread() {
+    let _case = session_case!();
     let g711 = SessionConfig {
         input_audio_format: Some(AudioFormat::G711Ulaw),
         output_audio_format: Some(AudioFormat::G711Ulaw),
@@ -662,6 +683,7 @@ fn kinds(frames: &[Bytes]) -> Vec<String> {
 /// configuration, then the turn), and the ceiling holds.
 #[test]
 fn the_callers_own_session_update_carries_the_lock_in_its_place() {
+    let _case = session_case!();
     let mut s = accepted_realtime();
     let update = json(serde_json::json!({"type":"session.update",
         "session":{"type":"realtime","output_modalities":["text"],"instructions":"Answer in one word."}}));
@@ -695,6 +717,7 @@ fn the_callers_own_session_update_carries_the_lock_in_its_place() {
 /// its first frame is preceded by the locked session, and the lock is not told again.
 #[test]
 fn a_caller_that_never_configures_the_session_is_preceded_by_the_lock() {
+    let _case = session_case!();
     let mut s = accepted_realtime();
     let create = json(serde_json::json!({"type":"response.create"}));
     let plan = s.from_caller(&create);
@@ -715,6 +738,7 @@ fn a_caller_that_never_configures_the_session_is_preceded_by_the_lock() {
 /// (its `session.created`) reach the caller and send nothing upstream.
 #[test]
 fn the_far_ends_frames_send_no_lock_upstream() {
+    let _case = session_case!();
     let mut s = accepted_realtime();
     let created = json(serde_json::json!({"type":"session.created","session":{"id":"sess"}}));
     let plan = s.from_far_end(&created);
@@ -726,6 +750,7 @@ fn the_far_ends_frames_send_no_lock_upstream() {
 /// caller, and the frames around it still do.
 #[test]
 fn a_rate_limits_update_never_reaches_the_caller() {
+    let _case = session_case!();
     let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
     let limits = json(
         serde_json::json!({"type":"rate_limits.updated","rate_limits":[
@@ -745,6 +770,7 @@ fn a_rate_limits_update_never_reaches_the_caller() {
 
 #[test]
 fn session_end_frames_belong_to_the_callers_dialect() {
+    let _case = session_case!();
     use crate::codec::ir::codec::gemini::GeminiLiveCodec;
     let mut realtime =
         SessionUnit::open_for(GeminiLiveCodec, SessionConfig::default(), Door::Realtime);

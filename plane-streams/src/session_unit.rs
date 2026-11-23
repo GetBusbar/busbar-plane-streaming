@@ -366,6 +366,7 @@ where
     pub fn from_caller(&mut self, bytes: &[u8]) -> Plan {
         let mut plan = Plan::default();
         plan.end = self.caller_piece_into(bytes, &mut plan);
+        crate::tests::session_recording::unit_step("caller", bytes, &plan, self.units());
         plan
     }
 
@@ -374,6 +375,7 @@ where
     pub fn from_far_end(&mut self, bytes: &[u8]) -> Plan {
         let mut plan = Plan::default();
         self.far_end_piece_into(bytes, &mut plan);
+        crate::tests::session_recording::unit_step("far", bytes, &plan, self.units());
         plan
     }
 
@@ -384,16 +386,24 @@ where
             ..Plan::default()
         };
         self.close_at_ceiling_into(ceiling_secs, &mut plan);
+        crate::tests::session_recording::unit_step(
+            "ceiling",
+            &ceiling_secs.to_le_bytes(),
+            &plan,
+            self.units(),
+        );
         plan
     }
 
     /// The session ends.
     pub fn end(&mut self) -> Plan {
         self.end_session();
-        Plan {
+        let plan = Plan {
             end: true,
             ..Plan::default()
-        }
+        };
+        crate::tests::session_recording::unit_step("end", &[], &plan, self.units());
+        plan
     }
 }
 
