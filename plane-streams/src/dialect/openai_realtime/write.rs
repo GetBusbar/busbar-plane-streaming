@@ -208,10 +208,11 @@ fn render<T>(
         out.extend_from_slice(event.origin.bytes);
         return Some(());
     }
-    if event.unmodeled.iter().any(|member| {
-        !member.path.is_empty()
-            && !nested.is_some_and(|name| member.path.starts_with(&[PathPart::Member(name)]))
-    }) {
+    if !event
+        .unmodeled
+        .iter()
+        .all(|member| writable_path(nested, member.path))
+    {
         return None;
     }
     let start = out.len();
@@ -238,6 +239,28 @@ fn render<T>(
         object.out.truncate(start);
     }
     result
+}
+
+fn writable_path(nested: Option<&str>, path: &[PathPart<'_>]) -> bool {
+    use PathPart::{Index, Member};
+    match path {
+        [] => true,
+        [Member(name)] => Some(*name) == nested,
+        [Member("item"), Member("content"), Index(_)] => nested == Some("item"),
+        [Member("session"), Member("tools"), Index(_)] => nested == Some("session"),
+        _ => {
+            nested == Some("session")
+                && [
+                    super::AUDIO,
+                    super::INPUT,
+                    super::OUTPUT,
+                    super::VOICE,
+                    super::INPUT_FORMAT,
+                    super::OUTPUT_FORMAT,
+                ]
+                .contains(&path)
+        }
+    }
 }
 
 /// Append a caller event, or refuse a variant this dialect cannot represent.
