@@ -232,3 +232,66 @@ fn openai_nested_typed_edits_replace_null_without_duplicate_members() {
     assert_eq!(code, Some("new_code"));
     assert_eq!(client_event_id, Some("new_client"));
 }
+
+#[test]
+fn empty_property_names_survive_optional_fact_reconstruction() {
+    assert_nested_round_trip(
+        &json!({"type":"error","error":{"type":"error","message":"old","":1}}),
+    );
+    assert_nested_round_trip(&json!({"type":"response.created","response":{"":2,"id":null}}));
+}
+
+#[test]
+fn content_extensions_survive_item_edits_and_require_their_slot() {
+    let input = json!({"type":"response.output_item.done","item":{"type":"message","id":"old","extra":3,
+        "content":[{"type":"output_text","text":"hello","extra":{"a":1},"":0}]}});
+    let bytes = serde_json::to_vec(&input).unwrap();
+    let arena = Bump::new();
+    let mut event = openai::read::down(&bytes, &arena, format()).unwrap();
+    event.origin.bytes = &[];
+    let Down::ItemDone(item) = &mut event.kind else {
+        panic!("item facts")
+    };
+    item.id = Some("new");
+    let mut expected = input;
+    expected["item"]["id"] = json!("new");
+    let mut out = BytesMut::new();
+    openai::write::down(&event, &mut out).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), expected);
+
+    let Down::ItemDone(item) = &mut event.kind else {
+        panic!("item facts")
+    };
+    item.parts = &[];
+    let before = out.clone();
+    assert!(openai::write::down(&event, &mut out).is_none());
+    assert_eq!(out, before);
+}
+
+#[test]
+fn item_edits_refuse_colliding_extension_names_atomically() {
+    let bytes = br#"{"type":"response.output_item.done","item":{"type":"message","name":"native","content":[{"type":"output_text","text":"first","transcript":"native"}]}}"#;
+    let arena = Bump::new();
+    let mut event = openai::read::down(bytes, &arena, format()).unwrap();
+    event.origin.bytes = &[];
+    let parts = [event::Part::Text {
+        text: "updated",
+        kind: "output_audio",
+    }];
+    let call = [event::Part::ToolCall(event::ToolCall {
+        call_id: Some("call"),
+        name: Some("tool"),
+        arguments: Some("{}"),
+        structured_arguments: None,
+        done: true,
+    })];
+    let mut out = BytesMut::from(b"prefix".as_slice());
+    for replacement in [&parts[..], &call[..]] {
+        let Down::ItemDone(item) = &mut event.kind else {
+            panic!("item")
+        };
+        item.parts = replacement;
+        assert!(openai::write::down(&event, &mut out).is_none());
+        assert_eq!(&out[..], b"prefix");
+    }
+}
