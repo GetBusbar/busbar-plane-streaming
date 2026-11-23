@@ -172,9 +172,9 @@ fn down_value<'f>(
         return Err(Unrepresentable);
     };
     match events.get(index).ok_or(Unrepresentable)? {
-        Down::TranscriptDelta { text, .. } if matches!(field, Fact::Text) => {
-            Ok(Value::String(text))
-        }
+        Down::TranscriptDelta {
+            text: Some(text), ..
+        } if matches!(field, Fact::Text) => Ok(Value::String(text)),
         Down::Interrupted | Down::GenerationComplete | Down::TurnComplete
             if matches!(field, Fact::Flag) =>
         {

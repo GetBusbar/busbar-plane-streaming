@@ -10,9 +10,9 @@ use crate::ir::event::*;
 use bumpalo::{collections::Vec as ArenaVec, Bump};
 
 #[derive(Clone, Copy)]
-struct Node<'f> {
-    value: &'f Lite<'f>,
-    raw: &'f [u8],
+pub(crate) struct Node<'f> {
+    pub(crate) value: &'f Lite<'f>,
+    pub(crate) raw: &'f [u8],
     offset: usize,
     members: &'f [(&'f str, Node<'f>)],
 }
@@ -57,7 +57,7 @@ fn end(bytes: &[u8], mut at: usize) -> usize {
 }
 
 impl<'f> Node<'f> {
-    fn string(self) -> Option<&'f str> {
+    pub(crate) fn string(self) -> Option<&'f str> {
         match self.value {
             Lite::Str(s) => Some(s.as_ref()),
             _ => None,
@@ -67,7 +67,10 @@ impl<'f> Node<'f> {
         let mut out = ArenaVec::new_in(arena);
         let mut at = 1;
         match self.value {
-            Lite::Obj(values) if self.value.as_number().is_none() => {
+            // Arbitrary-precision numbers use an object inside Lite. Only the
+            // wire delimiter distinguishes that representation from a real object
+            // with a similarly named member.
+            Lite::Obj(values) if self.raw.first() == Some(&b'{') => {
                 for (key, value) in *values {
                     while self.raw[at].is_ascii_whitespace() || self.raw[at] == b',' {
                         at += 1;
@@ -114,10 +117,10 @@ impl<'f> Node<'f> {
         self.members = out.into_bump_slice();
         self
     }
-    fn children(self) -> &'f [(&'f str, Self)] {
+    pub(crate) fn children(self) -> &'f [(&'f str, Self)] {
         self.members
     }
-    fn get(self, name: &str) -> Option<Self> {
+    pub(crate) fn get(self, name: &str) -> Option<Self> {
         self.children()
             .iter()
             .find(|(key, _)| *key == name)
@@ -137,6 +140,26 @@ struct Reader<'f> {
     unknown: ArenaVec<'f, RawMember<'f>>,
 }
 impl<'f> Reader<'f> {
+    fn new(arena: &'f Bump) -> Self {
+        Self {
+            arena,
+            bound: ArenaVec::new_in(arena),
+            unknown: ArenaVec::new_in(arena),
+        }
+    }
+
+    fn transcript(&mut self, node: Node<'f>, index: usize, input: bool) -> Option<Down<'f>> {
+        let text = match node.get("text") {
+            Some(n) => Some(self.text(n, index, Fact::Text)?),
+            None => None,
+        };
+        Some(Down::TranscriptDelta {
+            position: POSITION,
+            text,
+            input,
+        })
+    }
+
     fn bind(&mut self, node: Node<'f>, event: usize, field: Fact) {
         self.bound.push(Bound {
             start: node.offset,
@@ -430,7 +453,7 @@ impl<'f> Reader<'f> {
     }
 }
 
-fn root<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Node<'f>> {
+pub(crate) fn root<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Node<'f>> {
     let value = arena.alloc(Lite::read_in(bytes, arena)?);
     if !matches!(value, Lite::Obj(_)) {
         return None;
@@ -450,11 +473,7 @@ fn root<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Node<'f>> {
 /// Read caller facts in member/turn/part order. Unknown fields remain borrowed.
 pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
     let root = root(bytes, arena)?;
-    let mut reader = Reader {
-        arena,
-        bound: ArenaVec::new_in(arena),
-        unknown: ArenaVec::new_in(arena),
-    };
+    let mut reader = Reader::new(arena);
     let mut events = ArenaVec::new_in(arena);
     for (key, node) in root.children() {
         match *key {
@@ -560,11 +579,7 @@ const POSITION: Position<'static> = Position {
 /// Read server facts without selecting away coexisting usage or VAD messages.
 pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>> {
     let root = root(bytes, arena)?;
-    let mut reader = Reader {
-        arena,
-        bound: ArenaVec::new_in(arena),
-        unknown: ArenaVec::new_in(arena),
-    };
+    let mut reader = Reader::new(arena);
     let mut events = ArenaVec::new_in(arena);
     for (key, node) in root.children() {
         let index = events.len();
@@ -581,12 +596,12 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
                         "inputTranscription"
                         | "interimInputTranscription"
                         | "outputTranscription" => {
-                            if let Some(text) = node.get("text") {
-                                events.push(Down::TranscriptDelta {
-                                    position: POSITION,
-                                    text: reader.text(text, index, Fact::Text)?,
-                                    input: *key != "outputTranscription",
-                                });
+                            if node.get("text").is_some() {
+                                events.push(reader.transcript(
+                                    *node,
+                                    index,
+                                    *key != "outputTranscription",
+                                )?);
                             }
                         }
                         "generationComplete" if matches!(node.value, Lite::Bool(true)) => {
@@ -715,4 +730,19 @@ fn usage(node: &Lite<'_>) -> Option<IrDuplexUsage> {
         cached: count(node, "cachedContentTokenCount")?,
         floor: false,
     })
+}
+
+/// Borrow the same item and call facts for selective socket delivery.
+pub(crate) fn model_item<'f>(node: Node<'f>, arena: &'f Bump) -> Option<Item<'f>> {
+    let mut reader = Reader::new(arena);
+    reader.item(node, 0)
+}
+
+pub(crate) fn function<'f>(node: Node<'f>, arena: &'f Bump) -> Option<ToolCall<'f>> {
+    let mut reader = Reader::new(arena);
+    reader.call(node, 0, None)
+}
+
+pub(crate) fn transcription<'f>(node: Node<'f>, arena: &'f Bump, input: bool) -> Option<Down<'f>> {
+    Reader::new(arena).transcript(node, 0, input)
 }

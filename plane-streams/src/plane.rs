@@ -46,6 +46,7 @@ use crate::codec::ir::codec::OpenAiRealtimeCodec;
 use crate::codec::ir::config::{MaxOutputTokens, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
 use crate::config::StreamsCfg;
+use crate::dialect::output::{Gate, SocketOutput};
 use crate::door::{sideband_call_id, Door};
 use crate::meta;
 use crate::reply;
@@ -202,6 +203,7 @@ fn core_ending(bytes: &[u8]) -> Option<(&'static str, u64)> {
 /// One live duplex session on a socket door.
 #[derive(Debug)]
 struct Live {
+    output: Option<Box<SocketOutput>>,
     drops: crate::ir::seam::Drops,
     door: Door,
     /// The session params, locked at the open (the unit is built per attempt, over the wire model).
@@ -652,6 +654,10 @@ impl Open for Streaming {
             .schema(SETTINGS_SCHEMA)
             .public_url_path("/public_url");
         d.item(t::D_ENDING, &[]);
+        d.item_text(
+            t::D_OUTPUT_CONTENT_TYPE,
+            crate::dialect::output::CONTENT_TYPE,
+        );
         d.item_text(t::D_ROOT_TERM, settings::ROOT_TERM);
         d.errors(reply::ERRORS);
         for door in Door::ALL {
@@ -1032,6 +1038,9 @@ impl Streaming {
         out.put_fact(p::W_STREAM, 1)?;
         Ok(Session {
             state: State::Live(Box::new(Live {
+                output: locked
+                    .output_transcription
+                    .then(|| Box::new(SocketOutput::new(door))),
                 drops: crate::ir::seam::Drops::default(),
                 door,
                 locked,
@@ -1382,34 +1391,7 @@ impl Streaming {
         let message = flags & (p::P_TEXT | p::P_BINARY) != 0;
         match from {
             p::FROM_CORE if flags & p::P_ENDING != 0 => {
-                let ending = core_ending(bytes);
-                if let Some(unit) = live.unit.as_mut() {
-                    if let Some((code, seconds)) = ending {
-                        let mut writer = PieceWriter::new(out, to_far, |o, frame| {
-                            to_client(o, frame)?;
-                            rendered_cut(h);
-                            Ok(())
-                        });
-                        each!(unit, |u| u.close_with_reason_into(
-                            code,
-                            seconds,
-                            &mut writer
-                        ));
-                        writer.result?;
-                    } else {
-                        each!(unit, |u| u.end_session());
-                    }
-                }
-                Self::live_usage(live, out)?;
-                live.ended = true;
-                // For a core-requested close the registered response needs a real
-                // producer END. Core retains the socket through delivery and settlement.
-                if live.committed
-                    && matches!(ending, Some(("server_draining" | "credential_revoked", _)))
-                {
-                    out.put(t::END, &[])?;
-                }
-                out.put(t::FINISH, &[])?;
+                Self::end_live(h, live, core_ending(bytes), out)?;
             }
             // Request/token rate limits cannot represent money. Do not settle the turn or
             // duplicate core's audit, metric and export observations on this notice.
@@ -1422,9 +1404,33 @@ impl Streaming {
                 let Some(unit) = live.unit.as_mut() else {
                     return Ok(());
                 };
-                let mut writer = PieceWriter::new(out, to_far, to_client);
-                let ended = each!(unit, |u| u.caller_piece_into(bytes, &mut writer));
-                writer.result?;
+                let ended = if let Some(output) = &mut live.output {
+                    let frame = match output.caller_message(bytes, flags & p::P_FIN != 0) {
+                        Some(Some(frame)) => frame,
+                        Some(None) => return Ok(()),
+                        None => return Self::end_live(h, live, Some(("policy_blocked", 0)), out),
+                    };
+                    let mut sent = false;
+                    let mut writer = PieceWriter::new(
+                        out,
+                        |o, frame: &[u8]| {
+                            sent = true;
+                            to_far(o, frame)
+                        },
+                        to_client,
+                    );
+                    let ended = each!(unit, |u| u.caller_piece_into(&frame, &mut writer));
+                    writer.result?;
+                    if sent {
+                        output.gate.caller(&frame);
+                    }
+                    ended
+                } else {
+                    let mut writer = PieceWriter::new(out, to_far, to_client);
+                    let ended = each!(unit, |u| u.caller_piece_into(bytes, &mut writer));
+                    writer.result?;
+                    ended
+                };
                 Self::live_usage(live, out)?;
                 if ended {
                     live.ended = true;
@@ -1501,6 +1507,13 @@ impl Streaming {
                 }
                 Self::live_usage(live, out)?;
             }
+            p::FROM_UPSTREAM if message && live.output.is_some() => {
+                if !Self::screen_piece(live, flags, bytes, out)? {
+                    Self::end_live(h, live, Some(("policy_blocked", 0)), out)?;
+                } else {
+                    Self::live_usage(live, out)?;
+                }
+            }
             p::FROM_UPSTREAM if message => {
                 let Some(unit) = live.unit.as_mut() else {
                     return Ok(());
@@ -1509,6 +1522,19 @@ impl Streaming {
                 each!(unit, |u| u.far_end_piece_into(bytes, &mut writer));
                 writer.result?;
                 Self::live_usage(live, out)?;
+            }
+            p::FROM_CORE if flags & p::P_TIMER != 0 && live.output.is_some() => {
+                if let Some(secs) = self.cfg.session_max_secs {
+                    Self::end_live(
+                        h,
+                        live,
+                        Some((
+                            crate::session_pump::SESSION_CEILING_REASON,
+                            u64::from(secs.get()),
+                        )),
+                        out,
+                    )?;
+                }
             }
             p::FROM_CORE if flags & p::P_TIMER != 0 => {
                 if let (Some(secs), Some(unit)) = (self.cfg.session_max_secs, live.unit.as_mut()) {
@@ -1520,6 +1546,12 @@ impl Streaming {
                     live.ended = true;
                     finish(out)?;
                 }
+            }
+            p::FROM_UPSTREAM
+                if flags & (p::P_END | p::P_ERROR) != 0
+                    && live.output.as_deref().is_some_and(SocketOutput::incomplete) =>
+            {
+                Self::end_live(h, live, Some(("policy_blocked", 0)), out)?;
             }
             _ if flags & (p::P_END | p::P_ERROR | p::P_CLIENT_GONE | p::P_EXHAUSTED) != 0 => {
                 if let Some(unit) = live.unit.as_mut() {
@@ -1549,6 +1581,104 @@ impl Streaming {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    // A false result refuses the session. No bytes of a malformed or incomplete
+    // item are written, even on a route that explicitly allows unread media.
+    fn screen_piece(
+        live: &mut Live,
+        flags: u32,
+        bytes: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<bool, Fail> {
+        let unit = live.unit.as_mut().ok_or_else(internal)?;
+        let output = live.output.as_mut().ok_or_else(internal)?;
+        let Some(message) = output.message(bytes, flags & p::P_FIN != 0) else {
+            return Ok(false);
+        };
+        let Some(frame) = message else {
+            return Ok(true);
+        };
+        each!(unit, |u| u.meter_output(&frame));
+        let Some(delivery) = output.gate.read(&frame) else {
+            return Ok(false);
+        };
+        let mut sent = false;
+        {
+            let mut writer = PieceWriter::new(out, to_far, |o, frame| {
+                sent = true;
+                to_client(o, frame)
+            });
+            for frame in &delivery.frames {
+                each!(unit, |u| u.deliver_output(frame, &mut writer));
+            }
+            writer.result?;
+        }
+        if !sent && delivery.checkpoint {
+            // The media-only caller has no transcript event. Screen at a carrier
+            // playback checkpoint without exposing the transcript.
+            let mut writer = PieceWriter::new(out, to_far, |o, frame| {
+                sent = true;
+                to_client(o, frame)
+            });
+            each!(unit, |u| u.output_mark(&mut writer));
+            writer.result?;
+            if !sent {
+                return Ok(false);
+            }
+        }
+        if sent {
+            if !delivery.facts.bytes().is_empty() {
+                out.put(t::OUTPUT, delivery.facts.bytes())?;
+            }
+            if delivery.unread {
+                out.put(t::OUTPUT_UNREAD, &[])?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn end_live(
+        h: &Host,
+        live: &mut Live,
+        reason: Option<(&str, u64)>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        let gated = live.output.take().is_some();
+        live.ended = true;
+        if let Some(unit) = live.unit.as_mut() {
+            if let Some((code, seconds)) = reason {
+                let mut writer = PieceWriter::new(out, to_far, |o, frame| {
+                    // Core screens last words independently of the refused window.
+                    if gated {
+                        let Some(last) = Gate::new(live.door).read(frame) else {
+                            return Ok(());
+                        };
+                        o.put(t::OUTPUT, last.facts.bytes())?;
+                    }
+                    to_client(o, frame)?;
+                    rendered_cut(h);
+                    Ok(())
+                });
+                each!(unit, |u| u.close_with_reason_into(
+                    code,
+                    seconds,
+                    &mut writer
+                ));
+                writer.result?;
+            } else {
+                each!(unit, |u| u.end_session());
+            }
+        }
+        Self::live_usage(live, out)?;
+        live.unit = None;
+        // For a core-requested close the registered response needs a real producer END. Core
+        // retains the socket through delivery and settlement.
+        if live.committed && matches!(reason, Some(("server_draining" | "credential_revoked", _))) {
+            out.put(t::END, &[])?;
+        }
+        out.put(t::FINISH, &[])?;
         Ok(())
     }
 
@@ -1617,6 +1747,9 @@ impl Plane for Streaming {
             State::Live(live) => {
                 let wire = Some(target.model.get()).filter(|m| !m.is_empty());
                 let locked = self.cfg.wire_session(live.locked.clone(), wire);
+                if gated && live.unit.is_some() {
+                    live.output = Some(Box::new(SocketOutput::new(live.door)));
+                }
                 live.unit = Some(Unit::open(live.door, locked));
                 live.accepted = false;
                 live.refused_attempt = false;
@@ -1742,9 +1875,12 @@ impl Plane for Streaming {
             State::Live(mut live) => {
                 if let Some(unit) = live.unit.as_mut() {
                     each!(unit, |u| u.end_session());
+                    live.told = Told::default();
+                    Self::live_usage(&mut live, out).map_err(Fail::from)
+                } else {
+                    // P_ENDING released the unit after settling its final counters.
+                    usage(out, &mut Told::default(), live.told).map_err(Fail::from)
                 }
-                live.told = Told::default();
-                Self::live_usage(&mut live, out).map_err(Fail::from)
             }
             State::Call(mut call) => {
                 each!(&mut call.unit, |u| u.end_session());

@@ -20,15 +20,15 @@
 //! Dialect writers accept only their own format. Chunk identifies the payload form;
 //! AudioFormat is open to another encoding (including future 48 kHz Opus) without
 //! changing Up or Down. There is no Track reader/writer in 1.6.0.
-//!
-//! This file is stacked with STREAMS-P3-S0-PUMP, its first production caller; the
-//! dialect slices add readers/writers without moving the current codec tree.
 
 use crate::codec::ir::usage::IrDuplexUsage;
 
 /// Dialect identity is supplied by the registry, without a dependency on a dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Dialect<'f>(pub &'f str);
+pub struct Dialect<'f>(
+    /// Registry name of the wire dialect.
+    pub &'f str,
+);
 
 /// The original frame, used only by the same-dialect relay optimization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +41,10 @@ pub struct Origin<'f> {
 
 /// A validated JSON value borrowed directly from the source frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RawJson<'f>(pub &'f [u8]);
+pub struct RawJson<'f>(
+    /// Exact bytes of the source value.
+    pub &'f [u8],
+);
 
 /// An unmodeled member and its enclosing object path, including array indices.
 /// Readers validate the span and allocate only the path in the frame's arena.
@@ -197,10 +200,17 @@ pub struct Tool<'f> {
 #[derive(Debug)]
 pub enum Part<'f> {
     /// Text with its source part type (input/output text, for example).
-    Text { text: &'f str, kind: &'f str },
+    Text {
+        /// Decoded text supplied by the source.
+        text: &'f str,
+        /// Source content-part type.
+        kind: &'f str,
+    },
     /// Audio with an optional associated transcript.
     Audio {
+        /// Audio payload and its format.
         chunk: Chunk<'f>,
+        /// Transcript associated with this audio.
         transcript: Option<&'f str>,
     },
     /// Image or video content.
@@ -210,7 +220,12 @@ pub enum Part<'f> {
     /// A function's result.
     ToolResult(ToolResult<'f>),
     /// A named part retained only for the same dialect.
-    Native { kind: &'f str, value: RawJson<'f> },
+    Native {
+        /// Source content-part type.
+        kind: &'f str,
+        /// Original JSON value.
+        value: RawJson<'f>,
+    },
 }
 
 /// A conversation item, not an owned copy of its JSON object.
@@ -318,8 +333,11 @@ pub enum Up<'f> {
     ToolResult(ToolResult<'f>),
     /// Remove unplayed audio from an item.
     Truncate {
+        /// Conversation item identifier.
         item_id: &'f str,
+        /// Index within the item's content.
         content_index: u64,
+        /// Audio position in milliseconds at which playback ends.
         end_ms: u64,
     },
     /// Retrieve a conversation item.
@@ -349,77 +367,112 @@ pub enum Down<'f> {
     Ready(SessionPatch<'f>),
     /// Protocol error with the client's event id, if the source names it.
     Error {
+        /// Provider error category.
         class: Option<&'f str>,
+        /// Protocol error or close code.
         code: Option<&'f str>,
+        /// Error text visible to the caller.
         message: &'f str,
+        /// Caller event that caused the error.
         client_event_id: Option<&'f str>,
     },
     /// Input voice activity begins; Live may supply no timestamp.
-    SpeechStarted { ms: Option<u64> },
+    SpeechStarted {
+        /// Audio offset in milliseconds when supplied.
+        ms: Option<u64>,
+    },
     /// Input voice activity ends.
-    SpeechStopped { ms: Option<u64> },
+    SpeechStopped {
+        /// Audio offset in milliseconds when supplied.
+        ms: Option<u64>,
+    },
     /// Input was committed, with item identity for history bookkeeping.
     Committed {
+        /// Conversation item identifier.
         item_id: Option<&'f str>,
+        /// Preceding conversation item.
         previous_id: Option<&'f str>,
     },
     /// A response starts.
-    RespStart { id: Option<&'f str> },
+    RespStart {
+        /// Response identifier.
+        id: Option<&'f str>,
+    },
     /// A conversation item begins.
     ItemAdded(Item<'f>),
     /// A conversation item completes.
     ItemDone(Item<'f>),
     /// A content part begins.
     PartAdded {
+        /// Response, item and part to which this event belongs.
         position: Position<'f>,
+        /// The content part carried by the event.
         part: Part<'f>,
     },
     /// A content part completes.
     PartDone {
+        /// Response, item and part to which this event belongs.
         position: Position<'f>,
+        /// The content part carried by the event.
         part: Part<'f>,
     },
     /// Output audio in its source format.
     AudioDelta {
+        /// Response, item and part to which this event belongs.
         position: Position<'f>,
+        /// Audio payload and its format.
         chunk: Chunk<'f>,
     },
     /// Output audio for a part is complete.
     AudioDone(Position<'f>),
     /// A transcript delta, distinguished by input/output direction.
     TranscriptDelta {
+        /// Response, item and part to which this event belongs.
         position: Position<'f>,
         /// Absent on input-transcription events containing only log probabilities.
         text: Option<&'f str>,
+        /// Whether this is a transcript of caller input.
         input: bool,
     },
     /// A final transcript, available to hooks as borrowed text.
     TranscriptDone {
+        /// Response, item and part to which this event belongs.
         position: Position<'f>,
+        /// Decoded text supplied by the source.
         text: &'f str,
+        /// Whether this is a transcript of caller input.
         input: bool,
     },
     /// A text delta.
     TextDelta {
+        /// Response, item and part to which this event belongs.
         position: Position<'f>,
+        /// Decoded text supplied by the source.
         text: &'f str,
     },
     /// Final text of a part.
     TextDone {
+        /// Response, item and part to which this event belongs.
         position: Position<'f>,
+        /// Decoded text supplied by the source.
         text: &'f str,
     },
     /// A function call or an argument delta.
     ToolCall {
+        /// Response, item and part to which this event belongs.
         position: Position<'f>,
+        /// Function identity and arguments.
         call: ToolCall<'f>,
     },
     /// Cancel outstanding function calls.
     ToolCancel(&'f [&'f str]),
     /// A response ends, with status/reason kept as source-neutral words.
     RespDone {
+        /// Response identifier.
         id: Option<&'f str>,
+        /// Terminal response status.
         status: Option<&'f str>,
+        /// Provider's stated reason.
         reason: Option<&'f str>,
     },
     /// Provider interrupted the current output.
@@ -431,10 +484,15 @@ pub enum Down<'f> {
     /// Meter facts; settlement timing remains session-owned.
     Usage(IrDuplexUsage),
     /// Advance notice of provider shutdown, as the source duration string.
-    GoAway { time_left: &'f str },
+    GoAway {
+        /// Remaining time in the provider's duration syntax.
+        time_left: &'f str,
+    },
     /// Session ended.
     Closed {
+        /// Protocol error or close code.
         code: Option<u16>,
+        /// Provider's stated reason.
         reason: Option<&'f str>,
     },
     /// A named but unmodeled event from events.tsv.

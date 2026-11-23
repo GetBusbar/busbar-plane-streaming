@@ -789,3 +789,17 @@ fn session_end_frames_belong_to_the_callers_dialect() {
     let mut twilio = SessionUnit::open_for(GeminiLiveCodec, SessionConfig::default(), Door::Twilio);
     assert!(twilio.close_at_ceiling(2).to_caller.is_empty());
 }
+
+#[test]
+fn ungated_native_text_delta_relays_with_only_the_meter_head_read() {
+    use crate::counts::{get, HEAD_READS, LITE_READS};
+    let mut s = accepted_realtime();
+    let delta = br#"{"type":"response.output_text.delta","item_id":"i","delta":"hello"}"#;
+    let head = get(&HEAD_READS);
+    let deep = get(&LITE_READS);
+    let plan = s.from_far_end(delta);
+    assert_eq!(get(&HEAD_READS) - head, 1);
+    assert_eq!(get(&LITE_READS), deep);
+    assert_eq!(plan.to_caller.len(), 1);
+    assert_eq!(plan.to_caller[0].as_ref(), delta.as_slice());
+}

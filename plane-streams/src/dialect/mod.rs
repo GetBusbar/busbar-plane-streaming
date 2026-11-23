@@ -46,3 +46,28 @@ pub(crate) fn note_locked(
     }
     Ok(())
 }
+
+pub mod gemini_live;
+#[path = "gemini_live/output.rs"]
+mod live_output;
+pub mod openai_realtime;
+pub(crate) mod output;
+#[path = "openai_realtime/output.rs"]
+mod realtime_output;
+
+pub(crate) fn ending_frame(
+    door: Door,
+    code: &str,
+    seconds: u64,
+    output: &mut bytes::BytesMut,
+) -> Option<bytes::Bytes> {
+    use crate::codec::ir::codec::{gemini::GeminiLiveCodec, OpenAiRealtimeCodec};
+    use crate::splice::LockedKeys;
+    match door {
+        Door::Twilio | Door::Mint => None,
+        Door::Gemini => GeminiLiveCodec.ceiling_frame_into(code, seconds, output),
+        Door::Realtime | Door::Sideband | Door::Sdp => {
+            OpenAiRealtimeCodec.ceiling_frame_into(code, seconds, output)
+        }
+    }
+}

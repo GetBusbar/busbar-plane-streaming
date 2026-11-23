@@ -96,20 +96,7 @@ pub fn down<'f>(
             Down::ItemDone(output_item(value.only("item").ok()??, arena, true)?),
             &["item"],
         ),
-        "response.output_text.delta" => (
-            Down::TextDelta {
-                position,
-                text: string(value, "delta")?,
-            },
-            &["delta"],
-        ),
-        "response.output_text.done" => (
-            Down::TextDone {
-                position,
-                text: string(value, "text")?,
-            },
-            &["text"],
-        ),
+        "response.output_text.delta" | "response.output_text.done" => text_or_call(value, kind)?,
         "response.output_audio.delta" => (
             Down::AudioDelta {
                 position,
@@ -122,51 +109,11 @@ pub fn down<'f>(
         ),
         "response.output_audio.done" => (Down::AudioDone(position), &[]),
         "response.output_audio_transcript.delta"
-        | "conversation.item.input_audio_transcription.delta" => (
-            Down::TranscriptDelta {
-                position,
-                text: if kind.starts_with("conversation.") {
-                    string(value, "delta")
-                } else {
-                    Some(string(value, "delta")?)
-                },
-                input: kind.starts_with("conversation."),
-            },
-            &["delta"],
-        ),
-        "response.output_audio_transcript.done"
-        | "conversation.item.input_audio_transcription.completed" => (
-            Down::TranscriptDone {
-                position,
-                text: string(value, "transcript")?,
-                input: kind.starts_with("conversation."),
-            },
-            &["transcript"],
-        ),
-        "response.function_call_arguments.delta" | "response.function_call_arguments.done" => (
-            Down::ToolCall {
-                position,
-                call: ToolCall {
-                    call_id: string(value, "call_id"),
-                    name: string(value, "name"),
-                    arguments: string(
-                        value,
-                        if kind.ends_with(".done") {
-                            "arguments"
-                        } else {
-                            "delta"
-                        },
-                    ),
-                    structured_arguments: None,
-                    done: kind.ends_with(".done"),
-                },
-            },
-            if kind.ends_with(".done") {
-                &["call_id", "name", "arguments"]
-            } else {
-                &["call_id", "name", "delta"]
-            },
-        ),
+        | "response.output_audio_transcript.done"
+        | "conversation.item.input_audio_transcription.completed"
+        | "conversation.item.input_audio_transcription.delta"
+        | "response.function_call_arguments.delta"
+        | "response.function_call_arguments.done" => text_or_call(value, kind)?,
         "input_audio_buffer.speech_started" => (
             Down::SpeechStarted {
                 ms: number(value, "audio_start_ms"),
@@ -207,10 +154,94 @@ pub fn down<'f>(
     envelope(frame, arena, value, event, modeled, positioned)
 }
 
+/// The borrowed facts used by both reconstruction and gated item assembly.
+pub(crate) fn text_or_call<'f>(
+    value: &'f Lite<'f>,
+    kind: &str,
+) -> Option<(Down<'f>, &'static [&'static str])> {
+    let position = position(value);
+    let input = kind.starts_with("conversation.");
+    let delta = kind.ends_with(".delta");
+    let result: (Down<'f>, &'static [&'static str]) = if kind.contains("function_call_arguments") {
+        let key = if delta { "delta" } else { "arguments" };
+        (
+            Down::ToolCall {
+                position,
+                call: ToolCall {
+                    call_id: string(value, "call_id"),
+                    name: string(value, "name"),
+                    arguments: string(value, key),
+                    structured_arguments: None,
+                    done: !delta,
+                },
+            },
+            if delta {
+                &["call_id", "name", "delta"]
+            } else {
+                &["call_id", "name", "arguments"]
+            },
+        )
+    } else if kind.contains("transcript") {
+        if delta {
+            let text = string(value, "delta");
+            if !input && text.is_none() {
+                return None;
+            }
+            (
+                Down::TranscriptDelta {
+                    position,
+                    text,
+                    input,
+                },
+                &["delta"],
+            )
+        } else {
+            (
+                Down::TranscriptDone {
+                    position,
+                    text: string(value, "transcript")?,
+                    input,
+                },
+                &["transcript"],
+            )
+        }
+    } else if delta {
+        (
+            Down::TextDelta {
+                position,
+                text: string(value, "delta")?,
+            },
+            &["delta"],
+        )
+    } else {
+        let key = if kind.contains("refusal") {
+            "refusal"
+        } else {
+            "text"
+        };
+        (
+            Down::TextDone {
+                position,
+                text: string(value, key)?,
+            },
+            if key == "refusal" {
+                &["refusal"]
+            } else {
+                &["text"]
+            },
+        )
+    };
+    Some(result)
+}
+
 // A completed item is authoritative: never rebuild its tool arguments from a
 // possibly missing delta. Unsupported or ambiguous content is unreadable, so a
 // gated caller must refuse it rather than project only the readable subset.
-fn output_item<'f>(value: &'f Lite<'f>, arena: &'f Bump, done: bool) -> Option<Item<'f>> {
+pub(crate) fn output_item<'f>(
+    value: &'f Lite<'f>,
+    arena: &'f Bump,
+    done: bool,
+) -> Option<Item<'f>> {
     let Lite::Obj(members) = value else {
         return None;
     };
