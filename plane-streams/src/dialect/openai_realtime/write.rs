@@ -104,7 +104,19 @@ impl Object<'_> {
     }
 
     fn extensions(&mut self, members: &[RawMember<'_>], path: &[PathPart<'_>]) -> Option<()> {
-        for member in members.iter().filter(|m| m.path == path) {
+        self.extensions_except(members, path, None)
+    }
+
+    fn extensions_except(
+        &mut self,
+        members: &[RawMember<'_>],
+        path: &[PathPart<'_>],
+        skip: Option<&str>,
+    ) -> Option<()> {
+        for member in members
+            .iter()
+            .filter(|m| m.path == path && Some(m.name) != skip)
+        {
             self.key(member.name)?;
             self.out.extend_from_slice(member.value.0);
         }
@@ -236,9 +248,7 @@ pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
             Up::Configure(patch) => session(object, patch, event.unmodeled)?,
             Up::Commit | Up::Clear => {}
             Up::Audio(chunk) => {
-                if !audio_format(chunk.format) {
-                    return None;
-                }
+                audio_mime(chunk.format)?;
                 let Payload::Base64(data) = chunk.payload else {
                     return None;
                 };
@@ -344,9 +354,7 @@ pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
                 object.field("transcript", text)?;
             }
             Down::AudioDelta { position, chunk } => {
-                if !audio_format(chunk.format) {
-                    return None;
-                }
+                audio_mime(chunk.format)?;
                 let Payload::Base64(data) = chunk.payload else {
                     return None;
                 };
@@ -393,11 +401,16 @@ pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
     })
 }
 
-fn audio_format(format: AudioFormat<'_>) -> bool {
-    matches!(
-        (format.encoding, format.rate, format.channels),
-        ("pcm_s16le", 24_000, 1) | ("g711_ulaw" | "g711_alaw", 8_000, 1)
-    )
+fn audio_mime(format: AudioFormat<'_>) -> Option<&'static str> {
+    if format == super::PCM {
+        Some("audio/pcm")
+    } else if format == super::PCMU {
+        Some("audio/pcmu")
+    } else if format == super::PCMA {
+        Some("audio/pcma")
+    } else {
+        None
+    }
 }
 
 fn had_member(patch: &SessionPatch<'_>, parent: &[PathPart<'_>], key: &str) -> bool {
@@ -418,85 +431,100 @@ fn session(object: &mut Object<'_>, patch: &SessionPatch<'_>, raw: &[RawMember<'
             o.verbatim(v)
         })?;
         s.setting("tools", patch.tools, |o, declarations| {
-            o.out.extend_from_slice(b"[");
-            for (index, declaration) in declarations.iter().enumerate() {
-                if index != 0 {
-                    o.out.extend_from_slice(b",");
-                }
-                match declaration {
-                    ToolDeclaration::Native(value) => o.verbatim(*value)?,
-                    ToolDeclaration::Function(tool) => o.object(|f| {
-                        if tool.source_path.is_empty()
-                            || had_member(patch, tool.source_path, "type")
-                        {
-                            f.field("type", "function")?;
-                        }
-                        f.field("name", tool.name)?;
-                        if let Some(description) = tool.description {
-                            f.field("description", description)?;
-                        }
-                        if let Some(parameters) = tool.parameters {
-                            f.key("parameters")?;
-                            f.verbatim(parameters)?;
-                        }
-                        if !tool.source_path.is_empty() {
-                            for member in raw.iter().filter(|m| m.path == tool.source_path) {
-                                if member.name != "description" || tool.description.is_none() {
-                                    f.key(member.name)?;
-                                    f.verbatim(member.value)?;
-                                }
-                            }
-                        }
-                        Some(())
-                    })?,
-                }
-            }
-            o.out.extend_from_slice(b"]");
-            Some(())
+            session_tools(o, declarations, patch, raw)
         })?;
-        let input = patch.wire_paths.contains(&super::INPUT)
-            || patch.input_audio != Field::Absent
-            || patch.turn_detection != Field::Absent;
-        let output = patch.wire_paths.contains(&super::OUTPUT)
-            || patch.output_audio != Field::Absent
-            || patch.voice != Field::Absent;
-        if input || output || patch.wire_paths.contains(&super::AUDIO) {
-            s.key("audio")?;
-            s.object(|audio| {
-                if input {
-                    audio.key("input")?;
-                    audio.object(|i| {
-                        i.setting("format", patch.input_audio, |o, fmt| {
-                            session_format(o, fmt, patch, raw, super::INPUT_FORMAT)
-                        })?;
-                        i.setting("turn_detection", patch.turn_detection, |o, v| o.verbatim(v))?;
-                        i.extensions(raw, super::INPUT)
-                    })?;
-                }
-                if output {
-                    audio.key("output")?;
-                    audio.object(|out| {
-                        out.setting("format", patch.output_audio, |o, fmt| {
-                            session_format(o, fmt, patch, raw, super::OUTPUT_FORMAT)
-                        })?;
-                        out.setting("voice", patch.voice, |o, voice| {
-                            if patch.wire_paths.contains(&super::VOICE) {
-                                o.object(|custom| {
-                                    custom.field("id", voice)?;
-                                    custom.extensions(raw, super::VOICE)
-                                })
-                            } else {
-                                o.serial(voice)
-                            }
-                        })?;
-                        out.extensions(raw, super::OUTPUT)
-                    })?;
-                }
-                audio.extensions(raw, super::AUDIO)
-            })?;
-        }
+        session_audio(s, patch, raw)?;
         s.extensions(raw, super::SESSION)
     })
+}
+
+fn session_tools(
+    o: &mut Object<'_>,
+    declarations: &[ToolDeclaration<'_>],
+    patch: &SessionPatch<'_>,
+    raw: &[RawMember<'_>],
+) -> Option<()> {
+    o.out.extend_from_slice(b"[");
+    for (index, declaration) in declarations.iter().enumerate() {
+        if index != 0 {
+            o.out.extend_from_slice(b",");
+        }
+        match declaration {
+            ToolDeclaration::Native(value) => o.verbatim(*value)?,
+            ToolDeclaration::Function(tool) => o.object(|f| {
+                if tool.source_path.is_empty() || had_member(patch, tool.source_path, "type") {
+                    f.field("type", "function")?;
+                }
+                f.field("name", tool.name)?;
+                if let Some(description) = tool.description {
+                    f.field("description", description)?;
+                }
+                if let Some(parameters) = tool.parameters {
+                    f.key("parameters")?;
+                    f.verbatim(parameters)?;
+                }
+                if !tool.source_path.is_empty() {
+                    f.extensions_except(
+                        raw,
+                        tool.source_path,
+                        tool.description.map(|_| "description"),
+                    )?;
+                }
+                Some(())
+            })?,
+        }
+    }
+    o.out.extend_from_slice(b"]");
+    Some(())
+}
+
+fn session_audio(
+    s: &mut Object<'_>,
+    patch: &SessionPatch<'_>,
+    raw: &[RawMember<'_>],
+) -> Option<()> {
+    let input = patch.wire_paths.contains(&super::INPUT)
+        || patch.input_audio != Field::Absent
+        || patch.turn_detection != Field::Absent;
+    let output = patch.wire_paths.contains(&super::OUTPUT)
+        || patch.output_audio != Field::Absent
+        || patch.voice != Field::Absent;
+    if input || output || patch.wire_paths.contains(&super::AUDIO) {
+        s.key("audio")?;
+        s.object(|audio| {
+            if input {
+                audio.key("input")?;
+                audio.object(|i| {
+                    i.setting("format", patch.input_audio, |o, fmt| {
+                        session_format(o, fmt, patch, raw, super::INPUT_FORMAT)
+                    })?;
+                    i.setting("turn_detection", patch.turn_detection, |o, v| o.verbatim(v))?;
+                    i.extensions(raw, super::INPUT)
+                })?;
+            }
+            if output {
+                audio.key("output")?;
+                audio.object(|out| {
+                    out.setting("format", patch.output_audio, |o, fmt| {
+                        session_format(o, fmt, patch, raw, super::OUTPUT_FORMAT)
+                    })?;
+                    out.setting("voice", patch.voice, |o, voice| {
+                        if patch.wire_paths.contains(&super::VOICE) {
+                            o.object(|custom| {
+                                custom.field("id", voice)?;
+                                custom.extensions(raw, super::VOICE)
+                            })
+                        } else {
+                            o.serial(voice)
+                        }
+                    })?;
+                    out.extensions(raw, super::OUTPUT)
+                })?;
+            }
+            audio.extensions(raw, super::AUDIO)
+        })?;
+    }
+    Some(())
 }
 
 fn session_format(
@@ -506,22 +534,16 @@ fn session_format(
     raw: &[RawMember<'_>],
     path: &[PathPart<'_>],
 ) -> Option<()> {
-    if !audio_format(fmt) {
-        return None;
-    }
-    let mime = match fmt.encoding {
-        "pcm_s16le" => "audio/pcm",
-        "g711_ulaw" => "audio/pcmu",
-        "g711_alaw" => "audio/pcma",
-        _ => return None,
-    };
+    let mime = audio_mime(fmt)?;
     object.object(|f| {
         f.field("type", mime)?;
-        if had_member(patch, path, "rate")
-            || (fmt.encoding == "pcm_s16le" && !patch.wire_paths.contains(&path))
-        {
-            f.field("rate", fmt.rate)?;
+        if fmt == super::PCM {
+            if !patch.wire_paths.contains(&path) || had_member(patch, path, "rate") {
+                f.field("rate", fmt.rate)?;
+            }
+            f.extensions_except(raw, path, Some("rate"))
+        } else {
+            f.extensions(raw, path)
         }
-        f.extensions(raw, path)
     })
 }
