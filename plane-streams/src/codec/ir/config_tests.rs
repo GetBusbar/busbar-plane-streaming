@@ -25,11 +25,21 @@ fn audit_ga_limits_and_semantic_default() {
 }
 
 #[test]
-fn a_voice_is_a_bare_name_or_an_id_object() {
-    let named: SessionConfig = serde_json::from_str(r#"{"voice":"marin"}"#).unwrap();
-    let object: SessionConfig = serde_json::from_str(r#"{"voice":{"id":"voice_123"}}"#).unwrap();
-    assert_eq!(named.voice.as_deref(), Some("marin"));
-    assert_eq!(object.voice.as_deref(), Some("voice_123"));
+fn a_voice_keeps_its_name_or_custom_shape() {
+    use serde_json::json;
+
+    for wire in [json!("voice_123"), json!({"id": "voice_123"})] {
+        let cfg: SessionConfig = serde_json::from_value(json!({"voice": wire})).unwrap();
+        assert_eq!(cfg.voice.as_ref().map(Voice::as_str), Some("voice_123"));
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["voice"], wire);
+        assert_eq!(cfg.ga_session()["audio"]["output"]["voice"], wire);
+        let setup = setup_from_session_config(&cfg);
+        let speech = &setup["setup"]["generationConfig"]["speechConfig"];
+        assert_eq!(
+            speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
+            "voice_123",
+        );
+    }
 }
 
 #[test]
