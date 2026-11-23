@@ -176,13 +176,17 @@ where
         session
     }
     /// The session's cumulative units, per class in [`CLASSES`] order: every closed turn's, and
-    /// the open turn's running counts (its uplink audio and the tool calls it opened so far).
+    /// the open turn's as it would settle now (its uplink audio, the tool calls it opened so far and
+    /// the far end's last usage report for it). Core keeps the last amount stated, so a report the
+    /// turn's end has not yet settled (Gemini Live's) is stated as it arrives: a session whose
+    /// caller leaves before the far end ends the turn has its reported tokens on its unit.
     #[must_use]
     pub fn units(&self) -> CumulativeUnits {
         let mut units = self.units;
         let open = self.pump.open_turn();
-        if !open.is_empty() {
-            units.turn_closed(None, open);
+        let report = self.pump.open_report();
+        if !open.is_empty() || report.is_some() {
+            units.turn_closed(report, open);
         }
         units
     }

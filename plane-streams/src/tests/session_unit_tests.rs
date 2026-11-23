@@ -1003,3 +1003,25 @@ fn carrier_audio_crosses_live_in_both_directions_and_only_playout_reaches_the_ph
     assert_eq!(&session.units().0[2..4], &[11, 7]);
     assert!(session.from_far_end(&burst).to_caller.is_empty());
 }
+
+/// A Gemini Live report for a turn the far end has not yet ended is stated with the open turn's
+/// units as it arrives: a caller that leaves before `turnComplete` has the reported tokens on its
+/// unit whatever the last statement core reads. The end settles that report once, not twice.
+#[test]
+fn an_open_gemini_turns_report_is_stated_as_it_arrives_and_settles_once() {
+    let mut s = SessionUnit::open(
+        crate::codec::ir::codec::gemini::GeminiLiveCodec,
+        SessionConfig::default(),
+        false,
+    );
+    let _ = s.from_far_end(
+        br#"{"usageMetadata":{"promptTokenCount":9,"responseTokenCount":5,"totalTokenCount":14}}"#,
+    );
+    assert_eq!(&s.units().0[2..4], &[9, 5], "the open turn's report");
+    let _ = s.from_far_end(
+        br#"{"usageMetadata":{"promptTokenCount":11,"responseTokenCount":7,"totalTokenCount":18}}"#,
+    );
+    assert_eq!(&s.units().0[2..4], &[11, 7], "a later report replaces it");
+    let _ = s.end();
+    assert_eq!(&s.units().0[2..4], &[11, 7], "settled once, not twice");
+}
