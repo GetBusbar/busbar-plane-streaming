@@ -121,9 +121,10 @@ pub struct Blob<'f> {
 }
 
 /// A field distinguishes absence, an explicit null and a value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Field<T> {
     /// A partial patch leaves this setting unchanged.
+    #[default]
     Absent,
     /// The source explicitly clears this setting.
     Null,
@@ -132,7 +133,7 @@ pub enum Field<T> {
 }
 
 /// Borrowed session settings; protocol-specific settings remain raw members.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SessionPatch<'f> {
     /// Model identifier when the protocol permits the caller to supply it.
     pub model: Field<&'f str>,
@@ -149,11 +150,33 @@ pub struct SessionPatch<'f> {
     /// Turn detection configuration; null has independent semantics.
     pub turn_detection: Field<RawJson<'f>>,
     /// Tool declarations, exposed as borrowed names/descriptions/schemas.
-    pub tools: Field<&'f [Tool<'f>]>,
+    pub tools: Field<&'f [ToolDeclaration<'f>]>,
     /// Tool selection policy.
     pub tool_choice: Field<RawJson<'f>>,
     /// Output limit, including protocol-specific unlimited tokens.
     pub max_output_tokens: Field<RawJson<'f>>,
+    /// Source paths whose presence matters to reconstruction, e.g. an empty
+    /// audio object or an explicit rate equal to the format's default.
+    pub wire_paths: &'f [&'f [PathPart<'f>]],
+}
+
+/// A declaration in wire order. Only named functions have callable schema facts.
+#[derive(Debug)]
+pub enum ToolDeclaration<'f> {
+    /// A named function with arguments described by a schema.
+    Function(Tool<'f>),
+    /// A dialect-specific declaration (for example a remote MCP server).
+    Native(RawJson<'f>),
+}
+
+impl<'f> ToolDeclaration<'f> {
+    /// Borrow the function facts when this declaration describes a function.
+    pub fn function(&self) -> Option<&Tool<'f>> {
+        match self {
+            Self::Function(tool) => Some(tool),
+            Self::Native(_) => None,
+        }
+    }
 }
 
 /// A function tool declaration.
@@ -165,6 +188,9 @@ pub struct Tool<'f> {
     pub description: Option<&'f str>,
     /// Borrowed argument schema.
     pub parameters: Option<RawJson<'f>>,
+    /// Original location of this declaration's extension members. Extensions
+    /// follow a retained declaration when the tool list is reordered.
+    pub source_path: &'f [PathPart<'f>],
 }
 
 /// One item part; text and tool content are facts for the output gate.
