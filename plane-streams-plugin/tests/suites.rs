@@ -275,14 +275,8 @@ fn voice_updates(flags: u32, dialect: &str, updates: &[&[u8]]) -> Vec<serde_json
     // Accept the socket so the real unit owes its initial locked setup.
     use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
     let mut head = Reply::new();
-    head.put_pod(
-        gt::H_STATUS,
-        &U32Rec {
-            value: 101,
-            ..U32Rec::ZERO
-        },
-    )
-    .expect("status");
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .expect("status");
     port.piece(
         &mut session,
         p::FROM_UPSTREAM,
