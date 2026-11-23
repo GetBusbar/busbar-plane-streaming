@@ -267,6 +267,7 @@ fn accepted_live(door: Door) -> Live {
     let cfg = StreamsCfg::default();
     let locked = locked_for(door, &cfg, cfg.session.clone(), None);
     Live {
+        drops: crate::ir::seam::Drops::default(),
         door,
         unit: Some(Unit::open(door, locked.clone())),
         locked,
@@ -490,3 +491,6 @@ fn core_ending_accepts_the_original_prefix_and_the_additive_drain_window() {
     record[..4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(core_ending(&record), None);
 }
+
+#[path = "session_fixtures.rs"]
+mod session_fixtures;
