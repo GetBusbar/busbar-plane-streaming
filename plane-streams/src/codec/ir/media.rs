@@ -3,9 +3,25 @@
 
 //! Media: the audio formats a session meters in.
 
+/// Split a media type and its parameters while leaving quoted values intact.
+pub(crate) fn mime_parts(mime: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    mime.split(move |ch: char| {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && quoted {
+            escaped = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        }
+        ch == ';' && !quoted
+    })
+}
+
 /// Read the PCM sample-rate parameter under Gemini’s MIME rules. A missing rate means 16 kHz.
 pub(crate) fn pcm_rate_parameter(mime: &str) -> Option<&str> {
-    let mut parts = mime.split(';');
+    let mut parts = mime_parts(mime);
     if !parts.next()?.trim().eq_ignore_ascii_case("audio/pcm") {
         return None;
     }

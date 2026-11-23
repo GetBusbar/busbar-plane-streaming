@@ -217,7 +217,7 @@ fn gemini_reference_messages_reconstruct() {
 #[test]
 fn gemini_pcm_rate_uses_mime_parameters_and_tracks_converted_audio() {
     let arena = Bump::new();
-    let mime = r#"Audio/PCM; mode=one; RATE = "24000";rate=24000"#;
+    let mime = r#"Audio/PCM; profile="voice;rate=48000;with\"quote"; RATE = "24000";rate=24000"#;
     let source = json!({"realtimeInput":{"audio":{"mimeType":mime,"data":"AA=="}}});
     roundtrip(&source, true);
     let bytes = serde_json::to_vec(&source).unwrap();
@@ -235,7 +235,7 @@ fn gemini_pcm_rate_uses_mime_parameters_and_tracks_converted_audio() {
     gemini_live::write::up(&frame, &mut output).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&output).unwrap(),
-        json!({"realtimeInput":{"audio":{"mimeType":"Audio/PCM; mode=one;rate=16000","data":"AQ=="}}})
+        json!({"realtimeInput":{"audio":{"mimeType":r#"Audio/PCM; profile="voice;rate=48000;with\"quote";rate=16000"#,"data":"AQ=="}}})
     );
 
     for mime in [
@@ -306,4 +306,38 @@ fn gemini_non_audio_blobs_write_the_modeled_type_and_payload() {
     let mut output = bytes::BytesMut::from(&b"prefix"[..]);
     assert!(gemini_live::write::up(&frame, &mut output).is_err());
     assert_eq!(&output[..], b"prefix");
+}
+
+#[test]
+fn empty_gemini_blobs_preserve_their_shape_and_sibling_facts() {
+    for mime in ["audio/pcm;rate=24000", "image/jpeg"] {
+        for null_data in [false, true] {
+            let mut blob = json!({"mimeType":mime, "future":"keep"});
+            if null_data {
+                blob["data"] = Value::Null;
+            }
+            let frame = json!({"realtimeInput":{"mediaChunks":[&blob], "text":"sibling"}});
+            roundtrip(&frame, true);
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            let arena = Bump::new();
+            let typed = gemini_live::read::up(&bytes, &arena).unwrap();
+            let Up::Batch(events) = typed.event.kind else {
+                panic!("expected batch")
+            };
+            assert!(events
+                .iter()
+                .any(|event| matches!(event, Up::Text("sibling"))));
+            if mime.starts_with("audio/") {
+                assert!(events.iter().any(|event| matches!(event, Up::Audio(chunk) if chunk.payload == event::Payload::Base64(""))));
+            } else {
+                assert!(events
+                    .iter()
+                    .any(|event| matches!(event, Up::Video(blob) if blob.payload.is_none())));
+            }
+            roundtrip(
+                &json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":&blob},{"text":"sibling"}]}}}),
+                false,
+            );
+        }
+    }
 }

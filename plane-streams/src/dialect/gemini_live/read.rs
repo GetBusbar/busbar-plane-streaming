@@ -157,9 +157,18 @@ impl<'f> Reader<'f> {
             .parse::<u32>()
             .ok()
             .filter(|rate| *rate != 0)?;
-        let data = node.get("data")?;
-        let payload = self.text(data, event, field)?;
-        let source = SourceMime { text, rate };
+        let (payload, has_data) = match node.get("data") {
+            None
+            | Some(Node {
+                value: Lite::Null, ..
+            }) => ("", false),
+            Some(data) => (self.text(data, event, field)?, true),
+        };
+        let source = SourceMime {
+            text,
+            rate,
+            has_data,
+        };
         let mime_field = match field {
             Fact::Audio => Fact::AudioMime(source),
             Fact::PartAudio(i) => Fact::PartAudioMime(i, source),
@@ -182,12 +191,15 @@ impl<'f> Reader<'f> {
             return None;
         }
         let payload = match node.get("data") {
+            None
+            | Some(Node {
+                value: Lite::Null, ..
+            }) => None,
             Some(data) => Some(Payload::Base64(self.text(
                 data,
                 event,
                 part.map_or(Fact::Video, Fact::PartMedia),
             )?)),
-            None => None,
         };
         let has_data = payload.is_some();
         self.bind(
