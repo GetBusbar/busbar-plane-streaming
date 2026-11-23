@@ -13,7 +13,7 @@
         "cred_script",
         "cred_check"
       ],
-      "destination": "plane-streaming-plugin/tests/voice_composition.rs"
+      "destination": "plane-streams-plugin/tests/voice_composition.rs"
     },
     {
       "family": "metering-lease",
@@ -23,7 +23,7 @@
         "meter_check",
         "meter_expected"
       ],
-      "destination": "plane-streaming-plugin/tests/voice_composition.rs"
+      "destination": "plane-streams-plugin/tests/voice_composition.rs"
     },
     {
       "family": "session-scope",
@@ -32,7 +32,7 @@
         "scope_script",
         "scope_check"
       ],
-      "destination": "plane-streaming-plugin/tests/voice_composition.rs"
+      "destination": "plane-streams-plugin/tests/voice_composition.rs"
     },
     {
       "family": "gemini-live-route",
@@ -41,7 +41,7 @@
         "route_script",
         "route_check"
       ],
-      "destination": "plane-streaming-plugin/tests/voice_composition.rs"
+      "destination": "plane-streams-plugin/tests/voice_composition.rs"
     },
     {
       "family": "provider-dial",
@@ -51,7 +51,7 @@
         "dial_check",
         "dial_one"
       ],
-      "destination": "plane-streaming-plugin/tests/voice_composition.rs"
+      "destination": "plane-streams-plugin/tests/voice_composition.rs"
     },
     {
       "family": "admit-refusal",
@@ -60,7 +60,7 @@
         "admit_script",
         "admit_check"
       ],
-      "destination": "plane-streaming-plugin/tests/voice_composition.rs"
+      "destination": "plane-streams-plugin/tests/voice_composition.rs"
     },
     {
       "family": "route-failover",
@@ -70,7 +70,7 @@
         "fail_check",
         "route_failover"
       ],
-      "destination": "plane-streaming-plugin/tests/voice_composition.rs"
+      "destination": "plane-streams-plugin/tests/voice_composition.rs"
     },
     {
       "family": "audit-record",
@@ -79,7 +79,7 @@
         "audit_script",
         "audit_check"
       ],
-      "destination": "plane-streaming-plugin/tests/voice_composition.rs"
+      "destination": "plane-streams-plugin/tests/voice_composition.rs"
     },
     {
       "family": "exit-terminal",
@@ -88,7 +88,7 @@
         "exit_script",
         "exit_check"
       ],
-      "destination": "plane-streaming-plugin/tests/voice_composition.rs"
+      "destination": "plane-streams-plugin/tests/voice_composition.rs"
     },
     {
       "family": "tool-reply",
@@ -97,33 +97,33 @@
         "tool_script",
         "tool_check"
       ],
-      "destination": "plane-streaming-plugin/tests/voice_composition.rs"
+      "destination": "plane-streams-plugin/tests/voice_composition.rs"
     }
   ],
   "observations": [
     {
       "original": "V1-barge-in-preemption",
-      "destination": "plane-streaming-plugin/tests/voice_observations.rs",
+      "destination": "plane-streams-plugin/tests/voice_observations.rs",
       "classification": "non-gating policy observation, emits observed PASS/FAIL, no policy assert or conformance verdict"
     },
     {
       "original": "V2-turn-budget-enforcement",
-      "destination": "plane-streaming-plugin/tests/voice_observations.rs",
+      "destination": "plane-streams-plugin/tests/voice_observations.rs",
       "classification": "non-gating policy observation, emits observed PASS/FAIL, no policy assert or conformance verdict"
     },
     {
       "original": "V3-metering-lease-settled",
-      "destination": "plane-streaming-plugin/tests/voice_observations.rs",
+      "destination": "plane-streams-plugin/tests/voice_observations.rs",
       "classification": "non-gating policy observation, emits observed PASS/FAIL, no policy assert or conformance verdict"
     },
     {
       "original": "V4-dialect-downscope",
-      "destination": "plane-streaming-plugin/tests/voice_observations.rs",
+      "destination": "plane-streams-plugin/tests/voice_observations.rs",
       "classification": "non-gating policy observation, emits observed PASS/FAIL, no policy assert or conformance verdict"
     },
     {
       "original": "D2-hard-close-on-exhaustion",
-      "destination": "plane-streaming-plugin/tests/voice_observations.rs",
+      "destination": "plane-streams-plugin/tests/voice_observations.rs",
       "classification": "non-gating policy observation, emits observed PASS/FAIL, no policy assert or conformance verdict"
     }
   ],
