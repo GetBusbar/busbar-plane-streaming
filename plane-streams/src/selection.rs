@@ -126,7 +126,7 @@ impl Selection {
         if legacy.is_none() {
             for door in Door::ALL {
                 // A translating door no longer establishes which protocol its provider speaks.
-                if matches!(door, Door::Realtime | Door::Twilio) {
+                if matches!(door, Door::Realtime | Door::Twilio | Door::Gemini) {
                     continue;
                 }
                 if let Some((provider, protocol)) = doors
@@ -264,14 +264,21 @@ impl Selection {
             .map(String::as_str)
     }
     pub(crate) fn can_reach_live(&self) -> bool {
-        Door::ALL.into_iter().any(|door| {
-            self.default_entry(door).is_some()
-                && crate::dialect::speaks(door, GEMINI_LIVE)
-                && self
-                    .models
-                    .values()
-                    .any(|m| m.protocol.as_deref() == Some(GEMINI_LIVE))
-        })
+        // The Live door no longer fixes its member's protocol (it bridges a Realtime member), so
+        // its entry stating none may still be a Live member, as it was when the door fixed it.
+        let unstated = self
+            .default_entry(Door::Gemini)
+            .and_then(|name| self.models.get(name))
+            .is_some_and(|m| m.protocol.is_none());
+        unstated
+            || Door::ALL.into_iter().any(|door| {
+                self.default_entry(door).is_some()
+                    && crate::dialect::speaks(door, GEMINI_LIVE)
+                    && self
+                        .models
+                        .values()
+                        .any(|m| m.protocol.as_deref() == Some(GEMINI_LIVE))
+            })
     }
     pub(crate) fn voice(&self, door: Door) -> Option<&str> {
         self.voices

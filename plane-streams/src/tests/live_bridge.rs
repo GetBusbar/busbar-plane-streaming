@@ -1,0 +1,592 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A Live caller served by a Realtime member (STREAMS-P3-DESIGN.md s2, streams-plane.md s4.3, the
+//! Gemini client and server tables, OpenAI columns): one test per row.
+use super::*;
+use crate::session_unit::Plan;
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+fn bridge(lock: SessionConfig) -> LiveDuplex {
+    LiveDuplex::new(lock, Default::default())
+}
+fn plain() -> LiveDuplex {
+    bridge(SessionConfig {
+        model: Some("gpt-realtime".into()),
+        ..Default::default()
+    })
+}
+/// One frame in the exact bytes given: member order matters to the Live reader.
+fn raw(unit: &mut LiveDuplex, caller: bool, bytes: &[u8]) -> Plan {
+    let mut p = Plan::default();
+    if caller {
+        p.end = unit.caller_piece_into(bytes, &mut p);
+    } else {
+        unit.far_end_piece_into(bytes, &mut p);
+        p.end = unit.closed();
+    }
+    p
+}
+fn send(unit: &mut LiveDuplex, caller: bool, event: Value) -> Plan {
+    raw(unit, caller, &serde_json::to_vec(&event).unwrap())
+}
+fn frames(p: &Plan, caller: bool) -> Vec<Value> {
+    (if caller { &p.to_caller } else { &p.to_far_end })
+        .iter()
+        .map(|b| serde_json::from_slice(b).unwrap())
+        .collect()
+}
+fn audits(p: &Plan) -> usize {
+    busbar_plugin_abi::records::Records::new(&p.audit).count()
+}
+fn says(p: &Plan, text: &str) -> bool {
+    String::from_utf8_lossy(&p.audit).contains(text)
+}
+fn pcm16k(bytes: usize) -> String {
+    base64::engine::general_purpose::STANDARD.encode(vec![0u8; bytes])
+}
+fn updated() -> Value {
+    json!({"type":"session.updated","event_id":"e_up","session":{"type":"realtime"}})
+}
+/// The member takes `setup`: the caller has its `setupComplete`.
+fn ready(u: &mut LiveDuplex, setup: Value) -> Plan {
+    let p = send(u, true, json!({ "setup": setup }));
+    assert_eq!(frames(&p, false)[0]["type"], "session.update");
+    let p = send(u, false, updated());
+    assert_eq!(frames(&p, true)[0], json!({"setupComplete":{}}));
+    p
+}
+fn usage_done(id: &str, status: &str) -> Value {
+    json!({"type":"response.done","event_id":"e_done","response":{"id":id,"object":"realtime.response",
+        "status":status,"output":[],"usage":{"total_tokens":30,"input_tokens":20,"output_tokens":10,
+        "input_token_details":{"text_tokens":5,"audio_tokens":15},
+        "output_token_details":{"text_tokens":4,"audio_tokens":6}}}})
+}
+fn created(id: &str) -> Value {
+    json!({"type":"response.created","event_id":"e_cr","response":{"id":id,"object":"realtime.response","status":"in_progress","output":[]}})
+}
+
+/// setup -> session.update merged under the lock: the caller's modality is carried, its
+/// instructions and tools are cut as on either native door (the operator's instructions stand),
+/// audio is 24 kHz PCM16 both ways, and the caller hears nothing yet.
+#[test]
+fn setup_becomes_one_session_update_merged_under_the_lock() {
+    let mut u = bridge(SessionConfig {
+        model: Some("gpt-realtime".into()),
+        instructions: Some("locked".into()),
+        written: vec!["instructions"],
+        ..Default::default()
+    });
+    assert!(!u.lock_sent());
+    let p = send(
+        &mut u,
+        true,
+        json!({"setup":{"model":"models/gpt-realtime",
+            "generationConfig":{"responseModalities":["AUDIO"]},
+            "systemInstruction":{"parts":[{"text":"the caller's"}]},
+            "tools":[{"functionDeclarations":[{"name":"get_weather","description":"weather",
+                "parameters":{"type":"OBJECT","properties":{"city":{"type":"STRING"}}}}]}]}}),
+    );
+    assert!(p.to_caller.is_empty(), "setupComplete waits for the member");
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 1);
+    let session = &far[0]["session"];
+    assert_eq!(far[0]["type"], "session.update");
+    assert_eq!(session["instructions"], "locked");
+    assert_eq!(session["output_modalities"], json!(["audio"]));
+    assert_eq!(
+        session["audio"]["input"]["format"],
+        json!({"type":"audio/pcm","rate":24000})
+    );
+    assert_eq!(
+        session["audio"]["output"]["format"],
+        json!({"type":"audio/pcm","rate":24000})
+    );
+    assert!(session.get("tools").is_none(), "the caller authors no tool");
+    assert!(session.get("model").is_none(), "the model rides the dial");
+    assert!(u.lock_sent());
+    assert_eq!(audits(&p), 0);
+}
+
+/// The member's own session.created is swallowed; its session.updated answering the setup is
+/// the caller's setupComplete; caller audio sent before it is held, then flushed in order, 16 kHz
+/// widened to 24 kHz and counted in the caller's own format.
+#[test]
+fn session_created_is_swallowed_and_setup_complete_flushes_held_audio() {
+    let mut u = plain();
+    let p = send(
+        &mut u,
+        false,
+        json!({"type":"session.created","event_id":"e0","session":{"type":"realtime"}}),
+    );
+    assert!(p.to_caller.is_empty() && p.to_far_end.is_empty());
+    send(
+        &mut u,
+        true,
+        json!({"setup":{"model":"models/gpt-realtime"}}),
+    );
+    let second = send(
+        &mut u,
+        false,
+        json!({"type":"session.created","event_id":"e1","session":{"type":"realtime"}}),
+    );
+    assert!(
+        second.to_caller.is_empty(),
+        "session.created is never the caller's"
+    );
+    // One second of 16 kHz PCM16 (32 bytes a millisecond).
+    let audio = json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":pcm16k(32_000)}}});
+    let held = send(&mut u, true, audio);
+    assert!(held.to_far_end.is_empty(), "held until the member is ready");
+    assert_eq!(u.units().0[4], 0, "held audio is not yet admitted");
+    let p = send(&mut u, false, updated());
+    assert_eq!(frames(&p, true), [json!({"setupComplete":{}})]);
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 1);
+    assert_eq!(far[0]["type"], "input_audio_buffer.append");
+    let widened = base64::engine::general_purpose::STANDARD
+        .decode(far[0]["audio"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(widened.len(), 48_000, "one second of 24 kHz PCM16");
+    assert_eq!(u.units().0[4], 1, "one second, in the caller's format");
+    let again = send(&mut u, false, updated());
+    assert!(again.to_caller.is_empty(), "one setupComplete per setup");
+}
+
+/// realtimeInput.audio at 16 kHz -> input_audio_buffer.append at 24 kHz, once ready.
+#[test]
+fn realtime_input_audio_is_appended_at_24k() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    let p = send(
+        &mut u,
+        true,
+        json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":pcm16k(320)}}}),
+    );
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 1);
+    let widened = base64::engine::general_purpose::STANDARD
+        .decode(far[0]["audio"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(widened.len(), 480, "10 ms at 24 kHz");
+}
+
+/// activityStart/End -> input_audio_buffer.commit + response.create when the caller signals
+/// activity itself (automatic detection disabled: turn_detection null on the member).
+#[test]
+fn activity_end_commits_and_asks_for_a_response() {
+    let mut u = plain();
+    let p = send(
+        &mut u,
+        true,
+        json!({"setup":{"model":"models/gpt-realtime",
+            "realtimeInputConfig":{"automaticActivityDetection":{"disabled":true}}}}),
+    );
+    let far = frames(&p, false);
+    assert_eq!(
+        far[0]["session"]["audio"]["input"]["turn_detection"],
+        Value::Null
+    );
+    assert!(far[0]["session"]["audio"]["input"]
+        .as_object()
+        .unwrap()
+        .contains_key("turn_detection"));
+    send(&mut u, false, updated());
+    let p = send(&mut u, true, json!({"realtimeInput":{"activityStart":{}}}));
+    assert!(p.to_far_end.is_empty(), "nothing to interrupt");
+    let p = send(&mut u, true, json!({"realtimeInput":{"activityEnd":{}}}));
+    assert_eq!(
+        frames(&p, false),
+        [
+            json!({"type":"input_audio_buffer.commit"}),
+            json!({"type":"response.create"})
+        ]
+    );
+}
+
+/// clientContent turns -> conversation.item.create in order (user text as input_text, model text
+/// as assistant output_text); turnComplete -> response.create.
+#[test]
+fn client_content_becomes_items_then_a_response() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    let p = raw(
+        &mut u,
+        true,
+        br#"{"clientContent":{"turns":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"text":"hello"}]}],"turnComplete":true}}"#,
+    );
+    assert_eq!(
+        frames(&p, false),
+        [
+            json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}),
+            json!({"type":"conversation.item.create","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}}),
+            json!({"type":"response.create"}),
+        ]
+    );
+}
+
+/// The member's function call -> toolCall (metered once, at the member); toolResponse ->
+/// function_call_output + response.create; a response for a call never made is a drop.
+#[test]
+fn tool_calls_and_tool_responses_cross_the_bridge() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    let added = send(
+        &mut u,
+        false,
+        json!({"type":"response.output_item.added","event_id":"e2","response_id":"resp_1","output_index":0,
+            "item":{"id":"item_1","type":"function_call","call_id":"call_1","name":"get_weather","arguments":""}}),
+    );
+    assert!(added.to_caller.is_empty());
+    let done = send(
+        &mut u,
+        false,
+        json!({"type":"response.output_item.done","event_id":"e3","response_id":"resp_1","output_index":0,
+            "item":{"id":"item_1","type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}),
+    );
+    assert_eq!(
+        frames(&done, true),
+        [
+            json!({"toolCall":{"functionCalls":[{"id":"call_1","name":"get_weather","args":{"city":"Paris"}}]}})
+        ]
+    );
+    let end = send(&mut u, false, usage_done("resp_1", "completed"));
+    let end = frames(&end, true);
+    assert_eq!(end.len(), 1);
+    assert!(
+        end[0].get("serverContent").is_none(),
+        "the turn continues with the caller's response"
+    );
+    assert_eq!(end[0]["usageMetadata"]["totalTokenCount"], 30);
+    assert_eq!(u.units().0[5], 1, "one tool call, counted at the member");
+
+    let p = send(
+        &mut u,
+        true,
+        json!({"toolResponse":{"functionResponses":[{"id":"call_1","name":"get_weather","response":{"temp_c":18}}]}}),
+    );
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 2);
+    assert_eq!(far[0]["item"]["type"], "function_call_output");
+    assert_eq!(far[0]["item"]["call_id"], "call_1");
+    assert_eq!(
+        serde_json::from_str::<Value>(far[0]["item"]["output"].as_str().unwrap()).unwrap(),
+        json!({"temp_c":18})
+    );
+    assert_eq!(far[1], json!({"type":"response.create"}));
+
+    let again = send(
+        &mut u,
+        true,
+        json!({"toolResponse":{"functionResponses":[{"id":"call_1","response":{}}]}}),
+    );
+    assert!(again.to_far_end.is_empty(), "answered once");
+    assert_eq!(audits(&again), 1);
+    assert!(says(
+        &again,
+        "toolResponse.functionResponses.id on openai_realtime"
+    ));
+}
+
+/// serverContent synthesized: model audio (24 kHz, passed through), model text, the transcripts
+/// the caller asked for, and the turn's end with its usageMetadata; the turn's usage is billed.
+#[test]
+fn model_output_is_synthesized_as_server_content() {
+    let mut u = plain();
+    ready(
+        &mut u,
+        json!({"model":"models/gpt-realtime","outputAudioTranscription":{}}),
+    );
+    send(&mut u, false, created("resp_2"));
+    let pos = |kind: &str, member: &str, value: &str| {
+        let mut v = json!({"type":kind,"event_id":"e","response_id":"resp_2","item_id":"item_2",
+            "output_index":0,"content_index":0});
+        v[member] = json!(value);
+        v
+    };
+    let audio = send(
+        &mut u,
+        false,
+        pos("response.output_audio.delta", "delta", "AAAA"),
+    );
+    assert_eq!(
+        frames(&audio, true),
+        [
+            json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAA"}}]}}})
+        ]
+    );
+    let text = send(
+        &mut u,
+        false,
+        pos("response.output_text.delta", "delta", "hi"),
+    );
+    assert_eq!(
+        frames(&text, true),
+        [json!({"serverContent":{"modelTurn":{"parts":[{"text":"hi"}]}}})]
+    );
+    let said = send(
+        &mut u,
+        false,
+        pos("response.output_audio_transcript.delta", "delta", "hi"),
+    );
+    assert_eq!(
+        frames(&said, true),
+        [json!({"serverContent":{"outputTranscription":{"text":"hi"}}})]
+    );
+    let heard = send(
+        &mut u,
+        false,
+        json!({"type":"conversation.item.input_audio_transcription.completed","event_id":"e8",
+            "item_id":"item_0","content_index":0,"transcript":"hello"}),
+    );
+    assert_eq!(
+        frames(&heard, true),
+        [json!({"serverContent":{"inputTranscription":{"text":"hello"}}})]
+    );
+    let end = send(&mut u, false, usage_done("resp_2", "completed"));
+    let end = frames(&end, true);
+    assert_eq!(end.len(), 1);
+    assert_eq!(end[0]["serverContent"]["turnComplete"], true);
+    assert_eq!(end[0]["usageMetadata"]["promptTokenCount"], 20);
+    assert_eq!(end[0]["usageMetadata"]["responseTokenCount"], 10);
+    assert_eq!(end[0]["usageMetadata"]["totalTokenCount"], 30);
+    let units = u.units().0;
+    assert_eq!(
+        &units[..4],
+        &[15, 6, 5, 4],
+        "audio in, audio out, text in, text out"
+    );
+}
+
+/// A caller that did not ask for output transcription is not sent one.
+#[test]
+fn output_transcription_is_sent_only_when_asked_for() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_3"));
+    let said = send(
+        &mut u,
+        false,
+        json!({"type":"response.output_audio_transcript.delta","event_id":"e","response_id":"resp_3",
+            "item_id":"i","output_index":0,"content_index":0,"delta":"hi"}),
+    );
+    assert!(said.to_caller.is_empty());
+}
+
+/// The member's detection hears the caller over a response: the caller gets interrupted, and
+/// what the cancelled response still says is not sent.
+#[test]
+fn barge_in_interrupts_and_suppresses_the_cancelled_response() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_4"));
+    let p = send(
+        &mut u,
+        false,
+        json!({"type":"input_audio_buffer.speech_started","event_id":"e","audio_start_ms":100,"item_id":"i"}),
+    );
+    assert_eq!(
+        frames(&p, true),
+        [json!({"serverContent":{"interrupted":true}})]
+    );
+    let late = send(
+        &mut u,
+        false,
+        json!({"type":"response.output_audio.delta","event_id":"e","response_id":"resp_4","item_id":"i",
+            "output_index":0,"content_index":0,"delta":"AAAA"}),
+    );
+    assert!(late.to_caller.is_empty());
+    let end = frames(
+        &send(&mut u, false, usage_done("resp_4", "cancelled")),
+        true,
+    );
+    assert_eq!(end.len(), 1, "no second interruption: {end:?}");
+    assert_eq!(end[0]["serverContent"]["turnComplete"], true);
+}
+
+/// goAway{timeLeft:"0s"} on every cut (budget, ceiling, a refused model), the drain window on a
+/// drain; the member closing before it took the setup (7111), or after its own session limit
+/// (7112), is Live's goAway too.
+#[test]
+fn every_end_is_rendered_as_go_away() {
+    for (code, seconds, left) in [
+        ("budget_exhausted", 0, "0s"),
+        ("invalid_model", 0, "0s"),
+        ("server_draining", 30, "30s"),
+    ] {
+        let mut u = plain();
+        ready(&mut u, json!({"model":"models/gpt-realtime"}));
+        let mut p = Plan::default();
+        u.close_with_reason_into(code, seconds, &mut p);
+        assert_eq!(
+            frames(&p, true),
+            [json!({"goAway":{"timeLeft":left}})],
+            "{code}"
+        );
+        assert!(u.closed());
+    }
+    let mut u = plain();
+    let mut p = Plan::default();
+    u.close_at_ceiling_into(600, &mut p);
+    assert_eq!(frames(&p, true), [json!({"goAway":{"timeLeft":"0s"}})]);
+
+    let mut u = plain();
+    send(
+        &mut u,
+        true,
+        json!({"setup":{"model":"models/gpt-realtime"}}),
+    );
+    let mut p = Plan::default();
+    u.far_closed(&mut p);
+    assert_eq!(frames(&p, true), [json!({"goAway":{"timeLeft":"0s"}})]);
+    assert!(u.closed());
+
+    let mut u = plain();
+    send(
+        &mut u,
+        true,
+        json!({"setup":{"model":"models/gpt-realtime"}}),
+    );
+    let refused = send(
+        &mut u,
+        false,
+        json!({"type":"error","event_id":"e","error":{"type":"invalid_request_error","message":"bad"}}),
+    );
+    assert_eq!(
+        frames(&refused, true),
+        [json!({"goAway":{"timeLeft":"0s"}})]
+    );
+    assert!(refused.end);
+
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    let limit = send(
+        &mut u,
+        false,
+        json!({"type":"error","event_id":"e","error":{"type":"invalid_request_error","code":"session_expired","message":"limit"}}),
+    );
+    assert!(limit.to_caller.is_empty() && audits(&limit) == 0);
+    let mut p = Plan::default();
+    u.far_closed(&mut p);
+    assert_eq!(frames(&p, true), [json!({"goAway":{"timeLeft":"0s"}})]);
+}
+
+/// Each loss raises 7110 and exactly one degraded row per session and path, with the text
+/// `<path> on openai_realtime` (request) or `<path> from openai_realtime` (response).
+#[test]
+fn each_drop_is_audited_once_per_session() {
+    let mut u = plain();
+    let p = send(
+        &mut u,
+        true,
+        json!({"setup":{"model":"models/gpt-realtime","sessionResumption":{},
+            "generationConfig":{"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Kore"}}}}}}),
+    );
+    assert_eq!(audits(&p), 2, "{:?}", String::from_utf8_lossy(&p.audit));
+    assert!(says(&p, "setup.sessionResumption on openai_realtime"));
+    assert!(says(
+        &p,
+        "setup.generationConfig.speechConfig on openai_realtime"
+    ));
+    assert!(frames(&p, false)[0]["session"]["audio"]["output"]
+        .get("voice")
+        .is_none());
+    send(&mut u, false, updated());
+    for i in 0..2 {
+        let p = send(
+            &mut u,
+            true,
+            json!({"realtimeInput":{"video":{"mimeType":"image/jpeg","data":"AAAA"}}}),
+        );
+        assert!(p.to_far_end.is_empty());
+        assert_eq!(audits(&p), usize::from(i == 0));
+        if i == 0 {
+            assert!(says(&p, "realtimeInput.video on openai_realtime"));
+        }
+    }
+    let p = send(
+        &mut u,
+        false,
+        json!({"type":"error","event_id":"e","error":{"type":"invalid_request_error","message":"bad"}}),
+    );
+    assert!(p.to_caller.is_empty(), "Live has no in-band error");
+    assert!(says(&p, "error from openai_realtime"));
+}
+
+/// Caller input before the member is ready is bounded: past `held_events` the session ends with
+/// 7117, rendered as goAway.
+#[test]
+fn held_input_past_its_bound_ends_the_session() {
+    let mut u = LiveDuplex::new(
+        SessionConfig::default(),
+        Limits {
+            held_events: 1,
+            ..Default::default()
+        },
+    );
+    send(&mut u, true, json!({"setup":{"model":"models/m"}}));
+    let audio =
+        json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":pcm16k(32)}}});
+    assert!(!send(&mut u, true, audio.clone()).end);
+    let p = send(&mut u, true, audio);
+    assert!(p.end);
+    assert_eq!(frames(&p, true), [json!({"goAway":{"timeLeft":"0s"}})]);
+}
+
+/// A function call completed by `response.function_call_arguments.done` is told to the caller
+/// then, named from the item that opened it; the item's own end does not tell it again.
+#[test]
+fn a_call_is_told_once_at_its_arguments_end() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_5"));
+    send(
+        &mut u,
+        false,
+        json!({"type":"response.output_item.added","event_id":"e2","response_id":"resp_5","output_index":0,
+            "item":{"id":"item_5","type":"function_call","call_id":"call_5","name":"lookup","arguments":""}}),
+    );
+    let args = send(
+        &mut u,
+        false,
+        json!({"type":"response.function_call_arguments.done","event_id":"e3","response_id":"resp_5",
+            "item_id":"item_5","output_index":0,"call_id":"call_5","arguments":"{\"q\":1}"}),
+    );
+    assert_eq!(
+        frames(&args, true),
+        [json!({"toolCall":{"functionCalls":[{"id":"call_5","name":"lookup","args":{"q":1}}]}})]
+    );
+    let item = send(
+        &mut u,
+        false,
+        json!({"type":"response.output_item.done","event_id":"e4","response_id":"resp_5","output_index":0,
+            "item":{"id":"item_5","type":"function_call","call_id":"call_5","name":"lookup","arguments":"{\"q\":1}"}}),
+    );
+    assert!(item.to_caller.is_empty(), "told once");
+    assert_eq!(u.units().0[5], 1);
+}
+
+/// The member hearing the caller with no response in progress still tells the Live caller to stop
+/// playing what it has: `interrupted`, with nothing suppressed afterwards.
+#[test]
+fn speech_after_the_response_still_interrupts_playback() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    let p = send(
+        &mut u,
+        false,
+        json!({"type":"input_audio_buffer.speech_started","event_id":"e","audio_start_ms":5,"item_id":"i"}),
+    );
+    assert_eq!(
+        frames(&p, true),
+        [json!({"serverContent":{"interrupted":true}})]
+    );
+    send(&mut u, false, created("resp_6"));
+    let audio = send(
+        &mut u,
+        false,
+        json!({"type":"response.output_audio.delta","event_id":"e","response_id":"resp_6","item_id":"i",
+            "output_index":0,"content_index":0,"delta":"AAAA"}),
+    );
+    assert_eq!(frames(&audio, true).len(), 1, "the next response is heard");
+}

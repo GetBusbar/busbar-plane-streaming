@@ -121,6 +121,17 @@ impl Converter {
             encoded: String::new(),
         }
     }
+    /// A Live caller's 16 kHz PCM16 widened to the 24 kHz an OpenAI Realtime far end reads.
+    pub fn widen() -> Self {
+        Self {
+            format: AudioFormat::Pcm16At16k,
+            filter: Resampler::new(pcm::HZ_16K, pcm::HZ_24K),
+            compact: Vec::new(),
+            decoded: Vec::new(),
+            pcm: Vec::new(),
+            encoded: String::new(),
+        }
+    }
     pub fn reset(&mut self) {
         if let Some(filter) = &mut self.filter {
             filter.reset();
@@ -146,7 +157,8 @@ impl Converter {
         };
         DECODER.decode_vec(encoded, &mut self.decoded).ok()?;
         let n = self.decoded.len();
-        if (!up || self.format == AudioFormat::Pcm16) && !n.is_multiple_of(2) {
+        let linear = matches!(self.format, AudioFormat::Pcm16 | AudioFormat::Pcm16At16k);
+        if (!up || linear) && !n.is_multiple_of(2) {
             return None;
         }
         let Some(filter) = self.filter.as_mut() else {
@@ -156,7 +168,7 @@ impl Converter {
         let pcm = &mut self.pcm;
         let fmt = self.format;
         let mut emit = |s: i16| {
-            if up || fmt == AudioFormat::Pcm16 {
+            if up || linear {
                 pcm.extend_from_slice(&s.to_le_bytes());
             } else {
                 pcm.push(if fmt == AudioFormat::G711Ulaw {
@@ -166,7 +178,7 @@ impl Converter {
                 });
             }
         };
-        if up && fmt != AudioFormat::Pcm16 {
+        if up && !linear {
             filter.process(
                 self.decoded.iter().map(|&b| {
                     if fmt == AudioFormat::G711Ulaw {
