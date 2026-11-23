@@ -532,3 +532,61 @@ fn held_input_past_its_bound_ends_the_session() {
     assert!(p.end);
     assert_eq!(frames(&p, true), [json!({"goAway":{"timeLeft":"0s"}})]);
 }
+
+/// A function call completed by `response.function_call_arguments.done` is told to the caller
+/// then, named from the item that opened it; the item's own end does not tell it again.
+#[test]
+fn a_call_is_told_once_at_its_arguments_end() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_5"));
+    send(
+        &mut u,
+        false,
+        json!({"type":"response.output_item.added","event_id":"e2","response_id":"resp_5","output_index":0,
+            "item":{"id":"item_5","type":"function_call","call_id":"call_5","name":"lookup","arguments":""}}),
+    );
+    let args = send(
+        &mut u,
+        false,
+        json!({"type":"response.function_call_arguments.done","event_id":"e3","response_id":"resp_5",
+            "item_id":"item_5","output_index":0,"call_id":"call_5","arguments":"{\"q\":1}"}),
+    );
+    assert_eq!(
+        frames(&args, true),
+        [json!({"toolCall":{"functionCalls":[{"id":"call_5","name":"lookup","args":{"q":1}}]}})]
+    );
+    let item = send(
+        &mut u,
+        false,
+        json!({"type":"response.output_item.done","event_id":"e4","response_id":"resp_5","output_index":0,
+            "item":{"id":"item_5","type":"function_call","call_id":"call_5","name":"lookup","arguments":"{\"q\":1}"}}),
+    );
+    assert!(item.to_caller.is_empty(), "told once");
+    assert_eq!(u.units().0[5], 1);
+}
+
+/// The member hearing the caller with no response in progress still tells the Live caller to stop
+/// playing what it has: `interrupted`, with nothing suppressed afterwards.
+#[test]
+fn speech_after_the_response_still_interrupts_playback() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    let p = send(
+        &mut u,
+        false,
+        json!({"type":"input_audio_buffer.speech_started","event_id":"e","audio_start_ms":5,"item_id":"i"}),
+    );
+    assert_eq!(
+        frames(&p, true),
+        [json!({"serverContent":{"interrupted":true}})]
+    );
+    send(&mut u, false, created("resp_6"));
+    let audio = send(
+        &mut u,
+        false,
+        json!({"type":"response.output_audio.delta","event_id":"e","response_id":"resp_6","item_id":"i",
+            "output_index":0,"content_index":0,"delta":"AAAA"}),
+    );
+    assert_eq!(frames(&audio, true).len(), 1, "the next response is heard");
+}

@@ -21,7 +21,7 @@ use crate::{
     splice::Rule,
 };
 use serde_json::value::RawValue;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The audio both ends of the member's socket carry: 24 kHz PCM16, mono.
 const MEMBER_AUDIO: event::AudioFormat<'static> = event::AudioFormat {
@@ -40,6 +40,11 @@ pub(crate) struct LiveDuplex {
     held: Queue,
     /// The member's open function calls: call id to name.
     calls: BTreeMap<String, String>,
+    /// The member's function calls opened in the response in progress whose arguments have not
+    /// ended: call id to name.
+    named: BTreeMap<String, String>,
+    /// The calls of the response in progress already told to the caller.
+    said: BTreeSet<String>,
     buf: Vec<u8>,
     scratch: Vec<u8>,
     up: Converter,
@@ -92,6 +97,8 @@ impl LiveDuplex {
             drops: Drops::default(),
             held: Queue::default(),
             calls: BTreeMap::new(),
+            named: BTreeMap::new(),
+            said: BTreeSet::new(),
             buf: Vec::new(),
             scratch: Vec::new(),
             up: Converter::widen(),
@@ -472,6 +479,8 @@ impl LiveDuplex {
             // The one event the reader leaves unmodelled that the bridge settles on.
             if let Some((usage, cancelled)) = dial::response_done(bytes) {
                 self.done(usage, cancelled, to)
+            } else if dial::session_updated(bytes) {
+                self.ready(to)
             }
             return;
         };
@@ -479,10 +488,8 @@ impl LiveDuplex {
             Down::Ready(_) => {
                 // The member's own `session.created` is swallowed; its answer to the caller's
                 // setup is the caller's `setupComplete`.
-                if e.wire_kind == "session.updated" && self.phase == Phase::Configuring {
-                    self.phase = Phase::Ready;
-                    to.caller(serve::SETUP_COMPLETE);
-                    self.flush(to)
+                if e.wire_kind == "session.updated" {
+                    self.ready(to)
                 }
             }
             Down::Error { code, message, .. } => {
@@ -502,14 +509,23 @@ impl LiveDuplex {
                 self.tooled = false;
             }
             Down::SpeechStarted { .. } => {
-                // The member's detection heard the caller over its response and cancels it.
-                if self.active && !self.suppress {
-                    self.interrupt(to)
+                // The member's detection heard the caller: Live tells its caller to stop playing
+                // the model whether or not a response is still being generated, and what a
+                // response in progress still says is not sent (the member cancels it).
+                if !self.suppress {
+                    to.caller(serve::INTERRUPTED);
+                    self.suppress = self.active;
                 }
             }
             Down::ItemAdded(item) => {
-                if item.parts.iter().any(|p| matches!(p, Part::ToolCall(_))) {
-                    self.turn.open_tool_call();
+                self.active = true;
+                for part in item.parts {
+                    if let Part::ToolCall(call) = part {
+                        self.turn.open_tool_call();
+                        if let (Some(id), Some(name)) = (call.call_id, call.name) {
+                            self.named.insert(id.into(), name.into());
+                        }
+                    }
                 }
             }
             Down::ItemDone(item) => {
@@ -519,13 +535,19 @@ impl LiveDuplex {
                     }
                 }
             }
+            // The arguments' end completes the call; the item's end may follow.
+            Down::ToolCall { call, .. } if call.done => self.call(call, to),
             _ if self.suppress => {}
             Down::AudioDelta { chunk, .. } => {
+                self.active = true;
                 if let Payload::Base64(data) = chunk.payload {
                     serve::audio(data, &mut self.buf, to)
                 }
             }
-            Down::TextDelta { text, .. } => serve::text(text, &mut self.buf, to),
+            Down::TextDelta { text, .. } => {
+                self.active = true;
+                serve::text(text, &mut self.buf, to)
+            }
             Down::TranscriptDelta {
                 text: Some(text),
                 input,
@@ -548,11 +570,26 @@ impl LiveDuplex {
             _ => {}
         }
     }
+    /// The member answered the caller's setup: the caller has its `setupComplete`, then what it
+    /// sent meanwhile is applied in order.
+    fn ready(&mut self, to: &mut dyn Carry) {
+        if self.phase == Phase::Configuring {
+            self.phase = Phase::Ready;
+            to.caller(serve::SETUP_COMPLETE);
+            self.flush(to)
+        }
+    }
+    /// A completed function call of the member, told to the caller once whichever of its
+    /// arguments' end and its item's end comes first.
     fn call(&mut self, c: &event::ToolCall<'_>, to: &mut dyn Carry) {
-        let (Some(id), Some(name)) = (c.call_id, c.name) else {
+        let Some(id) = c.call_id else {
             return;
         };
-        if self.suppress {
+        let stored = self.named.remove(id);
+        let Some(name) = c.name.or(stored.as_deref()) else {
+            return;
+        };
+        if self.suppress || !self.said.insert(id.into()) {
             return;
         }
         if !self.calls.contains_key(id) && self.calls.len() >= self.limits.calls {
@@ -588,6 +625,8 @@ impl LiveDuplex {
         self.active = false;
         self.suppress = false;
         self.tooled = false;
+        self.named.clear();
+        self.said.clear();
     }
 }
 
