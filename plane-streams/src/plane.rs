@@ -434,6 +434,12 @@ fn forward_call(out: &mut impl Writer, member: Option<&str>) -> Result<(), Full>
     Ok(())
 }
 
+/// The native relay emits JSON events as text. Binary transport messages can carry that
+/// same UTF-8 JSON, but arbitrary binary data cannot be written as a text message.
+fn provider_text(flags: u32, frame: &[u8]) -> bool {
+    flags & p::P_BINARY == 0 || std::str::from_utf8(frame).is_ok()
+}
+
 /// One whole answer: status, content type and a body, then END.
 fn respond(
     out: &mut impl Writer,
@@ -1487,7 +1493,9 @@ impl Streaming {
             }
             p::FROM_UPSTREAM if exchange == RTC_EXCHANGE => {
                 if flags & (p::P_TEXT | p::P_BINARY) != 0 {
-                    if let Some((stream, frame)) = split_stream(bytes) {
+                    if let Some((stream, frame)) =
+                        split_stream(bytes).filter(|(_, frame)| provider_text(flags, frame))
+                    {
                         call.far_stream.get_or_insert(stream);
                         let near = call.client_stream.unwrap_or(stream);
                         let mut writer = PieceWriter::new(
@@ -1760,6 +1768,9 @@ impl Streaming {
                 Self::live_usage(live, out)?;
             }
             p::FROM_UPSTREAM if message => {
+                if !provider_text(flags, bytes) {
+                    return Ok(());
+                }
                 let Some(unit) = live.unit.as_mut() else {
                     return Ok(());
                 };
