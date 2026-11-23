@@ -55,6 +55,12 @@ and retain emission order. Use `dir: client` for a frame the bridge writes to an
 and `dir: server` for a frame it writes to an OpenAI caller. Every listed transcript must
 exist, and every JSONL export must be listed. The synthetic capture examples are inputs to the
 Rust suite and cannot substitute for these bridge outputs.
+The Rust suite `plane-streams/src/tests/coverage.rs` writes this inventory from the bridges (the
+`ga-corpus` session replays the synthetic transcripts of `testing/voice-conformance/fixtures`, the
+`xdialect-<case>` session the cross-dialect case; only frames the plane writes, never verbatim
+relays) and fails when the committed files differ from it. After a deliberate bridge change, rerun
+its `the_openai_replay_inventory_is_the_bridges_own_output` test on a CI runner with
+`BUSBAR_BLESS_REPLAYS=1` set and commit the result.
 
 The recorded `transcripts/agents-sdk/transcript.jsonl` supplies the tool and interruption
 scenarios. Additional `transcript.jsonl` files under that slot are replayed too. Each session

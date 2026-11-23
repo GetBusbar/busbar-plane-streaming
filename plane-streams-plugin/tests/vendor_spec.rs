@@ -578,3 +578,29 @@ mod vendor_spec {
         .is_ok());
     }
 }
+
+/// The strict reading names what the document does not (STREAMS-P3-S3-COVERAGE holds every event the
+/// plane synthesizes to it): a documented event passes, and the same event with a member its schema
+/// never names is refused, with that member's pointer.
+#[test]
+fn the_strict_openai_reading_names_every_undocumented_member() {
+    let openai = OpenAi::new();
+    let append = json!({"type": "input_audio_buffer.append", "audio": "AAAA"});
+    if let Err(why) = openai.check_strict(Side::Client, &append) {
+        panic!("a documented append is strict: {why}");
+    }
+    let extra = json!({"type": "input_audio_buffer.append", "audio": "AAAA", "bogus": 1});
+    assert!(
+        openai.check(Side::Client, &extra).is_ok(),
+        "the schema alone admits the extra member"
+    );
+    let why = openai
+        .check_strict(Side::Client, &extra)
+        .expect_err("the strict reading refuses it");
+    assert!(why.contains("/bogus"), "{why}");
+    let nested = json!({"type": "session.update", "session": {"type": "realtime", "bogus": true}});
+    let why = openai
+        .check_strict(Side::Client, &nested)
+        .expect_err("a nested member the session schema never names is refused");
+    assert!(why.contains("/session/bogus"), "{why}");
+}
