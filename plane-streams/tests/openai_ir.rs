@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Exercise the private stacked modules without exporting them from the library.
+//! Exercise the native reader with test-local counters for whole-frame reads.
 
 #[path = "../src/counts.rs"]
 pub mod counts;

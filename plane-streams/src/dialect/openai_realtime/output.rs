@@ -3,18 +3,27 @@
 use super::openai_realtime::read::{output_item, text_or_call};
 use super::output::{control_text, fields, unique, Delivery, LIMIT};
 use crate::codec::ir::codec::peek::Lite;
-use crate::ir::event::{Down, Item, Part, ToolCall};
+use crate::ir::event::{Down, Field, Item, Part, ToolCall, ToolResult};
 use bumpalo::Bump;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Default)]
 pub(crate) struct Items {
     pending: BTreeMap<String, Held>,
+    input: BTreeMap<(String, u64), InputTranscript>,
+    bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct InputTranscript {
+    text: String,
+    frames: Vec<Vec<u8>>,
     bytes: usize,
 }
 
 #[derive(Debug, Default)]
 struct Held {
+    response: Option<String>,
     frames: Vec<Vec<u8>>,
     bytes: usize,
     parts: BTreeMap<u64, Partial>,
@@ -101,7 +110,84 @@ fn part_text<'a>(part: &'a Lite<'_>) -> Option<&'a str> {
     string(part, key)
 }
 
+// A conversation echo is a completed caller-authored item. Realtime need not
+// send a subsequent response.output_item.done for it.
+fn history_item<'f>(node: &'f Lite<'f>, arena: &'f Bump) -> Option<(Item<'f>, bool)> {
+    let mut parts = bumpalo::collections::Vec::new_in(arena);
+    let mut unread = false;
+    let role = string(node, "role");
+    match string(node, "type")? {
+        "message" if matches!(role, Some("system" | "user")) => {
+            fields(node, &["type", "id", "object", "status", "role", "content"])?;
+            let Lite::Arr(content) = node.get("content")? else {
+                return None;
+            };
+            for part in *content {
+                let kind = string(part, "type")?;
+                let text = match kind {
+                    "input_text" => {
+                        fields(part, &["type", "text"])?;
+                        string(part, "text")?
+                    }
+                    "input_audio" if role == Some("user") => {
+                        fields(part, &["type", "audio", "transcript"])?;
+                        if part.get("audio").is_some() {
+                            crate::codec::ir::codec::peek::base64_len(string(part, "audio")?)?;
+                            unread = true;
+                        }
+                        match part.get("transcript") {
+                            None | Some(Lite::Null) => "",
+                            _ => string(part, "transcript")?,
+                        }
+                    }
+                    _ => return None,
+                };
+                parts.push(Part::Text { text, kind });
+            }
+        }
+        "function_call_output" => {
+            fields(
+                node,
+                &["type", "id", "object", "status", "call_id", "output"],
+            )?;
+            parts.push(Part::ToolResult(ToolResult {
+                call_id: string(node, "call_id")?,
+                name: None,
+                output: Some(string(node, "output")?),
+                structured_output: None,
+            }));
+        }
+        _ => return None,
+    }
+    for key in ["status", "object"] {
+        if node.get(key).is_some() {
+            string(node, key)?;
+        }
+    }
+    Some((
+        Item {
+            id: Some(string(node, "id")?),
+            role,
+            parts: parts.into_bump_slice(),
+            previous_id: Field::Absent,
+        },
+        unread,
+    ))
+}
+
 impl Held {
+    fn bind_response(&mut self, response: Option<&str>) -> Option<()> {
+        if let Some(id) = response {
+            if self.response.as_deref().is_some_and(|old| old != id) {
+                return None;
+            }
+            if self.response.is_none() {
+                self.response = Some(id.to_owned());
+            }
+        }
+        Some(())
+    }
+
     fn function(&mut self, name: Option<&str>, id: Option<&str>) -> Option<()> {
         for (slot, value) in [(&mut self.function, name), (&mut self.call_id, id)] {
             if let Some(value) = value {
@@ -166,15 +252,16 @@ impl Held {
 
 impl Items {
     pub(crate) fn incomplete(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || !self.input.is_empty()
     }
 
-    fn hold(&mut self, id: &str, bytes: &[u8]) -> Option<&mut Held> {
+    fn hold(&mut self, id: &str, response: Option<&str>, bytes: &[u8]) -> Option<&mut Held> {
         self.bytes = self.bytes.checked_add(bytes.len())?;
         if self.bytes > LIMIT || id.is_empty() {
             return None;
         }
         let held = self.pending.entry(id.to_owned()).or_default();
+        held.bind_response(response)?;
         held.bytes += bytes.len();
         held.frames.push(bytes.to_vec());
         Some(held)
@@ -192,8 +279,9 @@ impl Items {
             .iter()
             .any(|k| top.get(k).is_some_and(|v| !matches!(v, Lite::Str(_))))
             || ["content_index", "output_index"].iter().any(|k| {
-                top.get(k)
-                    .is_some_and(|v| v.as_number().and_then(|n| n.0).is_none())
+                top.get(k).is_some_and(|v| {
+                    !matches!(v, Lite::Num(_)) || v.as_number().and_then(|n| n.0).is_none()
+                })
             })
             || top
                 .get("previous_item_id")
@@ -204,12 +292,78 @@ impl Items {
         let kind = string(&top, "type")?;
         let mut out = Delivery::default();
         let item_id = || string(&top, "item_id");
+        let response_id = string(&top, "response_id");
         let index = || match top.get("content_index") {
             Some(v) => v.as_number()?.0,
             None => Some(0),
         };
         match kind {
             "rate_limits.updated" => return Some(out),
+            "conversation.item.input_audio_transcription.delta"
+            | "conversation.item.input_audio_transcription.completed" => {
+                let delta = kind.ends_with(".delta");
+                let allowed: &[&str] = if delta {
+                    &[
+                        "type",
+                        "event_id",
+                        "item_id",
+                        "content_index",
+                        "delta",
+                        "logprobs",
+                    ]
+                } else {
+                    &[
+                        "type",
+                        "event_id",
+                        "item_id",
+                        "content_index",
+                        "transcript",
+                        "languages",
+                        "logprobs",
+                        "usage",
+                    ]
+                };
+                fields(&top, allowed)?;
+                let key = (item_id()?.to_owned(), index()?);
+                let text = match text_or_call(&top, kind)?.0 {
+                    Down::TranscriptDelta {
+                        text: Some(text), ..
+                    }
+                    | Down::TranscriptDone { text, .. } => text,
+                    _ => return None,
+                };
+                if delta {
+                    self.bytes = self.bytes.checked_add(bytes.len())?;
+                    if self.bytes > LIMIT {
+                        return None;
+                    }
+                    let held = self.input.entry(key).or_default();
+                    held.text.push_str(text);
+                    held.frames.push(bytes.to_vec());
+                    held.bytes += bytes.len();
+                    return Some(out);
+                }
+                if let Some(held) = self.input.remove(&key) {
+                    if !text.starts_with(&held.text) {
+                        return None;
+                    }
+                    self.bytes -= held.bytes;
+                    out.frames = held.frames;
+                    for frame in &out.frames {
+                        let arena = Bump::new();
+                        let old = Lite::read_in(frame, &arena)?;
+                        if let Some(logs) = old.get("logprobs") {
+                            control_text(logs, &mut out.facts)?;
+                        }
+                    }
+                }
+                for name in ["languages", "logprobs", "usage"] {
+                    if let Some(value) = top.get(name) {
+                        control_text(value, &mut out.facts)?;
+                    }
+                }
+                out.facts.text("input_transcript", text)?;
+            }
             "response.output_item.added"
             | "response.output_item.done"
             | "conversation.item.added"
@@ -229,9 +383,22 @@ impl Items {
                 )?;
                 let node = top.get("item")?;
                 let id = string(node, "id")?;
+                if kind.starts_with("conversation.")
+                    && (matches!(string(node, "role"), Some("system" | "user"))
+                        || string(node, "type") == Some("function_call_output"))
+                {
+                    if self.pending.contains_key(id) {
+                        return None;
+                    }
+                    let (item, unread) = history_item(node, &arena)?;
+                    out.facts.item(&item)?;
+                    out.unread = unread;
+                    out.frames.push(bytes.to_vec());
+                    return Some(out);
+                }
                 let done = kind.ends_with(".done") || kind.ends_with(".retrieved");
                 let item = known_item(node, &arena, done)?;
-                let held = self.hold(id, bytes)?;
+                let held = self.hold(id, response_id, bytes)?;
                 held.snapshot(&item, done)?;
                 if done {
                     out.facts.item(&item)?;
@@ -267,6 +434,15 @@ impl Items {
                     self.pending.entry(id.to_owned()).or_default().bytes = id.len() + 1;
                 }
                 let held = self.pending.get_mut(id)?;
+                if held.response.is_none() {
+                    let size = response_id.map_or(0, str::len);
+                    self.bytes = self.bytes.checked_add(size)?;
+                    held.bytes += size;
+                    if self.bytes > LIMIT {
+                        return None;
+                    }
+                }
+                held.bind_response(response_id)?;
                 let index = index()?;
                 if !held.parts.contains_key(&index) {
                     self.bytes += std::mem::size_of::<Partial>();
@@ -293,7 +469,7 @@ impl Items {
                 )?;
                 let part = part_text(top.get("part")?)?;
                 let state = self
-                    .hold(item_id()?, bytes)?
+                    .hold(item_id()?, response_id, bytes)?
                     .parts
                     .entry(index()?)
                     .or_default();
@@ -346,7 +522,7 @@ impl Items {
                     _ => return None,
                 };
                 let part = self
-                    .hold(item_id()?, bytes)?
+                    .hold(item_id()?, response_id, bytes)?
                     .parts
                     .entry(index()?)
                     .or_default();
@@ -374,7 +550,7 @@ impl Items {
                     ],
                 )?;
                 let id = item_id()?;
-                let held = self.hold(id, bytes)?;
+                let held = self.hold(id, response_id, bytes)?;
                 let Down::ToolCall { call, .. } = text_or_call(&top, kind)?.0 else {
                     return None;
                 };
@@ -427,14 +603,22 @@ impl Items {
                         "temperature",
                     ],
                 )?;
+                let closing = string(response, "id");
+                if response.get("id").is_some() && closing.is_none() {
+                    return None;
+                }
                 if let Some(output) = response.get("output") {
                     let Lite::Arr(items) = output else {
                         return None;
                     };
+                    if kind == "response.created" && !items.is_empty() {
+                        return None;
+                    }
                     for node in *items {
                         let item = known_item(node, &arena, true)?;
                         out.facts.item(&item)?;
                         if let Some(mut held) = item.id.and_then(|id| self.pending.remove(id)) {
+                            held.bind_response(closing)?;
                             held.snapshot(&item, true)?;
                             self.bytes -= held.bytes;
                             out.frames.append(&mut held.frames);
@@ -442,12 +626,22 @@ impl Items {
                         out.checkpoint = true;
                     }
                 }
-                if kind == "response.done" && self.incomplete() {
+                if kind == "response.done"
+                    && self.pending.values().any(|held| {
+                        closing
+                            .zip(held.response.as_deref())
+                            .is_none_or(|(id, pending)| id == pending)
+                    })
+                {
                     return None;
                 }
                 out.facts.text("control", kind)?;
-                if let Some(details) = response.get("status_details") {
-                    control_text(details, &mut out.facts)?;
+                if let Lite::Obj(members) = response {
+                    for (name, value) in *members {
+                        if name != "output" {
+                            control_text(value, &mut out.facts)?;
+                        }
+                    }
                 }
             }
             "session.created"
@@ -464,9 +658,33 @@ impl Items {
             | "response.audio.done"
             | "output_audio_buffer.started"
             | "output_audio_buffer.stopped"
-            | "output_audio_buffer.cleared"
-            | "conversation.item.input_audio_transcription.delta"
-            | "conversation.item.input_audio_transcription.completed" => {
+            | "output_audio_buffer.cleared" => {
+                let payload: &[&str] = match kind {
+                    "session.created" | "session.updated" => &["session"],
+                    "conversation.created" => &["conversation"],
+                    "error" => &["error"],
+                    "input_audio_buffer.speech_started" => &["item_id", "audio_start_ms"],
+                    "input_audio_buffer.speech_stopped" => &["item_id", "audio_end_ms"],
+                    "input_audio_buffer.committed" => &["item_id", "previous_item_id"],
+                    "input_audio_buffer.cleared" => &[],
+                    "conversation.item.truncated" => &["item_id", "audio_end_ms", "content_index"],
+                    "conversation.item.deleted" => &["item_id"],
+                    "response.output_audio.done" | "response.audio.done" => {
+                        &["response_id", "item_id", "output_index", "content_index"]
+                    }
+                    _ => &["response_id"],
+                };
+                if !top
+                    .keys()?
+                    .all(|k| matches!(k, "type" | "event_id") || payload.contains(&k))
+                {
+                    return None;
+                }
+                for name in ["session", "conversation", "error"] {
+                    if payload.contains(&name) && !matches!(top.get(name), Some(Lite::Obj(_))) {
+                        return None;
+                    }
+                }
                 control_text(&top, &mut out.facts)?;
             }
             _ => return None,

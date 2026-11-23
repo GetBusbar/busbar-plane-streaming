@@ -348,7 +348,7 @@ fn voice_updates(flags: u32, dialect: &str, updates: &[&[u8]]) -> Vec<serde_json
             &mut session,
             p::FROM_CLIENT,
             0,
-            p::P_TEXT,
+            p::P_TEXT | p::P_FIN,
             update,
             &mut |out| {
                 if let PlaneOut::UpMsg { bytes, .. } = out {
@@ -753,13 +753,18 @@ fn socket_holds_function_frames_until_the_whole_call_can_be_screened() {
     assert!(gated[..3]
         .iter()
         .all(|d| d.messages.is_empty() && d.output.is_empty()));
-    assert_eq!(gated[3].messages, frames);
+    assert!(gated[3]
+        .messages
+        .iter()
+        .map(Vec::as_slice)
+        .eq(frames.iter().copied()));
     let facts = std::str::from_utf8(&gated[3].output).unwrap();
     assert!(facts.contains("lookup") && facts.contains("Paris"));
     assert!(!gated[3].unread);
     let plain = socket_pieces(Door::Realtime, 0, &pieces);
     for (actual, frame) in plain.iter().zip(frames) {
-        assert_eq!(actual.messages.as_slice(), &[*frame]);
+        assert_eq!(actual.messages.len(), 1);
+        assert_eq!(actual.messages[0].as_slice(), *frame);
         assert!(actual.output.is_empty() && !actual.unread);
     }
 }
@@ -902,11 +907,8 @@ fn requested_transcripts_wait_for_the_gate_and_policy_ending_drops_pending_items
         Door::Gemini,
         p::RQ_OUTPUT,
         &[
-            (
-                p::FROM_CLIENT,
-                fin,
-                br#"{"setup":{"outputAudioTranscription":{}}}"#,
-            ),
+            (p::FROM_CLIENT, p::P_TEXT, br#"{"setup":{"outputAudio"#),
+            (p::FROM_CLIENT, fin, br#"Transcription":{}}}"#),
             (
                 up,
                 fin,
@@ -919,11 +921,11 @@ fn requested_transcripts_wait_for_the_gate_and_policy_ending_drops_pending_items
             ),
         ],
     );
-    assert!(d[1].messages.is_empty());
-    assert!(std::str::from_utf8(&d[2].output)
+    assert!(d[..3].iter().all(|d| d.messages.is_empty()));
+    assert!(std::str::from_utf8(&d[3].output)
         .unwrap()
         .contains("blue sky"));
-    assert_eq!(d[2].messages.len(), 3);
+    assert_eq!(d[3].messages.len(), 3);
     let ending = [p::END_POLICY_BLOCKED.to_le_bytes(), 0u32.to_le_bytes()].concat();
     let delta = br#"{"type":"response.output_text.delta","item_id":"i","delta":"private"}"#;
     let d = socket_pieces(
@@ -944,4 +946,136 @@ fn requested_transcripts_wait_for_the_gate_and_policy_ending_drops_pending_items
     assert!(d[2..]
         .iter()
         .all(|d| d.messages.is_empty() && !d.finish && d.output.is_empty()));
+}
+
+#[test]
+fn conversation_echoes_and_input_transcriptions_have_separate_boundaries() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    let up = p::FROM_UPSTREAM;
+    let echo = br#"{"type":"conversation.item.created","item":{"id":"user","type":"message","role":"user","content":[{"type":"input_audio","transcript":null}]}}"#;
+    let result = br#"{"type":"conversation.item.created","item":{"id":"r","type":"function_call_output","call_id":"c","output":"forecast"}}"#;
+    let delta = br#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"user","delta":"rain"}"#;
+    let done = br#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"user","transcript":"rain today"}"#;
+    let d = socket_pieces(
+        Door::Realtime,
+        p::RQ_OUTPUT,
+        &[
+            (up, fin, echo.as_slice()),
+            (up, fin, result),
+            (up, fin, delta),
+            (up, fin, done),
+        ],
+    );
+    assert_eq!(d[0].messages, [echo.to_vec()]);
+    assert_eq!(d[1].messages, [result.to_vec()]);
+    assert!(std::str::from_utf8(&d[1].output)
+        .unwrap()
+        .contains("forecast"));
+    assert!(d[2].messages.is_empty() && d[2].output.is_empty());
+    assert_eq!(d[3].messages, [delta.to_vec(), done.to_vec()]);
+    assert!(std::str::from_utf8(&d[3].output)
+        .unwrap()
+        .contains("rain today"));
+}
+
+#[test]
+fn a_coalesced_live_turn_screens_complete_parts_and_structured_arguments() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    let up = p::FROM_UPSTREAM;
+    let d = socket_pieces(Door::Gemini, p::RQ_OUTPUT, &[
+        (up, fin, br#"{"serverContent":{"modelTurn":{"parts":[{"thought":true,"text":"plan"},{"text":"hel"}]}}}"#),
+        (up, fin, br#"{"serverContent":{"turnComplete":true,"modelTurn":{"parts":[{"text":"lo"}]},"interrupted":true},"toolCall":{"functionCalls":[{"name":"lookup","args":{"nested":{"key":"\u0063ity"},"count":123456789012345678901234}}]}}"#),
+    ]);
+    assert!(d[0].messages.is_empty() && d[0].output.is_empty());
+    assert!(!d[1].finish);
+    let records: Vec<serde_json::Value> = d[1]
+        .output
+        .split(|b| *b == 0x1e)
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    let function = records
+        .iter()
+        .find(|v| v["kind"] == "function_call")
+        .unwrap();
+    assert_eq!(function["arguments"]["nested"]["key"], "city");
+    assert_eq!(
+        function["arguments"]["count"].to_string(),
+        "123456789012345678901234"
+    );
+    for word in ["plan", "hello", "city"] {
+        assert!(records.iter().any(|v| v["text"] == word));
+    }
+    assert_eq!(d[1].messages.len(), 6);
+}
+
+#[test]
+fn an_unknown_sibling_on_an_otherwise_recognized_event_closes_the_socket() {
+    use busbar_plugin_abi::plane as p;
+    for frame in [
+        br#"{"type":"session.updated","session":{},"unexpected":{"name":"unread"}}"#.as_slice(),
+        br#"{"type":"response.created","response":{"output":[{"id":"i","type":"message","content":[{"type":"output_text","text":"unread"}]}]}}"#,
+    ] {
+        let d = socket_pieces(Door::Realtime, p::RQ_OUTPUT, &[(p::FROM_UPSTREAM, p::P_TEXT | p::P_FIN, frame)]);
+        assert!(d[0].finish);
+        assert!(!std::str::from_utf8(&d[0].messages.concat()).unwrap().contains("unread"));
+    }
+}
+
+#[test]
+fn complete_arguments_release_the_named_call_and_malformed_arguments_refuse_it() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    let up = p::FROM_UPSTREAM;
+    let delta = br#"{"type":"response.function_call_arguments.delta","item_id":"i","call_id":"c","delta":"{"}"#;
+    for (args, expected) in [("{}", true), ("{unfinished", false)] {
+        let done = serde_json::to_vec(&serde_json::json!({
+            "type":"response.function_call_arguments.done","item_id":"i","call_id":"c","name":"lookup","arguments":args
+        })).unwrap();
+        let d = socket_pieces(
+            Door::Realtime,
+            p::RQ_OUTPUT,
+            &[(up, fin, delta), (up, fin, done.as_slice())],
+        );
+        assert!(d[0].messages.is_empty() && d[0].output.is_empty());
+        if expected {
+            assert_eq!(d[1].messages, [delta.to_vec(), done]);
+            let fact: serde_json::Value = serde_json::from_slice(&d[1].output[1..]).unwrap();
+            assert_eq!(
+                fact,
+                serde_json::json!({"kind":"function_call","name":"lookup","arguments":{}})
+            );
+        } else {
+            assert!(d[1].finish);
+            assert!(!std::str::from_utf8(&d[1].messages.concat())
+                .unwrap()
+                .contains("unfinished"));
+        }
+    }
+}
+
+#[test]
+fn completing_one_response_keeps_another_responses_partial_item_private() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    let up = p::FROM_UPSTREAM;
+    let delta = br#"{"type":"response.output_text.delta","response_id":"b","item_id":"i","delta":"private"}"#;
+    let a = br#"{"type":"response.done","response":{"id":"a","output":[]}}"#;
+    let b = br#"{"type":"response.done","response":{"id":"b","output":[{"type":"message","id":"i","content":[{"type":"output_text","text":"private answer"}]}]}}"#;
+    let d = socket_pieces(
+        Door::Realtime,
+        p::RQ_OUTPUT,
+        &[(up, fin, delta), (up, fin, a), (up, fin, b)],
+    );
+    assert!(d[0].messages.is_empty());
+    assert_eq!(d[1].messages, [a.to_vec()]);
+    assert!(!std::str::from_utf8(&d[1].output)
+        .unwrap()
+        .contains("private"));
+    assert_eq!(d[2].messages, [delta.to_vec(), b.to_vec()]);
+    assert!(std::str::from_utf8(&d[2].output)
+        .unwrap()
+        .contains("private answer"));
 }
