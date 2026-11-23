@@ -473,6 +473,7 @@ impl Duplex {
     fn echo_item(&mut self, frame: &[u8], id: Option<&str>, to: &mut dyn Carry) {
         #[derive(serde::Deserialize)]
         struct Envelope<'a> {
+            #[serde(borrow)]
             item: &'a RawValue,
         }
         if let Ok(e) = serde_json::from_slice::<Envelope<'_>>(frame) {

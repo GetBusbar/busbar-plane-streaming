@@ -1685,7 +1685,8 @@ impl Streaming {
                         (self.cfg.session_max_secs, live.unit.as_mut())
                     {
                         let mut writer = PieceWriter::new(out, to_far, to_client);
-                        each!(unit, |u| u.close_at_ceiling_into(seconds, &mut writer));
+                        each!(unit, |u| u
+                            .close_at_ceiling_into(u64::from(seconds.get()), &mut writer));
                         writer.result?;
                     }
                     Self::live_usage(live, out)?;
