@@ -256,15 +256,41 @@ fn read_server<'l, 'a>(
         Ok(None) => {}
         Err(message) => out.push(Metered::Usage(usage_floor(len, message))),
     }
+    // The turn ends after the usage read above: a report riding on the frame that ends the turn
+    // is that turn's last. Only an explicit `true` ends it, so no turn is ever ended early and
+    // billed twice.
+    let ends_turn = kind.is_some_and(|(k, sc)| {
+        matches!(k, "serverContent" | "server_content")
+            && matches!(
+                proto_member(sc, &["turnComplete", "turn_complete"]),
+                Ok(Some((_, Lite::Bool(true))))
+            )
+    });
+    if ends_turn {
+        out.push(Metered::TurnEnd);
+    }
     Ok(())
 }
 
 impl DuplexReader for GeminiLiveCodec {
-    /// A frame that names usage or a tool call is the one read whole.
-    const METERED_MEMBERS: &'static [&'static str] =
-        &["usageMetadata", "usage_metadata", "toolCall", "tool_call"];
+    /// A frame that names usage, a tool call or server content (which may end the turn) is the
+    /// one read whole.
+    const METERED_MEMBERS: &'static [&'static str] = &[
+        "usageMetadata",
+        "usage_metadata",
+        "toolCall",
+        "tool_call",
+        "serverContent",
+        "server_content",
+    ];
 
-    /// Each call a `toolCall` opens (a frame that is a `setupComplete` or a `serverContent` opens no calls).
+    /// Gemini Live's `usageMetadata` is "usage metadata about the response(s)": the reference
+    /// does not say whether one turn reports once or a running total many times, so a report
+    /// never closes the turn. The turn's last report is billed when `turnComplete` ends it.
+    const REPORT_ENDS_TURN: bool = false;
+
+    /// Each call a `toolCall` opens, each usage report, and the end of a turn a `serverContent`
+    /// states (a frame that is a `setupComplete` opens no calls).
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
         let metered = head.is_none_or(|h| h.named);
         if !metered {
