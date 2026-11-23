@@ -170,7 +170,7 @@ once at load.
 Like every plane section, `streams:` accepts the reserved core-owned keys (`hooks`, `rate_card`,
 `fees`): see [Reserved names](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#reserved-names). Its billable classes are
 `audio_tokens_in`, `audio_tokens_out`, `text_tokens_in`, `text_tokens_out`, `audio_seconds_in`,
-`tool_calls`, `image_tokens_in`, `video_tokens_in` and a per-session count (`session`).
+`tool_calls`, `image_tokens_in`, `video_tokens_in` and a per-session count (`per_session`, core's fee unit priced by `fees.per_session`).
 
 ---
 
