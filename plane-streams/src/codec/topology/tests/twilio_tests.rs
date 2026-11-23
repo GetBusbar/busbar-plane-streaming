@@ -412,3 +412,13 @@ fn seam_twilio_marks_and_keypresses_warn_once_per_session_and_type() {
     assert_eq!(lines.matches("path=mark").count(), 2, "{lines}");
     assert_eq!(lines.matches("path=dtmf").count(), 2, "{lines}");
 }
+
+#[test]
+fn model_audio_with_escaped_control_bytes_cannot_write_invalid_carrier_json() {
+    use crate::codec::topology::twilio::TwilioBridge;
+    let mut bridge = TwilioBridge::default();
+    bridge.from_caller(&start_of("MZ1", "audio/x-mulaw", 8000));
+    assert!(bridge
+        .to_caller(br#"{"type":"response.output_audio.delta","delta":"AQ\nID"}"#)
+        .is_none());
+}
