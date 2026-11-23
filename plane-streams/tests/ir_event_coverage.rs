@@ -108,21 +108,24 @@ fn fields(document: &str, model: &str) -> BTreeSet<String> {
         .expect("vendored model heading")
         .1;
     let section = section.split("\n### ").next().expect("model body");
-    let fields = section.lines().filter_map(|line| {
-        let line = line.trim();
-        let name = line.strip_prefix("* `")?.split_once('`')?.0;
-        // Field names occupy an entire table cell; types such as `bool` do too,
-        // but only a field cell is followed by the table's next type cell.
-        Some((line, name))
-    });
+    // Each table row starts after a `---` separator with its Field cell, then
+    // its Type and Description cells. Types such as `bool` are also bare
+    // backticked cells, so only the first cell of a row names a field.
     let mut names = BTreeSet::new();
-    for (line, name) in fields {
-        let after = section
-            .split_once(line)
-            .expect("cell exists")
-            .1
-            .trim_start();
-        if after.starts_with("* ") {
+    let mut row_start = false;
+    for line in section.lines().map(str::trim) {
+        if line == "---" {
+            row_start = true;
+            continue;
+        }
+        if !row_start || line.is_empty() {
+            continue;
+        }
+        row_start = false;
+        if let Some((name, _)) = line
+            .strip_prefix("* `")
+            .and_then(|cell| cell.split_once('`'))
+        {
             names.insert(name.trim_end_matches("[]").to_string());
         }
     }
