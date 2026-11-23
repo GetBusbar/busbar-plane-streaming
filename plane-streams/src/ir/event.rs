@@ -298,8 +298,15 @@ pub struct Position<'f> {
 /// Carrier control used by the separate Twilio dialect slice.
 #[derive(Debug)]
 pub enum Carrier<'f> {
-    /// A stream starts, carrying its dialect-specific settings as raw members.
-    Start,
+    /// The carrier has connected.
+    Connected,
+    /// The carrier has opened a stream in the negotiated format.
+    Start {
+        /// Carrier call identity, if supplied.
+        call_id: Option<&'f str>,
+        /// Negotiated audio format for both directions.
+        format: AudioFormat<'f>,
+    },
     /// A stream ends.
     Stop,
     /// A playout acknowledgement.

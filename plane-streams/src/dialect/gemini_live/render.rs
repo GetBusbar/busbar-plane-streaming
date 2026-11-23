@@ -113,8 +113,32 @@ pub(super) fn setup(cfg: &Negotiated, buf: &mut Vec<u8>, to: &mut dyn Carry) {
         realtime_input_config:activity,context_window_compression:cfg.lock.context_window_tokens.map(|n|object!("triggerTokens"=>n.saturating_sub(cfg.limit.unwrap_or(0)),"slidingWindow"=>Empty{})),output_audio_transcription:Empty{}};
     to.far_end(encode(buf, object!("setup"=>body)));
 }
+fn write_audio(data: &str, out: impl std::io::Write) {
+    serde_json::to_writer(out,&object!("realtimeInput"=>object!("audio"=>object!("mimeType"=>"audio/pcm;rate=16000","data"=>data)))).expect("audio serializes into memory");
+}
+
+pub(super) fn append_audio(
+    chunk: &crate::ir::event::Chunk<'_>,
+    out: &mut bytes::BytesMut,
+) -> Option<()> {
+    use bytes::BufMut;
+    let Payload::Base64(data) = chunk.payload else {
+        return None;
+    };
+    if chunk.format.encoding != "pcm_s16le"
+        || chunk.format.channels != 1
+        || chunk.format.rate != 16_000
+    {
+        return None;
+    }
+    write_audio(data, out.writer());
+    Some(())
+}
+
 pub(super) fn audio(data: &str, buf: &mut Vec<u8>, to: &mut dyn Carry) {
-    to.far_end(encode(buf,object!("realtimeInput"=>object!("audio"=>object!("mimeType"=>"audio/pcm;rate=16000","data"=>data)))));
+    buf.clear();
+    write_audio(data, &mut *buf);
+    to.far_end(buf);
 }
 pub(super) fn result(id: &str, name: &str, output: &str, buf: &mut Vec<u8>, to: &mut dyn Carry) {
     let raw = serde_json::from_str::<&RawValue>(output)

@@ -9,7 +9,7 @@ use crate::codec::ir::codec::peek::Head;
 use crate::codec::ir::codec::DuplexReader;
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::usage::IrDuplexUsage;
-use crate::codec::topology::{CallerStep, MediaBridge};
+use crate::dialect::{CallerStep, CarrierBridge};
 use crate::door::Door;
 use crate::meta;
 use crate::playback::Playback;
@@ -112,7 +112,7 @@ pub struct SessionUnit<C> {
     pump: SessionPump<C>,
     caller: Option<Door>,
     units: CumulativeUnits,
-    carrier: Option<MediaBridge>,
+    carrier: Option<CarrierBridge>,
     /// How much of the model's audio the telephony caller heard, by the carrier's echoed marks:
     /// the call's own state, whatever envelope reads and writes the carrier's frames.
     playback: Playback,
@@ -155,7 +155,7 @@ where
             pump: SessionPump::new(codec, Some(locked)),
             caller: None,
             units: CumulativeUnits::default(),
-            carrier: telephony.then(MediaBridge::default),
+            carrier: telephony.then(|| CarrierBridge::new(C::DIALECT)),
             playback: Playback::default(),
             locked_told: false,
             lock_owed: false,
@@ -170,7 +170,7 @@ where
     /// call busbar placed, whose own session already meters the provider's events (a mirrored
     /// usage report or tool call is never billed twice; docs/voice.md, the sideband door).
     pub fn open_for(codec: C, locked: SessionConfig, door: Door) -> Self {
-        let mut session = Self::open(codec, locked, door == Door::Twilio);
+        let mut session = Self::open(codec, locked, crate::dialect::is_carrier(door));
         session.caller = Some(door);
         session.mirrored = door == Door::Sideband;
         session
@@ -224,7 +224,7 @@ where
             self.relay_native(bytes, to);
             return false;
         };
-        let step = bridge.from_caller(bytes);
+        let step = bridge.caller_piece(bytes, to);
         let started = bridge.started();
         let append = match step {
             CallerStep::Append { frame, audio_len } => Some((frame.0, audio_len)),
@@ -236,10 +236,6 @@ where
                 self.playback.echoed(mark);
                 None
             }
-            CallerStep::Dropped(dropped) => {
-                to.degraded(dropped);
-                None
-            }
             CallerStep::Nothing => None,
         };
         if started && !self.locked_told {
@@ -249,14 +245,8 @@ where
             }
         }
         if let Some((frame, audio_len)) = append {
-            // The carrier's append was counted as it was written: the pump does not read it again
-            // where the far end's dialect is the one the append is written in.
-            if C::KNOWN_APPEND {
-                self.pump.client_append(audio_len);
-                to.far_end(&frame);
-            } else {
-                relay_caller(&mut self.pump, &frame, to);
-            }
+            self.pump.client_append(audio_len);
+            to.far_end(&frame);
         }
         false
     }
@@ -278,7 +268,7 @@ where
             return;
         }
         self.meter(head.as_ref(), bytes);
-        self.deliver(head.as_ref(), bytes, to);
+        self.deliver(bytes, to);
     }
 
     pub(crate) fn meter_output(&mut self, bytes: &[u8]) {
@@ -296,13 +286,7 @@ where
     }
 
     pub(crate) fn deliver_output(&mut self, frame: &[u8], to: &mut dyn Carry) {
-        if self.carrier.is_none() {
-            to.caller(frame);
-            return;
-        }
-        let arena = bumpalo::Bump::new();
-        let head = Head::read_naming_in(frame, C::METERED_MEMBERS, &arena);
-        self.deliver(head.as_ref(), frame, to);
+        self.deliver(frame, to);
     }
 
     pub(crate) fn output_mark(&mut self, to: &mut dyn Carry) {
@@ -311,24 +295,35 @@ where
         }
     }
 
-    fn deliver(&mut self, head: Option<&Head<'_>>, bytes: &[u8], to: &mut dyn Carry) {
+    fn deliver(&mut self, bytes: &[u8], to: &mut dyn Carry) {
         match self.carrier.as_mut() {
             Some(bridge) => {
-                let Some(h) = head else {
-                    return;
-                };
                 // The item the caller spoke over is cut, in the far end's dialect, at what they
                 // heard; a dialect with no such frame cuts its own turn.
-                if bridge.rewrite_for_caller(h, bytes, &mut self.playback, to) {
-                    if let Some(cut) = self.playback.barge_in(MediaBridge::AUDIO) {
+                if bridge.rewrite_for_caller(bytes, &mut self.playback, to) {
+                    if let Some(cut) = self.playback.barge_in(CarrierBridge::AUDIO) {
                         if let Some(w) = self.pump.truncate(cut.item_id, cut.audio_end_ms) {
                             to.far_end(&w.0);
                         }
                     }
                 }
+                self.pump.client_append(bridge.flush_ready(to));
+                if bridge.closed {
+                    self.end_session();
+                }
             }
             None => to.caller(bytes),
         }
+    }
+
+    pub fn set_carrier_limits(&mut self, limits: crate::ir::bridge::Limits) {
+        if let Some(bridge) = &mut self.carrier {
+            bridge.limits = limits;
+        }
+    }
+
+    pub fn closed(&self) -> bool {
+        self.ended
     }
 
     /// The governed configuration has been relayed to the provider.

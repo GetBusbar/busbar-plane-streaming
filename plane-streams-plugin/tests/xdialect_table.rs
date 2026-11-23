@@ -43,12 +43,16 @@ const UPSTREAMS: [(&str, &str); 2] = [
     ("gemini_live", "gemini_live"),
 ];
 
-/// The (caller, upstream) pairs the plane bridges through its event IR rather than relays: the realtime door's
-/// translated Gemini Live member (`dialect::translated`). Telephony's own translation is its door's provider protocol.
-const TRANSLATED: [(&str, &str); 1] = [("openai_realtime", "gemini_live")];
+/// The (caller, upstream) pairs the plane translates rather than relays: the realtime door's Gemini Live member
+/// through the event bridge (`dialect::translated`), and the telephony carrier for either provider.
+const TRANSLATED: [(&str, &str); 3] = [
+    ("openai_realtime", "gemini_live"),
+    ("twilio_media_streams", "openai_realtime"),
+    ("twilio_media_streams", "gemini_live"),
+];
 
-/// Each cell grants only its named upstream. Live and telephony select their fixed
-/// defaults; the Realtime door serves both upstream dialects, so it refuses no cell.
+/// Each cell grants only its named upstream. Live selects its fixed default; the Realtime and
+/// telephony doors serve both upstream dialects, so they refuse no cell.
 fn refusal_for(door: Door) -> (u16, &'static str, &'static str) {
     let denied = "Your API key does not have permission to access this resource.";
     match door {
@@ -86,8 +90,8 @@ fn the_table_loads_every_document_verified_and_the_case_read() {
     let cases: BTreeSet<&str> = table.cases.keys().map(String::as_str).collect();
     assert_eq!(
         cases,
-        BTreeSet::from(["session"]),
-        "one case, replayed on every pair"
+        BTreeSet::from(["session", "carrier_live"]),
+        "the carrier/Live case has its own byte-exact audio expectations"
     );
     let case = &table.cases["session"];
     for (_, caller) in SESSION_DOORS {
@@ -156,12 +160,17 @@ fn every_door_by_every_provider_dialect_is_a_row_and_no_other() {
             "{}: a WebSocket session is a whole row (the runner refuses `stream` for a socket)",
             cell.label()
         );
-        assert_eq!(cell.case, "session", "{}: its case", cell.label());
+        let case = if cell.caller == "twilio_media_streams" && cell.upstream == "gemini_live" {
+            "carrier_live"
+        } else {
+            "session"
+        };
+        assert_eq!(cell.case, case, "{}: its case", cell.label());
     }
 }
 
 #[test]
-fn a_row_is_served_exactly_when_the_door_and_the_member_speak_one_provider_protocol() {
+fn the_served_rows_cover_the_native_and_carrier_protocols() {
     let cells = spec::cells(&read(&xdialect().join("cells.tsv"))).expect("cells.tsv reads");
     for (door, caller) in SESSION_DOORS {
         for (upstream, protocol) in UPSTREAMS {
@@ -194,7 +203,7 @@ fn a_row_is_served_exactly_when_the_door_and_the_member_speak_one_provider_proto
             }
         }
     }
-    // The four served pairs, written out: the two relayed pairs and the two translated pairs.
+    // The five served pairs, written out: the two relayed pairs and the three translated pairs.
     let served: BTreeSet<(&str, &str)> = cells
         .iter()
         .filter(|c| c.expect == Expect::Served)
@@ -207,6 +216,7 @@ fn a_row_is_served_exactly_when_the_door_and_the_member_speak_one_provider_proto
             ("gemini_live", "gemini_live"),
             ("twilio_media_streams", "openai_realtime"),
             ("openai_realtime", "gemini_live"),
+            ("twilio_media_streams", "gemini_live"),
         ])
     );
 }
@@ -266,10 +276,10 @@ fn the_dropped_facts_of_the_translated_pair_name_a_documentation_line_and_an_aud
     let table = Table::load(&xdialect()).expect("the table loads");
     let case = &table.cases["session"];
     let tool = case
-        .dropped_for("tool_call", "twilio_media_streams", "openai_realtime")
+        .dropped_for("function_call", "twilio_media_streams", "openai_realtime")
         .expect("a tool call on a telephony session is filtered, and the case says so");
     assert_eq!(tool.doc, "docs/voice.md");
-    assert!(!tool.audit.is_empty(), "the filter names its audit action");
+    assert_eq!(tool.audit, "streams.response_unrepresentable");
     let relayed = case
         .dropped
         .iter()

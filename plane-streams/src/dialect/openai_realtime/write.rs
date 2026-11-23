@@ -87,6 +87,13 @@ impl Object<'_> {
         object.out.extend_from_slice(b"}");
         Some(())
     }
+    fn audio(&mut self, key: &str, chunk: &Chunk<'_>) -> Option<()> {
+        audio_mime(chunk.format)?;
+        let Payload::Base64(data) = chunk.payload else {
+            return None;
+        };
+        self.field(key, data)
+    }
     fn position(&mut self, p: &Position<'_>) -> Option<()> {
         if let Some(id) = p.response_id {
             self.field("response_id", id)?;
@@ -263,6 +270,19 @@ fn writable_path(nested: Option<&str>, path: &[PathPart<'_>]) -> bool {
     }
 }
 
+/// Write a translated audio chunk after the session has accounted for the source envelope.
+pub fn append_audio(chunk: &Chunk<'_>, out: &mut BytesMut) -> Option<()> {
+    let start = out.len();
+    out.extend_from_slice(br#"{"type":"input_audio_buffer.append""#);
+    let mut object = Object { out, first: false };
+    if object.audio("audio", chunk).is_none() {
+        object.out.truncate(start);
+        return None;
+    }
+    object.out.extend_from_slice(b"}");
+    Some(())
+}
+
 /// Append a caller event, or refuse a variant this dialect cannot represent.
 pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
     let nested = matches!(event.kind, Up::Configure(_)).then_some("session");
@@ -270,13 +290,7 @@ pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
         match &event.kind {
             Up::Configure(patch) => session(object, patch, event.unmodeled)?,
             Up::Commit | Up::Clear => {}
-            Up::Audio(chunk) => {
-                audio_mime(chunk.format)?;
-                let Payload::Base64(data) = chunk.payload else {
-                    return None;
-                };
-                object.field("audio", data)?;
-            }
+            Up::Audio(chunk) => object.audio("audio", chunk)?,
             Up::Retrieve(id) | Up::Delete(id) => object.field("item_id", id)?,
             Up::Truncate {
                 item_id,
@@ -377,12 +391,8 @@ pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
                 object.field("transcript", text)?;
             }
             Down::AudioDelta { position, chunk } => {
-                audio_mime(chunk.format)?;
-                let Payload::Base64(data) = chunk.payload else {
-                    return None;
-                };
                 object.position(position)?;
-                object.field("delta", data)?;
+                object.audio("delta", chunk)?;
             }
             Down::AudioDone(position) => object.position(position)?,
             Down::SpeechStarted { ms } => {
