@@ -77,7 +77,7 @@ fn the_mint_asks_core_to_issue_a_single_use_credential_for_the_sessions_member()
     );
     assert_eq!(
         nested[1].body,
-        reply::ticket_record(&locked, &provider_mint(&locked), &mint_target())
+        reply::ticket_record(&locked, "voice-eu", &provider_mint(&locked), &mint_target())
             .expect("serializes")
             .as_slice(),
         "the record is the locked session, as the SDP door reads it back"
@@ -171,8 +171,8 @@ fn the_sdp_door_reads_the_issued_record_whatever_the_caller_presented() {
     let cfg = section();
     let mut locked = cfg.session.clone();
     locked.instructions = Some("issued for this call".to_owned());
-    let record =
-        reply::ticket_record(&locked, &provider_mint(&locked), &mint_target()).expect("serializes");
+    let record = reply::ticket_record(&locked, "voice-eu", &provider_mint(&locked), &mint_target())
+        .expect("serializes");
     assert_eq!(session_base(&record, &cfg.session).expect("read").0, locked);
     assert_eq!(
         session_base(&[], &cfg.session).expect("read").0,
@@ -192,7 +192,8 @@ fn mint_and_sdp_preserve_the_locked_voice_shape_through_ticket_redemption() {
         assert_eq!(mint["session"]["audio"]["output"]["voice"], voice);
 
         let record =
-            reply::ticket_record(&locked, &provider_mint(&locked), &mint_target()).unwrap();
+            reply::ticket_record(&locked, "voice-eu", &provider_mint(&locked), &mint_target())
+                .unwrap();
         let (base, _) = session_base(&record, &cfg.session).unwrap();
         let sdp = locked_for(Door::Sdp, &cfg, base, None);
         let form = String::from_utf8(reply::call_form(&sdp)).unwrap();
@@ -200,6 +201,57 @@ fn mint_and_sdp_preserve_the_locked_voice_shape_through_ticket_redemption() {
         let session: Value = serde_json::from_str(session).unwrap();
         assert_eq!(session["audio"]["output"]["voice"], voice);
     }
+}
+
+#[test]
+fn redeemed_calls_retain_the_minted_member_and_history_policy_after_a_refresh() {
+    let cfg = section();
+    let mut locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
+    locked.model = Some("provider-model".into());
+    let record = reply::ticket_record(&locked, "voice-eu", &provider_mint(&locked), &mint_target())
+        .expect("serializes");
+    let mut refreshed = section();
+    refreshed.session.model = Some("different-member".into());
+    refreshed.context_window_tokens = cfg.context_window_tokens * 2;
+    let (base, grant) = session_base(&record, &refreshed.session).expect("sealed ticket");
+    assert_eq!(
+        grant.expect("provider grant").member.as_deref(),
+        Some("voice-eu")
+    );
+    assert_eq!(
+        admit_lock(Door::Sdp, &refreshed, base.clone()).expect("admitted"),
+        locked
+    );
+
+    refreshed.max_output_tokens = 128;
+    let tightened = admit_lock(Door::Sdp, &refreshed, base.clone()).unwrap();
+    assert_eq!(
+        tightened.max_output_tokens,
+        Some(MaxOutputTokens::Limit(128))
+    );
+    assert_eq!(
+        tightened.ga_session()["truncation"],
+        locked.ga_session()["truncation"]
+    );
+    refreshed.context_window_tokens = 1024;
+    assert_eq!(
+        admit_lock(Door::Sdp, &refreshed, base)
+            .unwrap()
+            .context_window_tokens,
+        Some(1024)
+    );
+
+    // Already issued version-two records use the section policy available at redemption.
+    let mut old: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    let fields = old.as_object_mut().unwrap();
+    fields.remove("member");
+    fields.remove("context_window_tokens");
+    let (base, grant) = session_base(&serde_json::to_vec(&old).unwrap(), &refreshed.session)
+        .expect("previous version-two record");
+    assert!(grant.expect("provider grant").member.is_none());
+    let rebound = admit_lock(Door::Sdp, &refreshed, base).expect("admitted");
+    assert_eq!(rebound.context_window_tokens, Some(1024));
+    assert_eq!(rebound.max_output_tokens, Some(MaxOutputTokens::Limit(128)));
 }
 
 /// D9105: a record with no provider credential cannot be redeemed; the caller must re-mint.
