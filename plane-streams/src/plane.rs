@@ -1422,7 +1422,15 @@ impl Plane for Streaming {
     }
 }
 
-busbar_plugin_abi::plugin!(Plane, Streaming, former_names: "streams");
+// The plugin alias and the declared root are one name. The SDK registration macro
+// requires a literal, so declare both from that literal here.
+macro_rules! declare_plane {
+    ($root:literal) => {
+        pub(crate) const ROOT_TERM: &str = $root;
+        busbar_plugin_abi::plugin!(Plane, Streaming, former_names: $root);
+    };
+}
+declare_plane!("streams");
 
 #[cfg(test)]
 #[path = "tests/plane_tests.rs"]
