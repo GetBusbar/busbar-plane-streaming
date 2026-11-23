@@ -43,21 +43,22 @@ const UPSTREAMS: [(&str, &str); 2] = [
     ("gemini_live", "gemini_live"),
 ];
 
-/// The (caller, upstream) pairs the plane bridges through its event IR rather than relays: the realtime door's
-/// translated Gemini Live member (`dialect::translated`). Telephony's own translation is its door's provider protocol.
-const TRANSLATED: [(&str, &str); 2] = [
+/// The (caller, upstream) pairs the plane translates rather than relays: the two socket doors' cross pairs through
+/// the event bridge (`dialect::translated`), and the telephony carrier for either provider.
+const TRANSLATED: [(&str, &str); 4] = [
     ("openai_realtime", "gemini_live"),
+    ("gemini_live", "openai_realtime"),
+    ("twilio_media_streams", "openai_realtime"),
     ("twilio_media_streams", "gemini_live"),
 ];
 
-/// Each cell grants only its named upstream. Live and telephony select their fixed
-/// defaults; the Realtime door serves both upstream dialects, so it refuses no cell.
+/// What a refused cell of `door` would read: its key is granted only the cell's upstream. Every door now serves both
+/// upstream dialects, so no cell is refused; a refused row is checked against this dialect's own denial.
 fn refusal_for(door: Door) -> (u16, &'static str, &'static str) {
     let denied = "Your API key does not have permission to access this resource.";
     match door {
         Door::Gemini => (403, "PERMISSION_DENIED", denied),
-        Door::Twilio => (403, "permission_error", denied),
-        _ => unreachable!("only the Gemini and telephony doors have refused cells"),
+        _ => (403, "permission_error", denied),
     }
 }
 
@@ -202,7 +203,7 @@ fn the_served_rows_cover_the_native_and_carrier_protocols() {
             }
         }
     }
-    // The five served pairs, written out: the two relayed pairs and the three translated pairs.
+    // The six served pairs, written out: the two relayed pairs and the four translated pairs.
     let served: BTreeSet<(&str, &str)> = cells
         .iter()
         .filter(|c| c.expect == Expect::Served)
@@ -216,6 +217,7 @@ fn the_served_rows_cover_the_native_and_carrier_protocols() {
             ("twilio_media_streams", "openai_realtime"),
             ("openai_realtime", "gemini_live"),
             ("twilio_media_streams", "gemini_live"),
+            ("gemini_live", "openai_realtime"),
         ])
     );
 }
@@ -279,14 +281,39 @@ fn the_dropped_facts_of_the_translated_pair_name_a_documentation_line_and_an_aud
         .expect("a tool call on a telephony session is filtered, and the case says so");
     assert_eq!(tool.doc, "docs/voice.md");
     assert_eq!(tool.audit, "streams.response_unrepresentable");
-    let relayed = case
+    // The bridged pairs drop exactly the tool result: the case answers the call id its own scripted member
+    // issues, which the bridge never asked the caller about (it relays the other dialect's id), so the
+    // answer is a loss with one request row (XD-DEGRADED-CHECK holds the rows to these entries).
+    let socket: BTreeSet<(&str, &str, &str, &str)> = case
         .dropped
         .iter()
         .filter(|d| d.caller != "twilio_media_streams")
-        .count();
+        .map(|d| {
+            (
+                d.fact.as_str(),
+                d.caller.as_str(),
+                d.upstream.as_str(),
+                d.audit.as_str(),
+            )
+        })
+        .collect();
     assert_eq!(
-        relayed, 0,
-        "neither a relayed pair nor the bridged pair drops anything this case sends"
+        socket,
+        BTreeSet::from([
+            (
+                "tool_result",
+                "openai_realtime",
+                "gemini_live",
+                "streams.request_unrepresentable"
+            ),
+            (
+                "tool_result",
+                "gemini_live",
+                "openai_realtime",
+                "streams.request_unrepresentable"
+            ),
+        ]),
+        "a relayed pair drops nothing this case sends; a bridged pair drops only the unanswerable tool result"
     );
     assert_eq!(
         case.units

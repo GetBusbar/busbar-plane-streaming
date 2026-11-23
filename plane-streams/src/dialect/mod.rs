@@ -118,32 +118,147 @@ pub(crate) use duplex::Duplex;
 mod caller;
 #[path = "gemini_live/render.rs"]
 mod far;
-// The translated pair's two readers, chosen here (the one entry to dialect policy) so the duplex
+// The translated pairs' readers, chosen here (the one entry to dialect policy) so each duplex
 // connects its caller and far ends only through the event IR.
 use gemini_live::read::down as far_reader;
 use openai_realtime::read::up as caller_reader;
+// A Live caller served by a Realtime member: its reader, the member's reader, and the two
+// writers, the caller dialect's server messages and the member dialect's client events.
+#[path = "openai_realtime/dial.rs"]
+mod dial;
+mod live_caller;
+#[path = "gemini_live/serve.rs"]
+mod serve;
+use gemini_live::read::up as live_reader;
+pub(crate) use live_caller::LiveDuplex;
+use openai_realtime::read::down as member_reader;
 
-pub(crate) fn far_door(door: Door, dialect: &str) -> Door {
-    if matches!(door, Door::Realtime | Door::Twilio) && dialect == crate::provider::GEMINI_LIVE {
-        Door::Gemini
-    } else {
-        door
+/// The session's bridge across the event IR, by the caller's dialect.
+#[derive(Debug)]
+pub(crate) enum Bridge {
+    /// An OpenAI Realtime caller on a Gemini Live member.
+    Realtime(Box<Duplex>),
+    /// A Gemini Live caller on an OpenAI Realtime member.
+    Live(Box<LiveDuplex>),
+}
+
+macro_rules! either {
+    ($bridge:expr, |$b:ident| $body:expr) => {
+        match $bridge {
+            Bridge::Realtime($b) => $body,
+            Bridge::Live($b) => $body,
+        }
+    };
+}
+
+impl Bridge {
+    pub fn opened(&mut self, to: &mut dyn crate::session_unit::Carry) {
+        either!(self, |b| b.opened(to))
+    }
+    pub fn lock_sent(&self) -> bool {
+        either!(self, |b| b.lock_sent())
+    }
+    pub fn needs_configure(&self) -> bool {
+        either!(self, |b| b.needs_configure())
+    }
+    pub fn configure(&mut self, to: &mut dyn crate::session_unit::Carry) {
+        either!(self, |b| b.configure(to))
+    }
+    pub fn closed(&self) -> bool {
+        either!(self, |b| b.closed())
+    }
+    pub fn units(&self) -> crate::session_unit::CumulativeUnits {
+        either!(self, |b| b.units())
+    }
+    pub fn floored(&self) -> bool {
+        either!(self, |b| b.floored())
+    }
+    pub fn owes_session_fee(&self) -> bool {
+        either!(self, |b| b.owes_session_fee())
+    }
+    pub fn owe_lock(&mut self) {
+        either!(self, |b| b.owe_lock())
+    }
+    pub fn meter_output(&mut self, bytes: &[u8]) {
+        either!(self, |b| b.meter_output(bytes))
+    }
+    pub fn deliver_output(&mut self, frame: &[u8], to: &mut dyn crate::session_unit::Carry) {
+        either!(self, |b| b.deliver_output(frame, to))
+    }
+    pub fn output_mark(&mut self, to: &mut dyn crate::session_unit::Carry) {
+        either!(self, |b| b.output_mark(to))
+    }
+    pub fn end_session(&mut self) {
+        either!(self, |b| b.end_session())
+    }
+    pub fn close_with_reason_into(
+        &mut self,
+        code: &str,
+        seconds: u64,
+        to: &mut dyn crate::session_unit::Carry,
+    ) {
+        either!(self, |b| b.close_with_reason_into(code, seconds, to))
+    }
+    pub fn close_at_ceiling_into(&mut self, seconds: u64, to: &mut dyn crate::session_unit::Carry) {
+        either!(self, |b| b.close_at_ceiling_into(seconds, to))
+    }
+    pub fn far_closed(&mut self, to: &mut dyn crate::session_unit::Carry) {
+        either!(self, |b| b.far_closed(to))
+    }
+    pub fn caller_piece_into(
+        &mut self,
+        bytes: &[u8],
+        to: &mut dyn crate::session_unit::Carry,
+    ) -> bool {
+        either!(self, |b| b.caller_piece_into(bytes, to))
+    }
+    pub fn far_end_piece_into(&mut self, bytes: &[u8], to: &mut dyn crate::session_unit::Carry) {
+        either!(self, |b| b.far_end_piece_into(bytes, to))
     }
 }
 
-/// Additive engine facts assigned in STREAMS-P3-ENGINE-PROBE-S1, plane ABI.
-pub(crate) fn translation(out: &mut impl Writer) -> Result<(), Full> {
-    out.put_fact_text(0x20c, crate::provider::OPENAI_REALTIME)?;
-    out.put_fact_text(0x20d, crate::provider::GEMINI_LIVE)
+/// Whether a session of `door` reaches a member speaking `dialect` through an event bridge (the
+/// socket doors' cross pairs; the telephony carrier translates in its own unit).
+pub(crate) fn translated(door: Door, dialect: &str) -> bool {
+    matches!(
+        (door, dialect),
+        (Door::Realtime, crate::provider::GEMINI_LIVE)
+            | (Door::Gemini, crate::provider::OPENAI_REALTIME)
+    )
 }
 
-pub(crate) fn project_lock(lock: &mut SessionConfig) -> Result<(), busbar_plugin_abi::fail::Fail> {
-    lock.validate_gemini().map_err(|why| {
-        busbar_plugin_abi::fail::Fail::refused_because(
-            busbar_plugin_abi::fail::refused::R_CONFIG,
-            why,
-        )
-    })?;
+pub(crate) fn far_door(door: Door, dialect: &str) -> Door {
+    match (door, dialect) {
+        (Door::Realtime | Door::Twilio, crate::provider::GEMINI_LIVE) => Door::Gemini,
+        (Door::Gemini, crate::provider::OPENAI_REALTIME) => Door::Realtime,
+        _ => door,
+    }
+}
+
+/// Additive engine facts assigned in STREAMS-P3-ENGINE-PROBE-S1, plane ABI: the caller's
+/// dialect and the member's, once per bridged session.
+pub(crate) fn translation(door: Door, far: Door, out: &mut impl Writer) -> Result<(), Full> {
+    if let (Some(from), Some(to)) = (door.provider(), far.provider()) {
+        out.put_fact_text(0x20c, from)?;
+        out.put_fact_text(0x20d, to)?;
+    }
+    Ok(())
+}
+
+/// The lock as the far end `far` takes it: a Live member refuses what Live cannot carry, and on
+/// any bridged member detection the operator never wrote is left to the caller.
+pub(crate) fn project_lock(
+    lock: &mut SessionConfig,
+    far: Door,
+) -> Result<(), busbar_plugin_abi::fail::Fail> {
+    if far == Door::Gemini {
+        lock.validate_gemini().map_err(|why| {
+            busbar_plugin_abi::fail::Fail::refused_because(
+                busbar_plugin_abi::fail::refused::R_CONFIG,
+                why,
+            )
+        })?;
+    }
     if !lock.written.contains(&"turn_detection") {
         lock.turn_detection = None
     }
@@ -160,9 +275,12 @@ impl crate::plane::Unit {
         use crate::codec::ir::codec::{gemini::GeminiLiveCodec, OpenAiRealtimeCodec};
         use crate::session_unit::SessionUnit;
         match far {
-            Door::Gemini if door == Door::Realtime => {
-                Self::Translated(Box::new(Duplex::new(locked, limits)))
-            }
+            Door::Gemini if door == Door::Realtime => Self::Translated(Box::new(Bridge::Realtime(
+                Box::new(Duplex::new(locked, limits)),
+            ))),
+            Door::Realtime if door == Door::Gemini => Self::Translated(Box::new(Bridge::Live(
+                Box::new(LiveDuplex::new(locked, limits)),
+            ))),
             Door::Gemini => {
                 let mut unit = SessionUnit::open_for(GeminiLiveCodec, locked, door);
                 unit.set_carrier_limits(limits);
@@ -175,7 +293,7 @@ impl crate::plane::Unit {
     /// Meter a gated far-end frame on arrival. A translated unit meters what it translates.
     pub(crate) fn meter_output(&mut self, frame: &[u8]) {
         match self {
-            Self::Translated(_) => {}
+            Self::Translated(b) => b.meter_output(frame),
             Self::Realtime(u) => u.meter_output(frame),
             Self::Gemini(u) => u.meter_output(frame),
         }
@@ -184,7 +302,7 @@ impl crate::plane::Unit {
     /// Deliver a screened far-end frame of a unit relaying its far end's own dialect.
     pub(crate) fn deliver_output(&mut self, frame: &[u8], to: &mut dyn crate::session_unit::Carry) {
         match self {
-            Self::Translated(_) => {}
+            Self::Translated(b) => b.deliver_output(frame, to),
             Self::Realtime(u) => u.deliver_output(frame, to),
             Self::Gemini(u) => u.deliver_output(frame, to),
         }
@@ -193,7 +311,7 @@ impl crate::plane::Unit {
     /// A carrier's playback checkpoint for screened output with no caller frame of its own.
     pub(crate) fn output_mark(&mut self, to: &mut dyn crate::session_unit::Carry) {
         match self {
-            Self::Translated(_) => {}
+            Self::Translated(b) => b.output_mark(to),
             Self::Realtime(u) => u.output_mark(to),
             Self::Gemini(u) => u.output_mark(to),
         }

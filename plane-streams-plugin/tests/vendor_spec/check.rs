@@ -201,6 +201,98 @@ impl OpenAi {
         }
         Err(why.join(" | "))
     }
+
+    /// The strict reading (STREAMS-P3-S3-COVERAGE): `Ok(schema name)` when `event` is an instance of
+    /// a documented schema of its `type` on `side` (as [`Self::check`]) and carries no member that
+    /// schema does not name, at any depth.
+    pub fn check_strict(&self, side: Side, event: &Value) -> Result<String, String> {
+        let schema = self.check(side, event)?;
+        let extra = self.undocumented(&schema, event);
+        if extra.is_empty() {
+            Ok(schema)
+        } else {
+            Err(format!(
+                "{schema}: members the document does not name {extra:?}"
+            ))
+        }
+    }
+
+    /// The members of `event` (JSON pointers) the schema `schema` does not name. An object schema
+    /// with no `properties`, or whose `additionalProperties` admits more, is free-form and names
+    /// every member; the branches of `allOf`, `anyOf` and `oneOf` name the union of theirs.
+    pub fn undocumented(&self, schema: &str, event: &Value) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(root) = self.schemas().get(schema) {
+            self.unnamed(&[root], event, "", &mut out);
+        }
+        out
+    }
+
+    /// `schema` with its references followed and its composed branches flattened.
+    fn branches<'s>(&'s self, schema: &'s Value, into: &mut Vec<&'s Value>) {
+        if let Some(target) = schema["$ref"].as_str() {
+            if let Some(found) = target
+                .strip_prefix("#/components/schemas/")
+                .and_then(|name| self.schemas().get(name))
+            {
+                self.branches(found, into);
+            }
+            return;
+        }
+        into.push(schema);
+        for key in ["allOf", "anyOf", "oneOf"] {
+            if let Some(list) = schema[key].as_array() {
+                for branch in list {
+                    self.branches(branch, into);
+                }
+            }
+        }
+    }
+
+    fn unnamed(&self, schemas: &[&Value], value: &Value, path: &str, out: &mut Vec<String>) {
+        let mut flat = Vec::new();
+        for schema in schemas {
+            self.branches(schema, &mut flat);
+        }
+        match value {
+            Value::Object(members) => {
+                let free = flat.iter().any(|b| {
+                    let more = &b["additionalProperties"];
+                    let composed = ["allOf", "anyOf", "oneOf"]
+                        .iter()
+                        .any(|key| b.get(*key).is_some());
+                    (!more.is_null() && *more != Value::Bool(false))
+                        || (b["type"] == "object" && b.get("properties").is_none() && !composed)
+                });
+                let named: Vec<&serde_json::Map<String, Value>> = flat
+                    .iter()
+                    .filter_map(|b| b["properties"].as_object())
+                    .collect();
+                if free || named.is_empty() {
+                    return;
+                }
+                for (key, member) in members {
+                    let at = format!("{path}/{key}");
+                    let subs: Vec<&Value> = named.iter().filter_map(|p| p.get(key)).collect();
+                    if subs.is_empty() {
+                        out.push(at);
+                    } else {
+                        self.unnamed(&subs, member, &at, out);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                let subs: Vec<&Value> = flat.iter().filter_map(|b| b.get("items")).collect();
+                if subs.is_empty() {
+                    return;
+                }
+                for (i, item) in items.iter().enumerate() {
+                    self.unnamed(&subs, item, &format!("{path}/{i}"), out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

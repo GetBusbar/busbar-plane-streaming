@@ -1865,3 +1865,168 @@ fn twilio_dials_the_live_endpoint_and_drops_configured_tools_once_per_session() 
         port.end(session, &mut |_| {}).unwrap();
     }
 }
+
+/// The Live door whose entry is an OpenAI Realtime member: the settings of the bridged tests.
+const LIVE_ON_REALTIME: &[u8] =
+    br#"{"public_url":"https://gw.example","models":{"realtime":{"provider":"rt"},"live":{"provider":"g","upstream_model":"gemini-live"}},
+    "doors":{"realtime":"realtime","twilio":"realtime","sdp":"realtime","gemini":"realtime"}}"#;
+
+/// A Live caller whose entry is an OpenAI Realtime member, dialled and accepted: the session and
+/// what the 101 answer wrote.
+macro_rules! live_on_realtime {
+    ($port:expr) => {{
+        let port = &$port;
+        use busbar_plugin_abi::plane as p;
+        use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+        use busbar_plugin_test::{PlaneOut, TargetIn};
+        let input = case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101);
+        let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: "openai_realtime",
+            model: "realtime",
+            base_path: "",
+            upstream: "voice",
+            provider: "rt",
+            params: &[],
+            admission: &[],
+        };
+        let mut path = String::new();
+        port.upstream(&mut session, &target, &mut |out| {
+            if let PlaneOut::UpPath(dialled) = out {
+                path = dialled.to_owned();
+            }
+        })
+        .expect("a Realtime member is dialled for the Live door");
+        assert_eq!(path, "/v1/realtime?model=realtime", "the Realtime socket");
+        let mut head = Reply::new();
+        head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+            .unwrap();
+        let opened = translated_piece!(
+            port,
+            &mut session,
+            p::FROM_UPSTREAM,
+            p::P_HEAD,
+            head.as_bytes()
+        );
+        (session, opened)
+    }};
+}
+
+/// A Live caller selecting an OpenAI Realtime entry is bridged through the event IR: the 101
+/// answer carries the translation facts and nothing for the caller (Live speaks after `setup`),
+/// the member's `session.created` is swallowed, the caller's `setup` becomes one
+/// `session.update`, and the member's `session.updated` is the caller's `setupComplete`.
+#[test]
+fn a_live_caller_is_bridged_to_a_realtime_member_through_the_event_ir() {
+    use busbar_plugin_abi::plane as p;
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness
+        .open_plane("live-bridge", LIVE_ON_REALTIME)
+        .expect("open");
+    let (mut session, opened) = live_on_realtime!(port);
+    let labels: Vec<&str> = opened.iter().map(|(label, _)| label.as_str()).collect();
+    assert!(labels.contains(&"respond 101"), "{labels:?}");
+    assert!(
+        labels.contains(&"fact 0x20c Text(\"gemini_live\")"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"fact 0x20d Text(\"openai_realtime\")"),
+        "{labels:?}"
+    );
+    assert!(
+        !labels.contains(&"caller") && !labels.contains(&"far"),
+        "nothing is said before the caller's setup: {labels:?}"
+    );
+
+    let created = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_UPSTREAM,
+        p::P_TEXT,
+        br#"{"type":"session.created","event_id":"e0","session":{"type":"realtime"}}"#
+    );
+    assert!(
+        !created.iter().any(|(l, _)| l == "caller"),
+        "the member's session.created is swallowed: {created:?}"
+    );
+    let configured = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_CLIENT,
+        p::P_TEXT,
+        br#"{"setup":{"model":"models/realtime"}}"#
+    );
+    let far: Vec<_> = configured.iter().filter(|(l, _)| l == "far").collect();
+    assert_eq!(far.len(), 1, "one session.update: {configured:?}");
+    assert_eq!(far[0].1["type"], "session.update");
+    let ready = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_UPSTREAM,
+        p::P_TEXT,
+        br#"{"type":"session.updated","event_id":"e1","session":{"type":"realtime"}}"#
+    );
+    let caller: Vec<_> = ready.iter().filter(|(l, _)| l == "caller").collect();
+    assert_eq!(caller.len(), 1, "{ready:?}");
+    assert_eq!(caller[0].1, serde_json::json!({"setupComplete":{}}));
+    port.end(session, &mut |_| {}).expect("end");
+}
+
+/// STREAMS-P2-PLANE-REFUSE on the bridge: the member is dialled before the Live caller's `setup`
+/// names a model, so a `setup.model` naming no entry on the door is the session's REFUSED answer
+/// (R_NOT_FOUND) before anything reaches the member, as on the native Live door: no goAway (core
+/// writes the close), no session fee.
+#[test]
+fn a_bridged_live_setup_naming_another_model_is_refused_with_no_session_fee() {
+    use busbar_plugin_abi::{fail::refused, plane as p};
+    use busbar_plugin_test::{PlaneOut, PortError};
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness
+        .open_plane("live-bridge-model", LIVE_ON_REALTIME)
+        .expect("open");
+    let (mut session, _) = live_on_realtime!(port);
+    let mut fee = 0;
+    let mut far = 0;
+    let mut to_caller = 0;
+    let mut finished = false;
+    let result = port.piece(
+        &mut session,
+        p::FROM_CLIENT,
+        0,
+        p::P_TEXT,
+        br#"{"setup":{"model":"models/another"}}"#,
+        &mut |o| match o {
+            PlaneOut::Usage {
+                class: busbar_plane_streams::plane::PER_SESSION,
+                amount,
+                ..
+            } => fee += amount,
+            PlaneOut::UpMsg { .. } => far += 1,
+            PlaneOut::Msg { .. } => to_caller += 1,
+            PlaneOut::Finish => finished = true,
+            _ => {}
+        },
+    );
+    assert!(
+        matches!(&result, Err(PortError::Refused { code, .. }) if *code == refused::R_NOT_FOUND),
+        "{result:?}"
+    );
+    assert_eq!(far, 0, "nothing reaches the member");
+    assert_eq!(to_caller, 0, "no goAway: core writes the close");
+    assert!(!finished, "core ends the refused session, not the plane");
+    assert_eq!(fee, 0, "no session fee for a refused setup");
+    port.end(session, &mut |o| {
+        if let PlaneOut::Usage {
+            class: busbar_plane_streams::plane::PER_SESSION,
+            amount,
+            ..
+        } = o
+        {
+            assert_eq!(amount, 0);
+        }
+    })
+    .expect("settle");
+}

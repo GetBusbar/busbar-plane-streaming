@@ -5,7 +5,7 @@
     "plugin": "busbar-plane-streaming",
     "slug": "field-dropped",
     "title": "A field or event was dropped at the session translation seam",
-    "summary": "A source event or operator-written session setting has no peer in the destination dialect. Twilio mark/dtmf and locked tools/tool_choice, Gemini Live VAD settings, the OpenAI Realtime events and settings a Gemini Live member cannot carry (docs/voice.md, Translation losses), and on the Twilio carrier bridge the carrier envelope fields omitted upstream and provider content the carrier cannot render, are served without that member or approximated. The first loss per direction and path in a session raises this coded warning and one streams.request_unrepresentable or streams.response_unrepresentable audit row. Omitted settings never raise it.",
+    "summary": "A source event or operator-written session setting has no peer in the destination dialect. Twilio mark/dtmf and locked tools/tool_choice, carrier envelope fields omitted upstream and provider content the carrier cannot render, Gemini Live VAD settings, and the events and settings an OpenAI Realtime or Gemini Live caller sends that a member of the other dialect cannot carry (docs/voice.md, Translation losses), are served without that member or approximated. The first loss of each type per session raises this coded warning and one streams.request_unrepresentable audit row. Response losses use streams.response_unrepresentable. Omitted settings never raise it.",
     "action": "Remove the setting from the session configuration, or serve the session on a backend that carries it. The session itself is unaffected otherwise.",
     "since": "1.6.0",
     "retired": false
@@ -27,7 +27,7 @@
     "plugin": "busbar-plane-streaming",
     "slug": "bridge-unavailable",
     "title": "The far end of a translated session refused or closed it before it was ready",
-    "summary": "An OpenAI Realtime caller was bridged to a Gemini Live member, and the member answered the plane's setup with an error, an unreadable frame, or a close before setupComplete. The caller receives an OpenAI Realtime error with code bridge_unavailable and the session ends.",
+    "summary": "A caller was bridged to a member of another dialect (an OpenAI Realtime caller to a Gemini Live member, or a Gemini Live caller to an OpenAI Realtime member), and the member answered the plane's setup with an error, an unreadable frame, or a close before it was ready. An OpenAI Realtime caller receives an error with code bridge_unavailable; a Gemini Live caller receives goAway with timeLeft 0s. The session ends.",
     "action": "Check the member's model name, credential and Live API availability; the warning names the provider's own message.",
     "since": "1.6.0",
     "retired": false
@@ -38,7 +38,7 @@
     "plugin": "busbar-plane-streaming",
     "slug": "backend-session-limit",
     "title": "The far end of a translated session reached its own session limit",
-    "summary": "A Gemini Live member announced goAway and then closed a bridged session. The OpenAI Realtime caller receives an error with code session_expired before the close.",
+    "summary": "The member of a bridged session announced its own session limit (a Gemini Live goAway, or an OpenAI Realtime session_expired error) and closed. An OpenAI Realtime caller receives an error with code session_expired, a Gemini Live caller a goAway with timeLeft 0s, before the close.",
     "action": "None for the gateway: the caller may open a new session. Shorten streams.session_max_secs below the provider's limit to end sessions on the gateway's terms instead.",
     "since": "1.6.0",
     "retired": false
@@ -49,8 +49,8 @@
     "plugin": "busbar-plane-streaming",
     "slug": "bridge-queue-overflow",
     "title": "A translated session exceeded one of its bridge bounds",
-    "summary": "A bridged session held more caller input before readiness (on the Twilio carrier bridge: more carrier audio than the bridge holds while the provider completes setup), queued more text items during a response, or kept more open tool calls than streams.bridge allows. An OpenAI Realtime caller receives an error with code bridge_queue_overflow; the session ends and queued audio incurs no input seconds.",
-    "action": "Raise the named streams.bridge bound, have the client wait for session.updated before sending input, or check the provider setup latency and the pacing of carrier media frames.",
+    "summary": "A bridged session held more caller input before readiness, queued more text items during a response, or kept more open tool calls than streams.bridge allows, or a telephony carrier sent more audio than the bridge can hold while the provider completes setup. The session ends (an OpenAI Realtime caller first receives an error with code bridge_queue_overflow, a Gemini Live caller a goAway); queued audio incurs no input seconds.",
+    "action": "Raise the named streams.bridge bound, have the client wait for readiness before sending input, or check the provider setup latency and the pacing of carrier media frames.",
     "since": "1.6.0",
     "retired": false
   }

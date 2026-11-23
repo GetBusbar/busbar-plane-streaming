@@ -72,7 +72,7 @@ fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
     assert!(require_protocol(Door::Twilio, "").is_err());
     assert!(require_protocol(Door::Realtime, crate::provider::GEMINI_LIVE).is_ok());
     assert!(require_protocol(Door::Gemini, crate::provider::GEMINI_LIVE).is_ok());
-    assert!(require_protocol(Door::Gemini, crate::provider::OPENAI_REALTIME).is_err());
+    assert!(require_protocol(Door::Gemini, crate::provider::OPENAI_REALTIME).is_ok());
     for word in ["openai", "gemini"] {
         assert!(require_protocol(Door::Realtime, word).is_err(), "{word}");
         assert!(require_protocol(Door::Gemini, word).is_err(), "{word}");
@@ -339,6 +339,57 @@ fn an_accepted_sideband_bills_no_second_session_fee_but_its_own_audio() {
         vec![(meta::CLASS_AUDIO_SECONDS_IN.to_owned(), 2)],
         "its own injected audio, and no second session fee"
     );
+}
+
+/// MONEY (STREAMS-P2-MODEL-SELECTION): a Live caller bridged to a Realtime member is dialled before
+/// its `setup` names a model, so the session fee is owed only once that setup reached the member.
+/// A session closed before then (a refused setup, or the bridge's own `goAway` close) pays no fee;
+/// one the plane forwards pays the fee once.
+#[test]
+fn a_bridged_live_caller_pays_the_session_fee_only_once_its_setup_is_sent() {
+    let cfg = StreamsCfg::default();
+    let bridged = || {
+        let mut live = accepted_live(Door::Gemini);
+        live.far = Door::Realtime;
+        live.unit = Some(Unit::for_provider(
+            Door::Gemini,
+            Door::Realtime,
+            live.locked.clone(),
+            cfg.bridge,
+        ));
+        live
+    };
+
+    let mut refused = bridged();
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut refused, &mut out).is_ok());
+    assert!(usage_stated(&out).is_empty(), "no setup sent, no fee");
+    let Some(Unit::Translated(bridge)) = refused.unit.as_mut() else {
+        unreachable!("the Live door on a Realtime member is bridged")
+    };
+    let mut plan = crate::session_unit::Plan::default();
+    bridge.close_with_reason_into("invalid_model", 0, &mut plan);
+    assert!(plan.to_far_end.is_empty(), "nothing reaches the member");
+    assert_eq!(plan.to_caller.len(), 1);
+    assert_eq!(&plan.to_caller[0][..], br#"{"goAway":{"timeLeft":"0s"}}"#);
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut refused, &mut out).is_ok());
+    assert!(usage_stated(&out).is_empty(), "a refused setup pays no fee");
+
+    let mut served = bridged();
+    let Some(Unit::Translated(bridge)) = served.unit.as_mut() else {
+        unreachable!("the Live door on a Realtime member is bridged")
+    };
+    let mut plan = crate::session_unit::Plan::default();
+    assert!(!bridge.caller_piece_into(br#"{"setup":{"model":"models/realtime"}}"#, &mut plan));
+    assert_eq!(
+        plan.to_far_end.len(),
+        1,
+        "the setup became one session.update"
+    );
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut served, &mut out).is_ok());
+    assert_eq!(usage_stated(&out), vec![(PER_SESSION.to_owned(), 1)]);
 }
 
 /// Cumulative units are reported by class name, the floor only on the output text class.
