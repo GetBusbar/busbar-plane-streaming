@@ -38,7 +38,7 @@ impl Object<'_> {
         &mut self,
         name: &str,
         members: &[RawMember<'_>],
-        replaced: &[&str],
+        replaced: &[Option<&str>],
         fields: impl FnOnce(&mut Object<'_>) -> Option<()>,
     ) -> Option<()> {
         self.key(name)?;
@@ -49,7 +49,7 @@ impl Object<'_> {
         };
         fields(&mut object)?;
         for member in members {
-            if member.path == [PathPart::Member(name)] && !replaced.contains(&member.name) {
+            if member.path == [PathPart::Member(name)] && !replaced.contains(&Some(member.name)) {
                 object.key(member.name)?;
                 object.out.extend_from_slice(member.value.0);
             }
@@ -156,7 +156,7 @@ impl std::io::Write for Buffer<'_> {
 fn render<T>(
     event: &Event<'_, T>,
     out: &mut BytesMut,
-    nested: Option<&str>,
+    supports_path: impl Fn(&[PathPart<'_>]) -> bool,
     fields: impl FnOnce(&mut Object<'_>) -> Option<()>,
 ) -> Option<()> {
     if event.origin.dialect != Dialect("openai_realtime") {
@@ -166,10 +166,11 @@ fn render<T>(
         out.extend_from_slice(event.origin.bytes);
         return Some(());
     }
-    if event.unmodeled.iter().any(|member| {
-        !member.path.is_empty()
-            && !nested.is_some_and(|name| member.path == [PathPart::Member(name)])
-    }) {
+    if event
+        .unmodeled
+        .iter()
+        .any(|member| !member.path.is_empty() && !supports_path(member.path))
+    {
         return None;
     }
     let start = out.len();
@@ -200,42 +201,57 @@ fn render<T>(
 
 /// Append a caller event, or refuse a variant this dialect cannot represent.
 pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
-    render(event, out, None, |object| {
-        match &event.kind {
-            Up::Commit | Up::Clear => {}
-            Up::Audio(chunk) => {
-                if !audio_format(chunk.format) {
-                    return None;
+    render(
+        event,
+        out,
+        |_| false,
+        |object| {
+            match &event.kind {
+                Up::Commit | Up::Clear => {}
+                Up::Audio(chunk) => {
+                    if !audio_format(chunk.format) {
+                        return None;
+                    }
+                    let Payload::Base64(data) = chunk.payload else {
+                        return None;
+                    };
+                    object.field("audio", data)?;
                 }
-                let Payload::Base64(data) = chunk.payload else {
-                    return None;
-                };
-                object.field("audio", data)?;
-            }
-            Up::Retrieve(id) | Up::Delete(id) => object.field("item_id", id)?,
-            Up::Truncate {
-                item_id,
-                content_index,
-                end_ms,
-            } => {
-                object.field("item_id", item_id)?;
-                object.field("content_index", content_index)?;
-                object.field("audio_end_ms", end_ms)?;
-            }
-            Up::Cancel(id) => {
-                if let Some(id) = id {
-                    object.field("response_id", id)?;
+                Up::Retrieve(id) | Up::Delete(id) => object.field("item_id", id)?,
+                Up::Truncate {
+                    item_id,
+                    content_index,
+                    end_ms,
+                } => {
+                    object.field("item_id", item_id)?;
+                    object.field("content_index", content_index)?;
+                    object.field("audio_end_ms", end_ms)?;
                 }
+                Up::Cancel(id) => {
+                    if let Some(id) = id {
+                        object.field("response_id", id)?;
+                    }
+                }
+                _ => return None,
             }
-            _ => return None,
-        }
-        Some(())
-    })
+            Some(())
+        },
+    )
 }
 
 /// Append a provider event, preserving unknown root members as borrowed spans.
 pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
-    render(event, out, |object| {
+    let supports_path = |path: &[PathPart<'_>]| match (&event.kind, path) {
+        (Down::Error { .. }, [PathPart::Member("error")])
+        | (Down::RespStart { .. }, [PathPart::Member("response")])
+        | (Down::ItemAdded(_) | Down::ItemDone(_), [PathPart::Member("item")]) => true,
+        (
+            Down::ItemAdded(item) | Down::ItemDone(item),
+            [PathPart::Member("item"), PathPart::Member("content"), PathPart::Index(index)],
+        ) => matches!(item.parts.get(*index), Some(Part::Text { .. })),
+        _ => false,
+    };
+    render(event, out, supports_path, |object| {
         match &event.kind {
             Down::Error {
                 class,
@@ -247,14 +263,10 @@ pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
                     "error",
                     event.unmodeled,
                     &[
-                        "type",
-                        "message",
-                        if code.is_some() { "code" } else { "" },
-                        if client_event_id.is_some() {
-                            "event_id"
-                        } else {
-                            ""
-                        },
+                        Some("type"),
+                        Some("message"),
+                        code.map(|_| "code"),
+                        client_event_id.map(|_| "event_id"),
                     ],
                     |nested| {
                         if let Some(class) = class {
@@ -272,17 +284,12 @@ pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
                 )?;
             }
             Down::RespStart { id } => {
-                object.nested(
-                    "response",
-                    event.unmodeled,
-                    &[if id.is_some() { "id" } else { "" }],
-                    |nested| {
-                        if let Some(id) = id {
-                            nested.field("id", id)?;
-                        }
-                        Some(())
-                    },
-                )?;
+                object.nested("response", event.unmodeled, &[id.map(|_| "id")], |nested| {
+                    if let Some(id) = id {
+                        nested.field("id", id)?;
+                    }
+                    Some(())
+                })?;
             }
             Down::ItemAdded(item) | Down::ItemDone(item) => object.item(item, event.unmodeled)?,
             Down::TextDelta { position, text } => {
