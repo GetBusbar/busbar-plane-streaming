@@ -239,6 +239,8 @@ struct Call {
     calls: std::sync::Arc<Mutex<Calls>>,
     /// The member's base path, as the attempt named it: busbar's own call is placed under it.
     base_path: String,
+    /// The wire model core selected for this direct attempt, if one was named.
+    wire_model: Option<String>,
     /// Busbar's own call id (named in the `Location` the browser is answered with).
     id: String,
     /// The description busbar answered the browser's offer with, until the call is placed.
@@ -992,6 +994,7 @@ impl Streaming {
                 id,
                 calls: std::sync::Arc::clone(&self.calls),
                 base_path: String::new(),
+                wire_model: None,
                 answer: None,
                 status: 0,
                 provider_call: None,
@@ -1223,7 +1226,14 @@ impl Streaming {
             }
             p::FROM_CORE if flags & p::P_RENDEZVOUS != 0 && exchange == RTC_EXCHANGE => {
                 // The RTC leg's local offer: placed as busbar's own call to the provider.
-                let mut form = reply::call_form(&call.locked);
+                let mut form = if call.grant.is_some() {
+                    reply::call_form(&call.locked)
+                } else {
+                    let locked = self
+                        .cfg
+                        .wire_session(call.locked.clone(), call.wire_model.as_deref());
+                    reply::call_form(&locked)
+                };
                 form.extend_from_slice(bytes);
                 form.extend_from_slice(
                     crate::cold::words(format_args!("\r\n--{}--\r\n", reply::FORM_BOUNDARY))
@@ -1661,6 +1671,10 @@ impl Plane for Streaming {
                             reply::TICKET_UNREAD_TEXT,
                         ));
                     }
+                }
+                if call.grant.is_none() {
+                    let wire = target.model.get();
+                    call.wire_model = (!wire.is_empty()).then(|| crate::cold::owned(wire));
                 }
                 call.base_path = crate::cold::owned(target.base_path.get());
                 // Exchange 0 is the RTC leg busbar dials, mirroring the browser's accepted leg.
