@@ -245,7 +245,7 @@ Six doors, all behind the same audience and key check. The four socket doors are
 
 | Route | Method | What it does |
 |---|---|---|
-| `/v1/realtime/client_secrets` | POST | Asks core to issue the browser's short-lived, single-use ticket (asked for 600 seconds), so the long-lived provider key never reaches a browser. |
+| `/v1/realtime/client_secrets` | POST | Checks the caller's grant of the session's model, mints the provider's own client secret over core's walk (a unit: the key's limits run, and a gate hook refuses before any provider is dialled), and asks core to seal it in the browser's short-lived, single-use ticket (at most 600 seconds), so neither the long-lived provider key nor the provider's secret reaches a browser. |
 | `/v1/realtime/calls` | POST | Takes the browser's SDP offer (a key or the ticket core issued) and answers it; Busbar terminates the media and places its own call to the provider. Calls are tracked per caller, and a full table refuses new calls (`429`) rather than evicting live ones. |
 | `/v1/realtime/sideband/{call_id}` | GET (upgrade) | The browser session's control socket. It attaches only to a call the same caller's offer placed (otherwise `404`), inherits that call's lock and does not bill mirrored provider usage again. |
 | `/v1/realtime` | GET (upgrade) | Plain server-to-server OpenAI Realtime over a socket. |
