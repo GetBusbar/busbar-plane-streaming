@@ -591,3 +591,90 @@ fn gemini_cache_edits_stay_within_the_native_prompt() {
         br#"{"usageMetadata":{"promptTokenCount":3,"cachedContentTokenCount":3}}"#
     );
 }
+
+#[test]
+fn gemini_cache_bounds_in_partial_native_reports() {
+    // Each pair exercises a representable scalar replacement and a refusal that
+    // would overstate cache capacity or strand retained cached modality tokens.
+    for (metadata, field, allowed, denied) in [
+        (
+            json!({"promptTokenCount":5,"cache_tokens_details":[{"token_count":3,"extra":true},{"tokenCount":1}]}),
+            "promptTokenCount",
+            4,
+            3,
+        ),
+        (
+            json!({"prompt_tokens_details":[{"token_count":5}],"toolUsePromptTokenCount":5,"cachedContentTokenCount":2}),
+            "cachedContentTokenCount",
+            5,
+            7,
+        ),
+        (
+            json!({"totalTokenCount":20,"responseTokenCount":6,"tool_use_prompt_tokens_details":[{"token_count":8}],"cachedContentTokenCount":2}),
+            "cachedContentTokenCount",
+            6,
+            7,
+        ),
+        (
+            json!({"totalTokenCount":20,"responseTokenCount":6,"toolUsePromptTokenCount":8,"promptTokensDetails":[{"tokenCount":3}],"cachedContentTokenCount":2}),
+            "cachedContentTokenCount",
+            3,
+            4,
+        ),
+        (
+            json!({"toolUsePromptTokenCount":5,"cachedContentTokenCount":2}),
+            "cachedContentTokenCount",
+            1,
+            3,
+        ),
+    ] {
+        let source = json!({"usageMetadata": metadata});
+        let bytes = serde_json::to_vec(&source).unwrap();
+        let arena = Bump::new();
+        let mut frame = gemini_live::read::down(&bytes, &arena).unwrap();
+        let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
+            panic!("expected usage")
+        };
+        let mut usage = *original;
+        frame.event.origin.bytes = &[];
+        for n in [denied, allowed] {
+            if field == "promptTokenCount" {
+                usage.text_in = n;
+            } else {
+                usage.cached = n;
+            }
+            frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(usage)]));
+            let mut output = bytes::BytesMut::from(&b"prefix"[..]);
+            let result = gemini_live::write::down(&frame, &mut output);
+            if n == denied {
+                assert!(result.is_err(), "{source}");
+                assert_eq!(&output[..], b"prefix");
+            } else {
+                result.unwrap();
+                let mut expected = source.clone();
+                expected["usageMetadata"][field] = json!(n);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&output[6..]).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gemini_unreadable_retained_cache_only_restricts_mutations() {
+    let source = br#"{"usageMetadata":{"promptTokenCount":5,"cacheTokensDetails":[{"modality":"TEXT","tokenCount":"future"}]}}"#;
+    roundtrip_bytes(source, false);
+    let arena = Bump::new();
+    let mut frame = gemini_live::read::down(source, &arena).unwrap();
+    let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
+        panic!("expected usage")
+    };
+    let mut edited = *original;
+    edited.text_in = 4;
+    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    let mut output = bytes::BytesMut::from(&b"prefix"[..]);
+    assert!(gemini_live::write::down(&frame, &mut output).is_err());
+    assert_eq!(&output[..], b"prefix");
+}
