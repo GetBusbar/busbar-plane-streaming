@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The meter's reads: what a live session reads off each frame, in each dialect.
+
+use std::fmt;
+
+use crate::codec::ir::media::AudioFormat;
+use crate::codec::ir::usage::IrDuplexUsage;
+
+pub mod peek;
+use peek::{base64_len, Head, Lite, Spelled};
+
+/// The dialect wire `type` tokens the meter reads — named once here.
+pub(crate) mod wire {
+    pub const INPUT_AUDIO_APPEND: &str = "input_audio_buffer.append";
+    pub(crate) const ITEM_CREATE: &str = "conversation.item.create";
+    pub(crate) const RESPONSE_CREATE: &str = "response.create";
+    pub(crate) const INPUT_AUDIO_PART: &str = "input_audio";
+    pub const OUTPUT_ITEM_ADDED: &str = "response.output_item.added";
+    pub(crate) const RESPONSE_DONE: &str = "response.done";
+    pub(crate) const RATE_LIMITS_UPDATED: &str = "rate_limits.updated";
+    pub(crate) const ITEM_FN_CALL: &str = "function_call";
+}
+
+/// ONE WIRE EVENT — the opaque, dialect-shaped message a session relays: the JSON bytes of one
+/// event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireEvent(pub bytes::Bytes);
+
+/// WHAT A FAR-END FRAME SAYS THAT A SESSION METERS, in the order the frame says it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Metered {
+    /// A usage report: the turn closes with it.
+    Usage(IrDuplexUsage),
+    /// The far end opened a tool call.
+    ToolOpen,
+}
+
+/// The most characters of an unreadable value a log line repeats.
+const SPELLED_CHARS: usize = 64;
+
+/// One output token per this many bytes of an unreadable usage report: the llm plane's floor conversion.
+const FLOOR_BYTES_PER_TOKEN: u64 = 4;
+
+/// Why a usage report is unreadable, in the words the floor's log line says, the unreadable
+/// value named by its spelling (its first [`SPELLED_CHARS`] characters).
+#[derive(Clone, Copy)]
+pub(crate) enum Unreadable<'l, 'a> {
+    /// Words of the reader's own.
+    Said(&'static str),
+    /// A billed count that is present but is no count.
+    NotCount(&'static str, &'l Lite<'a>),
+    /// A usage member that is present but is no object.
+    NotObject(&'static str, &'l Lite<'a>),
+}
+
+impl fmt::Display for Unreadable<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Unreadable::Said(words) => f.write_str(words),
+            Unreadable::NotCount(key, v) => write!(
+                f,
+                "usage field `{key}` is present but is not a count: {}",
+                Spelled(v, SPELLED_CHARS)
+            ),
+            Unreadable::NotObject(member, v) => write!(
+                f,
+                "usage `{member}` is present but is not an object: {}",
+                Spelled(v, SPELLED_CHARS)
+            ),
+        }
+    }
+}
+
+/// Read one BILLED count: an absent object, an absent field or a JSON `null` is 0 (no such quantity was reported).
+fn billed_count<'l, 'a>(
+    o: Option<&'l Lite<'a>>,
+    key: &'static str,
+) -> Result<u64, Unreadable<'l, 'a>> {
+    match o.and_then(|x| x.get(key)) {
+        None | Some(Lite::Null) => Ok(0),
+        Some(v) => crate::codec::ir::usage::read_count_u64(v).ok_or(Unreadable::NotCount(key, v)),
+    }
+}
+
+/// A present usage report `u` that is not an object: unreadable, never an all-zero report. The error is handled by the caller through the billing floor.
+pub(crate) fn usage_object<'l, 'a>(
+    u: &'l Lite<'a>,
+    member: &'static str,
+) -> Result<(), Unreadable<'l, 'a>> {
+    if matches!(u, Lite::Obj(_)) && u.as_number().is_none() {
+        return Ok(());
+    }
+    Err(Unreadable::NotObject(member, u))
+}
+
+/// What an unreadable usage report bills (spend is always attributed and nothing is silent): the byte-derived floor is attributed to output text.
+pub(crate) fn usage_floor(report_len: usize, message: impl fmt::Display) -> IrDuplexUsage {
+    tracing::warn!(
+        delivered = report_len,
+        "{message}: usage is unreadable; billing the floor estimate, never 0"
+    );
+    IrDuplexUsage {
+        text_out: (report_len as u64 / FLOOR_BYTES_PER_TOKEN).max(1),
+        floor: true,
+        ..IrDuplexUsage::default()
+    }
+}
+
+/// THE METER'S READS of one dialect, both directions. Stateless: nothing a frame says changes how another frame is interpreted.
+pub trait DuplexReader {
+    /// Whether the caller-side append this plane writes for a carrier's audio
+    /// (`{"type":"input_audio_buffer.append","audio":"…"}`, no governed member) is this dialect's
+    /// uplink append, so the carrier's own count of its audio is the count a re-read would make.
+    const KNOWN_APPEND: bool = false;
+
+    /// The top-level member names a far-end frame's head is read for ([`Head::read_naming`]):
+    /// a frame that names one is one [`Self::meter_head`] may meter.
+    const METERED_MEMBERS: &'static [&'static str] = &[];
+
+    /// What a far-end frame whose head the caller already read as `head` (`None`: it is not a
+    /// JSON object) says that a session meters, pushed onto `out` in the order the frame says
+    /// it; nothing for a frame that says none of it.
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>);
+
+    /// The uplink audio of a caller frame read whole as `top`: each blob's stated format (`None`:
+    fn uplink_audio(
+        &self,
+        top: &Lite<'_>,
+        admit: &mut dyn FnMut(Option<AudioFormat>, usize),
+    ) -> Result<(), crate::splice::Unmeterable>;
+}
+
+/// What a far-end frame says that a session meters, as a list of its own: the tests' reading.
+#[cfg(test)]
+pub(crate) trait MeterDown {
+    /// [`DuplexReader::meter_head`] of a frame read here, into a list of its own.
+    fn meter_down(&self, frame: &[u8]) -> Vec<Metered>;
+}
+
+#[cfg(test)]
+impl<R: DuplexReader + ?Sized> MeterDown for R {
+    fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
+        let mut out = Vec::new();
+        self.meter_head(
+            Head::read_naming(frame, Self::METERED_MEMBERS).as_ref(),
+            frame,
+            &mut out,
+        );
+        out
+    }
+}
+
+/// THE OpenAI Realtime GA DIALECT CODEC. A unit struct: stateless and shareable.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OpenAiRealtimeCodec;
+
+impl DuplexReader for OpenAiRealtimeCodec {
+    const KNOWN_APPEND: bool = true;
+
+    /// A `response.done` (its usage) and a `response.output_item.added` that adds a function call are the billable events.
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
+        let metered = head
+            .is_none_or(|h| matches!(h.ty, Some(wire::RESPONSE_DONE | wire::OUTPUT_ITEM_ADDED)));
+        if !metered {
+            return;
+        }
+        let arena = bumpalo::Bump::new();
+        let Some(v) = Lite::read_in(frame, &arena) else {
+            if head.is_some_and(|h| h.ty == Some(wire::RESPONSE_DONE)) {
+                out.push(Metered::Usage(usage_floor(
+                    frame.len(),
+                    "the response exceeds the bounded JSON reader",
+                )));
+            }
+            return;
+        };
+        match v.str_at("type") {
+            wire::OUTPUT_ITEM_ADDED
+                if v.get("item").map_or("", |item| item.str_at("type")) == wire::ITEM_FN_CALL =>
+            {
+                out.push(Metered::ToolOpen);
+            }
+
+            wire::RESPONSE_DONE => out.push(Metered::Usage(
+                match v
+                    .get("response")
+                    .and_then(|r| r.get("usage"))
+                    .filter(|u| !matches!(u, Lite::Null))
+                    .map(extract_usage)
+                    .transpose()
+                {
+                    Ok(usage) => usage.unwrap_or_default(),
+                    Err(message) => usage_floor(frame.len(), message),
+                },
+            )),
+            _ => {}
+        }
+    }
+
+    /// An `input_audio_buffer.append`'s `audio`, each `input_audio` content part of a
+    /// `conversation.item.create`'s item, and of every item a `response.create` carries in its
+    /// `response.input`. Audio that cannot be counted (not a string, not base64, or a member the
+    /// frame names twice) is `Err`: the frame is refused, never relayed uncounted.
+    fn uplink_audio(
+        &self,
+        top: &Lite<'_>,
+        admit: &mut dyn FnMut(Option<AudioFormat>, usize),
+    ) -> Result<(), crate::splice::Unmeterable> {
+        match frame_type(top)? {
+            wire::INPUT_AUDIO_APPEND => admit(None, audio_len(top)?),
+            wire::ITEM_CREATE => item_audio(only(top, "item")?, admit)?,
+            wire::RESPONSE_CREATE => {
+                let input = only(top, "response")?
+                    .map(|response| only(response, "input"))
+                    .transpose()?
+                    .flatten();
+                if let Some(Lite::Arr(items)) = input {
+                    for item in items.iter() {
+                        item_audio(Some(item), admit)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// The member `key` of `holder`, named at most once.
+fn only<'l, 'a>(
+    holder: &'l Lite<'a>,
+    key: &str,
+) -> Result<Option<&'l Lite<'a>>, crate::splice::Unmeterable> {
+    holder.only(key).map_err(|_| crate::splice::Unmeterable)
+}
+
+/// The frame's `type`, the last one written. A frame naming more than one `type` where any of
+/// them carries uplink audio is `Err`: a far end that reads the first would read another frame.
+fn frame_type<'l>(top: &'l Lite<'_>) -> Result<&'l str, crate::splice::Unmeterable> {
+    let Lite::Obj(members) = top else {
+        return Ok("");
+    };
+    let mut types = members.iter().filter(|(k, _)| k == "type").map(|(_, v)| v);
+    let audio_bearing = |v: &Lite<'_>| matches!(v, Lite::Str(t) if matches!(t.as_ref(), wire::INPUT_AUDIO_APPEND | wire::ITEM_CREATE | wire::RESPONSE_CREATE | wire::INPUT_AUDIO_PART));
+    if types.clone().nth(1).is_some() && types.any(audio_bearing) {
+        return Err(crate::splice::Unmeterable);
+    }
+    Ok(top.str_at("type"))
+}
+
+/// The decoded length of `holder`'s `audio`: `0` where it names none, `Err` where it is not one
+/// base64 string.
+fn audio_len(holder: &Lite<'_>) -> Result<usize, crate::splice::Unmeterable> {
+    match only(holder, "audio")? {
+        None | Some(Lite::Null) => Ok(0),
+        Some(Lite::Str(audio)) => base64_len(audio).ok_or(crate::splice::Unmeterable),
+        Some(_) => Err(crate::splice::Unmeterable),
+    }
+}
+
+/// Each `input_audio` content part of `item`.
+fn item_audio(
+    item: Option<&Lite<'_>>,
+    admit: &mut dyn FnMut(Option<AudioFormat>, usize),
+) -> Result<(), crate::splice::Unmeterable> {
+    let Some(item) = item else {
+        return Ok(());
+    };
+    if let Some(Lite::Arr(parts)) = only(item, "content")? {
+        for part in parts.iter() {
+            if frame_type(part)? == wire::INPUT_AUDIO_PART {
+                admit(None, audio_len(part)?);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extract the split token classes from a `response.done.usage` object (audio vs text are attributed separately).
+fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l, 'a>> {
+    usage_object(u, "usage")?;
+    let ind = u.get("input_token_details");
+    let outd = u.get("output_token_details");
+    let audio_in = billed_count(ind, "audio_tokens")?;
+    let image_in = billed_count(ind, "image_tokens")?;
+    let input = billed_count(Some(u), "input_tokens")?.max(
+        audio_in
+            .saturating_add(billed_count(ind, "text_tokens")?)
+            .saturating_add(image_in),
+    );
+    let audio_out = billed_count(outd, "audio_tokens")?;
+    let output = billed_count(Some(u), "output_tokens")?
+        .max(audio_out.saturating_add(billed_count(outd, "text_tokens")?));
+    Ok(IrDuplexUsage {
+        audio_in,
+        audio_out,
+        text_in: input.saturating_sub(audio_in).saturating_sub(image_in),
+        text_out: output.saturating_sub(audio_out),
+        image_in,
+        video_in: 0,
+        cached: billed_count(ind, "cached_tokens")?,
+        floor: false,
+    })
+}
+
+/// The second dialect, Gemini Live (`BidiGenerateContent`). See [`gemini::GeminiLiveCodec`].
+pub mod gemini;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+#[path = "usage_refusal_tests.rs"]
+mod usage_refusal_tests;
+
+#[cfg(test)]
+#[path = "peek_tests.rs"]
+mod peek_tests;
