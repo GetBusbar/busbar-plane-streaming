@@ -53,6 +53,37 @@ pub fn down<'f>(
     let kind = string(value, "type")?;
     let position = position(value);
     let (event, modeled): (Down<'f>, &[&str]) = match kind {
+        "error" => {
+            let error = value.only("error").ok()??;
+            return nested_envelope(
+                frame,
+                arena,
+                value,
+                Down::Error {
+                    class: Some(string(error, "type")?),
+                    code: string(error, "code"),
+                    message: string(error, "message")?,
+                    client_event_id: string(error, "event_id"),
+                },
+                "error",
+                &["type", "message"],
+                &["code", "event_id"],
+            );
+        }
+        "response.created" => {
+            let response = value.only("response").ok()??;
+            return nested_envelope(
+                frame,
+                arena,
+                value,
+                Down::RespStart {
+                    id: string(response, "id"),
+                },
+                "response",
+                &[],
+                &["id"],
+            );
+        }
         "response.output_text.delta" => (
             Down::TextDelta {
                 position,
@@ -232,48 +263,36 @@ fn envelope<'f, T>(
     modeled: &[&str],
     positioned: bool,
 ) -> Option<Event<'f, T>> {
-    let Lite::Obj(members) = value else {
-        return None;
-    };
+    build_envelope(
+        frame,
+        arena,
+        value,
+        kind,
+        Projection {
+            modeled,
+            optional: &[],
+            positioned,
+            nested: None,
+        },
+    )
+}
+
+struct Projection<'a> {
+    modeled: &'a [&'a str],
+    optional: &'a [&'a str],
+    positioned: bool,
+    nested: Option<(&'static str, &'a [&'a str], &'a [&'a str])>,
+}
+
+fn build_envelope<'f, T>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    value: &'f Lite<'f>,
+    kind: T,
+    projection: Projection<'_>,
+) -> Option<Event<'f, T>> {
     let mut raw = ArenaVec::new_in(arena);
-    let mut cursor = frame.iter().position(|b| !b.is_ascii_whitespace())? + 1;
-    // Lite has validated the entire object. This pass locates each original value
-    // without copying it or materializing another JSON tree.
-    for (name, _) in *members {
-        while frame
-            .get(cursor)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b',')
-        {
-            cursor += 1;
-        }
-        let key_end = span_end(frame, cursor)?;
-        cursor = key_end;
-        while frame
-            .get(cursor)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b':')
-        {
-            cursor += 1;
-        }
-        let start = cursor;
-        cursor = span_end(frame, start)?;
-        // Reject duplicates even for unknown members: no first/last ambiguity.
-        value.only(name).ok()?;
-        if name != "type"
-            && name != "event_id"
-            && !modeled.contains(&name.as_ref())
-            && !(positioned
-                && matches!(
-                    name.as_ref(),
-                    "response_id" | "item_id" | "output_index" | "content_index"
-                ))
-        {
-            raw.push(RawMember {
-                path: &[],
-                name: name.as_ref(),
-                value: RawJson(&frame[start..cursor]),
-            });
-        }
-    }
+    collect_raw(frame, arena, value, &mut raw, &[], projection)?;
     Some(Event {
         origin: Origin {
             dialect: Dialect("openai_realtime"),
@@ -286,9 +305,102 @@ fn envelope<'f, T>(
     })
 }
 
+// Locate each original value once. Only the modeled object's children need a
+// deeper pass; unknown subtrees remain one borrowed raw span.
+fn collect_raw<'f>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    value: &'f Lite<'f>,
+    raw: &mut ArenaVec<'f, RawMember<'f>>,
+    path: &'f [PathPart<'f>],
+    projection: Projection<'_>,
+) -> Option<()> {
+    let Lite::Obj(members) = value else {
+        return None;
+    };
+    let mut cursor = frame.iter().position(|b| !b.is_ascii_whitespace())? + 1;
+    for (name, field) in *members {
+        while frame
+            .get(cursor)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b',')
+        {
+            cursor += 1;
+        }
+        cursor = span_end(frame, cursor)?;
+        while frame
+            .get(cursor)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b':')
+        {
+            cursor += 1;
+        }
+        let start = cursor;
+        cursor = span_end(frame, start)?;
+        value.only(name).ok()?;
+        if let Some((nested, required, optional)) = projection.nested {
+            if name == nested {
+                let nested_path = arena.alloc_slice_copy(&[PathPart::Member(nested)]);
+                collect_raw(
+                    &frame[start..cursor],
+                    arena,
+                    field,
+                    raw,
+                    nested_path,
+                    Projection {
+                        modeled: required,
+                        optional,
+                        positioned: false,
+                        nested: None,
+                    },
+                )?;
+                continue;
+            }
+        }
+        if !(path.is_empty() && matches!(name.as_ref(), "type" | "event_id"))
+            && !projection.modeled.contains(&name.as_ref())
+            && !(projection.optional.contains(&name.as_ref()) && matches!(field, Lite::Str(_)))
+            && !(projection.positioned
+                && matches!(
+                    name.as_ref(),
+                    "response_id" | "item_id" | "output_index" | "content_index"
+                ))
+        {
+            raw.push(RawMember {
+                path,
+                name: name.as_ref(),
+                value: RawJson(&frame[start..cursor]),
+            });
+        }
+    }
+    Some(())
+}
+
 fn span_end(frame: &[u8], start: usize) -> Option<usize> {
     let mut values = serde_json::Deserializer::from_slice(frame.get(start..)?)
         .into_iter::<serde::de::IgnoredAny>();
     values.next()?.ok()?;
     Some(start + values.byte_offset())
+}
+
+// Null and future non-string optional fields stay raw: None must not erase them.
+fn nested_envelope<'f, T>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    value: &'f Lite<'f>,
+    kind: T,
+    name: &'static str,
+    required: &[&str],
+    optional: &[&str],
+) -> Option<Event<'f, T>> {
+    build_envelope(
+        frame,
+        arena,
+        value,
+        kind,
+        Projection {
+            modeled: &[],
+            optional: &[],
+            positioned: false,
+            nested: Some((name, required, optional)),
+        },
+    )
 }
