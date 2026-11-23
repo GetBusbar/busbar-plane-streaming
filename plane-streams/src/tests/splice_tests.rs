@@ -26,6 +26,25 @@ fn gemini_caller_setup_cannot_disable_locked_vad_or_barge_in() {
 }
 
 #[test]
+fn gemini_caller_setup_removes_input_transcription_in_both_spellings() {
+    let mut locked = crate::config::StreamsCfg::default().session;
+    locked.output_transcription = true;
+    let rule = GeminiLiveCodec.configure_rule(&locked);
+    for spelling in ["inputAudioTranscription", "input_audio_transcription"] {
+        assert!(rule
+            .node
+            .cut
+            .iter()
+            .any(|key| named(spelling, rule.proto_names, key)));
+    }
+    assert!(rule
+        .node
+        .set
+        .iter()
+        .any(|member| member.key == "outputAudioTranscription"));
+}
+
+#[test]
 fn gemini_vad_disabled_and_barge_in_disabled_remain_locked() {
     let mut locked = crate::config::StreamsCfg::default().session;
     if let Some(Some(crate::codec::ir::config::IrVad::ServerVad {
