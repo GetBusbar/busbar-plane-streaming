@@ -71,9 +71,10 @@ The plane speaks three caller dialects:
 - **Gemini Live**: a native full-duplex WebSocket proxy.
 - **Twilio Media Streams**: telephony, bridged to OpenAI Realtime.
 
-It dials the member of `streams.models` the session names. The OpenAI Realtime and Twilio doors
-need a provider whose `protocol` is `openai_realtime`; the Gemini door needs `gemini_live`. A member
-whose provider speaks the other realtime dialect is refused at the door before any dial.
+It dials the member of `streams.models` the session names. The Twilio door needs a provider whose
+`protocol` is `openai_realtime`; the Gemini door needs `gemini_live`. The OpenAI Realtime door dials
+either: an `openai_realtime` member natively, a `gemini_live` member through the event bridge
+(below). Any other pairing is refused at the door before any dial.
 
 ### Selecting a model for a call
 
@@ -81,7 +82,7 @@ For a support line, set `streams.session.model` to the name of a configured `str
 
 | Socket door | OpenAI Realtime backend | Gemini Live backend |
 | --- | --- | --- |
-| OpenAI Realtime | Native | Refused |
+| OpenAI Realtime | Native | Translated through the event bridge (below) |
 | Gemini Live | Refused | Native |
 | Twilio Media Streams | Media and playback bridge | Refused |
 
@@ -105,6 +106,7 @@ invalid one) the plane is not given a base to claim and mounts nothing. `streams
 | `doors` | map | none | The default entry for each enabled door. Use `realtime`, `gemini`, `twilio` and `sdp`. The last controls client secrets, calls and sideband together. |
 | `session` | object | the locked session defaults below | The shared instructions, modalities, audio formats, turn detection, tools, tool choice and output limit. The optional `voice` map names one voice per served provider protocol. |
 | `session_max_secs` | integer (seconds) | 3600 (the plane ceiling) | Hard wall-clock ceiling of one session. Absent means the plane's own ceiling of 3600 s (`D_SESSION_CEILING_S`, the longest session OpenAI Realtime allows), which the engine enforces. A larger value, a negative one and `0` are refused. |
+| `bridge` | object | the defaults below | Per-session bounds of an OpenAI Realtime caller bridged to a Gemini Live member. `configure_secs` (5): how long the bridge waits for the caller's first `session.update`, input or bare `response.create` before it sends the Live `setup` on the lock alone. `held_audio_ms` (2000), `held_events` (64), `held_bytes` (4194304): caller input held between `setup` and `setupComplete`. `text_items` (32), `text_bytes` (65536): text items held while a response is active. `calls` (64): open tool calls. `item_ids` (1024): caller item ids remembered per session, the oldest forgotten first (never an error). Exceeding any of the first six ends the session with diagnostic 7117. Each is an operator setting, not a vendor limit; `0` is refused. |
 | `context_window_tokens` | integer | `32768` | Context-window ceiling. |
 | `max_output_tokens` | integer | `4096` | Per-response output ceiling. Must be **below** `context_window_tokens`; `0` is refused. |
 
@@ -346,3 +348,52 @@ Operator-written `tools` and `tool_choice` are omitted on the telephony door and
 Gemini Live cannot carry operator-written VAD `threshold`, `create_response`, `eagerness` or `idle_timeout_ms`; each emits diagnostic 7110 and `streams.request_unrepresentable` once per session, with text `<setting> on gemini_live`.
 Explicit values equal to the OpenAI defaults still count as operator-written; omitted values never warn.
 Response losses use `streams.response_unrepresentable`, with text `<member> from <source dialect>`.
+
+### OpenAI Realtime caller on a Gemini Live member
+
+The OpenAI Realtime door bridges a `gemini_live` member through the plane's event IR. The caller
+receives `session.created` (the effective locked session) with the 101, before any provider frame.
+The bridge sends the Live `setup` at the first of: the caller's `session.update`, its first input,
+a bare `response.create`, or `streams.bridge.configure_secs` (5 s). Caller input sent before
+`setupComplete` is held in order (bounded by `streams.bridge`) and flushed at readiness, when the
+caller receives a `session.updated` stating the session the member actually took. Caller audio is
+resampled from 24 kHz PCM16 to the Live API's 16 kHz; model audio (24 kHz) passes through.
+The session counts once on `busbar_translations_total{from="openai_realtime",to="gemini_live"}`.
+OpenAI Realtime rejects a whole `session.update` it cannot apply; the bridge applies one field by
+field and drops only what the member cannot carry.
+
+Each loss below raises diagnostic 7110 and one degraded audit row the first time per session and
+path, with text `<path> on gemini_live` (request) or `<path> from gemini_live` (response). Where the
+caller expects an answer the member cannot give, it also receives an `invalid_request_error`
+echoing its `event_id`.
+
+- `voice`, `instructions`, `output_modalities`, `tools`, `turn_detection` and `max_output_tokens` in a `session.update` after the Live `setup`: the Live API fixes them at `setup`, so they are dropped.
+- `tool_choice`: the Live API has no tool-choice policy, so it is dropped.
+- `tools` other than functions: dropped; function tools become Live function declarations.
+- `semantic_vad`, and the VAD `threshold`, `create_response`, `eagerness` and `idle_timeout_ms` settings: the Live API's automatic activity detection has no peer, so they are dropped.
+- `noise_reduction`, `speed`, `truncation`, `tracing`, `include` and any other `session.update` member (`session.update.extension`): no Live peer, dropped.
+- `input_audio_buffer.commit` with turn detection off: approximated as Live `activityEnd`; the member answers without a `response.create`.
+- `input_audio_buffer.clear`: dropped; audio already sent stays in the member's context.
+- `conversation.item.truncate`: dropped; unheard audio stays in the member's context.
+- `conversation.item.retrieve` and `conversation.item.delete`: no Live peer; dropped with an `invalid_request_error`.
+- `previous_item_id` naming an item other than the last one: Live history is append-only; the item is dropped with an `invalid_request_error`.
+- `conversation.item.role` other than `user` or `assistant`: dropped.
+- `conversation.item.content` the Live API cannot carry: the item is dropped.
+- `response.create.out_of_band` (a `response.create` with `conversation: "none"` or its own `input`): no Live peer; dropped with an `invalid_request_error`.
+- `response.create.overrides`: per-response settings have no Live peer and are dropped; the response is still asked for.
+- `response.create.greet_first`: a bare `response.create` is approximated as Live `clientContent{turnComplete:true}`; `response.created` is sent only when the model's first output arrives.
+- `response.cancel`: approximated as a local cancel. The caller receives `response.done` with status `cancelled`, model output is discarded until the member's turn ends, and nothing is sent upstream (the member may keep generating and still bill).
+- `response.cancel.idle` (no active response, or another response's id): dropped with an `invalid_request_error`.
+- `function_call_output.unknown_call` (a call id the member never asked for, or already answered): dropped.
+- `output_audio_buffer.clear`, `session.close` and `transcription_session.update`: no Live peer, dropped.
+- `session.input_audio_buffer.append` (any other OpenAI client event the bridge does not model): dropped.
+- `serverContent.modelTurn.part` (a model part that is neither text, 24 kHz audio nor a function call): dropped.
+- `serverContent.outputTranscription` arriving with no audio part to attach it to: dropped.
+- `groundingMetadata`, `urlContextMetadata` and `sessionResumptionUpdate`: no OpenAI Realtime peer, dropped.
+- A Live `toolCall` ends the synthesized response (`behavior` is never set on a declaration); later model audio opens a new response.
+
+The bridge ends the session in the caller's dialect: an OpenAI Realtime `error` with code
+`bridge_unavailable` (7111) when the member refuses or closes before `setupComplete`,
+`session_expired` (7112) when the member closes after a `goAway`, `bridge_queue_overflow` (7117)
+when a `streams.bridge` bound is exceeded, and core's own cuts (budget, drain, ceiling) as on a
+native socket (7113).
