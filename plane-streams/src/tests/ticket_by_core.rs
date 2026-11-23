@@ -26,6 +26,55 @@ fn provider_mint(locked: &SessionConfig) -> reply::ProviderMint {
     }
 }
 
+#[test]
+fn a_provider_mint_requires_realtime_session_discriminators() {
+    use serde_json::json;
+
+    for (session, accepted) in [
+        (
+            json!({"id":"sess_1","object":"realtime.session","type":"realtime"}),
+            true,
+        ),
+        (
+            json!({"id":"sess_1","object":"realtime.session","metadata":"preserved"}),
+            true,
+        ),
+        (
+            json!({"id":"sess_1","object":"realtime.transcription_session","type":"transcription"}),
+            false,
+        ),
+        (
+            json!({"id":"sess_1","object":"realtime.transcription_session"}),
+            false,
+        ),
+        (json!({"id":"sess_1","type":"realtime"}), false),
+        (
+            json!({"id":"sess_1","object":"realtime.session","type":"transcription"}),
+            false,
+        ),
+        (
+            json!({"id":"sess_1","object":"realtime.session","type":null}),
+            false,
+        ),
+        (
+            json!({"id":"sess_1","object":"realtime.session","type":42}),
+            false,
+        ),
+    ] {
+        let body = serde_json::to_vec(&json!({
+            "value":"ek_provider_fixture",
+            "expires_at":120,
+            "session":session,
+        }))
+        .unwrap();
+        let result = reply::ProviderMint::read(&body, 60);
+        assert_eq!(result.is_ok(), accepted, "{session}");
+        if let Ok(minted) = result {
+            assert_eq!(serde_json::Value::Object(minted.session), session);
+        }
+    }
+}
+
 fn mint_target() -> reply::MintTarget {
     reply::MintTarget {
         provider: "rt".to_owned(),
