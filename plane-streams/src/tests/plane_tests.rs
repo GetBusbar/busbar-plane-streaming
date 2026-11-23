@@ -410,17 +410,34 @@ fn the_billable_classes_are_the_declared_ones() {
     );
 }
 
-/// Every dialect with a typed outbound presentation is a declared dialect, and Gemini Live carries
-/// its key in `x-goog-api-key` where OpenAI Realtime uses the bearer.
+/// Every protocol with a default outbound binding is a declared protocol word, and the binding is
+/// byte for byte the one core wrote from the retired D_DIALECT_AUTH rows: OpenAI Realtime the
+/// bearer style, Gemini Live the api-key style carrying the key in `x-goog-api-key`.
 #[test]
-fn every_dialect_auth_row_names_a_declared_dialect() {
-    for (dialect, key_header) in DIALECT_AUTH {
-        assert!(DIALECTS.contains(&dialect), "{dialect}");
-        assert_eq!(
-            key_header.is_some(),
-            dialect.starts_with("gemini"),
-            "{dialect}"
-        );
+fn every_protocol_auth_row_names_a_declared_protocol_word() {
+    for (word, _, _) in PROTOCOL_AUTH {
+        assert!(DIALECTS.contains(&word), "{word}");
+    }
+    assert_eq!(
+        PROTOCOL_AUTH,
+        [
+            (
+                "openai_realtime",
+                "bearer",
+                r#"{"own":{},"passthrough":{},"families":[],"protocol":"openai_realtime"}"#,
+            ),
+            (
+                "gemini_live",
+                "api-key",
+                r#"{"header":"x-goog-api-key","own":{},"passthrough":{},"families":[],"protocol":"gemini_live"}"#,
+            ),
+        ]
+    );
+    for (word, _, bound) in PROTOCOL_AUTH {
+        let json: serde_json::Value = serde_json::from_str(bound).expect("settings JSON");
+        assert!(json.is_object(), "{word}");
+        assert_eq!(json["protocol"], word);
+        assert!(bound.len() <= 4096, "{word}");
     }
 }
 

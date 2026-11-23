@@ -329,41 +329,82 @@ fn the_admitted_describe_states_every_route_by_its_class_and_no_auth_mask() {
 }
 
 /// A 1.5.5 keyed provider whose `protocol` this plane declares and that states no `auth:` is migrated,
-/// never refused: core picks its outbound presentation from the admitted image's D_DIALECT_AUTH row
-/// for that dialect (core's auth bindings), so the image states one row per far-end dialect: OpenAI
-/// Realtime presents the key as `Authorization: Bearer` (no key header), Gemini Live in
-/// `x-goog-api-key`. The telephony dialect dials no keyed provider and states none.
+/// never refused: core binds it with the admitted image's D_PROTOCOL_AUTH row for that word (the
+/// style and settings, opaque to core), so the image states one row per far-end protocol, byte for
+/// byte: OpenAI Realtime the bearer style, Gemini Live the api-key style in `x-goog-api-key`. The
+/// telephony dialect dials no keyed provider and states none.
 #[test]
-fn the_admitted_image_states_the_outbound_presentation_of_each_far_end_dialect() {
+fn the_admitted_image_states_the_outbound_binding_of_each_far_end_protocol() {
+    use busbar_plugin_abi::plane::tag::D_PROTOCOL_AUTH;
+    use busbar_plugin_abi::records::{tag as gt, Reply, Writer};
     let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
         Ok(harness) => harness,
         Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
     };
-    let identity = harness.identity();
-    let rows: Vec<(String, String)> = harness
+    let described = harness
         .registry()
-        .dialect_auth()
-        .into_iter()
-        .filter(|(image, _)| *image == identity)
-        .flat_map(|(_, rows)| rows)
-        .map(|row| (row.dialect.to_string(), format!("{:?}", row.present)))
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let rows: Vec<&[u8]> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == D_PROTOCOL_AUTH)
+        .map(|(_, body)| body.as_slice())
         .collect();
-    let mut dialects: Vec<&str> = rows.iter().map(|(dialect, _)| dialect.as_str()).collect();
-    dialects.sort();
+    let expected: Vec<Vec<u8>> = [
+        (
+            "openai_realtime",
+            "bearer",
+            r#"{"own":{},"passthrough":{},"families":[],"protocol":"openai_realtime"}"#,
+        ),
+        (
+            "gemini_live",
+            "api-key",
+            r#"{"header":"x-goog-api-key","own":{},"passthrough":{},"families":[],"protocol":"gemini_live"}"#,
+        ),
+    ]
+    .iter()
+    .map(|(word, style, settings)| {
+        let mut row = Reply::new();
+        row.put_text(gt::TEXT, word).expect("word");
+        row.put_text(gt::TEXT, style).expect("style");
+        row.put_text(gt::TEXT, settings).expect("settings");
+        row.as_bytes().to_vec()
+    })
+    .collect();
     assert_eq!(
-        dialects,
-        ["gemini_live", "openai_realtime"],
-        "one row per far-end dialect, none for the telephony dialect"
+        rows,
+        expected.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        "one row per far-end protocol, none for the telephony dialect"
     );
-    for (dialect, present) in &rows {
-        assert!(present.starts_with("Header"), "{dialect}: {present}");
-        let key_header = if dialect.starts_with("gemini") {
-            "key_header: Some(\"x-goog-api-key\")"
-        } else {
-            "key_header: None"
-        };
-        assert!(present.contains(key_header), "{dialect}: {present}");
-    }
+}
+
+/// E01 phase 2: the admitted describe states no retired plane tag (D_DIALECT, D_DIALECT_AUTH, DA_*,
+/// D_ROUTE_CRED_HEADER, D_ROUTE_CHALLENGE, MINT, CONNECT, ...): 1.6.0 refuses an image stating one.
+#[test]
+fn the_admitted_describe_states_no_retired_plane_tag() {
+    let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
+        Ok(harness) => harness,
+        Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
+    };
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let retired: Vec<u16> = described
+        .items
+        .iter()
+        .map(|(tag, _)| *tag)
+        .filter(|tag| busbar_plugin_abi::plane::RETIRED_TAGS.contains(tag))
+        .collect();
+    assert!(retired.is_empty(), "retired tags stated: {retired:x?}");
+    assert!(
+        described
+            .items
+            .iter()
+            .any(|(tag, _)| *tag == D_PROVIDER_PROTOCOL),
+        "the protocol words are stated under D_PROVIDER_PROTOCOL"
+    );
 }
 
 /// A canonical bag is read as it is and written nowhere: no CONFIG, no CORE_CFG.

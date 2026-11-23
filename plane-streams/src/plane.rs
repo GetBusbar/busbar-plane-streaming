@@ -12,8 +12,8 @@
 //! class (`D_ROUTE_CALLER`); the realtime far-end dialects it dials (`D_PROVIDER_PROTOCOL`, the provider
 //! words; the telephony caller dialect is never dialled and is not one); the billable classes a
 //! session counts in (`D_USAGE_CLASS`); core's `public_url` position (`D_PUBLIC_URL_PATH`); each
-//! far-end dialect's native outbound credential presentation in core's generic fields
-//! (`D_DIALECT_AUTH`), the default core applies to a keyed provider that states no `auth:`. How a
+//! far-end protocol word's default outbound binding (`D_PROTOCOL_AUTH`: an auth style and its
+//! settings), which core binds for a keyed provider that states no `auth:`. How a
 //! caller is verified, and any other outbound presentation, is core configuration.
 //!
 //! ## What a session is
@@ -83,23 +83,30 @@ pub const DIALECTS: [&str; 2] = [
     crate::provider::GEMINI_LIVE,
 ];
 
-/// The native outbound credential presentation of each far-end dialect (D_DIALECT_AUTH, stated in
-/// core's generic fields only): OpenAI Realtime takes the key as `Authorization: Bearer` (no key
-/// header), Gemini Live in `x-goog-api-key`. Core picks a keyed provider's outbound style from these
-/// rows when the provider states no `auth:`; they stay until core's provider library states that
-/// default itself (additive first). The telephony dialect dials no keyed provider and states none.
-const DIALECT_AUTH: [(&str, Option<&str>); 2] = [
-    (crate::provider::OPENAI_REALTIME, None),
-    (crate::provider::GEMINI_LIVE, Some("x-goog-api-key")),
+/// The default outbound binding of each far-end protocol word (`D_PROTOCOL_AUTH`: word, auth style,
+/// settings JSON), which core binds opaque for a keyed provider (`api_key`) that states no `auth:`:
+/// an implicit outbound instance of that style with the provider's key as its credential (sealed by
+/// core; the plane never sees it) and these settings verbatim. OpenAI Realtime presents the key as
+/// `Authorization: Bearer`, Gemini Live in `x-goog-api-key`. The settings are byte-identical to what
+/// core wrote from the retired D_DIALECT_AUTH rows, so a 1.5.5 provider binds as before. The
+/// telephony dialect dials no keyed provider and states none.
+pub(crate) const PROTOCOL_AUTH: [(&str, &str, &str); 2] = [
+    (
+        crate::provider::OPENAI_REALTIME,
+        "bearer",
+        r#"{"own":{},"passthrough":{},"families":[],"protocol":"openai_realtime"}"#,
+    ),
+    (
+        crate::provider::GEMINI_LIVE,
+        "api-key",
+        r#"{"header":"x-goog-api-key","own":{},"passthrough":{},"families":[],"protocol":"gemini_live"}"#,
+    ),
 ];
 
 /// The protocol word a socket far end is dialled under (`T_PROTOCOL`): core picks the client
 /// transport whose `D_PROTOCOL` is this word. A request/answer far end (the mint, the provider call)
 /// states no word: `CARRIER_DEFAULT` rides the member URL's own carrier.
 pub(crate) const WEBSOCKET_PROTOCOL: &str = "websocket";
-
-/// The presentation word of a header-carried key (core's `PRESENT_HEADER`).
-const PRESENT_HEADER: &str = "header";
 
 /// The JSON Schema of the provider keys this plane owns in a resolved `providers:` entry
 /// (D_PROVIDER_SCHEMA, IF §8.6 provider keys): none. A session reads only what core hands every
@@ -717,14 +724,11 @@ impl Open for Streaming {
         // read by core with its member grammar and served on this plane alone (ROOT-TERM-CUT G4).
         // A session dials the member its model names; with no member path no model reaches here.
         d.upstream_path(settings::MEMBER_PATH);
-        for (dialect, key_header) in DIALECT_AUTH {
-            d.item_nested(t::D_DIALECT_AUTH, |n| {
-                n.put_text(gt::TEXT, dialect)?;
-                n.put_text(gt::TEXT, PRESENT_HEADER)?;
-                match key_header {
-                    Some(name) => n.put_text(t::DA_KEY_HEADER, name),
-                    None => Ok(()),
-                }
+        for (word, style, bound) in PROTOCOL_AUTH {
+            d.item_nested(t::D_PROTOCOL_AUTH, |n| {
+                n.put_text(gt::TEXT, word)?;
+                n.put_text(gt::TEXT, style)?;
+                n.put_text(gt::TEXT, bound)
             });
         }
         d.item(t::D_SESSION_CEILING_S, &session_ceiling_item());
