@@ -3,6 +3,8 @@
 
 //! The session pump: what one live session does with each frame, in both directions, sans I/O.
 
+use std::time::Duration;
+
 use std::sync::Arc;
 
 use crate::calls::CallInputFormat;
@@ -115,7 +117,11 @@ where
     /// The error frame a session past its `ceiling_secs` ceiling is told before it closes, in
     /// its dialect; `None` when the dialect has no place to say so.
     pub fn ceiling_error(&mut self, ceiling_secs: u64) -> Option<WireEvent> {
-        self.end_error(None, SESSION_CEILING_REASON, ceiling_secs)
+        self.end_error(
+            None,
+            SESSION_CEILING_REASON,
+            Duration::from_secs(ceiling_secs),
+        )
     }
 
     /// Render a control frame using the ingress door, independently of the metered far end.
@@ -123,21 +129,21 @@ where
         &mut self,
         door: Option<crate::door::Door>,
         code: &str,
-        seconds: u64,
+        window: Duration,
     ) -> Option<WireEvent> {
         use crate::codec::ir::codec::{gemini::GeminiLiveCodec, OpenAiRealtimeCodec};
         use crate::door::Door;
         match door {
             Some(Door::Twilio | Door::Mint) => None,
             Some(Door::Gemini) => GeminiLiveCodec
-                .ceiling_frame_into(code, seconds, &mut self.authored)
+                .ceiling_frame_into(code, window, &mut self.authored)
                 .map(WireEvent),
             Some(Door::Realtime | Door::Sideband | Door::Sdp) => OpenAiRealtimeCodec
-                .ceiling_frame_into(code, seconds, &mut self.authored)
+                .ceiling_frame_into(code, window, &mut self.authored)
                 .map(WireEvent),
             None => self
                 .codec
-                .ceiling_frame_into(code, seconds, &mut self.authored)
+                .ceiling_frame_into(code, window, &mut self.authored)
                 .map(WireEvent),
         }
     }

@@ -5,6 +5,8 @@
 //! carrier's envelope where the session came in over the telephony door, the session's
 //! cumulative units and its wall-clock ceiling.
 
+use std::time::Duration;
+
 use std::sync::Arc;
 
 use crate::calls::CallInputFormat;
@@ -351,22 +353,22 @@ where
     pub fn close_at_ceiling_into(&mut self, ceiling_secs: u64, to: &mut dyn Carry) {
         self.close_with_reason_into(
             crate::session_pump::SESSION_CEILING_REASON,
-            ceiling_secs,
+            Duration::from_secs(ceiling_secs),
             to,
         );
     }
 
     /// Settle usage once, then emit the final control frame in the caller's dialect.
-    /// `seconds` is the remaining drain window for `server_draining`.
-    pub fn close_with_reason_into(&mut self, code: &str, seconds: u64, to: &mut dyn Carry) {
+    /// `window` carries the remaining drain duration for `server_draining`.
+    pub fn close_with_reason_into(&mut self, code: &str, window: Duration, to: &mut dyn Carry) {
         if self.ended {
             return;
         }
         self.end_session();
         let told = if self.caller.is_none() && code == crate::session_pump::SESSION_CEILING_REASON {
-            self.pump.ceiling_error(seconds)
+            self.pump.ceiling_error(window.as_secs())
         } else {
-            self.pump.end_error(self.caller, code, seconds)
+            self.pump.end_error(self.caller, code, window)
         };
         // The telephony carrier's envelope has no frame for an error: its caller is told by the
         // close alone.
