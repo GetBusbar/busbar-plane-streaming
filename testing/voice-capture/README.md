@@ -42,9 +42,9 @@ The shared GitLab conformance job runs the registered suite `streams-third-party
 It installs the hash-locked wheels for openai-python and OpenAI Agents SDK in an isolated
 environment. The SDK replay uses an in-memory WebSocket sink and the captured playback offset.
 It requires no provider credentials. The suite fails on a missing dependency, replay or recording.
-Neither `replays/openai/index.json` nor `transcripts/agents-sdk/transcript.jsonl` can be generated in CI: the first is
-the bridge replay export, the second a live Agents SDK capture with keys. Until both are committed, `run.sh` fails before
-installing anything and names each missing file.
+`replays/openai/` (with its `index.json`) is the bridge replay export, committed and held to the bridges by the Rust
+suite below. `transcripts/agents-sdk/transcript.jsonl` is a live Agents SDK capture with keys and cannot be generated
+in CI. Until it is committed, `run.sh` fails before installing anything and names the missing file.
 
 STREAMS-P3-S3-COVERAGE supplies its **emitted OpenAI frames** under
 `testing/voice-capture/replays/openai/`. Its `index.json` maps each OpenAI-facing pair

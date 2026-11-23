@@ -160,7 +160,7 @@ enum To {
     Far,
 }
 
-struct Frame {
+struct Carried {
     to: To,
     /// The ordinal of the input that produced it (0: the session's opening).
     step: u64,
@@ -170,7 +170,7 @@ struct Frame {
 /// Everything a session unit carried, in emission order, and its degraded audit rows.
 #[derive(Default)]
 struct Tape {
-    frames: Vec<Frame>,
+    frames: Vec<Carried>,
     /// (audit action, text) per degraded row.
     rows: Vec<(String, String)>,
     step: u64,
@@ -191,14 +191,14 @@ impl Carry for Tape {
         }
     }
     fn far_end(&mut self, frame: &[u8]) {
-        self.frames.push(Frame {
+        self.frames.push(Carried {
             to: To::Far,
             step: self.step,
             bytes: frame.to_vec(),
         });
     }
     fn caller(&mut self, frame: &[u8]) {
-        self.frames.push(Frame {
+        self.frames.push(Carried {
             to: To::Caller,
             step: self.step,
             bytes: frame.to_vec(),

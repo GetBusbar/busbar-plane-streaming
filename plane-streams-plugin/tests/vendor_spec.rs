@@ -603,4 +603,13 @@ fn the_strict_openai_reading_names_every_undocumented_member() {
         .check_strict(Side::Client, &nested)
         .expect_err("a nested member the session schema never names is refused");
     assert!(why.contains("/session/bogus"), "{why}");
+    // The plane speaks GA: a GA session (its `type` and `audio`) is read against the GA schema,
+    // never refused for members only the Beta schema lacks.
+    let created = json!({"type": "session.created", "event_id": "evt_1", "session": {
+        "type": "realtime", "id": "sess_1", "object": "realtime.session",
+        "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}}}}});
+    match openai.check_strict(Side::Server, &created) {
+        Ok(schema) => assert_eq!(schema, "RealtimeServerEventSessionCreated"),
+        Err(why) => panic!("a GA session.created is strict: {why}"),
+    }
 }
