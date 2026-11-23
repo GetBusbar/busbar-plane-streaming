@@ -276,8 +276,14 @@ where
                     self.dropped("it names an uplink audio format other than the locked one");
                     return None;
                 }
-                (None, Some(named)) if !self.mirrored && Self::configure_kind(&read) => {
-                    switch = Some(named);
+                (None, Some(named)) if !self.mirrored => {
+                    if C::CONFIGURE_TYPE.is_some() && read.only("type").is_err() {
+                        self.dropped("a format update has an ambiguous event type");
+                        return None;
+                    }
+                    if Self::configure_kind(&read) {
+                        switch = Some(named);
+                    }
                 }
                 _ => {}
             }
