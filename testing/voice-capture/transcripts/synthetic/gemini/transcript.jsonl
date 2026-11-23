@@ -1,0 +1,6 @@
+{"dir":"meta","t_ms":0,"note":"SYNTHETIC (hand-written, not a capture): schema example. WebSocket connect wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"}
+{"dir":"client","t_ms":5,"event":{"setup":{"model":"models/example","generationConfig":{"responseModalities":["AUDIO"]}}}}
+{"dir":"server","t_ms":40,"event":{"setupComplete":{}}}
+{"dir":"client","t_ms":60,"event":{"realtimeInput":{"text":"Say hello."}}}
+{"dir":"server","t_ms":400,"event":{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAA"}}]}}}}
+{"dir":"server","t_ms":900,"event":{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":10,"responseTokenCount":20,"totalTokenCount":30}}}

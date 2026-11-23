@@ -1,0 +1,14 @@
+{"scenario":"barge-in","dialect":"openai","about":"OpenAI GA client session through busbar: a response cancelled mid-flight, then a second turn.",
+"steps":[
+{"send":{"type":"session.update","session":{"type":"realtime","instructions":"You are a concise voice assistant."}}},
+{"wait_for":"session.updated","timeout_ms":10000},
+{"send":{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"Tell me a long story about a lighthouse keeper."}]}}},
+{"send":{"type":"response.create"}},
+{"wait_for":"response.output_audio.delta","timeout_ms":20000},
+{"wait_ms":800},
+{"send":{"type":"response.cancel"}},
+{"wait_for":"response.done","timeout_ms":10000},
+{"send":{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"Just say done."}]}}},
+{"send":{"type":"response.create"}},
+{"wait_for":"response.done","timeout_ms":20000}
+]}

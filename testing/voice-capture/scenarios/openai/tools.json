@@ -1,0 +1,11 @@
+{"scenario":"tools","dialect":"openai","about":"OpenAI GA client session through busbar: one tool call and its result.",
+"steps":[
+{"send":{"type":"session.update","session":{"type":"realtime","instructions":"You are a concise voice assistant.","tools":[{"type":"function","name":"get_weather","description":"Get the current weather for a city.","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]}}},
+{"wait_for":"session.updated","timeout_ms":10000},
+{"send":{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"What is the weather in Paris? Use the tool."}]}}},
+{"send":{"type":"response.create"}},
+{"wait_for":"response.function_call_arguments.done","timeout_ms":20000},
+{"send":{"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"$tool_call_id","output":"18 degrees and sunny"}}},
+{"send":{"type":"response.create"}},
+{"wait_for":"response.done","timeout_ms":30000}
+]}

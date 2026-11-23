@@ -909,3 +909,94 @@ fn a_governed_frame_a_rule_edits_is_copied_once() {
     assert!(v["response"].get("instructions").is_none(), "{v}");
     assert_eq!(get(&SPLICE_COPIES) - copies, 1, "one rule edited it");
 }
+
+/// A Gemini usage report of `prompt` text tokens in and `response` audio tokens out, riding on
+/// `with` (the server message's other members; `{}` for a bare report).
+fn gemini_report(mut with: serde_json::Value, prompt: u64, response: u64) -> WireEvent {
+    with["usageMetadata"] = serde_json::json!({
+        "promptTokenCount": prompt,
+        "responseTokenCount": response,
+        "totalTokenCount": prompt + response,
+        "promptTokensDetails": [{"modality": "TEXT", "tokenCount": prompt}],
+        "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": response}],
+    });
+    wire(with)
+}
+
+/// The far end's `serverContent` that ends its turn.
+fn gemini_turn_complete() -> serde_json::Value {
+    serde_json::json!({"serverContent": {"turnComplete": true}})
+}
+
+/// What the session's closed turns billed, summed: (text tokens in, audio tokens out).
+fn billed_tokens(sink: &Turns) -> (u64, u64) {
+    sink.closed
+        .iter()
+        .filter_map(|(u, _)| *u)
+        .fold((0, 0), |(i, o), u| (i + u.text_in, o + u.audio_out))
+}
+
+/// Gemini Live may send `usageMetadata` more than once in a turn, each a running total of the
+/// turn so far (the reference says only "usage metadata about the response(s)"). The turn bills
+/// its last report, once, when the far end ends it: never the sum of its reports.
+#[test]
+fn gemini_running_usage_reports_of_one_turn_bill_its_last_report_once() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    for (prompt, response) in [(40, 10), (40, 25), (40, 60)] {
+        let _ = p.on_server_frame(
+            gemini_report(serde_json::json!({}), prompt, response),
+            &mut sink,
+        );
+    }
+    let _ = p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed.len(), 1, "one turn: {:?}", sink.closed);
+    assert_eq!(billed_tokens(&sink), (40, 60));
+}
+
+/// The turn's last report riding on the frame that ends the turn is the one billed.
+#[test]
+fn gemini_last_report_on_the_turn_complete_frame_is_the_one_billed() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let _ = p.on_server_frame(gemini_report(serde_json::json!({}), 40, 10), &mut sink);
+    let _ = p.on_server_frame(gemini_report(gemini_turn_complete(), 40, 60), &mut sink);
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed.len(), 1, "one turn: {:?}", sink.closed);
+    assert_eq!(billed_tokens(&sink), (40, 60));
+}
+
+/// A report that follows the `turnComplete` it belongs to (the pinned transcript's order) is that
+/// turn's: each of two turns bills its own report, once.
+#[test]
+fn gemini_report_after_turn_complete_bills_the_turn_it_follows() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let model_turn =
+        wire(serde_json::json!({"serverContent": {"modelTurn": {"parts": [{"text": "hi"}]}}}));
+    for (prompt, response) in [(40, 60), (90, 30)] {
+        let _ = p.on_server_frame(model_turn.clone(), &mut sink);
+        let _ = p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+        let _ = p.on_server_frame(
+            gemini_report(serde_json::json!({}), prompt, response),
+            &mut sink,
+        );
+    }
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed.len(), 2, "two turns: {:?}", sink.closed);
+    assert_eq!(billed_tokens(&sink), (130, 90));
+}
+
+/// A session that ends mid-turn bills the open turn's last report, once.
+#[test]
+fn gemini_session_ending_mid_turn_bills_the_last_report_once() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let _ = p.on_server_frame(gemini_report(serde_json::json!({}), 40, 10), &mut sink);
+    let _ = p.on_server_frame(gemini_report(serde_json::json!({}), 40, 25), &mut sink);
+    p.settle_open_turn(&mut sink);
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed.len(), 1, "one turn: {:?}", sink.closed);
+    assert_eq!(billed_tokens(&sink), (40, 25));
+}
