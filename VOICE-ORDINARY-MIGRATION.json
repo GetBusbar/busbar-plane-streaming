@@ -853,8 +853,8 @@
     "native": "NOT RUN; requires fresh cdylib, ordinary38 linked/drop target and strict CI Clippy, normal lock candidate from fleet owner.",
     "status": "SOURCE READY; native not run",
     "source_files": {
-      "plane-streams-plugin/tests/voice_codecs.rs": "ef0e17b56f72d2c56659e07f0f437a8fc7521ba9dd5e5b577a994f4866c861cf",
-      "plane-streams-plugin/tests/support/voice_codec_oracles.rs": "f3c6e586e20032ecdaf7a867fad5979f5341682b0d5c4938df972350cc927856"
+      "plane-streaming-plugin/tests/voice_codecs.rs": "ef0e17b56f72d2c56659e07f0f437a8fc7521ba9dd5e5b577a994f4866c861cf",
+      "plane-streaming-plugin/tests/support/voice_codec_oracles.rs": "f3c6e586e20032ecdaf7a867fad5979f5341682b0d5c4938df972350cc927856"
     },
     "drain_bound": "The first answer is inspected and at most64 FROM_KERNEL collect calls follow, matching door::Session::collect. Exhausting the64th nonquiet call fails.",
     "governed_oracles": {
@@ -903,7 +903,7 @@
     "base": "5aa3edde9d768db666c6b43164ebf89612c56967",
     "old_file": "testing/voice-conformance/harness/src/twilio_legs.rs",
     "old_blob": "3dbf10b9756a6a33a21ff46f0e21be068f1f53c9",
-    "target": "plane-streams-plugin/tests/voice_twilio.rs",
+    "target": "plane-streaming-plugin/tests/voice_twilio.rs",
     "cases": [
       {
         "old": "spec \u2192 codec_half + fixture_steps(from-twilio.connected.json) + judge_steps",
@@ -1094,10 +1094,10 @@
     "ordinary_source": "c09f46456cea9543069f80098f3aaed9602ab7db",
     "shared_abi_ancestor": "c2c3edd90575c04507f339c974736088276bc5d7",
     "ordinary_files_sha256": {
-      "plane-streams-plugin/tests/voice_twilio.rs": "5619e63919ac4522650a0e8099461508a9a30ad926a4b5c58506901612bb4b13",
-      "plane-streams-plugin/tests/support/voice_twilio_cases_codec.rs": "c2ce1e25be8842c9b2d70cad12c814eb04bac6135202aa93d5946ce40bd3eb5e",
-      "plane-streams-plugin/tests/support/voice_twilio_cases_media.rs": "f2da7a66f5af285bacc29200857932d4078e29a79fd59e2af7c585abd12167c4",
-      "plane-streams-plugin/tests/support/voice_twilio_cases_meter.rs": "6f2f64972252c6887fc7c274988d8c2c03348574267beccaf59478ce5ed2ca8c"
+      "plane-streaming-plugin/tests/voice_twilio.rs": "5619e63919ac4522650a0e8099461508a9a30ad926a4b5c58506901612bb4b13",
+      "plane-streaming-plugin/tests/support/voice_twilio_cases_codec.rs": "c2ce1e25be8842c9b2d70cad12c814eb04bac6135202aa93d5946ce40bd3eb5e",
+      "plane-streaming-plugin/tests/support/voice_twilio_cases_media.rs": "f2da7a66f5af285bacc29200857932d4078e29a79fd59e2af7c585abd12167c4",
+      "plane-streaming-plugin/tests/support/voice_twilio_cases_meter.rs": "6f2f64972252c6887fc7c274988d8c2c03348574267beccaf59478ce5ed2ca8c"
     }
   },
   "composition": [
@@ -1207,7 +1207,7 @@
     }
   ],
   "observations": {
-    "file": "plane-streams-plugin/tests/voice_observations.rs",
+    "file": "plane-streaming-plugin/tests/voice_observations.rs",
     "cases": [
       "V1-barge-in-preemption",
       "V2-turn-budget-enforcement",

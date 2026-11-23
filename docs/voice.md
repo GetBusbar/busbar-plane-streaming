@@ -22,16 +22,13 @@ Cross-references: [Circuit breaker](/docs/circuit-breaker/) · [Configuration](/
 
 ## Media and control paths
 
-<figure class="doc-diagram">
-<img src="/docs/diagrams/realtime-media-control.svg" alt="The browser's WebRTC media terminates at Busbar. Busbar places a separate provider call and exposes a sideband control socket." loading="lazy" />
-<figcaption><a href="/docs/diagrams/realtime-media-control.svg" download>Download SVG</a></figcaption>
-</figure>
+| Connection | Media or control path |
+| --- | --- |
+| Browser WebRTC media | The browser connects to Busbar. Busbar places a separate call to the provider and bridges media between the two calls. |
+| Browser call sideband | The application connects to Busbar’s sideband socket to exchange control messages for the existing provider call. |
+| Native WebSocket session | The caller connects to Busbar. Busbar opens a WebSocket to the provider and relays messages, including audio, in both directions. |
 
-Do not assume all audio traverses Busbar in the same way on every door. The browser WebRTC door
-terminates the browser's media at Busbar (which dials the provider on its own call) and exposes the
-control channel as a separate sideband socket; the socket doors proxy frames both ways. Check each
-door below for session mutation, usage and reconnect behaviour. Protocol or loopback tests are not
-evidence of qualification against a real provider account.
+Each door below describes its session settings, metering and reconnection behavior.
 
 ### Output gates and media
 
@@ -223,7 +220,7 @@ Five doors accept credential holders. The SDP door also accepts the single-use b
 
 | Route | Method | What it does |
 |---|---|---|
-| `/v1/realtime/client_secrets` | POST | Asks core to issue the browser's short-lived, single-use ticket (asked for 600 seconds), so the long-lived provider key never reaches a browser. |
+| `/v1/realtime/client_secrets` | POST | Mints the provider credential and asks core for a single-use browser ticket. The requested lifetime defaults to 600 seconds, is capped at 600 seconds, and can be shortened by either issuer. |
 | `/v1/realtime/calls` | POST | Takes the browser's SDP offer (a key or the ticket core issued) and answers it; Busbar terminates the media and places its own call to the provider. Calls are tracked per caller, and a full table refuses new calls (`429`) rather than evicting live ones. |
 | `/v1/realtime/sideband/{call_id}` | GET (upgrade) | The browser session's control socket. It attaches only to a call the same caller's offer placed (otherwise `404`), inherits that call's lock and does not bill mirrored provider usage again. |
 | `/v1/realtime` | GET (upgrade) | Plain server-to-server OpenAI Realtime over a socket. |
@@ -271,11 +268,10 @@ What crosses, in each direction:
 
 ### Every door runs the governed open
 
-Before any provider is dialed or any ticket issued, core runs the plane's stated intent through the
-same sequence every plane uses: the operator's hook gate and tap (attached to the `streams` section
-through `streams.hooks`), then admission and a metering lease, then the dial. A reject at any step
-refuses the request with nothing leased and no live session left behind. A session retains the
-configuration it was admitted under across refreshes.
+Core applies the route's access checks and any hooks attached through `streams.hooks`. Live
+sessions open a metered unit. The client-secret mint checks the caller's member grant before
+dialing the provider and asking core for a ticket. The mint opens no metered unit. Each live
+session retains the configuration it was admitted under across refreshes.
 
 ---
 
@@ -357,10 +353,12 @@ interoperability.
 
 ### Translation losses
 
-Twilio `mark` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.
+A Twilio echo of a Busbar playback mark updates the position heard on the admitted stream.
+An echo for another stream is ignored. Marks outside the playback-mark format have no OpenAI
+Realtime peer and produce diagnostic 7110 and one degraded audit row per session and event type.
 Twilio `dtmf` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.
 The request audit action is `streams.request_unrepresentable`, with text `mark on openai_realtime` or `dtmf on openai_realtime`.
 Operator-written `tools` and `tool_choice` are omitted on the telephony door and each emits the same warning and audit action once per session.
 Gemini Live cannot carry operator-written VAD `threshold`, `create_response`, `eagerness` or `idle_timeout_ms`; each emits diagnostic 7110 and `streams.request_unrepresentable` once per session, with text `<setting> on gemini_live`.
 Explicit values equal to the OpenAI defaults still count as operator-written; omitted values never warn.
-Response losses use `streams.response_unrepresentable`, with text `<member> from <source dialect>`.
+The Twilio bridge filters provider tool events before writing to the carrier. These filtered events generate no response-loss audit row.
