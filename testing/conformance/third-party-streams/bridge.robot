@@ -24,16 +24,7 @@ Every synthesized OpenAI frame in the S3 replay inventory conforms
             Should Match Regexp    ${session}    ^[a-zA-Z0-9_-]+$
             ${file}=    Call Method    ${root}    joinpath    ${pair}    ${session}    transcript.jsonl
             Append To List    ${expected}    ${file}
-            ${frames}=    Read Transcript    ${file}
-            FOR    ${frame}    IN    @{frames}
-                IF    $frame["dir"] == "client"
-                    Should Not Be Equal    ${pair}    openai-gemini
-                    Validate OpenAI Event    ${client}    ${frame}[event]
-                ELSE
-                    Should Be True    $pair in ("openai-gemini", "openai-openai")
-                    Validate OpenAI Event    ${server}    ${frame}[event]
-                END
-            END
+            Validate Bridge Transcript    ${file}    ${pair}    ${client}    ${server}
         END
     END
     ${files}=    Call Method    ${root}    rglob    *.jsonl
