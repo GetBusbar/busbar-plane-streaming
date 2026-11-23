@@ -528,3 +528,66 @@ fn gemini_usage_layout_keeps_nested_extensions_at_their_wire_paths() {
         .any(|member| member.name == "future" && member.path == [Member("usage_metadata")]));
     roundtrip_bytes(source, false);
 }
+
+#[test]
+fn gemini_blob_string_aliases_validate_every_occurrence() {
+    let arena = Bump::new();
+    for fields in [
+        r#""mime_type":null,"mimeType":"audio/pcm;rate=16000""#,
+        r#""mimeType":"image/jpeg","mime_type":null"#,
+        r#""mimeType":1,"mime_type":"image/jpeg""#,
+        r#""mime_type":"image/jpeg","data":null,"data":"AA==""#,
+    ] {
+        let source = format!(r#"{{"realtime_input":{{"media_chunks":[{{{fields}}}]}}}}"#);
+        assert!(gemini_live::read::up(source.as_bytes(), &arena).is_none());
+    }
+    let source = br#"{"realtime_input":{"media_chunks":[{"mimeType":"image/jpeg","mime_type":"audio/pcm;rate=16000","data":null}]}}"#;
+    let frame = gemini_live::read::up(source, &arena).unwrap();
+    assert!(
+        matches!(frame.event.kind, Up::Batch([Up::Audio(chunk)]) if chunk.format.rate == 16000)
+    );
+    roundtrip_bytes(source, true);
+}
+
+#[test]
+fn gemini_cache_edits_stay_within_the_native_prompt() {
+    let arena = Bump::new();
+    let source = br#"{"usage_metadata":{"prompt_token_count":5,"tool_use_prompt_token_count":10,"cached_content_token_count":2}}"#;
+    let mut frame = gemini_live::read::down(source, &arena).unwrap();
+    let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
+        panic!("expected usage")
+    };
+    assert_eq!(original.text_in, 15);
+    let mut edited = *original;
+    edited.cached = 6;
+    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    let mut output = bytes::BytesMut::from(&b"prefix"[..]);
+    assert!(gemini_live::write::down(&frame, &mut output).is_err());
+    assert_eq!(&output[..], b"prefix");
+
+    edited.cached = 5;
+    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    output.clear();
+    gemini_live::write::down(&frame, &mut output).unwrap();
+    assert_eq!(&output[..], br#"{"usage_metadata":{"prompt_token_count":5,"tool_use_prompt_token_count":10,"cached_content_token_count":5}}"#);
+
+    // A prompt-only edit can also make the retained cache impossible.
+    let source = br#"{"usageMetadata":{"promptTokenCount":5,"cachedContentTokenCount":4}}"#;
+    let mut frame = gemini_live::read::down(source, &arena).unwrap();
+    let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
+        panic!("expected usage")
+    };
+    let mut edited = *original;
+    edited.text_in = 3;
+    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    output.clear();
+    assert!(gemini_live::write::down(&frame, &mut output).is_err());
+    assert!(output.is_empty());
+    edited.cached = 3;
+    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    gemini_live::write::down(&frame, &mut output).unwrap();
+    assert_eq!(
+        &output[..],
+        br#"{"usageMetadata":{"promptTokenCount":3,"cachedContentTokenCount":3}}"#
+    );
+}

@@ -123,6 +123,25 @@ impl<'f> Node<'f> {
             .rfind(|(key, _)| field_matches(key, name))
             .map(|(_, node)| *node)
     }
+    // Blob fields follow the native ProtoJSON string rule: any non-string value
+    // other than a single null invalidates the field, even before a later alias.
+    fn blob_string(self, name: &str) -> Option<Option<Self>> {
+        let mut last: Option<Self> = None;
+        for (_, node) in self
+            .children()
+            .iter()
+            .filter(|(key, _)| field_matches(key, name))
+        {
+            let null = matches!(node.value, Lite::Null);
+            if !(null || matches!(node.value, Lite::Str(_)))
+                || last.is_some_and(|previous| null || matches!(previous.value, Lite::Null))
+            {
+                return None;
+            }
+            last = Some(*node);
+        }
+        Some(last.filter(|node| !matches!(node.value, Lite::Null)))
+    }
     // Dispatch the last spelling of each schema field in source order. Distinct fields
     // may coexist. A null and a second occurrence are ambiguous to the native decoder.
     fn fields<const N: usize>(
@@ -200,17 +219,14 @@ impl<'f> Reader<'f> {
         Some(text)
     }
     fn chunk(&mut self, node: Node<'f>, event: usize, field: Fact<'f>) -> Option<Chunk<'f>> {
-        let mime = node.get("mimeType")?;
+        let mime = node.blob_string("mimeType")??;
         let text = mime.string()?;
         let rate = crate::codec::ir::media::pcm_rate_parameter(text)?
             .parse::<u32>()
             .ok()
             .filter(|rate| *rate != 0)?;
-        let (payload, has_data) = match node.get("data") {
-            None
-            | Some(Node {
-                value: Lite::Null, ..
-            }) => ("", false),
+        let (payload, has_data) = match node.blob_string("data")? {
+            None => ("", false),
             Some(data) => (self.text(data, event, field)?, true),
         };
         let source = SourceMime {
@@ -234,16 +250,13 @@ impl<'f> Reader<'f> {
         })
     }
     fn media(&mut self, node: Node<'f>, event: usize, part: Option<usize>) -> Option<Blob<'f>> {
-        let mime = node.get("mimeType")?;
+        let mime = node.blob_string("mimeType")??;
         let mime_type = mime.string()?;
         if super::is_audio(mime_type) {
             return None;
         }
-        let payload = match node.get("data") {
-            None
-            | Some(Node {
-                value: Lite::Null, ..
-            }) => None,
+        let payload = match node.blob_string("data")? {
+            None => None,
             Some(data) => Some(Payload::Base64(self.text(
                 data,
                 event,
@@ -946,6 +959,13 @@ impl<'f> Reader<'f> {
         let consistent_total = total.is_none() || total == input.checked_add(output);
         let shape = self.arena.alloc(UsageShape {
             original,
+            // Tool-use prompts are billed separately and cannot contribute to the cache.
+            prompt_limit: prompt_count.or_else(|| {
+                total.map(|n| {
+                    n.saturating_sub(output)
+                        .saturating_sub(tool_count.max(tool.total))
+                })
+            }),
             // With no prompt count or breakdown the native total itself carries
             // the residual text input. A conflicting explicit prompt is ambiguous.
             editable_input: !input_breakdown

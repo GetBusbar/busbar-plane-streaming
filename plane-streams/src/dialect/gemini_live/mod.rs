@@ -39,6 +39,7 @@ pub(crate) struct SourceMime<'f> {
 #[derive(Debug)]
 pub(crate) struct UsageShape {
     original: IrDuplexUsage,
+    prompt_limit: Option<u64>,
     editable_input: bool,
     editable_output: bool,
     editable_cached: bool,
