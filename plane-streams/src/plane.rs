@@ -117,9 +117,8 @@ const USAGE_CLASSES: [(&str, u32); 9] = [
     (PER_SESSION, p::UNIT_COUNT),
 ];
 
-/// The section's token ceilings over the session params `locked`: the per-response output cap is
-/// `streams.max_output_tokens`, or the session's own where that is lower, and the context window is
-/// `streams.context_window_tokens`.
+/// Apply the section's per-response output cap (keeping a lower session cap) and the configured
+/// basis for the provider's history management threshold.
 #[must_use]
 pub fn with_ceilings(mut locked: SessionConfig, cfg: &StreamsCfg) -> SessionConfig {
     let cap = match locked.max_output_tokens {
@@ -133,7 +132,7 @@ pub fn with_ceilings(mut locked: SessionConfig, cfg: &StreamsCfg) -> SessionConf
 
 /// The session `door` locks under `cfg`: the section's session, with the carrier's 8 kHz µ-law both
 /// ways on the telephony door (so it passes straight through with no resample; the format is
-/// physical, so it is asserted again after any later edit), under the section's two ceilings.
+/// physical, so it is asserted again after any later edit), with the section's token settings.
 /// The telephony lock names no tool: the carrier speaks only media, mark and clear, so a tool call
 /// would hang the turn on an answer nobody can give.
 #[must_use]

@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// relays can live. The plane states it to the engine (`D_SESSION_CEILING_S`), which enforces it.
 pub const SESSION_CEILING_SECS: u32 = 3600;
 
-/// Context-window ceiling default — 32768 tokens.
+/// Default basis for the provider's history management threshold (32768 tokens).
 fn default_context_window_tokens() -> u32 {
     32_768
 }
@@ -171,7 +171,9 @@ pub struct StreamsCfg {
     /// never lift it past what the provider allows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_max_secs: Option<std::num::NonZeroU32>,
-    /// Context-window ceiling. Default 32768.
+    /// Basis for provider history management after reserving tokens for output. Default 32768.
+    /// OpenAI Realtime limits the conversation after instructions and tool definitions. Gemini Live
+    /// uses a compression trigger checked before a turn.
     #[serde(default = "default_context_window_tokens")]
     pub context_window_tokens: u32,
     /// Output-token ceiling per response. Default 4096.
@@ -189,10 +191,8 @@ pub struct MediaCfg {
 }
 
 impl StreamsCfg {
-    /// Why the section's two token ceilings cannot both hold, if they cannot: a per-response output
-    /// cap at or above the context window leaves no room for the conversation (the locked session's
-    /// context limit after its output, `context_window_tokens - max_output_tokens`, would be 0), so
-    /// such a section is refused at load, naming both settings and their values.
+    /// Why the configured limits are invalid, if any. Require a positive output cap and a
+    /// positive history management threshold after reserving that cap.
     #[must_use]
     pub fn ceilings_conflict(&self) -> Option<String> {
         if let Some(secs) = self

@@ -263,6 +263,7 @@
           ]
         },
         "context_window_tokens": {
+          "description": "Basis for provider history management after reserving tokens for output. OpenAI Realtime applies a conversation threshold that excludes instructions and tool definitions. Gemini Live uses a sliding-window compression trigger checked before a turn. Total context and billing are outside the scope of this setting.",
           "type": "integer",
           "minimum": 2,
           "maximum": 4294967295,

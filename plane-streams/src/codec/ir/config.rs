@@ -194,10 +194,9 @@ pub struct SessionConfig {
     /// Per-response output-token ceiling, or `"inf"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<MaxOutputTokens>,
-    /// The context-window ceiling the plane imposes on a live session (`streams.context_window_tokens`),
-    /// in tokens. Never read from or written to a wire `session` object under this name: it is the
-    /// plane's own ceiling, which each dialect states in its own key when the session is locked (the
-    /// OpenAI Realtime `truncation` limit, the Gemini Live `contextWindowCompression` trigger).
+    /// The configured basis for a provider's history management threshold, in tokens.
+    /// Dialects project it after reserving output tokens into OpenAI Realtime's post-instructions
+    /// truncation threshold or Gemini Live's pre-turn compression trigger.
     #[serde(skip)]
     pub context_window_tokens: Option<u32>,
     /// Core attached an output gate to this request. This is runtime authority, never a
@@ -478,9 +477,8 @@ pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> serde_json::Valu
         setup.insert("tools".into(), Value::Array(cfg.tools.clone()));
     }
     if let Some(window) = cfg.context_window_tokens {
-        // The context left once the response's own output is room, as the OpenAI dialect's
-        // truncation limit reserves it: a full answer on a context at the trigger stays within
-        // the window.
+        // Gemini checks the sliding-window compression trigger before a turn. Subtract the
+        // configured output reserve when projecting the trigger.
         let trigger = match cfg.max_output_tokens {
             Some(MaxOutputTokens::Limit(n)) => window.saturating_sub(n),
             _ => window,
