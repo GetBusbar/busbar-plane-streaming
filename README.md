@@ -22,6 +22,8 @@ each turn governed and metered as busbar meters a request. It speaks three calle
 - `twilio-media-streams`: Twilio Media Streams telephony (`/twilio/{call_id}`), bridged to OpenAI
   Realtime.
 
+The plugin loads under `streams` and retains the compatibility alias `streaming`.
+
 It dials the catalog model the session names. OpenAI Realtime and Twilio doors require an
 OpenAI Realtime provider; the Gemini door requires Gemini Live. When the model's provider protocol
 is present in the handed settings, an incompatible door is refused before dialing.
@@ -80,9 +82,9 @@ cargo build --release -p busbar-plane-streams-plugin
 
 ## Tests
 
-```bash
-cargo test --workspace --locked
-```
+The integration suite exercises both the linked plane and its loadable library. Set
+`BUSBAR_PLUGIN_CDYLIB` to the absolute path of the built library before running the suite.
+The [contributing guide](CONTRIBUTING.md#before-you-open-a-pull-request) shows the Linux runner commands.
 
 ## License
 
