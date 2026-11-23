@@ -32,6 +32,25 @@ impl Default for Limits {
         }
     }
 }
+impl Limits {
+    /// The first bound an operator set to zero, which no translated session could work under.
+    #[must_use]
+    pub fn zero_bound(&self) -> Option<&'static str> {
+        [
+            ("configure_secs", self.configure_secs == 0),
+            ("held_audio_ms", self.held_audio_ms == 0),
+            ("held_events", self.held_events == 0),
+            ("held_bytes", self.held_bytes == 0),
+            ("text_items", self.text_items == 0),
+            ("text_bytes", self.text_bytes == 0),
+            ("calls", self.calls == 0),
+            ("item_ids", self.item_ids == 0),
+        ]
+        .into_iter()
+        .find_map(|(key, zero)| zero.then_some(key))
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
     Opened,

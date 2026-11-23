@@ -167,6 +167,11 @@ fn the_schema_and_the_reader_agree() {
         // The operator may shorten the plane's stated ceiling, never lift it past it.
         (r#"{"session_max_secs":3600}"#, true),
         (r#"{"session_max_secs":3601}"#, false),
+        // The translated session's bounds are operator settings with stated defaults.
+        (r#"{"bridge":{"calls":8,"configure_secs":2}}"#, true),
+        (r#"{"bridge":{"calls":0}}"#, false),
+        (r#"{"bridge":{"configure_secs":0}}"#, false),
+        (r#"{"bridge":{"queue":1}}"#, false),
         (r#"{"nonsense":1}"#, false),
         (r#"{"public_url":5}"#, false),
         (r#"{"max_output_tokens":"many"}"#, false),
