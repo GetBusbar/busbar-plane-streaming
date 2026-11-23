@@ -1751,8 +1751,11 @@ impl Plane for Streaming {
                 if m.stage != MintStage::Upstream {
                     return Err(internal());
                 }
-                let wire = Some(target.model.get()).filter(|model| !model.is_empty());
-                m.locked = self.cfg.wire_session(std::mem::take(&mut m.locked), wire);
+                // Resolve each attempt from the mint's original catalog entry.
+                m.locked.model.clone_from(&m.entry);
+                m.locked = self
+                    .cfg
+                    .wire_session(std::mem::take(&mut m.locked), Some(target.model.get()));
                 m.target = Some(reply::MintTarget {
                     provider: crate::cold::owned(target.provider.get()),
                     upstream: crate::cold::owned(target.upstream.get()),
