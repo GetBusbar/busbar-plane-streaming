@@ -373,3 +373,42 @@ fn the_written_envelopes_are_the_templates_bytes() {
         );
     }
 }
+
+#[test]
+fn seam_twilio_marks_and_keypresses_warn_once_per_session_and_type() {
+    use crate::codec::topology::twilio::TwilioBridge;
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = std::sync::Arc::clone(&output);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || Log(std::sync::Arc::clone(&writer)))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        for _ in 0..2 {
+            let mut bridge = TwilioBridge::default();
+            bridge.from_caller(&start_of("MZ1", "audio/x-mulaw", 8000));
+            for _ in 0..3 {
+                bridge
+                    .from_caller(br#"{"event":"mark","streamSid":"MZ1","mark":{"name":"played"}}"#);
+                bridge.from_caller(br#"{"event":"dtmf","streamSid":"MZ1","dtmf":{"digit":"5"}}"#);
+            }
+        }
+    });
+    let lines = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    assert_eq!(lines.lines().count(), 4, "{lines}");
+    assert_eq!(lines.matches("diag=7110").count(), 4, "{lines}");
+    assert_eq!(lines.matches("path=mark").count(), 2, "{lines}");
+    assert_eq!(lines.matches("path=dtmf").count(), 2, "{lines}");
+}

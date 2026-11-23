@@ -140,3 +140,16 @@ fn the_gemini_drop_is_declared_and_audited_under_the_seam_action() {
     assert!(include_str!("../../../../docs/diagnostics.json")
         .contains(&format!("\"number\": {}", reply::FIELD_DROPPED)));
 }
+
+#[test]
+fn seam_gemini_reports_explicit_defaults_but_never_implicit_defaults() {
+    let explicit: crate::config::StreamsCfg = serde_json::from_str(
+        r#"{"session":{"turn_detection":{"type":"server_vad","threshold":0.5,"create_response":true}}}"#
+    ).unwrap();
+    assert_eq!(
+        gemini_dropped_vad(&explicit.session),
+        ["threshold", "create_response"]
+    );
+    let implicit: crate::config::StreamsCfg = serde_json::from_str(r#"{"session":{}}"#).unwrap();
+    assert_eq!(gemini_dropped_vad(&implicit.session), Vec::<&str>::new());
+}
