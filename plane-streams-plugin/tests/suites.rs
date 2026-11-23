@@ -126,6 +126,43 @@ fn sdp_without_an_output_gate_still_opens_media() {
     }
 }
 
+#[test]
+fn invalid_openai_vad_is_refused_at_admission_on_all_openai_doors() {
+    use busbar_plugin_abi::fail::refused::R_CONFIG;
+    use busbar_plugin_test::PortError;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit the streaming plane");
+    let settings = br#"{"models":{"realtime":{"provider":"rt"}},"session":{
+        "model":"realtime","turn_detection":{"type":"semantic_vad","idle_timeout_ms":5000}}}"#;
+    let port = harness
+        .open_plane("vad", settings)
+        .expect("read neutral settings");
+    for (door, path) in [
+        (Door::Mint, "/v1/realtime/client_secrets"),
+        (Door::Sdp, "/v1/realtime/calls"),
+        (Door::Sideband, "/v1/realtime/sideband/rtc_unknown"),
+        (Door::Twilio, "/twilio/rtc_a"),
+        (Door::Realtime, "/v1/realtime"),
+    ] {
+        let input = case(door, path, &[], 400);
+        let mut intents = 0;
+        match port.request(&input.req, b"", &mut |_| intents += 1) {
+            Err(PortError::Refused { code, text, .. }) => {
+                assert_eq!(code, R_CONFIG);
+                assert!(text.contains("streams.session.turn_detection.idle_timeout_ms"));
+            }
+            _ => panic!("{door:?} must refuse the unsupported timeout"),
+        }
+        assert_eq!(intents, 0, "{door:?}");
+    }
+
+    let input = case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101);
+    let session = port
+        .request(&input.req, b"", &mut |_| {})
+        .expect("Gemini admission still accepts the neutral settings");
+    port.end(session, &mut |_| {}).expect("end Gemini session");
+}
+
 /// The doors the plane declares answer as they did: the three socket doors that need no brokered call
 /// go on to a member and commit their upgrade (101) as it accepts, the telephony door among them with
 /// its signature line present; a sideband for a call no offer placed is refused, and a request for a

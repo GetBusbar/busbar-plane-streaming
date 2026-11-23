@@ -256,6 +256,31 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
 }
 
 #[test]
+fn sdp_refuses_unsupported_vad_recovered_from_a_ticket_before_rendezvous() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("realtime", SETTINGS).expect("open");
+    let record = serde_json::to_vec(&serde_json::json!({
+        "version": 2,
+        "locked": {"turn_detection": {"type": "server_vad", "idle_timeout_ms": 4999}},
+        "provider_secret": PROVIDER_SECRET,
+        "expires_at": u64::MAX,
+        "target": {"provider": "rt", "upstream": "rt-upstream", "base_path": "/proxy"}
+    }))
+    .expect("serialize ticket fixture");
+    let mut intents = 0;
+    match port.request(&request(Door::Sdp, &record), b"v=0\r\n", &mut |_| {
+        intents += 1
+    }) {
+        Err(PortError::Refused { code, text, .. }) => {
+            assert_eq!(code, refused::R_CONFIG);
+            assert!(text.contains("streams.session.turn_detection.idle_timeout_ms"));
+        }
+        _ => panic!("SDP must refuse the unsupported timeout from the recovered lock"),
+    }
+    assert_eq!(intents, 0);
+}
+
+#[test]
 fn old_or_unknown_ticket_record_formats_fail_closed() {
     let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
     let port = harness.open_plane("realtime", SETTINGS).expect("open");
