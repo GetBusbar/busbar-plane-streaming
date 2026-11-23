@@ -1,0 +1,18 @@
+{
+  "gemini-openai": [
+    "ga-corpus",
+    "xdialect-session"
+  ],
+  "openai-gemini": [
+    "ga-corpus",
+    "xdialect-session"
+  ],
+  "openai-openai": [
+    "ga-corpus",
+    "xdialect-session"
+  ],
+  "twilio-openai": [
+    "ga-corpus",
+    "xdialect-session"
+  ]
+}
