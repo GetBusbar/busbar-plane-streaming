@@ -19,11 +19,71 @@ fn records(build: impl FnOnce(&mut Reply) -> Result<(), Full>) -> Reply {
 #[test]
 fn control_response_pieces_share_one_bound() {
     let mut body = Vec::new();
-    assert!(append_control_body(&mut body, b"ab", 4));
-    assert!(append_control_body(&mut body, b"cd", 4));
-    assert!(append_control_body(&mut body, b"", 4));
-    assert!(!append_control_body(&mut body, b"e", 4));
+    assert!(append_bounded(&mut body, b"ab", 4));
+    assert!(append_bounded(&mut body, b"cd", 4));
+    assert!(append_bounded(&mut body, b"", 4));
+    assert!(!append_bounded(&mut body, b"e", 4));
     assert_eq!(body, b"abcd");
+}
+
+#[test]
+fn unfinished_data_channels_are_independent_and_released_at_fin() {
+    let mut parts = MessageParts::default();
+    for (stream, start) in [(2, b"a"), (5, b"b")] {
+        assert!(parts.receive(stream, p::P_TEXT, start).unwrap().is_none());
+    }
+    let complete = p::P_TEXT | p::P_FIN;
+    assert!(matches!(
+        parts.receive(7, complete, b"whole").unwrap(),
+        Some(Cow::Borrowed(_))
+    ));
+    assert_eq!(
+        parts.receive(5, complete, b"2").unwrap().as_deref(),
+        Some(b"b2".as_slice())
+    );
+    assert_eq!(
+        parts.receive(2, complete, b"1").unwrap().as_deref(),
+        Some(b"a1".as_slice())
+    );
+    assert!(parts.streams.is_empty());
+}
+
+#[test]
+fn a_replacement_provider_cannot_complete_the_previous_providers_message() {
+    let mut messages = DuplexMessages::default();
+    assert!(messages
+        .caller
+        .receive(0, p::P_TEXT, b"left")
+        .unwrap()
+        .is_none());
+    assert!(messages
+        .provider
+        .receive(0, p::P_BINARY, b"old")
+        .unwrap()
+        .is_none());
+    messages.replace_provider();
+    let next = messages
+        .provider
+        .receive(0, p::P_TEXT | p::P_FIN, b"new")
+        .unwrap();
+    assert!(matches!(next, Some(Cow::Borrowed(bytes)) if bytes == b"new"));
+    let pending = messages
+        .caller
+        .receive(0, p::P_TEXT | p::P_FIN, b"right")
+        .unwrap();
+    assert_eq!(pending.as_deref(), Some(b"leftright".as_slice()));
+}
+
+#[test]
+fn unfinished_empty_rtc_messages_have_a_stream_limit() {
+    let mut parts = MessageParts::default();
+    for stream in 0..PARTIAL_STREAMS as u64 {
+        assert!(parts.receive(stream, p::P_TEXT, b"").unwrap().is_none());
+    }
+    let error = parts
+        .receive(PARTIAL_STREAMS as u64, p::P_TEXT, b"")
+        .unwrap_err();
+    assert_eq!(error.code(), busbar_plugin_abi::fail::failed::F_LIMIT);
 }
 
 #[test]
@@ -346,6 +406,7 @@ fn accepted_live(door: Door) -> Live {
     let cfg = StreamsCfg::default();
     let locked = locked_for(door, &cfg, cfg.session.clone(), None);
     Live {
+        messages: DuplexMessages::default(),
         drops: Default::default(),
         door,
         unit: Some(Unit::open(door, locked.clone())),
