@@ -129,8 +129,21 @@ fn assert_upstream_mint(host_expiry: u64, public_expiry: u64) {
         "a grant must mint at the actual provider before local issuance"
     );
     assert_eq!(output.issues, 0);
-    port.upstream(&mut session, &target(), &mut |o| output.take(o))
-        .expect("upstream");
+    let mut first = target();
+    first.model = "gpt-realtime-first";
+    first.provider = "rt-first";
+    first.upstream = "rt-first-upstream";
+    first.base_path = "/first";
+    port.upstream(&mut session, &first, &mut |o| output.take(o))
+        .expect("first attempt");
+    let sent: serde_json::Value = serde_json::from_slice(&output.up_body).expect("mint request");
+    assert_eq!(sent["session"]["model"], "gpt-realtime-first");
+    output.up_body.clear();
+
+    let mut second = target();
+    second.attempt = 1;
+    port.upstream(&mut session, &second, &mut |o| output.take(o))
+        .expect("second attempt");
     assert_eq!(output.path, "/proxy/v1/realtime/client_secrets");
     assert_eq!(output.outbound, Some(p::OUTBOUND_DEFAULT));
     let sent: serde_json::Value = serde_json::from_slice(&output.up_body).expect("mint request");
@@ -185,6 +198,11 @@ fn assert_upstream_mint(host_expiry: u64, public_expiry: u64) {
     );
     let mut record: serde_json::Value = serde_json::from_slice(&output.record).expect("record");
     assert_eq!(record["version"], 2);
+    assert_eq!(record["locked"]["model"], "gpt-realtime");
+    assert_eq!(
+        record["target"],
+        serde_json::json!({"provider": "rt", "upstream": "rt-upstream", "base_path": "/proxy"})
+    );
     assert_eq!(record["provider_secret"], PROVIDER_SECRET);
     assert_eq!(record["expires_at"], expires);
     let mut issued = Reply::new();

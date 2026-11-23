@@ -619,12 +619,12 @@ fn a_canonical_bag_converts_nothing() {
 }
 
 /// Exercise the real request, attempt and caller-update path through the admitted image.
-fn gemini_frames(flags: u32, messages: &[&[u8]]) -> Vec<serde_json::Value> {
+fn gemini_frames(settings: &[u8], flags: u32, messages: &[&[u8]]) -> Vec<serde_json::Value> {
     use busbar_plugin_abi::plane as p;
     use busbar_plugin_test::{PlaneOut, TargetIn};
     let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
     let port = harness
-        .open_plane("voice-gate", SETTINGS)
+        .open_plane("voice-gate", settings)
         .expect("open streaming");
     let mut input = case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101);
     input.req.flags = flags;
@@ -679,6 +679,22 @@ fn gemini_frames(flags: u32, messages: &[&[u8]]) -> Vec<serde_json::Value> {
 }
 
 #[test]
+fn gemini_setup_uses_the_wire_model_when_the_section_has_no_default() {
+    let settings = br#"{"models":{"voice":{"provider":"rt"}}}"#;
+    let frames = gemini_frames(
+        settings,
+        0,
+        &[
+            br#"{"clientContent":{"turns":[{"role":"user","parts":[{"text":"hello"}]}],"turnComplete":true}}"#,
+            br#"{"setup":{"model":"models/client-model"}}"#,
+        ],
+    );
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0]["setup"]["model"], "models/gemini-live");
+    assert_eq!(frames[2]["setup"]["model"], "models/gemini-live");
+}
+
+#[test]
 fn gated_voice_forces_output_transcription_on_every_setup() {
     // RQ_OUTPUT = 8, engine's additive output-gate ABI flag (kinds/plane.rs).
     for setup in [
@@ -687,7 +703,7 @@ fn gated_voice_forces_output_transcription_on_every_setup() {
         br#"{"setup":{"output_audio_transcription":null}}"#,
         br#"{"setup":{"outputAudioTranscription":null,"output_audio_transcription":null}}"#,
     ] {
-        let frames = gemini_frames(8, &[setup]);
+        let frames = gemini_frames(SETTINGS, 8, &[setup]);
         assert_eq!(frames.len(), 1);
         let frame = &frames[0];
         assert_eq!(
@@ -710,7 +726,7 @@ fn ungated_voice_keeps_the_callers_transcription_setting() {
             Some(serde_json::Value::Null),
         ),
     ] {
-        let frames = gemini_frames(0, &[setup]);
+        let frames = gemini_frames(SETTINGS, 0, &[setup]);
         assert_eq!(frames.len(), 1);
         assert_eq!(
             frames[0]["setup"].get("outputAudioTranscription"),
@@ -721,7 +737,7 @@ fn ungated_voice_keeps_the_callers_transcription_setting() {
 
 #[test]
 fn gated_voice_authors_transcription_in_the_initial_setup() {
-    let frames = gemini_frames(8, &[
+    let frames = gemini_frames(SETTINGS, 8, &[
         br#"{"clientContent":{"turns":[{"role":"user","parts":[{"text":"hello"}]}],"turnComplete":true}}"#,
     ]);
     assert_eq!(frames.len(), 2);

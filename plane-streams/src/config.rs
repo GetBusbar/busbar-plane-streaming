@@ -233,15 +233,13 @@ impl Default for StreamsCfg {
 }
 
 impl StreamsCfg {
-    /// `session` as a provider is told it: a `model` that is the session model this section names
-    /// carries the wire model core chose for the attempt (`Target.model`; a catalog alias never
-    /// reaches a provider). Any other session is unchanged.
+    /// Apply the wire model core chose for this attempt when the session has no model or names
+    /// this section's catalog alias. Preserve an explicit model from another lock.
     #[must_use]
     pub fn wire_session(&self, mut session: SessionConfig, wire: Option<&str>) -> SessionConfig {
-        if let (Some(wire), Some(model)) = (wire.filter(|w| !w.is_empty()), &self.session.model) {
-            if session.model.as_ref() == Some(model) {
-                session.model = Some(wire.to_owned());
-            }
+        let follows_catalog = session.model.is_none() || session.model == self.session.model;
+        if let Some(wire) = wire.filter(|wire| follows_catalog && !wire.is_empty()) {
+            session.model = Some(wire.to_owned());
         }
         session
     }
