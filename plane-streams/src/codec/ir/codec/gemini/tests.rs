@@ -652,6 +652,10 @@ fn proto_usage_duplicate_aliases_are_ordered_and_invalid_selected_counts_floor()
     for frame in [
         r#"{"usage_metadata":{"prompt_token_count":false}}"#,
         r#"{"usage_metadata":{"prompt_tokens_details":{}}}"#,
+        r#"{"usage_metadata":{"thoughtsTokenCount":null,"thoughts_token_count":1}}"#,
+        r#"{"usage_metadata":{"tool_use_prompt_tokens_details":[3]}}"#,
+        r#"{"usage_metadata":{"responseTokensDetails":[{"tokenCount":null,"token_count":2}]}}"#,
+        r#"{"usage_metadata":{"responseTokensDetails":[{"modality":null,"modality":"AUDIO"}]}}"#,
         r#"{"usage_metadata":{"prompt_tokens_details":[{"token_count":false}]}}"#,
         r#"{"usageMetadata":null,"usage_metadata":{"prompt_token_count":2}}"#,
     ] {

@@ -463,7 +463,9 @@ pub struct TwilioBridge {
     /// The call's envelope pieces, written once at the admitted `start`.
     envelope: Option<Envelope>,
     /// Whether the bridge already said, once, that it dropped model audio it could not read.
-    told_unreadable: std::cell::Cell<bool>,
+    told_unreadable: bool,
+    /// Whether the first provider error on this carrier call was logged.
+    told_provider_error: bool,
     /// The frames the bridge writes, each split off as its own: one allocation the bridge reuses
     /// once the frames written from it are dropped.
     out: BytesMut,
@@ -513,8 +515,7 @@ impl TwilioBridge {
     }
 
     /// Read one caller frame. A start with no stream id, or in another media format, is refused; so is malformed media.
-    #[allow(clippy::wrong_self_convention)]
-    pub fn from_caller(&mut self, frame: &[u8]) -> CallerStep {
+    pub fn read_caller(&mut self, frame: &[u8]) -> CallerStep {
         let arena = bumpalo::Bump::new();
         let Some(top) = Lite::read_in(frame, &arena) else {
             return refused(&TwilioError::Malformed);
@@ -542,7 +543,7 @@ impl TwilioBridge {
                     return refused(&TwilioError::Malformed);
                 };
                 self.envelope = Some(envelope);
-                self.stream_sid = Some(stream_sid.to_owned());
+                self.stream_sid = Some(crate::cold::owned(stream_sid));
                 CallerStep::Nothing
             }
             Ok(Event::Media {
@@ -710,6 +711,19 @@ impl TwilioBridge {
                 }
                 playback.barge_in(Self::AUDIO, |cut| truncate(cut, to));
             }
+            Some("error") if !self.told_provider_error => {
+                self.told_provider_error = true;
+                let arena = bumpalo::Bump::new();
+                let top = Lite::read_in(frame, &arena);
+                let error = top.as_ref().and_then(|event| event.get("error"));
+                let field = |key| Loggable(error.and_then(|e| text(e, key)).unwrap_or("unknown"));
+                tracing::warn!(
+                    error_type = %field("type"),
+                    code = %field("code"),
+                    client_event_id = %field("event_id"),
+                    "Realtime reported an error on the telephony call"
+                );
+            }
             // Tool names, arguments and other provider events stay off the carrier.
             _ => {}
         }
@@ -729,24 +743,19 @@ impl TwilioBridge {
         };
         // The frame is read whole (as `Lite::read` reads it), for its `delta` and `item_id`.
         let arena = bumpalo::Bump::new();
-        let Some(top) = Lite::read_in(frame, &arena) else {
-            return Ok(());
-        };
-        let audio = match top.get("delta") {
-            Some(Lite::Str(audio)) => base64_len(audio).map(|len| (audio, len)),
-            _ => None,
-        };
-        let Some((audio, len)) = audio else {
-            if !self.told_unreadable.replace(true) {
-                tracing::warn!(
-                    "the far end sent model audio that is not base64; the carrier hears a \
-                     gap, and no later such frame on this call is said"
-                );
+        let top = Lite::read_in(frame, &arena);
+        let parsed = top.as_ref().and_then(|top| {
+            let audio = text(top, "delta")?;
+            Some((top, audio, base64_len(audio)?))
+        });
+        let Some((top, audio, len)) = parsed else {
+            if !std::mem::replace(&mut self.told_unreadable, true) {
+                tracing::warn!("the carrier hears a gap because the model audio delta could not be read as base64");
             }
             return Ok(());
         };
-        let mark = match text(&top, "item_id") {
-            Some(item_id) => match playback.relay(item_id, len, truncatable_content(&top))? {
+        let mark = match text(top, "item_id") {
+            Some(item_id) => match playback.relay(item_id, len, truncatable_content(top))? {
                 Some(mark) => Some(mark),
                 None => return Ok(()),
             },

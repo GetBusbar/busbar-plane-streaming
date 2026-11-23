@@ -396,6 +396,35 @@ fn a_second_of_gemini_16k_uplink_counts_one_second_not_two_thirds() {
     assert_eq!(sink.closed[0].1.audio_ms_in, 1000);
 }
 
+#[test]
+fn gemini_pcm16_input_lock_applies_to_every_consumed_blob_before_relay() {
+    use crate::codec::ir::codec::gemini::GeminiLiveCodec;
+    let cfg = SessionConfig {
+        input_audio_format: Some(AudioFormat::Pcm16),
+        ..SessionConfig::default()
+    };
+    let mut pump = SessionPump::new(GeminiLiveCodec, Some(cfg));
+    assert_eq!(
+        pump.on_client_frame(gemini_uplink(24_000, 48))
+            .upstream
+            .len(),
+        1
+    );
+    assert!(pump
+        .on_client_frame(gemini_uplink(16_000, 32))
+        .upstream
+        .is_empty());
+    let data = crate::media::base64_encode(&[0; 48]);
+    let mixed = wire(
+        serde_json::json!({"clientContent":{"turns":[{"role":"user","parts":[
+            {"inlineData":{"mimeType":"audio/pcm;rate=24000","data":data}},
+            {"inlineData":{"mimeType":"audio/pcm;rate=16000","data":data}}
+        ]}]}}),
+    );
+    assert!(pump.on_client_frame(mixed).upstream.is_empty());
+    assert_eq!(pump.open_turn().audio_ms_in, 1);
+}
+
 /// A Gemini blob's data is walked once: it is measured while it is judged, in each place the far
 /// end reads audio from (the GA `audio` blob, a legacy `mediaChunks` blob, a turn's `inlineData`).
 #[test]
@@ -608,6 +637,25 @@ fn a_gemini_callers_setup_keeps_its_fields_and_takes_the_locked_instruction() {
         "locked"
     );
     assert!(v["setup"].get("tools").is_none(), "{v}");
+}
+
+#[test]
+fn gemini_preserves_caller_output_preferences_without_an_output_lock() {
+    let mut pump = gemini_locked_pump();
+    let response_format = serde_json::json!({
+        "audio": {"mimeType":"AUDIO_OGG_OPUS","sampleRate":48000},
+        "text": {"mimeType":"TEXT_PLAIN"}
+    });
+    let setup = wire(serde_json::json!({
+        "setup": {"generationConfig":{"responseFormat":response_format}}
+    }));
+    let out = pump.on_client_frame(setup);
+    assert_eq!(out.upstream.len(), 1);
+    let frame: serde_json::Value = serde_json::from_slice(&out.upstream[0].0).unwrap();
+    assert_eq!(
+        frame["setup"]["generationConfig"]["responseFormat"],
+        response_format
+    );
 }
 
 /// A snake-case Gemini instruction is governed like its camel-case equivalent.
@@ -828,6 +876,24 @@ fn a_dropped_frame_naming_a_format_leaves_the_meter_on_the_format_the_far_end_re
         6,
         "48 000 bytes of µ-law are 6 s"
     );
+}
+
+#[test]
+fn an_append_requires_audio_while_an_item_part_can_carry_only_a_transcript() {
+    let mut p = pump();
+    for frame in [
+        serde_json::json!({"type":"input_audio_buffer.append"}),
+        serde_json::json!({"type":"input_audio_buffer.append","audio":null}),
+    ] {
+        assert!(p.on_client_frame(wire(frame)).upstream.is_empty());
+    }
+    let item = wire(
+        serde_json::json!({"type":"conversation.item.create","item":{
+            "type":"message","role":"user","content":[{"type":"input_audio","transcript":"hello"}]
+        }}),
+    );
+    assert_eq!(p.on_client_frame(item).upstream.len(), 1);
+    assert_eq!(p.open_turn().audio_ms_in, 0);
 }
 
 /// Input audio in a user item counts as uplink audio.

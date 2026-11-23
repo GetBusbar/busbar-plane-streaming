@@ -45,7 +45,7 @@ pub fn audio_format_from_mime(mime: &str) -> Option<AudioFormat> {
 
 /// The modality split of a Gemini `*TokensDetails` array (`[{modality, tokenCount}]`): its AUDIO,
 /// IMAGE and VIDEO entries, and the sum of every entry. BILLED COUNTS, read through
-/// [`billed_count_at`]: an absent array, modality or count is zero, a present but unreadable count is
+/// [`billed_count`]: an absent array, modality or count is zero, a present but unreadable count is
 /// an `Err` the caller turns into a refusal.
 #[derive(Default)]
 struct Split {
@@ -57,12 +57,19 @@ struct Split {
 
 /// The `*TokensDetails` entries of a usage report, each its `modality` and `tokenCount` (in
 /// either spelling), read as a usage report's canonical form names them.
-fn modality_split<'l, 'a>(details: &'l [Lite<'a>]) -> Result<Split, Unreadable<'l, 'a>> {
+fn modality_split<'l, 'a>(um: &'l Lite<'a>, names: &[&str]) -> Result<Split, Unreadable<'l, 'a>> {
+    let Some(details) = proto_value(um, names)? else {
+        return Ok(Split::default());
+    };
+    let Lite::Arr(details) = details else {
+        return Err(Unreadable::Said("Gemini token details is not an array"));
+    };
     let mut split = Split::default();
-    for d in details {
-        let n = billed_count_at(proto_field(d, &["tokenCount", "token_count"]), "tokenCount")?;
+    for d in details.iter() {
+        usage_object(d, "token detail")?;
+        let n = billed_count(d, "tokenCount", "token_count")?;
         split.all = split.all.saturating_add(n);
-        let modality = match proto_field(d, &["modality", "modality"]) {
+        let modality = match proto_value(d, &["modality"])? {
             Some(Lite::Str(m)) => m.as_ref(),
             _ => "",
         };
@@ -80,100 +87,33 @@ fn modality_split<'l, 'a>(details: &'l [Lite<'a>]) -> Result<Split, Unreadable<'
     Ok(split)
 }
 
-/// A billed count read off the value a usage report's canonical form names `key` (`None`: absent).
-fn billed_count_at<'l, 'a>(
-    value: Option<&'l Lite<'a>>,
-    key: &'static str,
+/// Read a count in either ProtoJSON spelling. Absent and null counts are zero.
+fn billed_count<'l, 'a>(
+    object: &'l Lite<'a>,
+    camel: &'static str,
+    snake: &str,
 ) -> Result<u64, Unreadable<'l, 'a>> {
-    match value {
-        None | Some(Lite::Null) => Ok(0),
-        Some(v) => crate::codec::ir::usage::read_count_u64(v).ok_or(Unreadable::NotCount(key, v)),
-    }
-}
-
-/// The usage report's members the meter reads, each in its lowerCamelCase and its snake_case
-/// spelling: the counts, then the three `*TokensDetails` arrays.
-const USAGE_FIELDS: [(&str, &str); 9] = [
-    ("promptTokenCount", "prompt_token_count"),
-    ("responseTokenCount", "response_token_count"),
-    ("totalTokenCount", "total_token_count"),
-    ("cachedContentTokenCount", "cached_content_token_count"),
-    ("toolUsePromptTokenCount", "tool_use_prompt_token_count"),
-    ("thoughtsTokenCount", "thoughts_token_count"),
-    ("promptTokensDetails", "prompt_tokens_details"),
-    ("responseTokensDetails", "response_tokens_details"),
-    (
-        "toolUsePromptTokensDetails",
-        "tool_use_prompt_tokens_details",
-    ),
-];
-
-/// Only schema fields the usage meter consumes are judged here: each named once (in either
-/// spelling, never set both to null and to a value), each `*TokensDetails` an array of objects.
-/// Arbitrary caller/tool payloads remain opaque.
-fn check_usage<'l, 'a>(um: &'l Lite<'a>) -> Result<(), Unreadable<'l, 'a>> {
-    if !matches!(um, Lite::Obj(_)) || um.as_number().is_some() {
-        return Err(Unreadable::Said("Gemini usageMetadata is not an object"));
-    }
-    for (camel, snake) in USAGE_FIELDS {
-        let Some(value) = proto_value(um, &[camel, snake])? else {
-            continue;
-        };
-        if !camel.ends_with("Details") {
-            continue;
+    match proto_value(object, &[camel, snake])? {
+        None => Ok(0),
+        Some(value) => {
+            crate::codec::ir::usage::read_count_u64(value).ok_or(Unreadable::NotCount(camel, value))
         }
-        let Lite::Arr(items) = value else {
-            return Err(Unreadable::Said("Gemini token details is not an array"));
-        };
-        for item in items.iter() {
-            if !matches!(item, Lite::Obj(_)) || item.as_number().is_some() {
-                return Err(Unreadable::Said("Gemini token detail is not an object"));
-            }
-            for (name, alias) in [("modality", "modality"), ("tokenCount", "token_count")] {
-                proto_value(item, &[name, alias])?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The member `camel` (or its snake_case `snake`) of a usage report [`check_usage`] judged.
-fn proto_field<'l, 'a>(top: &'l Lite<'a>, names: &[&str]) -> Option<&'l Lite<'a>> {
-    proto_member(top, names)
-        .ok()
-        .flatten()
-        .map(|(_, value)| value)
-}
-
-/// The `*TokensDetails` array `names` names in a usage report [`check_usage`] judged.
-fn details<'l, 'a>(um: &'l Lite<'a>, names: &[&str]) -> &'l [Lite<'a>] {
-    match proto_field(um, names) {
-        Some(Lite::Arr(items)) => items,
-        _ => &[],
     }
 }
 
 /// Extract the split token classes from a Gemini `usageMetadata` object (audio vs text are attributed separately).
 fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l, 'a>> {
-    check_usage(um)?;
     usage_object(um, wire::USAGE_METADATA)?;
-    let count =
-        |camel: &'static str, snake: &str| billed_count_at(proto_field(um, &[camel, snake]), camel);
-    let prompt = modality_split(details(
-        um,
-        &["promptTokensDetails", "prompt_tokens_details"],
-    ))?;
-    let tool = modality_split(details(
+    let count = |camel, snake| billed_count(um, camel, snake);
+    let prompt = modality_split(um, &["promptTokensDetails", "prompt_tokens_details"])?;
+    let tool = modality_split(
         um,
         &[
             "toolUsePromptTokensDetails",
             "tool_use_prompt_tokens_details",
         ],
-    ))?;
-    let response = modality_split(details(
-        um,
-        &["responseTokensDetails", "response_tokens_details"],
-    ))?;
+    )?;
+    let response = modality_split(um, &["responseTokensDetails", "response_tokens_details"])?;
     let audio_in = prompt.audio.saturating_add(tool.audio);
     let image_in = prompt.image.saturating_add(tool.image);
     let video_in = prompt.video.saturating_add(tool.video);
