@@ -1,0 +1,51 @@
+# The streaming plane's cross-dialect deployment (card XD-4): one member, one provider and one far end per upstream dialect.
+# Read by the engine's dist/default/tests/e2e_support/xdialect.rs (far_ends, stage, providers, config); the registration shape is
+# the one dist/default/tests/e2e_realtime_session.rs boots (a plane member on a provider, audited loopback plaintext acceptance).
+#
+# Every key below is read today except `mint` and the Twilio auth instance: those are what this table needs the runner to do
+# (PLUGIN-NEEDS rows xd4-mint-grant and xd4-twilio-signature). Until they land every cell is refused 403 at the key's grant
+# (deny by default: a key reaches a stream member only through `allowed_streams`), and a Twilio cell is refused 401 for want of a
+# signature. Those FAILs are the harness's, never the plane's.
+#
+# Both far ends speak WebSocket: the realtime socket (`GET /v1/realtime`, OpenAI) and the Live API socket (`GET /ws/google.ai.
+# generativelanguage.v1beta.GenerativeService.BidiGenerateContent`, Gemini).
+far_ends:
+  openai_realtime: {transport: ws}
+  gemini_live: {transport: ws}
+
+stage: [ws-transport, webhook-signature]
+
+# A streaming member's provider is this plane's own providers: entry, on the protocol its dialect names
+# (`openai_realtime`, `gemini_live`: Door::provider()).
+providers:
+  openai_realtime: {protocol: openai_realtime, far_end: openai_realtime}
+  gemini_live: {protocol: gemini_live, far_end: gemini_live}
+
+# Each cell's key: granted exactly the member of the cell's upstream dialect under the plane's one grant kind (docs/voice.md
+# "Authentication and identity": `allowed_streams`).
+mint:
+  allowed_streams: ["{upstream}"]
+
+# The Twilio door is a signed sender: core verifies X-Twilio-Signature through the auth instance the route names, and the
+# caller computes the signature from the door's URL and the auth token (Twilio's request-validation rule, docs/voice.md
+# "Twilio request signatures and replay"). `{twilio_signature}` in a caller's headers is that value.
+twilio:
+  auth_token_from: webhook-signature
+
+config: |
+  streams:
+    models:
+      openai_realtime:
+        provider: openai_realtime
+        upstream_model: gpt-realtime-test
+      gemini_live:
+        provider: gemini_live
+        upstream_model: gemini-live-test
+    session:
+      model: openai_realtime
+      modalities: [audio]
+      instructions: "Answer in one word."
+    context_window_tokens: 16384
+    insecure_transport: { accept: plaintext, reason: "loopback cross-dialect far ends" }
+    routes:
+      "5": { auth_instances: [twilio] }

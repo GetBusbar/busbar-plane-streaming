@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Tests for `crates/busbar-plane-streams/src/session_unit.rs`.
+
+use super::*;
+use crate::codec::ir::codec::{OpenAiRealtimeCodec, WireEvent};
+use crate::codec::ir::media::AudioFormat;
+use crate::session::class_counts;
+
+impl<C> SessionUnit<C> {
+    /// `true` once the session has ended.
+    pub(crate) fn ended(&self) -> bool {
+        self.ended
+    }
+}
+
+fn json(v: serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(&v).expect("json")
+}
+
+fn text(frames: &[Bytes]) -> String {
+    frames
+        .iter()
+        .map(|f| String::from_utf8_lossy(f).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn start(encoding: &str) -> Vec<u8> {
+    json(
+        serde_json::json!({"event":"start","start":{"streamSid":"MZ1","callSid":"CA1",
+        "mediaFormat":{"encoding":encoding,"sampleRate":8000,"channels":1}}}),
+    )
+}
+
+fn media(sid: &str, bytes: &[u8]) -> Vec<u8> {
+    json(serde_json::json!({"event":"media","streamSid":sid,
+        "media":{"payload": crate::media::base64_encode(bytes)}}))
+}
+
+fn telephony() -> SessionUnit<OpenAiRealtimeCodec> {
+    let g711 = SessionConfig {
+        input_audio_format: Some(AudioFormat::G711Ulaw),
+        output_audio_format: Some(AudioFormat::G711Ulaw),
+        ..SessionConfig::default()
+    };
+    SessionUnit::open(OpenAiRealtimeCodec, g711, true)
+}
+
+#[test]
+fn the_callers_audio_on_the_telephony_door_reaches_the_far_end() {
+    let mut s = telephony();
+    let started = s.from_caller(&start("audio/x-mulaw"));
+    assert!(started.to_caller.is_empty() && !started.end, "{started:?}");
+    assert_eq!(started.to_far_end.len(), 1, "the locked session, once");
+    assert!(text(&started.to_far_end).contains("audio/pcmu"));
+    let plan = s.from_caller(&media("MZ1", &[0x7f; 160]));
+    let up = text(&plan.to_far_end);
+    assert!(up.contains("input_audio_buffer.append"), "{up}");
+    assert!(
+        up.contains(&crate::media::base64_encode(&[0x7f; 160])),
+        "the caller's audio passes through unchanged: {up}"
+    );
+}
+
+#[test]
+fn media_for_another_stream_and_unmodelled_events_reach_no_one() {
+    let mut s = telephony();
+    let _ = s.from_caller(&start("audio/x-mulaw"));
+    assert_eq!(s.from_caller(&media("MZ-forged", &[1; 8])), Plan::default());
+    assert_eq!(
+        s.from_caller(&json(serde_json::json!({"event":"something-new"}))),
+        Plan::default(),
+        "an event this reader does not model is dropped, not a session end"
+    );
+    assert!(!s.ended());
+}
+
+#[test]
+fn a_call_in_another_media_format_ends_the_session() {
+    let mut s = telephony();
+    assert!(s.from_caller(&start("audio/l16")).end);
+    assert!(s.ended());
+}
+
+#[test]
+fn model_audio_and_a_barge_in_reach_the_caller_in_the_carriers_envelope() {
+    let mut s = telephony();
+    let _ = s.from_caller(&start("audio/x-mulaw"));
+    let delta = json(serde_json::json!({"type":"response.output_audio.delta",
+        "delta": crate::media::base64_encode(&[9; 16]),
+        "item_id":"it1","output_index":0,"content_index":0}));
+    let plan = s.from_far_end(&delta);
+    let down = text(&plan.to_caller);
+    assert!(
+        down.contains("\"event\":\"media\"") && down.contains("MZ1"),
+        "{down}"
+    );
+    let barge = json(
+        serde_json::json!({"type":"input_audio_buffer.speech_started",
+        "audio_start_ms":0,"item_id":"it1"}),
+    );
+    let plan = s.from_far_end(&barge);
+    assert!(text(&plan.to_caller).contains("\"event\":\"clear\""));
+    assert!(
+        plan.to_far_end.is_empty(),
+        "busbar authors nothing upstream on a barge-in (Law 11)"
+    );
+}
+
+/// A tool call on a telephony session is filtered: the carrier speaks only media, mark and clear,
+/// and relaying tool names or arguments would leak data to the telephony transport.
+#[test]
+fn a_tool_call_on_a_telephony_session_is_filtered_not_relayed() {
+    let mut s = telephony();
+    let _ = s.from_caller(&start("audio/x-mulaw"));
+    let frames = [
+        r#"{"type":"response.output_item.added","event_id":"e1","response_id":"r1","output_index":0,"item":{"id":"fc1","type":"function_call","call_id":"call_1","name":"lookup","arguments":""}}"#,
+        r#"{"type":"response.function_call_arguments.delta","event_id":"e2","item_id":"fc1","call_id":"call_1","delta":"{\"q\":"}"#,
+        r#"{"type":"response.function_call_arguments.done","event_id":"e3","item_id":"fc1","call_id":"call_1","name":"lookup","arguments":"{\"q\":1}"}"#,
+        r#"{"type":"response.output_item.done","event_id":"e4","response_id":"r1","output_index":0,"item":{"id":"fc1","type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"q\":1}"}}"#,
+    ];
+    for frame in frames {
+        let plan = s.from_far_end(frame.as_bytes());
+        assert!(
+            plan.to_caller.is_empty(),
+            "tool call frames are filtered on the telephony path"
+        );
+        assert!(
+            plan.to_far_end.is_empty(),
+            "busbar answers nothing (Law 11)"
+        );
+    }
+    let message =
+        r#"{"type":"response.output_item.added","item":{"type":"message","role":"assistant"}}"#;
+    assert!(s.from_far_end(message.as_bytes()).to_caller.is_empty());
+}
+
+#[test]
+fn a_stop_settles_the_open_turns_counters_once() {
+    let mut s = telephony();
+    let _ = s.from_caller(&start("audio/x-mulaw"));
+
+    let _ = s.from_caller(&media("MZ1", &vec![0; 16_000]));
+    let seconds = CLASSES
+        .iter()
+        .position(|c| *c == meta::CLASS_AUDIO_SECONDS_IN)
+        .expect("declared");
+    assert_eq!(s.units().0[seconds], 2, "the open turn, running");
+    assert!(
+        s.from_caller(&json(serde_json::json!({"event":"stop"})))
+            .end
+    );
+    assert_eq!(s.units().0[seconds], 2, "settled once, not twice");
+    let _ = s.end();
+    assert_eq!(s.units().0[seconds], 2, "a second end settles nothing");
+}
+
+#[test]
+fn usage_reports_accumulate_across_turns() {
+    let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
+    let done = json(
+        serde_json::json!({"type":"response.done","response":{"usage":{
+        "input_token_details":{"audio_tokens":10,"text_tokens":3,"cached_tokens":2},
+        "output_token_details":{"audio_tokens":20,"text_tokens":4}}}}),
+    );
+    let _ = s.from_far_end(&done);
+    let _ = s.from_far_end(&done);
+    assert_eq!(
+        s.units().0,
+        [20, 40, 6, 8, 0, 0, 0, 0],
+        "cached tokens are attribution, never billed"
+    );
+}
+
+#[test]
+fn a_session_past_its_ceiling_is_told_why_and_ends() {
+    let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
+    let plan = s.close_at_ceiling(2);
+    assert!(plan.end);
+    assert!(text(&plan.to_caller).contains(crate::session_pump::SESSION_CEILING_REASON));
+    assert!(s.ended());
+    assert_eq!(
+        s.close_at_ceiling(2),
+        Plan::default(),
+        "an ended session is told once"
+    );
+}
+
+#[test]
+fn admitted_milliseconds_meter_as_whole_seconds_rounded_up() {
+    assert_eq!(meta::audio_seconds_in(0), 0);
+    assert_eq!(meta::audio_seconds_in(1), 1);
+    assert_eq!(meta::audio_seconds_in(1_500), 2);
+    assert_eq!(meta::audio_seconds_in(3_000), 3);
+}
+
+#[test]
+fn a_stop_settles_the_open_turns_tool_calls_too() {
+    let mut s = telephony();
+    let _ = s.from_caller(&start("audio/x-mulaw"));
+    let _ = s.from_caller(&media("MZ1", &vec![0; 8_000]));
+    let open = json(serde_json::json!({"type":"response.output_item.added",
+        "item":{"type":"function_call","call_id":"c1","name":"lookup"}}));
+    let _ = s.from_far_end(&open);
+    assert!(
+        s.from_caller(&json(serde_json::json!({"event":"stop"})))
+            .end
+    );
+    assert_eq!(s.units().0, [0, 0, 0, 0, 1, 1, 0, 0]);
+}
+
+#[test]
+fn one_full_turn_reports_the_six_classes_the_served_plane_metered() {
+    let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
+    let pcm = crate::media::base64_encode(&vec![0u8; 48_000]);
+    let _ = s.from_caller(&json(
+        serde_json::json!({"type":"input_audio_buffer.append","audio":pcm}),
+    ));
+    let open = json(serde_json::json!({"type":"response.output_item.added",
+        "item":{"type":"function_call","call_id":"c1","name":"lookup"}}));
+    let _ = s.from_far_end(&open);
+    let done = json(
+        serde_json::json!({"type":"response.done","response":{"usage":{
+        "input_token_details":{"audio_tokens":10,"text_tokens":3,"cached_tokens":1},
+        "output_token_details":{"audio_tokens":20,"text_tokens":4}}}}),
+    );
+    let _ = s.from_far_end(&done);
+    assert_eq!(s.units().0, [10, 20, 3, 4, 1, 1, 0, 0]);
+}
+
+#[test]
+fn a_start_with_no_stream_id_refuses_the_call() {
+    let mut s = telephony();
+    let empty = json(
+        serde_json::json!({"event":"start","start":{"streamSid":"","callSid":"CA1",
+        "mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}),
+    );
+    assert!(s.from_caller(&empty).end);
+    assert!(s.ended());
+    assert_eq!(
+        s.from_caller(&media("", &[1; 80])),
+        Plan::default(),
+        "no binding was opened for an empty stream id"
+    );
+}
+
+#[test]
+fn a_media_payload_resuming_after_padding_is_refused_and_never_billed() {
+    for payload in ["QQ==QQ==".to_string(), "QQ==".repeat(2_000)] {
+        let mut s = telephony();
+        let _ = s.from_caller(&start("audio/x-mulaw"));
+        let frame = json(serde_json::json!({"event":"media","streamSid":"MZ1",
+            "media":{"payload": payload}}));
+        let plan = s.from_caller(&frame);
+        assert!(plan.end && plan.to_far_end.is_empty());
+        assert_eq!(s.units(), CumulativeUnits::default(), "nothing is billed");
+    }
+}
+
+/// A frame is read by its bytes, never its opcode: the same Gemini JSON, as Gemini's server sends
+/// it in a binary message or as a text message would carry it, reads alike, and is relayed whole.
+#[test]
+fn a_frame_is_read_by_its_bytes_whatever_message_carried_it() {
+    let usage = json(serde_json::json!({"serverContent": {"turnComplete": true},
+        "usageMetadata": {"promptTokenCount": 3, "responseTokenCount": 2}}));
+    let mut units = Vec::new();
+    for frame in [usage.clone(), usage.clone()] {
+        let mut s = SessionUnit::open(
+            crate::codec::ir::codec::gemini::GeminiLiveCodec,
+            SessionConfig::default(),
+            false,
+        );
+        let plan = s.from_far_end(&frame);
+        assert_eq!(plan.to_caller, vec![usage.clone()], "relayed as it came");
+        assert!(plan.to_far_end.is_empty());
+        units.push(s.units());
+    }
+    assert_eq!(units[0], units[1]);
+    assert_ne!(units[0], CumulativeUnits::default(), "the usage is read");
+}
+
+/// The floor class index names the output text class in the class list, and every class a
+/// closed turn counts is a class the session reports (none is dropped on the way).
+#[test]
+fn the_class_indices_name_the_classes_a_turn_counts() {
+    assert_eq!(
+        CLASSES[TEXT_TOKENS_OUT as usize],
+        crate::meta::CLASS_TEXT_TOKENS_OUT
+    );
+    let mut counters = crate::session::TurnCounters::default();
+    counters.admit_audio(AudioFormat::Pcm16, 48_000);
+    counters.open_tool_call();
+    let usage = IrDuplexUsage {
+        audio_in: 1,
+        audio_out: 1,
+        text_in: 1,
+        text_out: 1,
+        image_in: 1,
+        video_in: 1,
+        cached: 1,
+        floor: false,
+    };
+    for (class, _) in class_counts(Some(&usage), counters) {
+        assert!(CLASSES.contains(&class), "{class:?} is reported");
+    }
+}
+
+/// An unreadable usage report bills the floor.
+#[test]
+fn an_unreadable_usage_report_bills_the_floor() {
+    let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
+    let report = serde_json::json!({"type":"response.done","response":{"usage":{
+        "input_tokens":"1500","output_tokens":9}}});
+    let floor = (report.to_string().len() as u64 / 4).max(1);
+    let done = json(report);
+    let plan = s.from_far_end(&done);
+    assert!(!plan.end, "the session goes on: {plan:?}");
+    let down = text(&plan.to_caller);
+    assert!(
+        down.contains("response.done"),
+        "the report reaches the caller: {down}"
+    );
+    assert!(!s.ended());
+    assert!(s.floored(), "the turn billed the floor");
+    assert!(
+        s.units()
+            .reported()
+            .contains(&(crate::session_unit::TEXT_TOKENS_OUT, floor)),
+        "{:?}",
+        s.units()
+    );
+}
+
+/// The call-constant `streamSid` is JSON-escaped once per call, not once per model audio frame,
+/// and each downlink frame's head is read once (the meter and the envelope share it). The frames
+/// the caller receives are byte-identical either way, also for a sid that needs escaping.
+#[test]
+fn twilio_down_escapes_sid_once_per_call() {
+    use crate::counts::{get, HEAD_READS, SID_ESCAPES};
+    for (sid, sid_json) in [("MZ1", r#""MZ1""#), ("MZ\"q\\1", r#""MZ\"q\\1""#)] {
+        let mut s = telephony();
+        let escapes = get(&SID_ESCAPES);
+        let _ = s.from_caller(&json(serde_json::json!({"event":"start","start":{
+            "streamSid":sid,"callSid":"CA1",
+            "mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}})));
+        let delta = json(serde_json::json!({"type":"response.output_audio.delta","delta":"AQID"}));
+        let heads = get(&HEAD_READS);
+        let mut down = Vec::new();
+        for _ in 0..500 {
+            down.extend(s.from_far_end(&delta).to_caller);
+        }
+        assert_eq!(
+            get(&HEAD_READS) - heads,
+            500,
+            "one head read per downlink frame"
+        );
+        let barge = json(
+            serde_json::json!({"type":"input_audio_buffer.speech_started",
+            "audio_start_ms":0,"item_id":"it1"}),
+        );
+        let clear = s.from_far_end(&barge).to_caller;
+        assert_eq!(
+            get(&SID_ESCAPES) - escapes,
+            1,
+            "the streamSid is escaped once per call"
+        );
+        let media =
+            format!(r#"{{"event":"media","streamSid":{sid_json},"media":{{"payload":"AQID"}}}}"#);
+        assert_eq!(down.len(), 500);
+        assert!(
+            down.iter().all(|f| f == media.as_bytes()),
+            "{:?}",
+            text(&down[..1])
+        );
+        assert_eq!(
+            text(&clear),
+            format!(r#"{{"event":"clear","streamSid":{sid_json}}}"#)
+        );
+    }
+}
+
+/// Each 20 ms uplink frame is read once and base64-scanned once: the bridge hands the count it
+/// already made to the pump rather than the pump re-reading the append the bridge just wrote.
+#[test]
+fn twilio_up_reads_each_frame_once() {
+    use crate::counts::{get, BASE64_LENS, LITE_READS};
+    let mut s = telephony();
+    let _ = s.from_caller(&start("audio/x-mulaw"));
+    let frame = media("MZ1", &[0x7f; 160]);
+    let (reads, scans) = (get(&LITE_READS), get(&BASE64_LENS));
+    for _ in 0..500 {
+        assert_eq!(s.from_caller(&frame).to_far_end.len(), 1);
+    }
+    assert_eq!(
+        get(&LITE_READS) - reads,
+        500,
+        "one JSON read per uplink frame"
+    );
+    assert_eq!(
+        get(&BASE64_LENS) - scans,
+        500,
+        "one base64 scan per uplink frame"
+    );
+    // 500 frames × 160 µ-law bytes at 8 bytes per ms.
+    assert_eq!(s.pump.open_turn().audio_ms_in, 10_000);
+}
+
+/// The bridge's count of an uplink append equals what the pump counts re-reading the frame the
+/// bridge wrote, including payloads Twilio wrote with JSON escapes (`\/`) and whitespace.
+#[test]
+fn known_append_counts_match_reread() {
+    let g711 = SessionConfig {
+        input_audio_format: Some(AudioFormat::G711Ulaw),
+        output_audio_format: Some(AudioFormat::G711Ulaw),
+        ..SessionConfig::default()
+    };
+    let payloads: [&[u8]; 5] = [
+        br#""\/\/\/\/""#,
+        br#""AAAA\/\/""#,
+        br#""AA AA""#,
+        br#""AQ==""#,
+        br#""AQIDAAAA""#,
+    ];
+    for payload in payloads {
+        let mut s = telephony();
+        let _ = s.from_caller(&start("audio/x-mulaw"));
+        let mut frame = br#"{"event":"media","streamSid":"MZ1","media":{"payload":"#.to_vec();
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(b"}}");
+        let mut reread = SessionPump::new(OpenAiRealtimeCodec, Some(g711.clone()));
+        for _ in 0..7 {
+            let plan = s.from_caller(&frame);
+            assert_eq!(
+                plan.to_far_end.len(),
+                1,
+                "{}",
+                String::from_utf8_lossy(&frame)
+            );
+            for up in plan.to_far_end {
+                let out = reread.on_client_frame(WireEvent(up));
+                assert_eq!(out.upstream.len(), 1);
+            }
+        }
+        assert_eq!(
+            s.pump.open_turn(),
+            reread.open_turn(),
+            "{}",
+            String::from_utf8_lossy(payload)
+        );
+    }
+}
+
+/// A plain OpenAI Realtime socket whose far end just accepted it, locked to an output ceiling of
+/// 100 tokens: the locked session is owed to the far end.
+fn accepted_realtime() -> SessionUnit<OpenAiRealtimeCodec> {
+    let locked = SessionConfig {
+        max_output_tokens: Some(crate::codec::ir::config::MaxOutputTokens::Limit(100)),
+        ..SessionConfig::default()
+    };
+    let mut s = SessionUnit::open(OpenAiRealtimeCodec, locked, false);
+    s.owe_lock();
+    s
+}
+
+fn kinds(frames: &[Bytes]) -> Vec<String> {
+    frames
+        .iter()
+        .map(|f| {
+            serde_json::from_slice::<serde_json::Value>(f).expect("a JSON frame")["type"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// The caller's own `session.update`, its first frame, reaches the far end ONCE, in its place, with
+/// the locked session spliced over it: the far end sees the protocol's order (one client
+/// configuration, then the turn), and the ceiling holds.
+#[test]
+fn the_callers_own_session_update_carries_the_lock_in_its_place() {
+    let mut s = accepted_realtime();
+    let update = json(serde_json::json!({"type":"session.update",
+        "session":{"type":"realtime","output_modalities":["text"],"instructions":"Answer in one word."}}));
+    let plan = s.from_caller(&update);
+    assert_eq!(kinds(&plan.to_far_end), ["session.update"], "{plan:?}");
+    let up: serde_json::Value = serde_json::from_slice(&plan.to_far_end[0]).unwrap();
+    assert_eq!(
+        up["session"]["output_modalities"],
+        serde_json::json!(["text"]),
+        "the caller's own ungoverned keys ride: {up}"
+    );
+    assert_eq!(
+        up["session"]["instructions"],
+        serde_json::Value::Null,
+        "the caller never authors the instructions the lock holds: {up}"
+    );
+    assert_eq!(
+        up["session"]["max_output_tokens"], 100,
+        "the lock rides the caller's own update: {up}"
+    );
+    let item = json(serde_json::json!({"type":"conversation.item.create",
+        "item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}));
+    assert_eq!(
+        kinds(&s.from_caller(&item).to_far_end),
+        ["conversation.item.create"],
+        "the lock is told once"
+    );
+}
+
+/// MONEY: a caller that never configures the session cannot reach the far end ahead of the lock:
+/// its first frame is preceded by the locked session, and the lock is not told again.
+#[test]
+fn a_caller_that_never_configures_the_session_is_preceded_by_the_lock() {
+    let mut s = accepted_realtime();
+    let create = json(serde_json::json!({"type":"response.create"}));
+    let plan = s.from_caller(&create);
+    assert_eq!(
+        kinds(&plan.to_far_end),
+        ["session.update", "response.create"],
+        "{plan:?}"
+    );
+    let lock: serde_json::Value = serde_json::from_slice(&plan.to_far_end[0]).unwrap();
+    assert_eq!(lock["session"]["max_output_tokens"], 100, "{lock}");
+    assert_eq!(
+        kinds(&s.from_caller(&create).to_far_end),
+        ["response.create"]
+    );
+}
+
+/// The lock owed to the far end goes nowhere until the caller speaks: the far end's own frames
+/// (its `session.created`) reach the caller and send nothing upstream.
+#[test]
+fn the_far_ends_frames_send_no_lock_upstream() {
+    let mut s = accepted_realtime();
+    let created = json(serde_json::json!({"type":"session.created","session":{"id":"sess"}}));
+    let plan = s.from_far_end(&created);
+    assert!(plan.to_far_end.is_empty(), "{plan:?}");
+    assert_eq!(kinds(&plan.to_caller), ["session.created"]);
+}
+
+/// The provider's organisation rate limits are its own: `rate_limits.updated` never reaches the
+/// caller, and the frames around it still do.
+#[test]
+fn a_rate_limits_update_never_reaches_the_caller() {
+    let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
+    let limits = json(
+        serde_json::json!({"type":"rate_limits.updated","rate_limits":[
+        {"name":"tokens","limit":100,"remaining":90,"reset_seconds":1.5}]}),
+    );
+    let plan = s.from_far_end(&limits);
+    assert!(!plan.end, "the session goes on: {plan:?}");
+    assert!(
+        plan.to_caller.is_empty(),
+        "the upstream organisation limits are not relayed: {}",
+        text(&plan.to_caller)
+    );
+    let delta =
+        json(serde_json::json!({"type":"response.output_audio_transcript.delta","delta":"hi"}));
+    assert!(text(&s.from_far_end(&delta).to_caller).contains("transcript.delta"));
+}

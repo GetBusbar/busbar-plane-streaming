@@ -343,7 +343,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "busbar-plane-streaming"
+name = "busbar-plane-streams"
 version = "1.6.0"
 dependencies = [
  "base64 0.22.1",
@@ -362,10 +362,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "busbar-plane-streaming-plugin"
+name = "busbar-plane-streams-plugin"
 version = "1.6.0"
 dependencies = [
- "busbar-plane-streaming",
+ "busbar-plane-streams",
  "busbar-plugin-abi",
  "busbar-plugin-test",
  "jsonschema",
