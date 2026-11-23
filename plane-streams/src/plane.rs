@@ -155,7 +155,8 @@ pub fn locked_for(
 
 /// The session over its door's codec.
 #[derive(Debug)]
-enum Unit {
+pub(crate) enum Unit {
+    Translated(Box<crate::dialect::Duplex>),
     /// The OpenAI Realtime far end (the sideband, telephony and plain realtime sockets, and the
     /// browser's call busbar terminates, its events on the call's data channel).
     Realtime(SessionUnit<OpenAiRealtimeCodec>),
@@ -166,6 +167,7 @@ enum Unit {
 macro_rules! each {
     ($unit:expr, |$u:ident| $body:expr) => {
         match $unit {
+            Unit::Translated($u) => $body,
             Unit::Realtime($u) => $body,
             Unit::Gemini($u) => $body,
         }
@@ -175,18 +177,22 @@ macro_rules! each {
 impl Unit {
     /// A session of `door` locked to `locked` (the sideband's mirrors its call: `open_for`).
     fn open(door: Door, locked: SessionConfig) -> Unit {
-        Self::for_provider(door, door, locked)
-    }
-
-    fn for_provider(door: Door, far: Door, locked: SessionConfig) -> Unit {
-        match far {
-            Door::Gemini => Unit::Gemini(SessionUnit::open_for(GeminiLiveCodec, locked, door)),
-            _ => Unit::Realtime(SessionUnit::open_for(OpenAiRealtimeCodec, locked, door)),
-        }
+        Self::for_provider(door, door, locked, Default::default())
     }
 }
 
 /// Decode core's fixed ending record without treating unknown reasons as a normal close.
+fn deadline(now: u64, seconds: u32) -> u64 {
+    now.saturating_add(u64::from(seconds) * 1_000_000_000)
+}
+
+fn arm(live: &Live, out: &mut impl Writer) -> Result<(), Full> {
+    if let Some(mono_ns) = live.configure_at.into_iter().chain(live.ceiling_at).min() {
+        out.put_pod(t::WAKE_AT, &p::WakeAt { mono_ns })?;
+    }
+    Ok(())
+}
+
 fn core_ending(bytes: &[u8]) -> Option<(&'static str, u64)> {
     // The original ABI record includes both reason and reserved word.
     bytes.get(..8)?;
@@ -210,6 +216,8 @@ fn core_ending(bytes: &[u8]) -> Option<(&'static str, u64)> {
 /// One live duplex session on a socket door.
 #[derive(Debug)]
 struct Live {
+    configure_at: Option<u64>,
+    ceiling_at: Option<u64>,
     drops: crate::ir::seam::Drops,
     door: Door,
     far: Door,
@@ -1056,6 +1064,8 @@ impl Streaming {
         out.put_fact(p::W_STREAM, 1)?;
         Ok(Session {
             state: State::Live(Box::new(Live {
+                configure_at: None,
+                ceiling_at: None,
                 drops: crate::ir::seam::Drops::default(),
                 door,
                 far: door,
@@ -1450,6 +1460,14 @@ impl Streaming {
                 let mut writer = PieceWriter::new(out, to_far, to_client);
                 let ended = each!(unit, |u| u.caller_piece_into(bytes, &mut writer));
                 writer.result?;
+                if live.configure_at.is_some()
+                    && matches!(unit,Unit::Translated(b) if !b.needs_configure())
+                {
+                    live.configure_at = None;
+                    if !ended {
+                        arm(live, out)?;
+                    }
+                }
                 Self::live_usage(live, out)?;
                 if ended {
                     live.ended = true;
@@ -1493,6 +1511,12 @@ impl Streaming {
                             flags: 0,
                         },
                     )?;
+                    if let Some(Unit::Translated(bridge)) = live.unit.as_mut() {
+                        let mut writer = PieceWriter::new(out, to_far, to_client);
+                        bridge.opened(&mut writer);
+                        writer.result?;
+                        crate::dialect::translation(out)?;
+                    }
                     live.committed = true;
                 }
                 live.accepted = true;
@@ -1515,16 +1539,12 @@ impl Streaming {
                         each!(unit, |u| u.owe_lock());
                     }
                 }
-                if let Some(secs) = self.cfg.session_max_secs {
-                    out.put_pod(
-                        t::WAKE_AT,
-                        &p::WakeAt {
-                            mono_ns: h.mono_ns().saturating_add(
-                                u64::from(secs.get()).saturating_mul(1_000_000_000),
-                            ),
-                        },
-                    )?;
-                }
+                let now = h.mono_ns();
+                live.ceiling_at = self.cfg.session_max_secs.map(|s| deadline(now, s.get()));
+                live.configure_at =
+                    matches!(&live.unit,Some(Unit::Translated(b)) if b.needs_configure())
+                        .then(|| deadline(now, self.cfg.bridge.configure_secs));
+                arm(live, out)?;
                 Self::live_usage(live, out)?;
             }
             p::FROM_UPSTREAM if message => {
@@ -1534,25 +1554,48 @@ impl Streaming {
                 let mut writer = PieceWriter::new(out, to_far, to_client);
                 each!(unit, |u| u.far_end_piece_into(bytes, &mut writer));
                 writer.result?;
-                live.ended = each!(unit, |u| u.closed());
+                let ended = each!(unit, |u| u.closed());
                 Self::live_usage(live, out)?;
-                if live.ended {
-                    finish(out)?;
-                }
-            }
-            p::FROM_CORE if flags & p::P_TIMER != 0 => {
-                if let (Some(secs), Some(unit)) = (self.cfg.session_max_secs, live.unit.as_mut()) {
-                    let mut writer = PieceWriter::new(out, to_far, to_client);
-                    each!(unit, |u| u
-                        .close_at_ceiling_into(u64::from(secs.get()), &mut writer));
-                    writer.result?;
-                    Self::live_usage(live, out)?;
+                if ended {
                     live.ended = true;
                     finish(out)?;
                 }
             }
+            p::FROM_CORE if flags & p::P_TIMER != 0 => {
+                let now = h.mono_ns();
+                if live.ceiling_at.is_some_and(|at| at <= now) {
+                    if let (Some(seconds), Some(unit)) =
+                        (self.cfg.session_max_secs, live.unit.as_mut())
+                    {
+                        let mut writer = PieceWriter::new(out, to_far, to_client);
+                        each!(unit, |u| u
+                            .close_at_ceiling_into(u64::from(seconds.get()), &mut writer));
+                        writer.result?;
+                    }
+                    Self::live_usage(live, out)?;
+                    live.ended = true;
+                    finish(out)?;
+                } else {
+                    if live.configure_at.is_some_and(|at| at <= now) {
+                        live.configure_at = None;
+                        if let Some(Unit::Translated(b)) = live.unit.as_mut() {
+                            let mut writer = PieceWriter::new(out, to_far, to_client);
+                            b.configure(&mut writer);
+                            writer.result?;
+                        }
+                    }
+                    arm(live, out)?;
+                }
+            }
             _ if flags & (p::P_END | p::P_ERROR | p::P_CLIENT_GONE | p::P_EXHAUSTED) != 0 => {
                 if let Some(unit) = live.unit.as_mut() {
+                    if from == p::FROM_UPSTREAM && live.committed {
+                        if let Unit::Translated(b) = unit {
+                            let mut writer = PieceWriter::new(out, to_far, to_client);
+                            b.far_closed(&mut writer);
+                            writer.result?;
+                        }
+                    }
                     each!(unit, |u| u.end_session());
                 }
                 Self::live_usage(live, out)?;
@@ -1634,8 +1677,7 @@ impl Plane for Streaming {
         // An unstated dialect establishes no transcription capability. Both supported
         // dialects supply output transcripts: OpenAI intrinsically, Gemini by the forced
         // setup setting. A provider unable to honor that setup must refuse the session.
-        let far = crate::dialect::far_door(door, target.dialect.get());
-        if gated && far.provider() != Some(target.dialect.get()) {
+        if gated && (target.dialect.get().is_empty() || !speaks(door, target.dialect.get())) {
             return Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 "the gated voice session requires a far end with output transcription",
@@ -1647,9 +1689,16 @@ impl Plane for Streaming {
         match &mut s.state {
             State::Live(live) => {
                 let wire = Some(target.model.get()).filter(|m| !m.is_empty());
-                let locked = self.cfg.wire_session(live.locked.clone(), wire);
+                let mut locked = self.cfg.wire_session(live.locked.clone(), wire);
+                let far = crate::dialect::far_door(live.door, target.dialect.get());
                 live.far = far;
-                live.unit = Some(Unit::for_provider(live.door, far, locked));
+                if far != live.door {
+                    if let Some(model) = wire {
+                        locked.model = Some(model.into());
+                    }
+                    crate::dialect::project_lock(&mut locked, &self.cfg)?;
+                }
+                live.unit = Some(Unit::for_provider(live.door, far, locked, self.cfg.bridge));
                 live.accepted = false;
                 live.refused_attempt = false;
                 let model = wire.or(self.cfg.session.model.as_deref());

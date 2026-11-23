@@ -238,22 +238,3 @@ pub fn down(frame: &Frame<'_, Down<'_>>, output: &mut BytesMut) -> Result<(), Un
         down_value(&frame.event.kind, index, field)
     })
 }
-
-/// Write one normalized Live microphone chunk to the realtime input channel.
-pub fn append_audio(chunk: &Chunk<'_>, out: &mut BytesMut) -> Option<()> {
-    let Payload::Base64(data) = chunk.payload else {
-        return None;
-    };
-    if chunk.format.encoding != "pcm_s16le"
-        || chunk.format.channels != 1
-        || chunk.format.rate != 16_000
-    {
-        return None;
-    }
-    out.extend_from_slice(
-        br#"{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"#,
-    );
-    serde_json::to_writer((&mut *out).writer(), data).expect("a string serializes into memory");
-    out.extend_from_slice(b"}}}");
-    Some(())
-}

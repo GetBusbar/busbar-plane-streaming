@@ -7,7 +7,7 @@ use crate::codec::ir::codec::WireEvent;
 use crate::codec::ir::media::AudioFormat;
 use crate::dialect::twilio_media_streams::{read, write, FORMAT};
 use crate::dialect::ModelAudio;
-use crate::ir::carrier_audio::Conversion;
+use crate::ir::bridge::{Converter, Limits, Queue};
 use crate::ir::event::{Carrier, Down, Part, Payload, Up};
 use crate::ir::seam::{Direction, Dropped, Drops, Seam};
 use crate::playback::{Mark, Playback};
@@ -19,9 +19,10 @@ use bytes::BytesMut;
 #[derive(Debug)]
 pub struct TwilioBridge {
     model: ModelAudio,
-    conversion: Option<Box<Conversion>>,
+    conversion: Option<Box<[Converter; 2]>>,
+    pub limits: Limits,
     awaiting_setup: bool,
-    held: Vec<WireEvent>,
+    held: Queue,
     held_audio: usize,
     pub closed: bool,
     drops: Drops,
@@ -55,9 +56,15 @@ impl TwilioBridge {
         let model = ModelAudio::for_dialect(dialect);
         Self {
             model,
-            conversion: model.pcm.then(Box::default),
+            conversion: model.pcm.then(|| {
+                Box::new([
+                    Converter::new(Self::AUDIO, true),
+                    Converter::new(Self::AUDIO, false),
+                ])
+            }),
+            limits: Limits::default(),
             awaiting_setup: model.pcm,
-            held: Vec::new(),
+            held: Queue::default(),
             held_audio: 0,
             closed: false,
             drops: Drops::default(),
@@ -71,8 +78,8 @@ impl TwilioBridge {
         if self.awaiting_setup || self.closed {
             return 0;
         }
-        for frame in self.held.drain(..) {
-            to.far_end(&frame.0);
+        for frame in self.held.drain() {
+            to.far_end(&frame);
         }
         std::mem::take(&mut self.held_audio)
     }
@@ -136,22 +143,29 @@ impl TwilioBridge {
                 if !bound {
                     return CallerStep::Nothing;
                 }
-                // At 8 kHz mono µ-law the design's two-second input limit is
-                // 16,000 source bytes. Its converted frames fit the 4 MiB limit.
                 if self.awaiting_setup
-                    && (self.held.len() >= 64 || audio_len > 16_000 - self.held_audio)
+                    && (self.held_audio.saturating_add(audio_len) as u64)
+                        > u64::from(self.limits.held_audio_ms) * Self::AUDIO.bytes_per_ms()
                 {
-                    tracing::warn!(
-                        diag = u64::from(crate::reply::BRIDGE_QUEUE_OVERFLOW),
-                        "carrier audio exceeded the setup queue"
-                    );
-                    return CallerStep::Refused;
+                    return Self::overflow();
                 }
                 let chunk = match self.conversion.as_mut() {
-                    Some(conversion) => match conversion.convert(*chunk) {
-                        Some(normalized) => normalized,
-                        None => return refused(read::Error::BadPayload),
-                    },
+                    Some(conversion) => {
+                        let Payload::Base64(data) = chunk.payload else {
+                            return refused(read::Error::BadPayload);
+                        };
+                        let Some((data, _)) = conversion[0].convert(data, true) else {
+                            return refused(read::Error::BadPayload);
+                        };
+                        crate::ir::event::Chunk {
+                            format: crate::ir::event::AudioFormat {
+                                encoding: "pcm_s16le",
+                                rate: 16_000,
+                                channels: 1,
+                            },
+                            payload: Payload::Base64(data),
+                        }
+                    }
                     None => *chunk,
                 };
                 if (self.model.write)(&chunk, &mut self.out).is_none() {
@@ -160,7 +174,16 @@ impl TwilioBridge {
                 self.note_request(to, "media.streamSid");
                 let frame = WireEvent(self.out.split().freeze());
                 if self.awaiting_setup {
-                    self.held.push(frame);
+                    let ticks = (audio_len as u64).saturating_mul(48) / Self::AUDIO.bytes_per_ms();
+                    if !self.held.push(
+                        &frame.0,
+                        ticks,
+                        self.limits.held_events,
+                        self.limits.held_bytes,
+                        u64::from(self.limits.held_audio_ms) * 48,
+                    ) {
+                        return Self::overflow();
+                    }
                     self.held_audio += audio_len;
                     CallerStep::Nothing
                 } else {
@@ -178,6 +201,14 @@ impl TwilioBridge {
             Up::Carrier(Carrier::Connected) => self.omitted(to, "connected"),
             _ => CallerStep::Refused,
         }
+    }
+
+    fn overflow() -> CallerStep {
+        tracing::warn!(
+            diag = u64::from(crate::reply::BRIDGE_OVERFLOW),
+            "carrier audio exceeded the setup queue"
+        );
+        CallerStep::Refused
     }
 
     fn note_request(&mut self, to: &mut dyn Carry, path: &'static str) {
@@ -228,6 +259,16 @@ impl TwilioBridge {
                 self.closed = true;
                 return false;
             }
+            Down::Error { .. } if self.awaiting_setup => {
+                tracing::warn!(
+                    diag = u64::from(crate::reply::BRIDGE_UNAVAILABLE),
+                    "provider refused carrier setup"
+                );
+                self.closed = true;
+                return false;
+            }
+            _ if self.awaiting_setup => return false,
+            Down::SpeechStarted { .. } if self.model.pcm => return false,
             Down::ItemAdded(item) if self.conversion.is_some() => {
                 for part in item.parts {
                     match part {
@@ -239,10 +280,7 @@ impl TwilioBridge {
                 }
                 return false;
             }
-            Down::Error { .. } if self.awaiting_setup => {
-                self.closed = true;
-                return false;
-            }
+
             _ => {}
         }
         let envelope = self.stream.as_ref().map(|(_, envelope)| envelope);
@@ -271,7 +309,7 @@ impl TwilioBridge {
                     to.caller(&envelope.clear);
                 }
                 if let Some(conversion) = &mut self.conversion {
-                    conversion.reset_output();
+                    conversion[1].reset();
                     if playback.barge_in(Self::AUDIO).is_some() {
                         self.note_request(to, "truncate");
                     }
@@ -304,9 +342,23 @@ impl TwilioBridge {
         let (Some((_, envelope)), Some(conversion)) = (&self.stream, &mut self.conversion) else {
             return;
         };
-        let Some(chunk) = conversion.convert(chunk) else {
+        let Payload::Base64(data) = chunk.payload else {
+            return;
+        };
+        if chunk.format.encoding != "pcm_s16le"
+            || chunk.format.channels != 1
+            || chunk.format.rate != 24_000
+        {
             self.note_response(to, "delta");
             return;
+        }
+        let Some((data, _)) = conversion[1].convert(data, false) else {
+            self.note_response(to, "delta");
+            return;
+        };
+        let chunk = crate::ir::event::Chunk {
+            format: FORMAT,
+            payload: Payload::Base64(data),
         };
         if matches!(chunk.payload, Payload::Base64("")) {
             return;

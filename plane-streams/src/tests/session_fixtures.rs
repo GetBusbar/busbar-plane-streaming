@@ -35,7 +35,7 @@ fn accepted_on(door: Door, far: Door, cfg: &StreamsCfg, model: Option<&str>) -> 
         &mut audit,
     )
     .expect("opening audit fits");
-    let mut unit = Unit::for_provider(door, far, locked);
+    let mut unit = Unit::for_provider(door, far, locked, cfg.bridge);
     if matches!(door, Door::Realtime | Door::Gemini) {
         each!(&mut unit, |u| u.owe_lock());
     }

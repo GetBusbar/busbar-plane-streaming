@@ -294,6 +294,12 @@ where
         }
     }
 
+    pub fn set_carrier_limits(&mut self, limits: crate::ir::bridge::Limits) {
+        if let Some(bridge) = &mut self.carrier {
+            bridge.limits = limits;
+        }
+    }
+
     pub fn closed(&self) -> bool {
         self.ended
     }

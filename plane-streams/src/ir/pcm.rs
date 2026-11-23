@@ -405,6 +405,13 @@ impl Resampler {
         })
     }
 
+    /// Start a new playout sequence without samples from the cleared output.
+    pub(crate) fn reset(&mut self) {
+        self.history.fill(0.0);
+        self.newest = self.kernel.taps - 1;
+        self.offset = 0;
+    }
+
     /// The most output samples `n` input samples can produce: the size a reused output buffer
     /// needs.
     pub(crate) fn max_out(&self, n: usize) -> usize {
