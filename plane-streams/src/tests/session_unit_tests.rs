@@ -846,3 +846,91 @@ fn telephony_transcript_emits_exactly_the_declared_degraded_rows() {
     declared.sort();
     assert_eq!(actual, declared);
 }
+
+#[test]
+fn carrier_audio_crosses_live_in_both_directions_and_only_playout_reaches_the_phone() {
+    use crate::codec::ir::codec::gemini::GeminiLiveCodec;
+    use crate::media::{base64_decode, base64_encode};
+    use serde_json::{json, Value};
+
+    let locked = SessionConfig {
+        model: Some("live".into()),
+        input_audio_format: Some(AudioFormat::G711Ulaw),
+        ..SessionConfig::default()
+    };
+    let mut session = SessionUnit::open_for(GeminiLiveCodec, locked, Door::Twilio);
+    let setup = session.from_caller(&start("audio/x-mulaw"));
+    let setup: Value = serde_json::from_slice(&setup.to_far_end[0]).unwrap();
+    assert_eq!(setup["setup"]["model"], "models/live");
+
+    // 0x80 is the G.711 positive full-scale reconstruction value, +32124.
+    // Prime the FIR, then check every sample of the following chunk against DC.
+    for size in [160, 80] {
+        let held = session.from_caller(&media("MZ1", &vec![0x80; size]));
+        assert!(held.to_far_end.is_empty());
+    }
+    assert_eq!(session.units().0[4], 0);
+    let flushed = session.from_far_end(br#"{"setupComplete":{}}"#);
+    assert_eq!(flushed.to_far_end.len(), 2);
+    assert!(flushed.to_caller.is_empty());
+    let up: Value = serde_json::from_slice(&flushed.to_far_end[1]).unwrap();
+    let audio = &up["realtimeInput"]["audio"];
+    assert_eq!(audio["mimeType"], "audio/pcm;rate=16000");
+    assert_eq!(
+        base64_decode(audio["data"].as_str().unwrap()).unwrap(),
+        32124i16.to_le_bytes().repeat(160)
+    );
+    assert_eq!(session.units().0[4], 1);
+
+    let part = json!({"inlineData":{"mimeType":"audio/pcm;rate=24000",
+        "data":base64_encode(&32124i16.to_le_bytes().repeat(480))}});
+    let burst = serde_json::to_vec(&json!({"serverContent":{"modelTurn":{"role":"model",
+        "parts":[&part,&part]}}}))
+    .unwrap();
+    let interrupt = br#"{"serverContent":{"interrupted":true}}"#;
+    for turn in 0..2 {
+        let down = session.from_far_end(&burst);
+        let frames: Vec<Value> = down
+            .to_caller
+            .iter()
+            .map(|f| serde_json::from_slice(f).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 4);
+        for pair in frames.chunks_exact(2) {
+            assert_eq!(pair[0]["event"], "media");
+            assert_eq!(pair[1]["event"], "mark");
+            assert_eq!(pair[0]["streamSid"], "MZ1");
+        }
+        assert_ne!(frames[1]["mark"], frames[3]["mark"]);
+        assert_eq!(
+            base64_decode(frames[2]["media"]["payload"].as_str().unwrap()).unwrap(),
+            vec![0x80; 160]
+        );
+        session.from_caller(&serde_json::to_vec(&frames[1]).unwrap());
+        let cleared = session.from_far_end(interrupt);
+        assert_eq!(
+            cleared.to_caller.as_slice(),
+            &[Bytes::from_static(
+                br#"{"event":"clear","streamSid":"MZ1"}"#
+            )]
+        );
+        assert!(cleared.to_far_end.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&cleared.audit).contains("truncate on gemini_live"),
+            turn == 0
+        );
+        if turn == 0 {
+            session.from_far_end(br#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":0,"responseTokenCount":0}}"#);
+        }
+    }
+    session.from_far_end(
+        br#"{"usageMetadata":{"promptTokenCount":9,"responseTokenCount":5,"totalTokenCount":14}}"#,
+    );
+    session.from_far_end(
+        br#"{"usageMetadata":{"promptTokenCount":11,"responseTokenCount":7,"totalTokenCount":18}}"#,
+    );
+    let ended = session.close_at_ceiling(60);
+    assert!(ended.end && ended.to_caller.is_empty() && ended.to_far_end.is_empty());
+    assert_eq!(&session.units().0[2..4], &[11, 7]);
+    assert!(session.from_far_end(&burst).to_caller.is_empty());
+}

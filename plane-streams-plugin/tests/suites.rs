@@ -668,17 +668,20 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
 }
 
 #[test]
-fn twilio_format_decline_reaches_the_caller_only_on_route_exhaustion() {
-    use busbar_plugin_abi::fail::refused;
+fn twilio_dials_the_live_endpoint_and_drops_configured_tools_once_per_session() {
     use busbar_plugin_abi::plane as p;
-    use busbar_plugin_abi::records::{Reply, Writer};
+    use busbar_plugin_abi::records::{tag, Reply, U32Rec, Writer};
     use busbar_plugin_test::{PlaneOut, TargetIn};
-    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
-    let port = harness.open_plane("voice", SETTINGS).unwrap();
-    for (code, status, detail) in [
-        (refused::R_NO_ROUTE, 503, "no upstream is available"),
-        (refused::R_RATE_LIMITED, 429, "rate limit reached"),
-    ] {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).unwrap();
+    let mut settings: serde_json::Value = serde_json::from_slice(SETTINGS).unwrap();
+    settings["session"]["tools"] = serde_json::json!([{"type":"function","name":"lookup"}]);
+    let port = harness
+        .open_plane("voice", &serde_json::to_vec(&settings).unwrap())
+        .unwrap();
+    let mut head = Reply::new();
+    head.put_pod(tag::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
+    for _ in 0..2 {
         let input = case(Door::Twilio, "/twilio/call", &[], 101);
         let mut session = port.request(&input.req, b"", &mut |_| {}).unwrap();
         let target = TargetIn {
@@ -686,56 +689,54 @@ fn twilio_format_decline_reaches_the_caller_only_on_route_exhaustion() {
             flags: 0,
             dialect: "gemini_live",
             model: "live",
-            base_path: "",
-            upstream: "gemini_live",
+            base_path: "/proxy",
+            upstream: "voice",
             provider: "{}",
             params: &[],
             admission: &[],
         };
+        let mut path = String::new();
         port.upstream(&mut session, &target, &mut |output| {
-            assert!(matches!(
-                output,
-                PlaneOut::Attempt {
-                    verdict: p::ATT_DECLINE,
-                    ..
-                }
-            ));
+            if let PlaneOut::UpPath(p) = output {
+                path.push_str(p);
+            }
         })
         .unwrap();
-
-        let mut exhaustion = Reply::new();
-        exhaustion
-            .put_pod_tail(
-                p::tag::REFUSAL,
-                &p::RefusalRec { status, code },
-                detail.as_bytes(),
+        assert_eq!(path, format!("/proxy{}", Door::Gemini.dial_path()));
+        let mut losses = 0;
+        for _ in 0..2 {
+            port.piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_HEAD,
+                head.as_bytes(),
+                &mut |output| {
+                    if let PlaneOut::Audit {
+                        verdict,
+                        action,
+                        resource,
+                    } = output
+                    {
+                        if resource == "tools on gemini_live" {
+                            assert_eq!(verdict, p::AUDIT_DEGRADED);
+                            assert_eq!(action, "streams.request_unrepresentable");
+                            losses += 1;
+                        }
+                    }
+                },
             )
             .unwrap();
-        let mut answer = Vec::new();
-        let mut observed_status = None;
-        port.piece(
-            &mut session,
-            p::FROM_CORE,
-            0,
-            p::P_EXHAUSTED,
-            exhaustion.as_bytes(),
-            &mut |output| match output {
-                PlaneOut::Respond { status } => observed_status = Some(status),
-                PlaneOut::Body(bytes) => answer.extend_from_slice(bytes),
-                _ => {}
-            },
-        )
-        .unwrap();
-        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
-        if code == refused::R_NO_ROUTE {
-            assert_eq!(observed_status, Some(502));
-            assert_eq!(
-                answer["error"]["message"],
-                "Twilio g711_ulaw/8000Hz/mono cannot be relayed to Gemini Live PCM16"
-            );
-        } else {
-            assert_eq!(observed_status, Some(429));
-            assert_eq!(answer["error"]["message"], detail);
         }
+        assert_eq!(losses, 1);
+        let mut setup = Vec::new();
+        port.piece(&mut session,p::FROM_CLIENT,0,p::P_TEXT,
+            br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#,
+            &mut |output| if let PlaneOut::UpMsg { bytes,.. }=output {setup.extend_from_slice(bytes);}
+        ).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&setup).unwrap();
+        assert_eq!(value["setup"]["model"], "models/live");
+        assert!(value["setup"].get("tools").is_none());
+        port.end(session, &mut |_| {}).unwrap();
     }
 }
