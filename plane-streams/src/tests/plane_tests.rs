@@ -16,6 +16,59 @@ fn records(build: impl FnOnce(&mut Reply) -> Result<(), Full>) -> Reply {
     r
 }
 
+#[test]
+fn a_failed_rendezvous_write_releases_the_call_reservation() {
+    use busbar_plugin_abi::{fail::failed, records::Fixed};
+
+    let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
+    let mut out = Fixed::new(&mut []);
+    let result = Streaming::accept_call(
+        &calls,
+        "rtc_test".into(),
+        "alice",
+        0,
+        (StreamsCfg::default().session, None),
+        b"",
+        &mut out,
+    );
+    assert_eq!(result.expect_err("output is full").code(), failed::F_LIMIT);
+    assert!(lock(&calls).is_empty());
+}
+
+#[test]
+fn a_rejected_duplicate_keeps_the_existing_call_reservation() {
+    let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
+    let mut accepted = Reply::new();
+    let owner = Streaming::accept_call(
+        &calls,
+        "rtc_test".into(),
+        "alice",
+        0,
+        (StreamsCfg::default().session, None),
+        b"",
+        &mut accepted,
+    )
+    .expect("first call is accepted");
+    let mut duplicate = Reply::new();
+    let result = Streaming::accept_call(
+        &calls,
+        "rtc_test".into(),
+        "alice",
+        1,
+        (StreamsCfg::default().session, None),
+        b"",
+        &mut duplicate,
+    );
+    assert_eq!(
+        result.expect_err("duplicate ID").code(),
+        refused::R_RATE_LIMITED
+    );
+    assert!(duplicate.as_bytes().is_empty());
+    assert!(lock(&calls).holds("rtc_test"));
+    drop(owner);
+    assert!(lock(&calls).is_empty());
+}
+
 /// A pod of words followed by its tail is the record body core reads: little-endian words, then bytes.
 #[test]
 fn a_pod_is_its_words_in_field_order_then_its_tail() {
