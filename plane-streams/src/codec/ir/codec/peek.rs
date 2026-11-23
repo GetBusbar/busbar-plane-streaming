@@ -3,9 +3,8 @@
 
 //! A FRAME READ FOR THE METER, NOT FOR ITS PAYLOAD.
 //!
-//! A frame is read into a bump arena its reader makes for that one read: the frame's objects,
-//! arrays and escaped strings are laid out there in one block, and the arena is released when
-//! the read is dropped. Nothing is kept from one frame to the next, on a thread or anywhere else.
+//! Each read borrows a bump arena for its objects, arrays and escaped strings. The native
+//! caller pump resets its arena between frames and retains a bounded chunk for the next read.
 
 #[path = "decimal.rs"]
 pub(crate) mod decimal;
