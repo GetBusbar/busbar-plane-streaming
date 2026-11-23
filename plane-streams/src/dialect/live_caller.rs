@@ -67,6 +67,10 @@ pub(crate) struct LiveDuplex {
     heard: bool,
     /// The member announced the end of its session.
     go_away: bool,
+    /// The caller's `setup` became the member's `session.update`: the session fee is owed from
+    /// here on, and never for a session closed before it (a refused setup, a close or a far end
+    /// lost while the setup was awaited).
+    setup_sent: bool,
 }
 impl std::fmt::Debug for LiveDuplex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -113,6 +117,7 @@ impl LiveDuplex {
             transcribe: false,
             heard: false,
             go_away: false,
+            setup_sent: false,
         }
     }
     fn loss(&mut self, path: &'static str, direction: Direction, to: &mut dyn Carry) {
@@ -136,7 +141,7 @@ impl LiveDuplex {
     }
     /// The caller's `setup` was forwarded: the member has the locked session.
     pub fn lock_sent(&self) -> bool {
-        self.phase != Phase::Opened
+        self.setup_sent
     }
     /// A Live caller configures with its first message, `setup`, which the protocol requires
     /// before any other; the bridge has no timer to configure it ahead of that.
@@ -326,6 +331,7 @@ impl LiveDuplex {
             &mut self.buf,
             to,
         );
+        self.setup_sent = true;
         self.phase = Phase::Configuring;
     }
     fn audio(&mut self, c: &event::Chunk<'_>, to: &mut dyn Carry) {
