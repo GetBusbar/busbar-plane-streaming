@@ -17,9 +17,15 @@ use bytes::Bytes;
 use bytes::BytesMut;
 
 #[derive(Debug)]
+struct AudioFilters {
+    uplink: Converter,
+    downlink: Converter,
+}
+
+#[derive(Debug)]
 pub struct TwilioBridge {
     model: ModelAudio,
-    conversion: Option<Box<[Converter; 2]>>,
+    conversion: Option<Box<AudioFilters>>,
     pub limits: Limits,
     awaiting_setup: bool,
     held: Queue,
@@ -57,10 +63,10 @@ impl TwilioBridge {
         Self {
             model,
             conversion: model.pcm.then(|| {
-                Box::new([
-                    Converter::new(Self::AUDIO, true),
-                    Converter::new(Self::AUDIO, false),
-                ])
+                Box::new(AudioFilters {
+                    uplink: Converter::new(Self::AUDIO, true),
+                    downlink: Converter::new(Self::AUDIO, false),
+                })
             }),
             limits: Limits::default(),
             awaiting_setup: model.pcm,
@@ -137,7 +143,7 @@ impl TwilioBridge {
                 self.omitted(to, "start")
             }
             Up::Audio(chunk) => {
-                let Some((_, audio_len)) = write::audio(*chunk) else {
+                let Some((payload, audio_len)) = write::audio(*chunk) else {
                     return refused(read::Error::BadPayload);
                 };
                 if !bound {
@@ -151,10 +157,7 @@ impl TwilioBridge {
                 }
                 let chunk = match self.conversion.as_mut() {
                     Some(conversion) => {
-                        let Payload::Base64(data) = chunk.payload else {
-                            return refused(read::Error::BadPayload);
-                        };
-                        let Some((data, _)) = conversion[0].convert(data, true) else {
+                        let Some((data, _)) = conversion.uplink.convert(payload, true) else {
                             return refused(read::Error::BadPayload);
                         };
                         crate::ir::event::Chunk {
@@ -309,7 +312,7 @@ impl TwilioBridge {
                     to.caller(&envelope.clear);
                 }
                 if let Some(conversion) = &mut self.conversion {
-                    conversion[1].reset();
+                    conversion.downlink.reset();
                     if playback.barge_in(Self::AUDIO).is_some() {
                         self.note_request(to, "truncate");
                     }
@@ -352,7 +355,7 @@ impl TwilioBridge {
             self.note_response(to, "delta");
             return;
         }
-        let Some((data, _)) = conversion[1].convert(data, false) else {
+        let Some((data, _)) = conversion.downlink.convert(data, false) else {
             self.note_response(to, "delta");
             return;
         };

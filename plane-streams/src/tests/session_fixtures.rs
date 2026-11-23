@@ -19,6 +19,32 @@ const TWILIO: &str =
 const XDIALECT: &str =
     include_str!("../../../plane-streams-plugin/tests/vendor_spec/xdialect/cases/session.json");
 
+impl Unit {
+    fn caller_step(&mut self, bytes: &[u8]) -> Plan {
+        let mut plan = Plan::default();
+        plan.end = each!(&mut *self, |u| u.caller_piece_into(bytes, &mut plan));
+        session_recording::unit_step("caller", bytes, &plan, each!(&*self, |u| u.units()));
+        plan
+    }
+
+    fn far_step(&mut self, bytes: &[u8]) -> Plan {
+        let mut plan = Plan::default();
+        each!(&mut *self, |u| u.far_end_piece_into(bytes, &mut plan));
+        plan.end = each!(&*self, |u| u.closed());
+        session_recording::unit_step("far", bytes, &plan, each!(&*self, |u| u.units()));
+        plan
+    }
+
+    fn settle(&mut self) {
+        each!(&mut *self, |u| u.end_session());
+        let plan = Plan {
+            end: true,
+            ..Default::default()
+        };
+        session_recording::unit_step("end", &[], &plan, each!(&*self, |u| u.units()));
+    }
+}
+
 fn accepted(door: Door, cfg: &StreamsCfg, model: Option<&str>) -> Unit {
     accepted_on(door, door, cfg, model)
 }
@@ -79,14 +105,14 @@ fn native_transcript(door: Door, text: &str) {
     let mut unit = accepted(door, &StreamsCfg::default(), None);
     for (direction, event) in events(text) {
         if direction == "client" {
-            each!(&mut unit, |u| u.from_caller(event));
+            unit.caller_step(event);
         } else {
-            let plan = each!(&mut unit, |u| u.from_far_end(event));
+            let plan = unit.far_step(event);
             assert_eq!(plan.to_caller.len(), 1);
             assert_eq!(plan.to_caller[0].as_ref(), event);
         }
     }
-    each!(&mut unit, |u| u.end());
+    unit.settle();
     assert!(each!(&unit, |u| u.units())
         .reported_counts()
         .next()
@@ -120,7 +146,7 @@ fn twilio_transcript() {
         if direction == "client" {
             // Keep even the literal mark name from the transcript. The recording
             // captures the bridge's audit decision for that incoming name.
-            each!(&mut unit, |u| u.from_caller(bytes));
+            unit.caller_step(bytes);
             continue;
         }
         // The server half of this transcript is on the Twilio leg. Supply its audio
@@ -130,7 +156,7 @@ fn twilio_transcript() {
             let delta = json!({"type":"response.output_audio.delta","item_id":"transcript",
                                "delta":event["media"]["payload"]});
             let frame = serde_json::to_vec(&delta).expect("provider audio");
-            produced.extend(each!(&mut unit, |u| u.from_far_end(&frame)).to_caller);
+            produced.extend(unit.far_step(&frame).to_caller);
         }
         let frame = produced.pop_front().expect("frame owed to carrier");
         let actual: Value = serde_json::from_slice(&frame).expect("carrier frame");
@@ -141,7 +167,7 @@ fn twilio_transcript() {
         }
     }
     assert!(produced.is_empty());
-    each!(&mut unit, |u| u.end());
+    unit.settle();
     assert_eq!(
         each!(&unit, |u| u.units())
             .reported_counts()
@@ -172,9 +198,9 @@ impl<'a> Peer<'a> {
         if let Some(event) = step.get("send") {
             let frame = serde_json::to_vec(event).expect("script frame");
             let plan: Plan = if caller {
-                each!(unit, |u| u.from_caller(&frame))
+                unit.caller_step(&frame)
             } else {
-                each!(unit, |u| u.from_far_end(&frame))
+                unit.far_step(&frame)
             };
             let (to_self, to_other) = if caller {
                 (plan.to_caller, plan.to_far_end)
@@ -222,7 +248,7 @@ fn xdialect(door: Door, caller: &str, far: &str, model: &str, script: &str) {
             far_end.steps.first()
         );
     }
-    each!(&mut unit, |u| u.end());
+    unit.settle();
     let units = each!(&unit, |u| u.units());
     // Both provider scripts report the same token split and receive one audio burst.
     // The recording also compares the per-cell tool count and every intermediate turn.
@@ -249,7 +275,7 @@ fn session_end_frames_on_socket_doors() {
             let mut plan = Plan::default();
             each!(&mut unit, |u| u
                 .close_with_reason_into(reason, seconds, &mut plan));
-            plan.end = each!(&unit, |u| u.ended());
+            plan.end = each!(&unit, |u| u.closed());
             session_recording::unit_step(
                 reason,
                 &seconds.to_le_bytes(),
