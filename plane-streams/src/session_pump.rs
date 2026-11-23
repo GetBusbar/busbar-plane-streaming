@@ -262,11 +262,11 @@ where
         }
         let plain =
             Lite::keys(&read).is_some_and(|mut keys| !keys.any(|k| C::GOVERNED.contains(&k)));
+        let locked_format = self
+            .locked_config
+            .as_ref()
+            .and_then(|c| c.input_audio_format);
         if !plain {
-            let locked_format = self
-                .locked_config
-                .as_ref()
-                .and_then(|c| c.input_audio_format);
             let Ok(named) = self.codec.uplink_format(frame) else {
                 self.dropped("it names an uplink audio format the plane cannot meter");
                 return None;
@@ -331,10 +331,14 @@ where
         } else {
             switch.unwrap_or(self.audio_in)
         };
+        let mut format_mismatch = false;
         if self
             .codec
             .uplink_audio(&read, &mut |format, len| {
-                counted.admit_audio(format.unwrap_or(audio_in), len)
+                format_mismatch |= format
+                    .zip(locked_format)
+                    .is_some_and(|(stated, locked)| stated != locked);
+                counted.admit_audio(format.unwrap_or(audio_in), len);
             })
             .is_err()
         {
@@ -348,6 +352,10 @@ where
             return None;
         }
 
+        if format_mismatch {
+            self.dropped("its audio uses a format other than the locked input format");
+            return None;
+        }
         if let Some(named) = switch {
             self.audio_in = named;
         }
