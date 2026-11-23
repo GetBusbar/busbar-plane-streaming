@@ -56,10 +56,6 @@ use crate::settings;
 /// `check` accepts: the canonical section and the older ones `open` converts.
 const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
-/// Engine OUTPUT-GATE additive ABI flag, kinds/plane.rs: RQ_OUTPUT = 8.
-/// Like D_SESSION_CEILING_S, read the assigned bit against the older pinned SDK.
-const RQ_OUTPUT: u32 = 8;
-
 fn rendered_cut(h: &Host) {
     h.log_error(
         level::INFO,
@@ -667,10 +663,7 @@ impl Open for Streaming {
         // Every door states its record, so none can be mounted unadmitted, and who it admits; how
         // that caller is verified is core's binding of the route.
         for door in Door::ALL {
-            d.item(
-                crate::route_record::D_ROUTE_ADMISSION,
-                &door.admission().item(door.route()),
-            );
+            d.item(t::D_ROUTE_ADMISSION, &door.admission().item(door.route()));
             d.item(t::D_ROUTE_CALLER, &caller_item(door));
         }
         for dialect in DIALECTS {
@@ -691,7 +684,7 @@ impl Open for Streaming {
                 }
             });
         }
-        d.item(D_SESSION_CEILING_S, &session_ceiling_item());
+        d.item(t::D_SESSION_CEILING_S, &session_ceiling_item());
         for (class, unit) in USAGE_CLASSES {
             // No class states an expected amount: NaN leaves it out of candidate cost recipes.
             let mut body = pod_tail(&[unit, 0], &[]);
@@ -701,17 +694,6 @@ impl Open for Streaming {
         }
     }
 }
-
-/// `D_SESSION_CEILING_S` (plane 2.0, additive, at most once): the plane's session ceiling, a `U64Rec`
-/// of whole seconds. The number is the contract's (`busbar-plugin-abi` `kinds/plane.rs` on the engine
-/// line, 0x019C); written here as the route record's tags are, so the plane states it against an
-/// engine copy that does not name it yet.
-const D_SESSION_CEILING_S: u16 = 0x019C;
-
-/// OUTPUT-GATE's additive PlaneReq flag, as defined by the engine's plane contract.
-/// Like D_SESSION_CEILING_S, this names the existing ABI value while the pinned SDK
-/// predates its symbolic name. It does not declare output projection support.
-const RQ_OUTPUT: u32 = 8;
 
 /// The body of the plane's `D_SESSION_CEILING_S` item: [`crate::config::SESSION_CEILING_SECS`] as
 /// one little-endian `u64`.
@@ -941,7 +923,7 @@ impl Streaming {
     ) -> Result<Session, Fail> {
         // The SDP media path is separate from the socket pump. Until it can state
         // screened output, refuse before allocating a call or opening either peer.
-        if req.flags & RQ_OUTPUT != 0 {
+        if req.flags & p::RQ_OUTPUT != 0 {
             return Err(Fail::refused_because(
                 refused::R_POLICY,
                 reply::OUTPUT_GATE_SDP_UNSUPPORTED_TEXT,
@@ -965,7 +947,7 @@ impl Streaming {
             ));
         }
         let mut locked = locked_for(Door::Sdp, &self.cfg, base, None);
-        locked.output_transcription = req.flags & RQ_OUTPUT != 0;
+        locked.output_transcription = req.flags & p::RQ_OUTPUT != 0;
         let offer = std::str::from_utf8(body.get())
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
         let random = h.random::<16>().map_err(|_| internal())?;
@@ -1028,7 +1010,7 @@ impl Streaming {
             None
         };
         let mut locked = locked_for(door, &self.cfg, self.cfg.session.clone(), None);
-        locked.output_transcription = req.flags & RQ_OUTPUT != 0;
+        locked.output_transcription = req.flags & p::RQ_OUTPUT != 0;
         if door == Door::Gemini {
             if let Err(why) = locked.validate_gemini() {
                 return Err(Fail::refused_because(refused::R_CONFIG, why.to_owned()));
