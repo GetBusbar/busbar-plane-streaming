@@ -1164,6 +1164,40 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     &mut |_| {},
                 )
                 .expect("start carrier");
+            let mut losses = Vec::new();
+            for _ in 0..2 {
+                for frame in [
+                    br#"{"event":"mark","streamSid":"MZ1","mark":{"name":"caller-mark"}}"#
+                        .as_slice(),
+                    br#"{"event":"dtmf","streamSid":"MZ1","dtmf":{"digit":"5"}}"#.as_slice(),
+                ] {
+                    plane
+                        .piece(
+                            &mut session,
+                            p::FROM_CLIENT,
+                            0,
+                            p::P_TEXT | p::P_FIN,
+                            frame,
+                            &mut |out| {
+                                if let PlaneOut::Audit {
+                                    verdict,
+                                    action,
+                                    resource,
+                                } = out
+                                {
+                                    assert_eq!(verdict, p::AUDIT_DEGRADED);
+                                    assert_eq!(action, "streams.request_unrepresentable");
+                                    losses.push(resource.to_owned());
+                                }
+                            },
+                        )
+                        .expect("translate carrier event");
+                }
+            }
+            assert_eq!(
+                losses,
+                ["mark on openai_realtime", "dtmf on openai_realtime"]
+            );
         }
 
         let mut open_seconds = Vec::new();
