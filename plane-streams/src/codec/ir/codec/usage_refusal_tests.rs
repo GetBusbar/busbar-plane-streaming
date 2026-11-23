@@ -67,6 +67,30 @@ fn gemini_live_absent_counts_still_read_as_zero() {
     assert_eq!((u.text_in, u.text_out, u.cached), (0, 50, 0));
 }
 
+#[test]
+fn openai_realtime_checks_the_consumed_usage_detail_objects() {
+    for member in ["input_token_details", "output_token_details"] {
+        for details in [json!(42), json!("unknown"), json!([]), json!(false)] {
+            let src = json!({
+                "type": "response.done",
+                "response": {"usage": {"input_tokens": 10, "output_tokens": 9, (member): details}}
+            });
+            assert!(floored(&OpenAiRealtimeCodec.meter_down(&wire(&src)), &src));
+        }
+    }
+
+    let src = json!({
+        "type": "response.done",
+        "response": {"usage": {
+            "input_tokens": 10,
+            "input_token_details": {"audio_tokens": null, "cached_tokens_details": "opaque"},
+            "output_token_details": null
+        }}
+    });
+    let ir = OpenAiRealtimeCodec.meter_down(&wire(&src));
+    assert!(matches!(ir.as_slice(), [Metered::Usage(u)] if !u.floor && u.text_in == 10));
+}
+
 /// Present usage that is not an object bills the floor in both dialects.
 #[test]
 fn a_present_usage_that_is_not_an_object_bills_the_floor_in_both_dialects() {
