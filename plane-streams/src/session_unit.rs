@@ -37,8 +37,10 @@ pub const CLASSES: [&str; 8] = [
 /// floor bills.
 pub const TEXT_TOKENS_OUT: u32 = 3;
 
-/// The session's units so far, per class: every closed turn adds to them, and the session always
-/// continues (the kernel owns the cut).
+// A scale-zero USAGE is converted to signed 64-bit ledger micro-units.
+const MAX_WHOLE_UNITS: u64 = i64::MAX as u64 / 1_000_000;
+
+/// The session's units so far, per class. Each reported source must fit the host ledger.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CumulativeUnits {
     /// Cumulative amounts from all sources in declared class order.
@@ -65,19 +67,26 @@ impl CumulativeUnits {
 
 impl TurnSink for CumulativeUnits {
     fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters) {
-        let text_out_before = self.totals[TEXT_TOKENS_OUT as usize];
-        for (total, n) in self.totals.iter_mut().zip(class_amounts(usage, counters)) {
-            match total.checked_add(n) {
-                Some(sum) => *total = sum,
-                None => {
-                    *total = u64::MAX;
-                    self.overflowed = true;
-                }
+        let is_floor = usage.is_some_and(|report| report.floor);
+        for (i, (total, increment)) in self
+            .totals
+            .iter_mut()
+            .zip(class_amounts(usage, counters))
+            .enumerate()
+        {
+            let output = i == TEXT_TOKENS_OUT as usize;
+            let floor = if output { self.floor_text_out } else { 0 };
+            let subtotal = if output && is_floor {
+                floor
+            } else {
+                *total - floor
+            };
+            let admitted = increment.min(MAX_WHOLE_UNITS - subtotal);
+            self.overflowed |= admitted < increment;
+            *total += admitted;
+            if output && is_floor {
+                self.floor_text_out += admitted;
             }
-        }
-        if usage.is_some_and(|report| report.floor) {
-            // Credit only the increment that fit under the class total's saturation limit.
-            self.floor_text_out += self.totals[TEXT_TOKENS_OUT as usize] - text_out_before;
         }
     }
 }
