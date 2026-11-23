@@ -204,6 +204,25 @@ fn openai_audio_and_tool_hooks_expose_negotiated_format_and_arguments() {
 }
 
 #[test]
+fn a_present_cancel_target_must_be_a_string() {
+    let arena = Bump::new();
+    for target in [Value::Null, json!(1), json!({})] {
+        let frame =
+            serde_json::to_vec(&json!({"type":"response.cancel","response_id":target})).unwrap();
+        assert!(openai::read::up(&frame, &arena, format()).is_none());
+    }
+    let default = openai::read::up(br#"{"type":"response.cancel"}"#, &arena, format()).unwrap();
+    assert!(matches!(default.kind, Up::Cancel(None)));
+    let targeted = openai::read::up(
+        br#"{"type":"response.cancel","response_id":"r1"}"#,
+        &arena,
+        format(),
+    )
+    .unwrap();
+    assert!(matches!(targeted.kind, Up::Cancel(Some("r1"))));
+}
+
+#[test]
 fn openai_unknown_types_and_duplicate_members_are_refused() {
     let arena = Bump::new();
     assert!(openai::read::up(br#"{"type":"future.event"}"#, &arena, format()).is_none());

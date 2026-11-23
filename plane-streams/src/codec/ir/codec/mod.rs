@@ -111,11 +111,11 @@ pub(crate) fn usage_object<'l, 'a>(
     Err(Unreadable::NotObject(member, u))
 }
 
-/// What an unreadable usage report bills (spend is always attributed and nothing is silent): the byte-derived floor is attributed to output text.
+/// Estimate output text for an unreadable report. The turn bills this floor if the report settles.
 pub(crate) fn usage_floor(report_len: usize, message: impl fmt::Display) -> IrDuplexUsage {
     tracing::warn!(
         delivered = report_len,
-        "{message}: usage is unreadable; billing the floor estimate, never 0"
+        "{message}: usage is unreadable, using an output-text floor estimate for this report"
     );
     IrDuplexUsage {
         text_out: (report_len as u64 / FLOOR_BYTES_PER_TOKEN).max(1),

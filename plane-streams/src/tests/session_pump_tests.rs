@@ -689,6 +689,31 @@ fn uplink_bytes(bytes: usize) -> WireEvent {
         "audio": crate::media::base64_encode(&vec![0u8; bytes])}))
 }
 
+#[test]
+fn non_configuration_events_keep_the_current_meter_format() {
+    for (frame, ambiguous) in [
+        (
+            r#"{"type":"response.create","session":{"input_audio_format":"g711_ulaw"}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"session.update","type":"session.update","session":{"input_audio_format":"g711_ulaw"}}"#,
+            true,
+        ),
+    ] {
+        let mut p = locked_pump();
+        assert!(!p.configures(frame.as_bytes()));
+        let relayed = p.on_client_frame(raw(frame));
+        if ambiguous {
+            assert!(relayed.upstream.is_empty());
+        }
+        let _ = p.on_client_frame(uplink_bytes(48_000));
+        let mut sink = Turns::default();
+        p.settle_open_turn(&mut sink);
+        assert_eq!(billed_audio_seconds(&sink), 1);
+    }
+}
+
 /// A GA update to mu-law changes uplink metering to mu-law.
 #[test]
 fn a_ga_session_update_to_mulaw_meters_the_uplink_at_mulaw() {

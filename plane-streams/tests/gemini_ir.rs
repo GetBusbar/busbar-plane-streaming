@@ -154,6 +154,43 @@ fn gemini_writer_uses_ir_facts_and_refuses_foreign_audio() {
 }
 
 #[test]
+fn unmodeled_array_elements_retain_their_positions() {
+    use event::PathPart::{Index, Member};
+    let arena = Bump::new();
+    let frame = gemini_live::read::down(
+        br#"{"serverContent":{"modelTurn":{"parts":[{"text":"heard"},{"future":2},{"future":3}]}}}"#,
+        &arena,
+    ).unwrap();
+    for (index, raw) in [
+        (1, br#"{"future":2}"#.as_slice()),
+        (2, br#"{"future":3}"#.as_slice()),
+    ] {
+        let path = [
+            Member("serverContent"),
+            Member("modelTurn"),
+            Member("parts"),
+            Index(index),
+        ];
+        assert!(frame
+            .event
+            .unmodeled
+            .iter()
+            .any(|member| member.path == path && member.name.is_empty() && member.value.0 == raw));
+    }
+}
+
+#[test]
+fn repeated_nested_fields_project_the_last_value() {
+    let arena = Bump::new();
+    let frame = gemini_live::read::down(br#"{"goAway":{"timeLeft":"8s","timeLeft":"2s"}}"#, &arena)
+        .unwrap();
+    let Down::Batch(events) = frame.event.kind else {
+        panic!("batch")
+    };
+    assert!(matches!(events, [Down::GoAway { time_left: "2s" }]));
+}
+
+#[test]
 fn gemini_reference_messages_reconstruct() {
     for value in [
         json!({"realtimeInput":{"activityStart":{},"activityEnd":{},"audioStreamEnd":true,"video":{"mimeType":"image/jpeg","data":"AA=="},"mediaResolution":"MEDIA_RESOLUTION_LOW","text":"hi"}}),

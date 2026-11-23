@@ -33,7 +33,10 @@ pub fn up<'f>(
             },
             &["item_id", "content_index", "audio_end_ms"],
         ),
-        "response.cancel" => (Up::Cancel(string(value, "response_id")), &["response_id"]),
+        "response.cancel" => (
+            Up::Cancel(optional_string(value, "response_id")?),
+            &["response_id"],
+        ),
         "input_audio_buffer.commit" => (Up::Commit, &[]),
         "input_audio_buffer.clear" => (Up::Clear, &[]),
         _ if native("Up", kind) => (Up::Native(kind), &[]),
