@@ -82,8 +82,16 @@ invalid one) the plane is not given a base to claim and mounts nothing. `streams
 | `models` | map | none | The plane's own members: each entry is one model (`provider`, optional `model` wire name, or an inline connection, in core's member grammar), served on this plane only. `session.model` must name one of them: a model declared only in another plane's block is refused at load, naming `streams.models`. |
 | `session` | object | the locked session defaults below | The session every live session opens with. It is the plane's flat session configuration with these keys only: `model`, `modalities`, `instructions`, `voice`, `input_audio_format`, `output_audio_format`, `turn_detection`, `tools`, `tool_choice`, `max_output_tokens`. The plane translates them into each provider's wire format. |
 | `session_max_secs` | integer (seconds) | 3600 (the plane ceiling) | Hard wall-clock ceiling of one session. Absent means the plane's own ceiling of 3600 s (`D_SESSION_CEILING_S`, the longest session OpenAI Realtime allows), which the engine enforces. A larger value, a negative one and `0` are refused. |
-| `context_window_tokens` | integer | `32768` | Context-window ceiling. |
+| `context_window_tokens` | integer | `32768` | Basis for the provider's history management threshold after reserving output tokens. |
 | `max_output_tokens` | integer | `4096` | Per-response output ceiling. Must be **below** `context_window_tokens`; `0` is refused. |
+
+The output reserve is `streams.max_output_tokens` or the lower session output cap, when set.
+OpenAI Realtime clamps that reserve to 1–4096 and uses `context_window_tokens` minus the result
+as `truncation.token_limits.post_instructions`. This conversation threshold excludes instructions
+and tool definitions, including provider-supplied instructions. Gemini Live uses
+`context_window_tokens` minus the configured output reserve as the `contextWindowCompression.triggerTokens`
+threshold for sliding-window compression before a turn. These settings control provider history
+management and the requested response size. Total context and billing are outside their scope.
 
 **Locked session defaults.** When you write no `session:` (or omit `turn_detection` within it):
 server-side voice-activity detection, threshold `0.5`, 300 ms prefix padding, **500 ms** silence,

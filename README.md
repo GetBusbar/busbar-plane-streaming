@@ -45,7 +45,8 @@ section.
 - `session_max_secs`: the wall-clock ceiling of one session, in seconds. Default: the plane's own
   3600 s ceiling (the longest session OpenAI Realtime allows), which the engine enforces. Zero and
   any value above 3600 are refused; an operator may only shorten a session.
-- `context_window_tokens`: the context-window ceiling. Default 32768.
+- `context_window_tokens`: the basis for the provider's history management threshold after
+  reserving output tokens. Default 32768. See [provider-specific limits](docs/voice.md#the-streams-section).
 - `max_output_tokens`: the output ceiling per response. Default 4096. Must be below
   `context_window_tokens`.
 - `routes.<id>.media`: the `ip:port` the browser's WebRTC media arrives on. This is core route
