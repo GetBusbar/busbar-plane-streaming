@@ -5,6 +5,7 @@
 //! and its translation rules. Dialect readers and writers import it; core never does.
 
 // busbar:request-path
+pub(crate) mod event;
 #[cfg_attr(
     not(test),
     deny(
