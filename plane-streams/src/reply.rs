@@ -324,10 +324,15 @@ pub(crate) struct ProviderMint {
 }
 
 impl ProviderMint {
-    /// Read only a complete native mint. The nested legacy credential is not metadata and cannot
-    /// leave with the session; the GA endpoint's credential is the top-level `value`.
+    /// Read a realtime mint with its credential in the top-level `value`. An older wrapper may
+    /// omit the session type if its object is exactly `realtime.session`. A present type must
+    /// explicitly identify a realtime session. A nested credential cannot leave as metadata.
     pub fn read(bytes: &[u8], now_s: u64) -> Result<Self, &'static str> {
-        let minted: Self = serde_json::from_slice(bytes).map_err(|_| "invalid provider mint")?;
+        const INVALID_MINT: &str = "invalid provider mint";
+        if bytes.trim_ascii_start().first() != Some(&b'{') {
+            return Err(INVALID_MINT);
+        }
+        let minted: Self = serde_json::from_slice(bytes).map_err(|_| INVALID_MINT)?;
         if !valid_secret(&minted.value)
             || minted.expires_at <= now_s
             || !minted
@@ -335,11 +340,15 @@ impl ProviderMint {
                 .get("id")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|s| !s.is_empty())
-            || !minted
+            || minted
                 .session
                 .get("object")
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| !s.is_empty())
+                != Some("realtime.session")
+            || minted
+                .session
+                .get("type")
+                .is_some_and(|kind| kind.as_str() != Some("realtime"))
             || minted
                 .session
                 .get("client_secret")
@@ -348,7 +357,7 @@ impl ProviderMint {
                 key.contains(&minted.value) || contains_secret(value, &minted.value)
             })
         {
-            return Err("invalid provider mint");
+            return Err(INVALID_MINT);
         }
         Ok(minted)
     }
