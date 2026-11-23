@@ -76,6 +76,20 @@ fn the_table_loads_every_document_verified_and_the_case_read() {
         "shapes.tsv reads the three pinned documents: the Realtime schema closure, the Live API reference, the Media \
          Streams messages"
     );
+    // The pinned Gemini reference has no request-wrapper shape. The table's
+    // individual vendor documents still need to cover every shape they declare.
+    for (dialect, kind) in [
+        ("openai_realtime", spec::MessageKind::Request),
+        ("openai_realtime", spec::MessageKind::Event),
+        ("gemini_live", spec::MessageKind::Event),
+        ("twilio_media_streams", spec::MessageKind::Request),
+        ("twilio_media_streams", spec::MessageKind::Event),
+    ] {
+        assert!(
+            table.shapes.has(dialect, "session", kind),
+            "missing {dialect} {kind:?}"
+        );
+    }
     let cases: BTreeSet<&str> = table.cases.keys().map(String::as_str).collect();
     assert_eq!(
         cases,
@@ -216,13 +230,16 @@ fn each_caller_spelling_opens_its_own_door() {
         let path = spelling["whole"]["path"]
             .as_str()
             .unwrap_or_else(|| panic!("{caller}: no path"));
-        let prefix = door
-            .pattern()
-            .split('{')
-            .next()
-            .expect("a pattern has a first part");
+        let path = path.split_once('?').map_or(path, |(path, _)| path);
+        let pattern = door.pattern();
+        let matches = match pattern.strip_suffix("{call_id}") {
+            Some(prefix) => path
+                .strip_prefix(prefix)
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')),
+            None => path == pattern,
+        };
         assert!(
-            path.starts_with(prefix),
+            matches,
             "{caller}: its path {path} is not on the door {}",
             door.pattern()
         );
