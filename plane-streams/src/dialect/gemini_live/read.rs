@@ -394,7 +394,7 @@ impl<'f> Reader<'f> {
         }
     }
     fn finish<T>(mut self, bytes: &'f [u8], root: Node<'f>, kind: T) -> Option<Frame<'f, T>> {
-        self.bound.sort_unstable_by_key(|bound| bound.start);
+        self.bound.sort_by_key(|bound| bound.start);
         self.unknown.clear();
         let mut path = ArenaVec::new_in(self.arena);
         self.collect_unknown(root, &mut path);
