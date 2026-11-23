@@ -49,9 +49,7 @@ section.
 - `max_output_tokens`: the output ceiling per response. Default 4096. Must be below
   `context_window_tokens`.
 - `routes.<id>.media`: the `ip:port` the browser's WebRTC media arrives on. This is core route
-  configuration, not a `streams:` key. Default: none, and the SDP door refuses every offer. A
-  settings bag from an earlier release that carried `streams.media.listen` is converted once at
-  load.
+  configuration, not a `streams:` key. Default: none, and the SDP door refuses every offer.
 
 Caller updates cannot replace locked instructions, tools, voice, modality, tool choice, or
 ceilings. Input transcription is refused by removing its configuration because the plane does not

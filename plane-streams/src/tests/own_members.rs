@@ -15,32 +15,22 @@ use crate::settings::read;
 const TWILIO_MEDIA_STREAMS: &str = "twilio_media_streams";
 
 /// `session.model` resolves in the section's own `models` only: a bag whose session names one of its
-/// members opens, bare or wrapped, and the member the mint binds its ticket to is that member.
+/// members opens, and the member the mint binds its ticket to is that member.
 #[test]
 fn the_session_model_resolves_in_streams_models_only() {
-    for bag in [
-        &br#"{"models":{"voice-eu":{"provider":"rt"}},"session":{"model":"voice-eu"}}"#[..],
-        &br#"{"streams":{"models":{"voice-eu":{"provider":"rt","model":"gpt-realtime"}},
-            "session":{"model":"voice-eu"}}}"#[..],
-    ] {
-        let read =
-            read(bag).unwrap_or_else(|refused| panic!("a member of streams.models: {refused}"));
-        assert_eq!(read.selection.default_entry(Door::Mint), Some("voice-eu"));
-    }
+    let opened =
+        read(br#"{"models":{"voice-eu":{"provider":"rt"}},"session":{"model":"voice-eu"}}"#)
+            .unwrap_or_else(|refused| panic!("a member of streams.models: {refused}"));
+    assert_eq!(opened.selection.default_entry(Door::Mint), Some("voice-eu"));
     // A section with no session model names no member and opens (the mint then has nothing to bind).
     assert!(read(br#"{"models":{"voice-eu":{"provider":"rt"}}}"#).is_ok());
 }
 
-/// A model present only in another plane's block (the model plane's `pools.models` lanes, or the
-/// outer `models` a 1.6-dev wrapper carried) is not this plane's member: the bag is refused, naming
-/// `streams.models`, and nothing is carried over (streaming is new in 1.6.0).
+/// A model that is not among the section's own `models` is not this plane's member: the bag is
+/// refused, naming `streams.models`, and nothing is carried over (streaming is new in 1.6.0).
 #[test]
-fn a_model_present_only_under_pools_models_is_refused_naming_streams_models() {
+fn a_model_not_among_the_sections_members_is_refused_naming_streams_models() {
     for bag in [
-        &br#"{"streams":{"session":{"model":"voice-eu"}},
-            "pools":{"models":{"voice-eu":{"provider":"openai"}}}}"#[..],
-        &br#"{"streams":{"session":{"model":"voice-eu"}},
-            "models":{"voice-eu":{"provider":"openai"}},"providers":{"openai":{}}}"#[..],
         &br#"{"session":{"model":"voice-eu"}}"#[..],
         &br#"{"models":null,"session":{"model":"voice-eu"}}"#[..],
         &br#"{"models":{"other":{"provider":"rt"}},"session":{"model":"voice-eu"}}"#[..],

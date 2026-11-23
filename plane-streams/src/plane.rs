@@ -36,7 +36,7 @@ use busbar_plugin_abi::host::{level, Host, HostExt};
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plane::{self as p, tag as t};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{core_cfg, settled, tag as gt, Full, Out, Records, Writer};
+use busbar_plugin_abi::records::{tag as gt, Full, Out, Records, Writer};
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
 
@@ -53,8 +53,9 @@ use crate::reply;
 use crate::session_unit::{Carry, CumulativeUnits, SessionUnit, CLASSES, TEXT_TOKENS_OUT};
 use crate::settings;
 
-/// JSON Schema for the settings document, embedded in the describe answer. It covers every shape
-/// `check` accepts: the canonical section and the older ones `open` converts.
+/// JSON Schema for the settings document, embedded in the describe answer. It still admits the
+/// former wrapper (`streams`, `providers`) and a section `media` key, which the reader refuses: the
+/// schema is describe surface, so those rows go with ABI wave 2.
 const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
 /// `D_METRIC_LABEL` (plane kind, 1.6 growth, describe): one metric word the plane owns; nested `ML_SLOT` then
@@ -97,8 +98,8 @@ pub const DIALECTS: [&str; 2] = [
 /// an implicit outbound instance of that style with the provider's key as its credential (sealed by
 /// core; the plane never sees it) and these settings verbatim. OpenAI Realtime presents the key as
 /// `Authorization: Bearer`, Gemini Live in `x-goog-api-key`. The settings are byte-identical to what
-/// core wrote from the retired D_DIALECT_AUTH rows, so a 1.5.5 provider binds as before. The
-/// telephony dialect dials no keyed provider and states none.
+/// core wrote from the retired D_DIALECT_AUTH rows. The telephony dialect dials no keyed provider
+/// and states none.
 pub(crate) const PROTOCOL_AUTH: [(&str, &str, &str); 2] = [
     (
         crate::provider::OPENAI_REALTIME,
@@ -382,10 +383,6 @@ pub struct Streaming {
     cfg: StreamsCfg,
     selection: crate::selection::Selection,
     calls: std::sync::Arc<Mutex<Calls>>,
-    /// The canonical settings, when `open` converted an older shape.
-    canonical: Option<String>,
-    /// The media listener an older bag named, as core route config.
-    media: Option<String>,
 }
 
 impl std::fmt::Debug for Streaming {
@@ -671,31 +668,12 @@ fn dial_target(base_path: &str, door: Door, model: Option<&str>, attach: Option<
 impl Open for Streaming {
     async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let read = config.with(settings::read).map_err(config_refusal)?;
-        let media = read
-            .media
-            .as_ref()
-            .and_then(crate::cold::json)
-            .map(|json| String::from_utf8_lossy(&json).into_owned());
         Ok(Self {
             log: crate::log_bridge::LogBridge::dispatch(h),
             cfg: read.cfg,
             selection: read.selection,
             calls: std::sync::Arc::new(Mutex::new(Calls::default())),
-            canonical: read.canonical,
-            media,
         })
-    }
-
-    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
-        let Some(bag) = &self.canonical else {
-            return Ok(());
-        };
-        settled::config(w, bag.as_bytes())?;
-        if let Some(media) = &self.media {
-            let route = Door::Sdp.route().to_string();
-            settled::core_cfg(w, core_cfg::ROUTE_MEDIA, &route, media.as_bytes())?;
-        }
-        Ok(())
     }
 
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {

@@ -187,15 +187,6 @@ pub struct StreamsCfg {
     pub max_output_tokens: u32,
 }
 
-/// `streams.media` of a 1.5 settings bag: the one datagram port busbar terminated the browser's media on. It is core route config now (`routes.<id>.media`): `settings` hands it over once as `CORE_CFG(ROUTE_MEDIA)` and the section no longer holds it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MediaCfg {
-    /// The `ip:port` the port binds; the one candidate every association advertises, so never a
-    /// wildcard.
-    pub listen: String,
-}
-
 impl StreamsCfg {
     /// Why the section's two token ceilings cannot both hold, if they cannot: a per-response output
     /// cap at or above the context window leaves no room for the conversation (the locked session's

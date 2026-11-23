@@ -15,7 +15,6 @@
 use busbar_plane_streams::door::Door;
 use busbar_plane_streams::PLUGIN;
 use busbar_plugin_abi::plane::tag::{D_PROVIDER_PROTOCOL, D_PROVIDER_SCHEMA, D_UPSTREAM_PATH};
-use busbar_plugin_abi::records::core_cfg::ROUTE_MEDIA;
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_plugin_test::suites::{self, MigrateExpect, PlaneCase, PlaneIn};
@@ -180,27 +179,6 @@ fn the_doors_answer_as_declared() {
     );
 }
 
-/// An older settings bag is converted by `open` on every load path: the 1.5 wrapper is lifted to the
-/// bare section, `models` and `providers` (core's own) are dropped, and the media listener leaves the
-/// bag as the SDP door's route media (CORE_CFG), once. The converted bag is a fixed point and a bag
-/// stamped newer than this plugin knows is refused R_VERSION by the suite's last arm.
-#[test]
-fn the_wrapper_and_the_media_listener_are_converted_by_open() {
-    suites::migrate(
-        &PLUGIN,
-        br#"{"streams":{"models":{"realtime":{"provider":"rt"}},"session":{"model":"realtime"},
-            "media":{"listen":"203.0.113.5:4000"}},
-            "models":{"lane":{"provider":"openai"}},"providers":{"openai":{}}}"#,
-        FakeNeeds::new(),
-        MigrateExpect::Settled {
-            config: Some(
-                br#"{"models":{"realtime":{"provider":"rt"}},"session":{"model":"realtime"}}"#,
-            ),
-            core_cfg: &[(ROUTE_MEDIA, "2", br#"{"listen":"203.0.113.5:4000"}"#)],
-        },
-    );
-}
-
 /// Core gives a plane its configured models only through the provider catalog, which it builds only
 /// for an admitted plane image that states D_PROVIDER_SCHEMA (IF §8.6 provider keys): the admitted
 /// image states exactly one, and a realtime model whose provider speaks `openai_realtime` or
@@ -328,8 +306,8 @@ fn the_admitted_describe_states_every_route_by_its_class_and_no_auth_mask() {
     }
 }
 
-/// A 1.5.5 keyed provider whose `protocol` this plane declares and that states no `auth:` is migrated,
-/// never refused: core binds it with the admitted image's D_PROTOCOL_AUTH row for that word (the
+/// A keyed provider whose `protocol` this plane declares and that states no `auth:` is bound, never
+/// refused: core binds it with the admitted image's D_PROTOCOL_AUTH row for that word (the
 /// style and settings, opaque to core), so the image states one row per far-end protocol, byte for
 /// byte: OpenAI Realtime the bearer style, Gemini Live the api-key style in `x-goog-api-key`. The
 /// telephony dialect dials no keyed provider and states none.
