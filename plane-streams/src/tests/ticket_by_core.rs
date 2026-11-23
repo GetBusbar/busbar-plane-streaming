@@ -32,7 +32,13 @@ fn the_mint_asks_core_to_issue_a_single_use_credential_for_the_sessions_member()
     let cfg = section();
     let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
     let mut out = Reply::new();
-    assert!(ask_issue(&mut out, &locked, cfg.session.model.as_deref()).is_ok());
+    assert!(ask_issue(
+        &mut out,
+        &locked,
+        cfg.session.model.as_deref(),
+        reply::TTL_SECS
+    )
+    .is_ok());
     let records = recs(&out);
     assert_eq!(records.len(), 1, "one intent and nothing else");
     let intent = &records[0];
@@ -66,7 +72,7 @@ fn a_mint_with_no_session_member_asks_core_for_nothing() {
     let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
     for entry in [None, Some("")] {
         let mut out = Reply::new();
-        assert!(ask_issue(&mut out, &locked, entry).is_ok());
+        assert!(ask_issue(&mut out, &locked, entry, reply::TTL_SECS).is_ok());
         let tags: Vec<u16> = recs(&out).iter().map(|rec| rec.tag).collect();
         assert!(!tags.contains(&t::I_ISSUE_FOR_RESOURCE), "{entry:?}");
         assert_eq!(tags.first(), Some(&t::RESPOND), "{entry:?}");
@@ -223,4 +229,42 @@ fn the_mint_answer_carries_the_session_the_ticket_is_bound_to() {
     // Nothing of the credential outside `value`.
     let rest = body.windows(13).filter(|w| *w == b"bbt1.cred_abc").count();
     assert_eq!(rest, 1);
+}
+
+/// The mint honours the lifetime its body asks for (`expires_after.seconds`) under the plane's
+/// ceiling of [`reply::TTL_SECS`]: shorter is kept, longer is cut to the ceiling, none is the ceiling.
+#[test]
+fn the_mint_honours_its_bodys_lifetime_under_the_ceiling() {
+    let cfg = section();
+    let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
+    let ttl = |body: &str| reply::mint_ttl(body.as_bytes(), &locked);
+    assert_eq!(ttl(""), Ok(reply::TTL_SECS));
+    assert_eq!(ttl("{}"), Ok(reply::TTL_SECS));
+    assert_eq!(
+        ttl(r#"{"expires_after":{"anchor":"created_at","seconds":120}}"#),
+        Ok(120)
+    );
+    assert_eq!(
+        ttl(r#"{"expires_after":{"anchor":"created_at","seconds":7200}}"#),
+        Ok(reply::TTL_SECS)
+    );
+    assert!(ttl(r#"{"expires_after":{"seconds":0}}"#).is_err());
+    assert!(ttl("not json").is_err());
+}
+
+/// A body `session` the locked session agrees with is accepted; one naming anything the locked
+/// session does not say (another model, another voice, a member it does not set) is refused, not
+/// silently dropped: the ticket only ever sells the locked session.
+#[test]
+fn the_mint_refuses_a_body_session_that_conflicts_with_the_lock() {
+    let cfg = section();
+    let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
+    let ttl = |body: &str| reply::mint_ttl(body.as_bytes(), &locked);
+    assert_eq!(
+        ttl(r#"{"session":{"type":"realtime","model":"voice-eu"}}"#),
+        Ok(reply::TTL_SECS)
+    );
+    assert!(ttl(r#"{"session":{"type":"realtime","model":"another-model"}}"#).is_err());
+    assert!(ttl(r#"{"session":{"type":"realtime","instructions":"be someone else"}}"#).is_err());
+    assert!(ttl(r#"{"session":{"audio":{"output":{"voice":"marin"}}}}"#).is_err());
 }

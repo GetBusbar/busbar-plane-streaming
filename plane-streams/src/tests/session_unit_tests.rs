@@ -540,3 +540,24 @@ fn the_far_ends_frames_send_no_lock_upstream() {
     assert!(plan.to_far_end.is_empty(), "{plan:?}");
     assert_eq!(kinds(&plan.to_caller), ["session.created"]);
 }
+
+/// The provider's organisation rate limits are its own: `rate_limits.updated` never reaches the
+/// caller, and the frames around it still do.
+#[test]
+fn a_rate_limits_update_never_reaches_the_caller() {
+    let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
+    let limits = json(
+        serde_json::json!({"type":"rate_limits.updated","rate_limits":[
+        {"name":"tokens","limit":100,"remaining":90,"reset_seconds":1.5}]}),
+    );
+    let plan = s.from_far_end(&limits);
+    assert!(!plan.end, "the session goes on: {plan:?}");
+    assert!(
+        plan.to_caller.is_empty(),
+        "the upstream organisation limits are not relayed: {}",
+        text(&plan.to_caller)
+    );
+    let delta =
+        json(serde_json::json!({"type":"response.output_audio_transcript.delta","delta":"hi"}));
+    assert!(text(&s.from_far_end(&delta).to_caller).contains("transcript.delta"));
+}
