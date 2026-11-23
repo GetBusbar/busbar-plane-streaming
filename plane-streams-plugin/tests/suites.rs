@@ -2030,3 +2030,83 @@ fn a_bridged_live_setup_naming_another_model_is_refused_with_no_session_fee() {
     })
     .expect("settle");
 }
+
+/// The plane's own diagnostics reach core's log on a linked image. A Twilio carrier bridged to a
+/// Live member raises 7111 when the member refuses the setup and 7117 when the carrier's audio
+/// overruns what the bridge may hold before setup. Both are raised inside a piece, under the
+/// plane's log bridge, where core's log sink cannot write them (`tracing` dispatches nothing from
+/// inside a subscriber's event): the piece holds them and they reach core's log, once each, after
+/// it returns.
+#[test]
+fn a_linked_image_logs_its_own_bridge_diagnostics_to_core() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag, Reply, U32Rec, Writer};
+    use busbar_plugin_test::TargetIn;
+
+    let start = br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#;
+    // 12 bytes of µ-law: more than the 1 ms (8 bytes) the bridge may hold before setup.
+    let media = br#"{"event":"media","streamSid":"MZ1","media":{"payload":"AAAAAAAAAAAAAAAA"}}"#;
+    let refusal = br#"{"error":{"message":"bad setup"}}"#;
+    for (number, from, frame) in [
+        ("-7111", p::FROM_UPSTREAM, &refusal[..]),
+        ("-7117", p::FROM_CLIENT, &media[..]),
+    ] {
+        let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+        let mut settings: serde_json::Value = serde_json::from_slice(SETTINGS).unwrap();
+        settings["doors"]["twilio"] = "live".into();
+        settings["bridge"] = serde_json::json!({"held_audio_ms": 1});
+        let port = harness
+            .open_plane("diagnostics", &serde_json::to_vec(&settings).unwrap())
+            .expect("open streaming");
+        let input = case(Door::Twilio, "/twilio/call", &[], 101);
+        let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: "gemini_live",
+            model: "gemini-live",
+            base_path: "",
+            upstream: "live",
+            provider: "g",
+            params: &[],
+            admission: &[],
+        };
+        port.upstream(&mut session, &target, &mut |_| {})
+            .expect("dial the Live member");
+        let mut head = Reply::new();
+        head.put_pod(tag::H_STATUS, &U32Rec { value: 101, _r: 0 })
+            .unwrap();
+        port.piece(
+            &mut session,
+            p::FROM_UPSTREAM,
+            0,
+            p::P_HEAD,
+            head.as_bytes(),
+            &mut |_| {},
+        )
+        .expect("the member accepts the socket");
+        port.piece(
+            &mut session,
+            p::FROM_CLIENT,
+            0,
+            p::P_TEXT,
+            start,
+            &mut |_| {},
+        )
+        .expect("start the carrier");
+        // The piece may end the session or refuse the frame; what it logged is the point here.
+        let ended = port.piece(&mut session, from, 0, p::P_TEXT, frame, &mut |_| {});
+        let logs = harness.logs();
+        assert_eq!(
+            logs.iter()
+                .filter(|line| line.code.ends_with(number))
+                .count(),
+            1,
+            "{number} reaches core's log once ({ended:?}): {logs:?}"
+        );
+        assert!(
+            harness.undeclared().is_empty(),
+            "{number} is declared in the plugin namespace"
+        );
+    }
+}
