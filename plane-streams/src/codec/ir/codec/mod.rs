@@ -19,7 +19,7 @@ pub(crate) mod wire {
     pub(crate) const INPUT_AUDIO_PART: &str = "input_audio";
     pub const OUTPUT_ITEM_ADDED: &str = "response.output_item.added";
     pub(crate) const RESPONSE_DONE: &str = "response.done";
-    pub const ERROR: &str = "error";
+    pub(crate) const RATE_LIMITS_UPDATED: &str = "rate_limits.updated";
     pub(crate) const ITEM_FN_CALL: &str = "function_call";
 }
 
@@ -33,8 +33,6 @@ pub struct WireEvent(pub bytes::Bytes);
 pub enum Metered {
     /// A usage report: the turn closes with it.
     Usage(IrDuplexUsage),
-    /// An error: the turn closes.
-    Error,
     /// The far end opened a tool call.
     ToolOpen,
 }
@@ -161,14 +159,10 @@ pub struct OpenAiRealtimeCodec;
 impl DuplexReader for OpenAiRealtimeCodec {
     const KNOWN_APPEND: bool = true;
 
-    /// A `response.done` (its usage), an `error`, and a `response.output_item.added` that adds a function call are the billable events.
+    /// A `response.done` (its usage) and a `response.output_item.added` that adds a function call are the billable events.
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
-        let metered = head.is_none_or(|h| {
-            matches!(
-                h.ty,
-                Some(wire::RESPONSE_DONE | wire::ERROR | wire::OUTPUT_ITEM_ADDED)
-            )
-        });
+        let metered = head
+            .is_none_or(|h| matches!(h.ty, Some(wire::RESPONSE_DONE | wire::OUTPUT_ITEM_ADDED)));
         if !metered {
             return;
         }
@@ -201,7 +195,6 @@ impl DuplexReader for OpenAiRealtimeCodec {
                     Err(message) => usage_floor(frame.len(), message),
                 },
             )),
-            wire::ERROR => out.push(Metered::Error),
             _ => {}
         }
     }
