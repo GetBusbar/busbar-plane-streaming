@@ -68,17 +68,17 @@ fn a_door_dials_its_own_socket_under_the_members_base_path() {
 /// plane's words are not this plane's and are declined on every door that dials.
 #[test]
 fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
-    assert!(speaks(Door::Realtime, crate::provider::OPENAI_REALTIME));
-    assert!(speaks(Door::Twilio, ""));
-    assert!(speaks(Door::Realtime, crate::provider::GEMINI_LIVE));
-    assert!(speaks(Door::Gemini, crate::provider::GEMINI_LIVE));
-    assert!(!speaks(Door::Gemini, crate::provider::OPENAI_REALTIME));
+    assert!(require_protocol(Door::Realtime, crate::provider::OPENAI_REALTIME).is_ok());
+    assert!(require_protocol(Door::Twilio, "").is_err());
+    assert!(require_protocol(Door::Realtime, crate::provider::GEMINI_LIVE).is_ok());
+    assert!(require_protocol(Door::Gemini, crate::provider::GEMINI_LIVE).is_ok());
+    assert!(require_protocol(Door::Gemini, crate::provider::OPENAI_REALTIME).is_err());
     for word in ["openai", "gemini"] {
-        assert!(!speaks(Door::Realtime, word), "{word}");
-        assert!(!speaks(Door::Gemini, word), "{word}");
+        assert!(require_protocol(Door::Realtime, word).is_err(), "{word}");
+        assert!(require_protocol(Door::Gemini, word).is_err(), "{word}");
     }
-    assert!(!speaks(Door::Mint, "anything"));
-    assert!(speaks(Door::Mint, crate::provider::OPENAI_REALTIME));
+    assert!(require_protocol(Door::Mint, "anything").is_err());
+    assert!(require_protocol(Door::Mint, crate::provider::OPENAI_REALTIME).is_ok());
 }
 
 /// The telephony door's carrier is physically 8 kHz µ-law both ways: the lock asserts it whatever the
@@ -86,8 +86,7 @@ fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
 /// ceilings with the attempt's wire model named.
 #[test]
 fn a_session_locks_under_the_ceilings_and_the_telephony_carriers_format() {
-    // The section names the catalog alias as its session model: only that model is renamed to the
-    // attempt's wire model (`StreamsCfg::wire_session`); a session naming any other model is not.
+    // The selected entry uses the upstream model on the provider wire.
     let mut cfg = StreamsCfg::default();
     cfg.session.model = Some("alias".to_owned());
     let mut base = cfg.session.clone();
@@ -414,7 +413,7 @@ fn a_spent_budget_is_answered_with_the_dialects_status() {
         let arg =
             records(|r| r.put_pod_tail(t::REFUSAL, &p::RefusalRec { status, code }, b"spent"));
         let mut out = Reply::new();
-        assert!(refusal_answer(&mut out, arg.as_bytes()).is_ok());
+        assert!(refusal_answer(Some(Door::Realtime), &mut out, arg.as_bytes()).is_ok());
         let (respond, _) = first::<p::Respond>(out.as_bytes(), t::RESPOND).expect("an answer");
         let body = Records::new(out.as_bytes())
             .filter_map(Result::ok)
@@ -497,3 +496,27 @@ fn core_ending_accepts_the_original_prefix_and_the_additive_drain_window() {
 
 #[path = "session_fixtures.rs"]
 mod session_fixtures;
+#[test]
+fn live_selection_errors_use_google_status_fields() {
+    for (status, code, name) in [
+        (400, refused::R_INVALID, "INVALID_ARGUMENT"),
+        (403, refused::R_POLICY, "PERMISSION_DENIED"),
+    ] {
+        let arg = records(|r| {
+            r.put_pod_tail(
+                t::REFUSAL,
+                &p::RefusalRec { status, code },
+                b"model selection",
+            )
+        });
+        let mut out = Reply::new();
+        refusal_answer(Some(Door::Gemini), &mut out, arg.as_bytes()).unwrap();
+        let body = Records::new(out.as_bytes())
+            .filter_map(Result::ok)
+            .find(|r| r.tag == t::BODY)
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(body.body).unwrap();
+        assert_eq!(value["error"]["status"], name);
+        assert_eq!(value["error"]["code"], status);
+    }
+}

@@ -12,15 +12,23 @@ use busbar_plugin_test::{
     FakeNeeds, PlaneOut, PortError, TargetIn,
 };
 
-const SETTINGS: &[u8] = br#"{"models":{"voice":{"provider":"rt"}},"session":{"model":"voice"}}"#;
+const SETTINGS: &[u8] = br#"{"models":{"voice":{"provider":"rt","upstream_model":"gpt-realtime"},"base":{"provider":"rt"}},"doors":{"sdp":"base"}}"#;
 const PROVIDER_SECRET: &str = "ek_provider_only_custody_test";
 
 fn request(door: Door, record: &[u8]) -> PlaneIn<'_> {
     PlaneIn {
         route: door.route(),
         flags: 0,
-        auth: 1,
-        method: "POST",
+        auth: if record.is_empty() {
+            p::AUTH_PRINCIPAL
+        } else {
+            p::AUTH_TICKET
+        },
+        method: if door.methods() == busbar_plane_streams::door::POST {
+            "POST"
+        } else {
+            "GET"
+        },
         path: door.pattern(),
         query: "",
         headers: &[],
@@ -104,7 +112,11 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     let port = harness.open_plane("realtime", SETTINGS).expect("open");
     let mut output = Output::default();
     let mut session = port
-        .request(&request(Door::Mint, &[]), b"{}", &mut |o| output.take(o))
+        .request(
+            &request(Door::Mint, &[]),
+            br#"{"session":{"model":"gpt-realtime"}}"#,
+            &mut |o| output.take(o),
+        )
         .expect("request");
     assert!(!output.forward);
     assert_eq!(output.issues, 0);
@@ -140,7 +152,7 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
         "expires_at":expires, "session":native}))
     .expect("provider body");
     let mut head = Reply::new();
-    head.put_pod(gt::H_STATUS, &U32Rec { value: 200 })
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 200, _r: 0 })
         .expect("head");
     port.piece(
         &mut session,
@@ -178,6 +190,7 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     );
     let record: serde_json::Value = serde_json::from_slice(&output.record).expect("record");
     assert_eq!(record["version"], 2);
+    assert_eq!(record["entry"], "voice");
     assert_eq!(record["provider_secret"], PROVIDER_SECRET);
     assert_eq!(record["expires_at"], expires);
     let mut issued = Reply::new();
@@ -209,8 +222,16 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     assert!(!format!("{:?}", harness.logs()).contains(PROVIDER_SECRET));
     port.end(session, &mut |_| {}).expect("end mint");
 
+    // The SDK posts to /calls without a model. A different default on the redeeming
+    // replica must not change the sealed route.
+    let port = harness.open_plane("redeem", br#"{"models":{"voice":{"provider":"rt","upstream_model":"gpt-realtime"},"other":{"provider":"rt"}},"doors":{"sdp":"other"}}"#).expect("open redeeming instance");
+    let mut identity = Reply::new();
+    identity.put_text(gt::ID_SUBJECT, "alice").unwrap();
+    let mut ticket_req = request(Door::Sdp, &output.record);
+    ticket_req.identity = identity.as_bytes();
+    let mut walked = None;
     let mut call = port
-        .request(&request(Door::Sdp, &output.record), b"v=0\r\n", &mut |_| {})
+        .request(&ticket_req, b"v=0\r\n", &mut |_| {})
         .expect("record round-trip");
     port.piece(
         &mut call,
@@ -218,9 +239,14 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
         1,
         p::P_RENDEZVOUS,
         b"local answer",
-        &mut |_| {},
+        &mut |out| {
+            if let PlaneOut::Want(p::W_MODEL, value) = out {
+                walked = Some(format!("{value:?}"));
+            }
+        },
     )
     .expect("client leg");
+    assert_eq!(walked.as_deref(), Some(r#"Text("voice")"#));
     port.upstream(&mut call, &target(), &mut |_| {})
         .expect("same provider");
     let mut redemption = Output::default();
@@ -243,7 +269,71 @@ fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
         Some(format!("Bearer {PROVIDER_SECRET}").as_bytes())
     );
     assert!(redemption.body.is_empty());
+    let mut placed = Reply::new();
+    placed
+        .put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
+        .unwrap();
+    placed
+        .put_pair(gt::PAIR, "location", b"/v1/realtime/calls/rtc_provider")
+        .unwrap();
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        1,
+        p::P_HEAD,
+        placed.as_bytes(),
+        &mut |_| {},
+    )
+    .expect("provider call");
+    let mut location = None;
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        1,
+        p::P_BODY | p::P_END,
+        b"v=0",
+        &mut |o| {
+            if let PlaneOut::Header("location", value) = o {
+                location = Some(std::str::from_utf8(value).unwrap().to_owned());
+            }
+        },
+    )
+    .expect("SDP answer");
+    let location = location.expect("call location");
+    let id = location.rsplit('/').next().unwrap();
+    let path = format!("/v1/realtime/sideband/{id}");
+    let mut attach = request(Door::Sideband, &[]);
+    attach.path = &path;
+    attach.identity = identity.as_bytes();
+    let mut walked = None;
+    let mut sideband = port
+        .request(&attach, b"", &mut |o| {
+            if let PlaneOut::Want(p::W_MODEL, value) = o {
+                walked = Some(format!("{value:?}"));
+            }
+        })
+        .expect("sideband attaches to its owner");
+    assert_eq!(walked.as_deref(), Some(r#"Text("voice")"#));
+    let mut sideband_path = String::new();
+    port.upstream(&mut sideband, &target(), &mut |o| {
+        if let PlaneOut::UpPath(path) = o {
+            path.clone_into(&mut sideband_path);
+        }
+    })
+    .expect("sideband provider");
+    assert_eq!(sideband_path, "/proxy/v1/realtime?call_id=rtc_provider");
+    port.end(sideband, &mut |_| {}).expect("end sideband");
     port.end(call, &mut |_| {}).expect("end call");
+
+    let mut changed = target();
+    changed.model = "different-wire-model";
+    let mut call = port
+        .request(&request(Door::Sdp, &output.record), b"v=0", &mut |_| {})
+        .expect("sealed record");
+    assert!(
+        matches!(port.upstream(&mut call, &changed, &mut |_| {}), Err(PortError::Refused { code, .. }) if code == refused::R_EXPIRED)
+    );
+    port.end(call, &mut |_| {}).expect("end changed model");
 
     let mut wrong = target();
     wrong.provider = "another-provider";
@@ -278,7 +368,11 @@ fn denied_grants_and_failed_provider_mints_issue_no_ticket() {
     for granted in [0, 1] {
         let mut output = Output::default();
         let mut session = port
-            .request(&request(Door::Mint, &[]), b"{}", &mut |o| output.take(o))
+            .request(
+                &request(Door::Mint, &[]),
+                br#"{"session":{"model":"voice"}}"#,
+                &mut |o| output.take(o),
+            )
             .expect("request");
         port.piece(
             &mut session,
@@ -295,7 +389,7 @@ fn denied_grants_and_failed_provider_mints_issue_no_ticket() {
             port.upstream(&mut session, &target(), &mut |o| output.take(o))
                 .expect("upstream");
             let mut head = Reply::new();
-            head.put_pod(gt::H_STATUS, &U32Rec { value: 401 })
+            head.put_pod(gt::H_STATUS, &U32Rec { value: 401, _r: 0 })
                 .expect("head");
             port.piece(
                 &mut session,
@@ -322,5 +416,113 @@ fn denied_grants_and_failed_provider_mints_issue_no_ticket() {
         assert_eq!(output.issues, 0);
         assert!(!String::from_utf8_lossy(&output.body).contains(PROVIDER_SECRET));
         port.end(session, &mut |_| {}).expect("end");
+    }
+}
+
+#[test]
+fn door_selection_never_substitutes_a_default_for_an_explicit_name() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("selection", br#"{"models":{"first":{"provider":"rt"},"second":{"provider":"rt","upstream_model":"vendor"}},
+        "doors":{"realtime":"first","sdp":"first"}}"#).expect("open");
+    for (query, expected) in [
+        ("", "first"),
+        ("model=second", "second"),
+        ("model=vendor", "second"),
+    ] {
+        let mut req = request(Door::Realtime, &[]);
+        req.query = query;
+        let mut walked = None;
+        let session = port
+            .request(&req, b"", &mut |out| {
+                if let PlaneOut::Want(p::W_MODEL, name) = out {
+                    walked = Some(format!("{name:?}"));
+                }
+            })
+            .expect("realtime request");
+        assert_eq!(walked, Some(format!("Text({expected:?})")));
+        port.end(session, &mut |_| {}).expect("end");
+    }
+    for (door, query, code) in [
+        (Door::Realtime, "model=absent", refused::R_INVALID),
+        (Door::Sdp, "model=", refused::R_INVALID),
+        (Door::Gemini, "", refused::R_NOT_FOUND),
+        (Door::Twilio, "", refused::R_NOT_FOUND),
+    ] {
+        let mut req = request(door, &[]);
+        req.query = query;
+        let result = port.request(&req, b"", &mut |_| panic!("refusal emitted an intent"));
+        assert!(matches!(result, Err(PortError::Refused {code: actual,..}) if actual == code));
+    }
+    for body in [
+        br#"{"session":{"model":"absent"}}"#.as_slice(),
+        br#"{"session":{"model":null}}"#,
+        br#"{"session":{"model":"second","instructions":"different"}}"#,
+    ] {
+        let result = port.request(&request(Door::Mint, &[]), body, &mut |_| {
+            panic!("invalid mint emitted an intent")
+        });
+        assert!(matches!(
+            result,
+            Err(PortError::Refused {
+                code: refused::R_INVALID,
+                ..
+            })
+        ));
+    }
+    for (body, entry) in [
+        (b"{}".as_slice(), "first"),
+        (br#"{"session":{"model":"vendor"}}"#, "second"),
+    ] {
+        let mut asked = None;
+        let mut session = port
+            .request(&request(Door::Mint, &[]), body, &mut |o| {
+                if let PlaneOut::Entitle { grant, .. } = o {
+                    asked = Some(grant.to_string());
+                }
+            })
+            .expect("grant requested");
+        assert_eq!(asked, Some(format!("streams:{entry}")));
+        let mut denied = Output::default();
+        port.piece(
+            &mut session,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            entitled(0).as_bytes(),
+            &mut |o| denied.take(o),
+        )
+        .expect("denied");
+        assert_eq!(denied.status, Some(403));
+        assert!(!denied.forward && denied.issues == 0);
+        port.end(session, &mut |_| {}).expect("end");
+    }
+}
+
+#[test]
+fn key_authenticated_sdp_checks_the_selected_entry_before_accepting_media() {
+    let h = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let p = h.open_plane("sdp", br#"{"doors":{"sdp":"base"},"models":{"base":{"provider":"rt"},"alternate":{"provider":"rt","upstream_model":"vendor"}}}"#).expect("open");
+    for (query, expected) in [("", "base"), ("model=vendor", "alternate")] {
+        let mut req = request(Door::Sdp, &[]);
+        req.query = query;
+        let mut session = p
+            .request(&req, b"v=0", &mut |out| match out {
+                PlaneOut::Entitle { grant, .. } => assert_eq!(grant, format!("streams:{expected}")),
+                _ => panic!("SDP media opened before entitlement"),
+            })
+            .expect("entitle");
+        let mut denied = Output::default();
+        p.piece(
+            &mut session,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            entitled(0).as_bytes(),
+            &mut |o| denied.take(o),
+        )
+        .expect("deny");
+        assert_eq!(denied.status, Some(403));
+        assert!(!denied.forward);
+        p.end(session, &mut |_| {}).expect("end");
     }
 }
