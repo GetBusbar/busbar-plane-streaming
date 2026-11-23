@@ -5,6 +5,7 @@
 {"send":{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"What is the weather in Paris? Use the tool."}]}}},
 {"send":{"type":"response.create"}},
 {"wait_for":"response.function_call_arguments.done","timeout_ms":20000},
+{"wait_for":"response.done","timeout_ms":20000},
 {"send":{"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"$tool_call_id","output":"18 degrees and sunny"}}},
 {"send":{"type":"response.create"}},
 {"wait_for":"response.done","timeout_ms":30000}

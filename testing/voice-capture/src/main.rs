@@ -132,7 +132,10 @@ fn matches(ev: &Value, spec: &str) -> bool {
             None => return false,
         }
     }
-    !matches!(at, Value::Null | Value::Bool(false))
+    match spec {
+        "serverContent.interrupted" | "serverContent.turnComplete" => at.as_bool() == Some(true),
+        _ => !matches!(at, Value::Null | Value::Bool(false)),
+    }
 }
 
 /// The call id a tool-call frame carries: Gemini `toolCall.functionCalls[0].id`, OpenAI `call_id` or `item.call_id`.
@@ -289,6 +292,16 @@ mod match_tests {
             &serde_json::json!({"serverContent":{"interrupted":false}}),
             path
         ));
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!("true"),
+            serde_json::json!(1),
+        ] {
+            assert!(!super::matches(
+                &serde_json::json!({"serverContent":{"interrupted":value}}),
+                path
+            ));
+        }
         assert!(super::matches(
             &serde_json::json!({"serverContent":{"interrupted":true}}),
             path
