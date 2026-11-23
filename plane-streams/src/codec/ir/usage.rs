@@ -41,11 +41,11 @@ pub fn read_count_u64(v: &crate::codec::ir::codec::peek::Lite<'_>) -> Option<u64
         Lite::Num(Num::Float(n)) => {
             ((0.0..FLOAT_LIMIT as f64).contains(n) && n.fract() == 0.0).then_some(*n as u64)
         }
-        _ => {
-            let raw = v.token_digits()?;
+        Lite::Num(Num::Decimal(raw)) => {
             let value = Decimal::parse(raw)?.as_u64()?;
             (value < FLOAT_LIMIT || !raw.contains(['.', 'e', 'E'])).then_some(value)
         }
+        _ => None,
     }
 }
 
