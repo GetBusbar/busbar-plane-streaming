@@ -801,6 +801,16 @@ fn write_refusal(out: &mut impl Writer, refusal: p::RefusalRec, text: &[u8]) -> 
     )
 }
 
+/// Report the host's final walk refusal to a caller who has not received an answer.
+fn exhausted_answer(out: &mut impl Writer, bytes: &[u8]) -> Result<(), Full> {
+    if let Some((refusal, text)) = first::<p::RefusalRec>(bytes, t::REFUSAL) {
+        write_refusal(out, refusal, text)?;
+    } else {
+        respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(0))?;
+    }
+    out.put(t::FINISH, &[])
+}
+
 /// The failure of an `Out` that is full, or of a host that cannot draw randomness.
 fn internal() -> Fail {
     Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL)
@@ -886,20 +896,25 @@ fn answer_issued(
     out: &mut impl Writer,
     minted: &reply::ProviderMint,
     bytes: &[u8],
+    now_s: u64,
 ) -> Result<(), Full> {
     match first::<p::IssuedRec>(bytes, t::I_ISSUED) {
         Some((issued, credential))
             if issued.status == 0 && issued.check == CHECK && !credential.is_empty() =>
         {
+            let expires_at = issued.expires_at_s.min(minted.expires_at);
+            if expires_at <= now_s {
+                return respond_json(
+                    out,
+                    reply::MINT_FAILED_STATUS,
+                    &reply::mint_failed("issued ticket expired"),
+                );
+            }
             match std::str::from_utf8(credential) {
                 Ok(credential) => respond_json(
                     out,
                     200,
-                    &reply::minted_body(
-                        credential,
-                        issued.expires_at_s.min(minted.expires_at),
-                        &minted.session,
-                    ),
+                    &reply::minted_body(credential, expires_at, &minted.session),
                 ),
                 Err(_) => respond_json(
                     out,
@@ -1162,7 +1177,7 @@ impl Streaming {
                     &reply::mint_failed("provider mint expired"),
                 )?;
             } else {
-                answer_issued(out, &minted, bytes)?;
+                answer_issued(out, &minted, bytes, now_s)?;
             }
         } else if from == p::FROM_UPSTREAM && m.stage == MintStage::Upstream {
             if flags & p::P_HEAD != 0 {
@@ -1250,6 +1265,9 @@ impl Streaming {
             p::FROM_CORE if flags & p::P_RV_FAILED != 0 || flags & p::P_EXHAUSTED != 0 => {
                 if call.told.accepted {
                     Self::finish_call(h, call, None, out)?;
+                } else if flags & p::P_EXHAUSTED != 0 {
+                    exhausted_answer(out, bytes)?;
+                    call.ended = true;
                 } else {
                     Self::fail_call(call, 0, out)?;
                 }
@@ -1660,12 +1678,7 @@ impl Streaming {
                 } else {
                     // The client never had its 101: it is told why (core's refusal when core gave
                     // up on every member, else the far end's failure), then the session ends.
-                    if let Some((refusal, text)) = first::<p::RefusalRec>(bytes, t::REFUSAL) {
-                        write_refusal(out, refusal, text)?;
-                    } else {
-                        respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(0))?;
-                    }
-                    out.put(t::FINISH, &[])?;
+                    exhausted_answer(out, bytes)?;
                 }
             }
             _ => {}

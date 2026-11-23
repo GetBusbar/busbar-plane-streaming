@@ -140,6 +140,7 @@ fn core_issued_credential_is_answered_as_the_dialects_ephemeral_secret() {
         &mut out,
         &provider_mint(&SessionConfig::default()),
         issued(0, b"bbt1.cred_abc").as_bytes(),
+        1_799_999_999,
     )
     .is_ok());
     let minted: serde_json::Value = serde_json::from_slice(&body_of(&out)).expect("JSON");
@@ -148,18 +149,39 @@ fn core_issued_credential_is_answered_as_the_dialects_ephemeral_secret() {
     assert_eq!(minted["value"], "ek_bbt1.cred_abc");
     assert_eq!(minted["expires_at"], 1_800_000_000);
 
+    let mut expired = Reply::new();
+    let mut valid_provider = provider_mint(&SessionConfig::default());
+    valid_provider.expires_at += 120;
+    answer_issued(
+        &mut expired,
+        &valid_provider,
+        issued(0, b"bbt1.cred_abc").as_bytes(),
+        1_800_000_000,
+    )
+    .unwrap();
+    let rejected: serde_json::Value = serde_json::from_slice(&body_of(&expired)).unwrap();
+    assert_eq!(rejected["error"]["code"], "mint_failed");
+    assert!(rejected.get("value").is_none());
+
     let mut out = Reply::new();
     assert!(answer_issued(
         &mut out,
         &provider_mint(&SessionConfig::default()),
         issued(refused::R_POLICY, b"").as_bytes(),
+        1_799_999_999,
     )
     .is_ok());
     let refused: serde_json::Value = serde_json::from_slice(&body_of(&out)).expect("JSON");
     assert_eq!(refused["error"]["code"], "mint_failed");
 
     let mut out = Reply::new();
-    assert!(answer_issued(&mut out, &provider_mint(&SessionConfig::default()), &[]).is_ok());
+    assert!(answer_issued(
+        &mut out,
+        &provider_mint(&SessionConfig::default()),
+        &[],
+        1_799_999_999
+    )
+    .is_ok());
     let missing: serde_json::Value = serde_json::from_slice(&body_of(&out)).expect("JSON");
     assert_eq!(missing["error"]["code"], "mint_failed");
 }
@@ -264,7 +286,7 @@ fn the_mint_answer_carries_the_session_the_ticket_is_bound_to() {
         )
         .is_ok());
     let mut out = Reply::new();
-    assert!(answer_issued(&mut out, &provider_mint(&locked), r.as_bytes()).is_ok());
+    assert!(answer_issued(&mut out, &provider_mint(&locked), r.as_bytes(), 1).is_ok());
     let body = recs(&out)
         .iter()
         .find(|rec| rec.tag == t::BODY)
