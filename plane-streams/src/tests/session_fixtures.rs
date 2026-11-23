@@ -337,3 +337,17 @@ fn twilio_live_xdialect_session() {
         ),
     );
 }
+
+/// The cross-dialect case's Live caller against its OpenAI Realtime member, through the bridge:
+/// setup to setupComplete, 16 kHz audio to an append, the member's function call to toolCall and
+/// its speech_started to interrupted, with the member's usage billed.
+#[test]
+fn gemini_openai_xdialect_session() {
+    xdialect(
+        Door::Gemini,
+        "gemini_live",
+        "openai_realtime",
+        "gpt-realtime-test",
+        XDIALECT,
+    );
+}
