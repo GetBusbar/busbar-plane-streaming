@@ -61,7 +61,11 @@ const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 const RQ_OUTPUT: u32 = 8;
 
 fn rendered_cut(h: &Host) {
-    h.log_error(level::INFO, reply::SESSION_END_RENDERED, "session-end control frame rendered");
+    h.log_error(
+        level::INFO,
+        reply::SESSION_END_RENDERED,
+        "session-end control frame rendered",
+    );
 }
 
 /// The per-session fee unit: a count of 0 or 1, reported 1 once the far end first answers the session.
