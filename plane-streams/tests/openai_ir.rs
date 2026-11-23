@@ -126,6 +126,9 @@ fn openai_flat_events_reconstruct_from_typed_facts_without_origin_bytes() {
                 variant_down(&event.kind),
                 case["variant"].as_str().expect("variant")
             );
+            if let Down::Committed { previous_id, .. } = &event.kind {
+                assert_eq!(*previous_id, case["event"]["previous_item_id"].as_str());
+            }
             if let Down::TranscriptDelta { input, .. } | Down::TranscriptDone { input, .. } =
                 &event.kind
             {
