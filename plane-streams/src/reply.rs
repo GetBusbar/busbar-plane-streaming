@@ -14,8 +14,9 @@ pub const TTL_SECS: u64 = 600;
 const MINT_BODY_UNREAD_TEXT: &str =
     "the client secret request body is not a JSON object with expires_after and session";
 
-/// The mint's refusal of a lifetime of no time at all.
-const MINT_NO_LIFETIME_TEXT: &str = "expires_after.seconds must be greater than 0";
+/// The mint's refusal of an invalid lifetime or an unsupported anchor.
+const MINT_SECONDS_TEXT: &str = "expires_after.seconds must be an integer from 10 to 7200";
+const MINT_ANCHOR_TEXT: &str = "expires_after.anchor must be created_at";
 
 /// The mint's refusal of a body session the locked session does not say.
 const MINT_SESSION_CONFLICT_TEXT: &str =
@@ -25,15 +26,8 @@ const MINT_SESSION_CONFLICT_TEXT: &str =
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
 struct MintAsk {
-    expires_after: Option<ExpiresAfter>,
+    expires_after: serde_json::Map<String, serde_json::Value>,
     session: Option<serde_json::Map<String, serde_json::Value>>,
-}
-
-/// The lifetime the body asks for, counted from the mint (its `anchor` is the creation time, the
-/// only one the specification names).
-#[derive(serde::Deserialize)]
-struct ExpiresAfter {
-    seconds: u64,
 }
 
 /// The lifetime the mint asks core for, read from the mint's request `body` against the `locked`
@@ -45,8 +39,10 @@ struct ExpiresAfter {
 /// # Errors
 /// The reason the mint refuses the body.
 pub fn mint_ttl(body: &[u8], locked: &SessionConfig) -> Result<u64, &'static str> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(TTL_SECS);
+    match body.trim_ascii_start().first().copied() {
+        None => return Ok(TTL_SECS),
+        Some(b'{') => {}
+        Some(_) => return Err(MINT_BODY_UNREAD_TEXT),
     }
     let ask: MintAsk = serde_json::from_slice(body).map_err(|_| MINT_BODY_UNREAD_TEXT)?;
     if let Some(session) = &ask.session {
@@ -54,11 +50,21 @@ pub fn mint_ttl(body: &[u8], locked: &SessionConfig) -> Result<u64, &'static str
             return Err(MINT_SESSION_CONFLICT_TEXT);
         }
     }
-    match ask.expires_after {
-        None => Ok(TTL_SECS),
-        Some(ExpiresAfter { seconds: 0 }) => Err(MINT_NO_LIFETIME_TEXT),
-        Some(ExpiresAfter { seconds }) => Ok(seconds.min(TTL_SECS)),
+    if ask
+        .expires_after
+        .get("anchor")
+        .is_some_and(|anchor| anchor.as_str() != Some("created_at"))
+    {
+        return Err(MINT_ANCHOR_TEXT);
     }
+    let Some(seconds) = ask.expires_after.get("seconds") else {
+        return Ok(TTL_SECS);
+    };
+    seconds
+        .as_u64()
+        .filter(|seconds| (10..=7200).contains(seconds))
+        .map(|seconds| seconds.min(TTL_SECS))
+        .ok_or(MINT_SECONDS_TEXT)
 }
 
 /// Whether `locked` says every member of `asked`, with the same value (objects member by member).
