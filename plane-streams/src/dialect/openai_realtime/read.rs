@@ -16,13 +16,31 @@ pub fn up<'f>(
     let value = arena.alloc(Lite::read_in(frame, arena)?);
     let kind = string(value, "type")?;
     let (event, modeled): (Up<'f>, &[&str]) = match kind {
+        "input_audio_buffer.append" => (
+            Up::Audio(Chunk {
+                format,
+                payload: Payload::Base64(string(value, "audio")?),
+            }),
+            &["audio"],
+        ),
+        "conversation.item.retrieve" => (Up::Retrieve(string(value, "item_id")?), &["item_id"]),
+        "conversation.item.delete" => (Up::Delete(string(value, "item_id")?), &["item_id"]),
+        "conversation.item.truncate" => (
+            Up::Truncate {
+                item_id: string(value, "item_id")?,
+                content_index: number(value, "content_index")?,
+                end_ms: number(value, "audio_end_ms")?,
+            },
+            &["item_id", "content_index", "audio_end_ms"],
+        ),
+        "response.cancel" => (Up::Cancel(string(value, "response_id")), &["response_id"]),
         "input_audio_buffer.commit" => (Up::Commit, &[]),
         "input_audio_buffer.clear" => (Up::Clear, &[]),
         _ if native("Up", kind) => (Up::Native(kind), &[]),
         _ => return None,
     };
-    let _ = format;
-    envelope(frame, arena, value, event, modeled)
+
+    envelope(frame, arena, value, event, modeled, false)
 }
 
 /// Read a provider event. Audio uses the actual negotiated output format.
@@ -42,21 +60,148 @@ pub fn down<'f>(
             },
             &["delta"],
         ),
+        "response.output_text.done" => (
+            Down::TextDone {
+                position,
+                text: string(value, "text")?,
+            },
+            &["text"],
+        ),
+        "response.output_audio.delta" => (
+            Down::AudioDelta {
+                position,
+                chunk: Chunk {
+                    format,
+                    payload: Payload::Base64(string(value, "delta")?),
+                },
+            },
+            &["delta"],
+        ),
+        "response.output_audio.done" => (Down::AudioDone(position), &[]),
+        "response.output_audio_transcript.delta"
+        | "conversation.item.input_audio_transcription.delta" => (
+            Down::TranscriptDelta {
+                position,
+                text: if kind.starts_with("conversation.") {
+                    string(value, "delta")
+                } else {
+                    Some(string(value, "delta")?)
+                },
+                input: kind.starts_with("conversation."),
+            },
+            &["delta"],
+        ),
+        "response.output_audio_transcript.done"
+        | "conversation.item.input_audio_transcription.completed" => (
+            Down::TranscriptDone {
+                position,
+                text: string(value, "transcript")?,
+                input: kind.starts_with("conversation."),
+            },
+            &["transcript"],
+        ),
+        "response.function_call_arguments.delta" | "response.function_call_arguments.done" => (
+            Down::ToolCall {
+                position,
+                call: ToolCall {
+                    call_id: string(value, "call_id"),
+                    name: string(value, "name"),
+                    arguments: string(
+                        value,
+                        if kind.ends_with(".done") {
+                            "arguments"
+                        } else {
+                            "delta"
+                        },
+                    ),
+                    structured_arguments: None,
+                    done: kind.ends_with(".done"),
+                },
+            },
+            if kind.ends_with(".done") {
+                &["call_id", "name", "arguments"]
+            } else {
+                &["call_id", "name", "delta"]
+            },
+        ),
+        "input_audio_buffer.speech_started" => (
+            Down::SpeechStarted {
+                ms: number(value, "audio_start_ms"),
+            },
+            &["audio_start_ms"],
+        ),
+        "input_audio_buffer.speech_stopped" => (
+            Down::SpeechStopped {
+                ms: number(value, "audio_end_ms"),
+            },
+            &["audio_end_ms"],
+        ),
+        "input_audio_buffer.committed" => (
+            Down::Committed {
+                item_id: string(value, "item_id"),
+                previous_id: string(value, "previous_item_id"),
+            },
+            if string(value, "previous_item_id").is_some() {
+                &["item_id", "previous_item_id"]
+            } else {
+                &["item_id"]
+            },
+        ),
         _ if native("Down", kind) => (Down::Native(kind), &[]),
         _ => return None,
     };
-    let _ = format;
-    envelope(frame, arena, value, event, modeled)
+
+    let positioned = matches!(
+        &event,
+        Down::TextDelta { .. }
+            | Down::TextDone { .. }
+            | Down::TranscriptDelta { .. }
+            | Down::TranscriptDone { .. }
+            | Down::AudioDelta { .. }
+            | Down::AudioDone(_)
+            | Down::ToolCall { .. }
+    );
+    envelope(frame, arena, value, event, modeled, positioned)
 }
 
 fn native(direction: &str, kind: &str) -> bool {
-    include_str!("../../ir/events.tsv").lines().any(|line| {
-        let mut fields = line.split('\t');
-        fields.next() == Some("openai_realtime")
-            && fields.next() == Some(direction)
-            && fields.next() == Some(kind)
-            && fields.next() == Some("Native")
-    })
+    matches!(
+        (direction, kind),
+        ("Down", "conversation.created")
+            | ("Down", "conversation.item.deleted")
+            | ("Down", "conversation.item.input_audio_transcription.failed")
+            | (
+                "Down",
+                "conversation.item.input_audio_transcription.segment"
+            )
+            | ("Down", "conversation.item.retrieved")
+            | ("Down", "conversation.item.truncated")
+            | ("Down", "input_audio_buffer.cleared")
+            | ("Down", "input_audio_buffer.dtmf_event_received")
+            | ("Down", "input_audio_buffer.timeout_triggered")
+            | ("Down", "mcp_list_tools.completed")
+            | ("Down", "mcp_list_tools.failed")
+            | ("Down", "mcp_list_tools.in_progress")
+            | ("Down", "output_audio_buffer.cleared")
+            | ("Down", "output_audio_buffer.started")
+            | ("Down", "output_audio_buffer.stopped")
+            | ("Down", "rate_limits.updated")
+            | ("Down", "response.mcp_call.completed")
+            | ("Down", "response.mcp_call.failed")
+            | ("Down", "response.mcp_call.in_progress")
+            | ("Down", "response.mcp_call_arguments.delta")
+            | ("Down", "response.mcp_call_arguments.done")
+            | ("Down", "session.closed")
+            | ("Down", "session.input_transcript.delta")
+            | ("Down", "session.output_audio.delta")
+            | ("Down", "session.output_transcript.delta")
+            | ("Down", "transcription_session.created")
+            | ("Down", "transcription_session.updated")
+            | ("Up", "output_audio_buffer.clear")
+            | ("Up", "session.close")
+            | ("Up", "session.input_audio_buffer.append")
+            | ("Up", "transcription_session.update")
+    )
 }
 
 fn string<'f>(value: &'f Lite<'f>, name: &str) -> Option<&'f str> {
@@ -85,12 +230,13 @@ fn envelope<'f, T>(
     value: &'f Lite<'f>,
     kind: T,
     modeled: &[&str],
+    positioned: bool,
 ) -> Option<Event<'f, T>> {
     let Lite::Obj(members) = value else {
         return None;
     };
     let mut raw = ArenaVec::new_in(arena);
-    let mut cursor = 1;
+    let mut cursor = frame.iter().position(|b| !b.is_ascii_whitespace())? + 1;
     // Lite has validated the entire object. This pass locates each original value
     // without copying it or materializing another JSON tree.
     for (name, _) in *members {
@@ -112,7 +258,15 @@ fn envelope<'f, T>(
         cursor = span_end(frame, start)?;
         // Reject duplicates even for unknown members: no first/last ambiguity.
         value.only(name).ok()?;
-        if name != "type" && name != "event_id" && !modeled.contains(&name.as_ref()) {
+        if name != "type"
+            && name != "event_id"
+            && !modeled.contains(&name.as_ref())
+            && !(positioned
+                && matches!(
+                    name.as_ref(),
+                    "response_id" | "item_id" | "output_index" | "content_index"
+                ))
+        {
             raw.push(RawMember {
                 path: &[],
                 name: name.as_ref(),

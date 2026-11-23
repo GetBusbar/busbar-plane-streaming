@@ -101,6 +101,9 @@ pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
         match &event.kind {
             Up::Commit | Up::Clear => {}
             Up::Audio(chunk) => {
+                if !audio_format(chunk.format) {
+                    return None;
+                }
                 let Payload::Base64(data) = chunk.payload else {
                     return None;
                 };
@@ -131,9 +134,15 @@ pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
 pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
     render(event, out, |object| {
         match &event.kind {
-            Down::TextDelta { position, text } | Down::TranscriptDelta { position, text, .. } => {
+            Down::TextDelta { position, text } => {
                 object.position(position)?;
                 object.field("delta", text)?;
+            }
+            Down::TranscriptDelta { position, text, .. } => {
+                object.position(position)?;
+                if let Some(text) = text {
+                    object.field("delta", text)?;
+                }
             }
             Down::TextDone { position, text } => {
                 object.position(position)?;
@@ -144,6 +153,9 @@ pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
                 object.field("transcript", text)?;
             }
             Down::AudioDelta { position, chunk } => {
+                if !audio_format(chunk.format) {
+                    return None;
+                }
                 let Payload::Base64(data) = chunk.payload else {
                     return None;
                 };
@@ -188,4 +200,11 @@ pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
         }
         Some(())
     })
+}
+
+fn audio_format(format: AudioFormat<'_>) -> bool {
+    matches!(
+        (format.encoding, format.rate, format.channels),
+        ("pcm_s16le", 24_000, 1) | ("g711_ulaw" | "g711_alaw", 8_000, 1)
+    )
 }
