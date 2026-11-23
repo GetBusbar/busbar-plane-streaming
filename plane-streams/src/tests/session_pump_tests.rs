@@ -701,6 +701,22 @@ fn a_ga_session_update_to_mulaw_meters_the_uplink_at_mulaw() {
     assert_eq!(billed_audio_seconds(&sink), 6);
 }
 
+/// A beta or GA update to A-law changes uplink metering to A-law (8 bytes/ms, like mu-law).
+#[test]
+fn a_session_update_to_alaw_meters_the_uplink_at_alaw() {
+    for update in [
+        r#"{"type":"session.update","session":{"input_audio_format":"g711_alaw"}}"#,
+        r#"{"type":"session.update","session":{"type":"realtime","audio":{"input":{"format":{"type":"audio/pcma"}}}}}"#,
+    ] {
+        let mut p = locked_pump();
+        let mut sink = Turns::default();
+        assert_eq!(p.on_client_frame(raw(update)).upstream.len(), 1, "{update}");
+        let _ = p.on_client_frame(uplink_bytes(48_000));
+        p.settle_open_turn(&mut sink);
+        assert_eq!(billed_audio_seconds(&sink), 6, "{update}");
+    }
+}
+
 /// A GA update back to 24 kHz PCM restores PCM16 metering.
 #[test]
 fn a_ga_session_update_back_to_pcm_meters_at_pcm() {
@@ -726,8 +742,6 @@ fn a_ga_session_update_back_to_pcm_meters_at_pcm() {
 fn an_update_naming_an_unmeterable_or_split_format_goes_nowhere() {
     let mut p = locked_pump();
     for frame in [
-        r#"{"type":"session.update","session":{"input_audio_format":"g711_alaw"}}"#,
-        r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcma"}}}}}"#,
         r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":16000}}}}}"#,
         r#"{"type":"session.update","session":{"audio":{"input":{"format":{}}}}}"#,
         r#"{"type":"session.update","session":{"input_audio_format":"pcm16","audio":{"input":{"format":{"type":"audio/pcmu"}}}}}"#,

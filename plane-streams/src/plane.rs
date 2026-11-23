@@ -43,7 +43,7 @@ use busbar_plugin_abi::Plane;
 use crate::calls::Calls;
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 use crate::codec::ir::codec::OpenAiRealtimeCodec;
-use crate::codec::ir::config::{MaxOutputTokens, SessionConfig};
+use crate::codec::ir::config::{gemini_dropped_vad, MaxOutputTokens, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
 use crate::config::StreamsCfg;
 use crate::door::{sideband_call_id, Door};
@@ -592,6 +592,7 @@ impl Open for Streaming {
             .schema(SETTINGS_SCHEMA)
             .public_url_path("/public_url");
         d.item_text(t::D_ROOT_TERM, settings::ROOT_TERM);
+        d.errors(reply::ERRORS);
         for door in Door::ALL {
             d.item(
                 t::D_ROUTE,
@@ -1220,6 +1221,9 @@ impl Streaming {
                     live.committed = true;
                 }
                 live.accepted = true;
+                if live.door == Door::Gemini {
+                    Self::gemini_degraded(h, &live.locked, out)?;
+                }
                 // The native sockets owe the far end the locked session from its acceptance: it
                 // rides the caller's own configuration where that is the caller's first frame, and
                 // goes ahead of any other (`SessionUnit::owe_lock`), so the far end sees one client
@@ -1290,6 +1294,30 @@ impl Streaming {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// A Gemini Live session whose locked voice detection sets knobs the far end's `setup` cannot
+    /// carry is served without them: say so in the log (diagnostic 7110) and on the audit chain,
+    /// one `degraded` row per knob (`<knob> on gemini_live`), never for a knob left at its default.
+    fn gemini_degraded(h: &Host, locked: &SessionConfig, out: &mut Out<'_>) -> Result<(), Fail> {
+        for knob in gemini_dropped_vad(locked) {
+            let text = crate::cold::words(format_args!("{knob} on {}", reply::GEMINI_EGRESS));
+            h.log_error(level::WARN, reply::FIELD_DROPPED, &text);
+            out.put_pod_tail(
+                t::AUDIT,
+                &p::AuditRec {
+                    verdict: p::AUDIT_DEGRADED,
+                    action_len: u32::try_from(reply::REQUEST_UNREPRESENTABLE_ACTION.len())
+                        .map_err(|_| internal())?,
+                },
+                &[
+                    reply::REQUEST_UNREPRESENTABLE_ACTION.as_bytes(),
+                    text.as_bytes(),
+                ]
+                .concat(),
+            )?;
         }
         Ok(())
     }

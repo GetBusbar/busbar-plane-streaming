@@ -1,0 +1,13 @@
+[
+  {
+    "code": "BUSBAR-busbar-plane-streaming-7110",
+    "number": 7110,
+    "plugin": "busbar-plane-streaming",
+    "slug": "field-dropped",
+    "title": "A session setting was dropped at the seam because the far dialect cannot carry it",
+    "summary": "The operator wrote a session setting (for Gemini Live: a voice-detection threshold, create_response, eagerness or idle_timeout_ms) that the far end's setup message has no member for. The session is served without it. One warning is logged and one degraded audit row (streams.request_unrepresentable, text '<setting> on gemini_live') is written per setting; settings left at their default never raise it.",
+    "action": "Remove the setting from the session configuration, or serve the session on a backend that carries it. The session itself is unaffected otherwise.",
+    "since": "1.6.0",
+    "retired": false
+  }
+]

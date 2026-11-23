@@ -68,6 +68,26 @@ impl<'de> Deserialize<'de> for MaxOutputTokens {
     }
 }
 
+/// serde glue for the voice: GA names it a bare string (`marin`) or an `{"id": ".."}` object (a
+/// custom voice); both decode to the id, which is what the IR keeps.
+mod opt_voice {
+    use serde::{Deserialize, Deserializer};
+
+    /// A voice as the wire states it.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Name(String),
+        Object { id: String },
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        Ok(Option::<Wire>::deserialize(d)?.map(|w| match w {
+            Wire::Name(id) | Wire::Object { id } => id,
+        }))
+    }
+}
+
 /// serde glue for the optional negotiated audio formats — the enum carries its own dialect tokens for serialization.
 mod opt_audio_fmt {
     use super::AudioFormat;
@@ -118,8 +138,12 @@ pub struct SessionConfig {
     /// System instructions the plane locks (the browser cannot override them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
-    /// The synthesis voice (e.g. `alloy`, `marin`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The synthesis voice (e.g. `alloy`, `marin`); a wire `{"id": ".."}` object decodes to its id.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "opt_voice::deserialize"
+    )]
     pub voice: Option<String>,
     /// Negotiated INPUT (uplink) audio format.
     #[serde(
@@ -316,12 +340,24 @@ pub enum IrVad {
         /// Whether a new detected turn interrupts an in-flight response (barge-in).
         #[serde(default = "default_true")]
         interrupt_response: bool,
+        /// Idle time (ms) after which the server prompts the model; absent = never.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_timeout_ms: Option<u32>,
     },
     /// Semantic (model-judged) end-of-turn detection with an eagerness knob.
     SemanticVad {
         /// How eagerly the model closes a turn; GA's default, `auto`, where none is written.
         #[serde(default = "default_eagerness")]
         eagerness: Eagerness,
+        /// Whether the server auto-issues `response.create` at end-of-turn.
+        #[serde(default = "default_true")]
+        create_response: bool,
+        /// Whether a new detected turn interrupts an in-flight response (barge-in).
+        #[serde(default = "default_true")]
+        interrupt_response: bool,
+        /// Idle time (ms) after which the server prompts the model; absent = never.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_timeout_ms: Option<u32>,
     },
 }
 
@@ -346,6 +382,50 @@ pub(crate) fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, serde
         },
         _ => serde_json::Map::new(),
     }
+}
+
+/// The VAD knobs a Gemini Live `setup` cannot carry, which the locked session sets away from their
+/// defaults: each is told to no one by [`setup_from_session_config`], so the caller of this names
+/// them where it can be heard (a warning, an audit row) rather than dropping them silently.
+#[must_use]
+pub(crate) fn gemini_dropped_vad(cfg: &SessionConfig) -> Vec<&'static str> {
+    let mut dropped = Vec::new();
+    match &cfg.turn_detection {
+        Some(Some(IrVad::ServerVad {
+            threshold,
+            create_response,
+            idle_timeout_ms,
+            ..
+        })) => {
+            if (*threshold - default_threshold()).abs() > f32::EPSILON {
+                dropped.push("threshold");
+            }
+            if !*create_response {
+                dropped.push("create_response");
+            }
+            if idle_timeout_ms.is_some() {
+                dropped.push("idle_timeout_ms");
+            }
+        }
+        Some(Some(IrVad::SemanticVad {
+            eagerness,
+            create_response,
+            idle_timeout_ms,
+            ..
+        })) => {
+            if *eagerness != default_eagerness() {
+                dropped.push("eagerness");
+            }
+            if !*create_response {
+                dropped.push("create_response");
+            }
+            if idle_timeout_ms.is_some() {
+                dropped.push("idle_timeout_ms");
+            }
+        }
+        _ => {}
+    }
+    dropped
 }
 
 /// The Gemini Live message member the locked setup is told in.
@@ -435,10 +515,19 @@ pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> serde_json::Valu
             });
             setup.insert("realtimeInputConfig".into(), config);
         }
-        Some(Some(IrVad::SemanticVad { .. })) => {
+        Some(Some(IrVad::SemanticVad {
+            interrupt_response, ..
+        })) => {
             setup.insert(
                 "realtimeInputConfig".into(),
-                json!({ "automaticActivityDetection": { "disabled": false } }),
+                json!({
+                    "automaticActivityDetection": { "disabled": false },
+                    "activityHandling": if *interrupt_response {
+                        "START_OF_ACTIVITY_INTERRUPTS"
+                    } else {
+                        "NO_INTERRUPTION"
+                    },
+                }),
             );
         }
     }
@@ -452,6 +541,7 @@ impl AudioFormat {
         match self {
             AudioFormat::Pcm16 => serde_json::json!({ "type": "audio/pcm", "rate": 24_000 }),
             AudioFormat::G711Ulaw => serde_json::json!({ "type": "audio/pcmu" }),
+            AudioFormat::G711Alaw => serde_json::json!({ "type": "audio/pcma" }),
             AudioFormat::Pcm16At16k => serde_json::json!({ "type": "audio/pcm", "rate": 16_000 }),
         }
     }
