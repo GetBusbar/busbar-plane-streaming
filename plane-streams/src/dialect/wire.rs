@@ -16,6 +16,16 @@ impl<T: Serialize, R: Fields> Fields for Member<T, R> {
         self.2.fields(map)
     }
 }
+/// A member written only when it has a value: a schema that types it an object never reads `null`.
+pub(super) struct Present<T, R>(pub &'static str, pub Option<T>, pub R);
+impl<T: Serialize, R: Fields> Fields for Present<T, R> {
+    fn fields<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
+        if let Some(value) = &self.1 {
+            map.serialize_entry(self.0, value)?;
+        }
+        self.2.fields(map)
+    }
+}
 impl<T: Serialize, R: Fields> Serialize for Member<T, R> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut map = s.serialize_map(None)?;

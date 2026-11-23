@@ -1,0 +1,4 @@
+{"dir":"client","t_ms":1,"event":{"type":"session.update","session":{"output_modalities":["audio"],"audio":{"input":{"turn_detection":{"type":"server_vad","threshold":0.5,"prefix_padding_ms":300,"silence_duration_ms":500,"create_response":true,"interrupt_response":true},"format":{"rate":24000,"type":"audio/pcm"}},"output":{"format":{"rate":24000,"type":"audio/pcm"}}},"instructions":"Answer briefly.","type":"realtime"}}}
+{"dir":"client","t_ms":4,"event":{"type":"input_audio_buffer.append","audio":"AAAAAAAA//8CAAAA/f8FAAAA9v8NAAAA6P8gAAAAy/9DAAAAlf+FAAAAM///AAAAeP7rAQAA3vwxBAAATfYwFlJJ"}}
+{"dir":"client","t_ms":6,"event":{"type":"input_audio_buffer.append","audio":"BVPpMRwAZu5zHFdBjD1AWGZtED2PDhAAhPmdCQEA"}}
+{"dir":"client","t_ms":18,"event":{"type":"input_audio_buffer.append","audio":"+uqMJYA+F//dKAB9JTUC6AIA"}}

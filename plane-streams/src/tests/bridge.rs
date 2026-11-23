@@ -272,6 +272,12 @@ fn far_events_synthesize_openai_events_and_drop_what_has_no_peer() {
             "response.output_audio.delta",
         ]
     );
+    // The GA content-part events name the part `audio`; the item's content says `output_audio`.
+    let added = frames(&p, true)
+        .into_iter()
+        .find(|e| e["type"] == "response.content_part.added")
+        .expect("a part was added");
+    assert_eq!(added["part"], json!({"type": "audio", "transcript": ""}));
     let p = send(
         &mut u,
         false,
@@ -293,6 +299,18 @@ fn far_events_synthesize_openai_events_and_drop_what_has_no_peer() {
     assert_eq!(
         cancelled["response"]["status_details"]["reason"],
         "turn_detected"
+    );
+    let done = frames(&p, true)
+        .into_iter()
+        .find(|e| e["type"] == "response.content_part.done")
+        .expect("the part was closed");
+    assert_eq!(
+        done["part"],
+        json!({"type": "audio", "transcript": "hello"})
+    );
+    assert_eq!(
+        cancelled["response"]["output"][0]["content"][0]["type"],
+        "output_audio"
     );
     // Every synthesized event carries an event_id, and each output item opened is closed.
     let all = frames(&p, true);
