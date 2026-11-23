@@ -783,16 +783,6 @@ struct Member {
     end: usize,
 }
 
-/// Whether `frame` is one JSON object whose top-level member `key` holds an object.
-pub fn holds_object(frame: &[u8], key: &str) -> bool {
-    let mut found = false;
-    let read = each_member(frame, past_ws(frame, 0), |k, m| {
-        found |= k == key && frame.get(m.at) == Some(&b'{');
-        Ok::<(), ()>(())
-    });
-    matches!(read, Some(Ok(()))) && found
-}
-
 /// Each member of the object at `b[open]` (the contract's scanner, each key read as JSON), its
 /// key and where it sits handed to `f` in order until `f` answers `Err`. `None` when `b[open]` is
 /// not one object whose every key reads as JSON: nothing is handed `f` then.

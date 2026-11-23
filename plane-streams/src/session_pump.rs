@@ -165,13 +165,20 @@ where
     /// lock's configure rule governs (`session.update`'s `session`, Gemini's `setup`), so, relayed,
     /// it carries the locked session spliced over it.
     pub fn configures(&self, frame: &[u8]) -> bool {
-        self.configure
-            .as_ref()
-            .is_some_and(|rule| crate::splice::holds_object(frame, rule.at))
-            && C::CONFIGURE_TYPE.is_none_or(|kind| {
-                let arena = bumpalo::Bump::new();
-                Head::read_naming_in(frame, &[], &arena).is_some_and(|head| head.ty == Some(kind))
-            })
+        let Some(rule) = &self.configure else {
+            return false;
+        };
+        let arena = bumpalo::Bump::new();
+        Lite::read_in(frame, &arena).is_some_and(|read| {
+            matches!(read.only(rule.at), Ok(Some(member @ Lite::Obj(_))) if member.as_number().is_none())
+                && Self::configure_kind(&read)
+        })
+    }
+
+    fn configure_kind(event: &Lite<'_>) -> bool {
+        C::CONFIGURE_TYPE.is_none_or(
+            |kind| matches!(event.only("type"), Ok(Some(Lite::Str(ty))) if ty.as_ref() == kind),
+        )
     }
 
     /// A frame from the far end whose head the caller already read as `head` (`None`: it is not
@@ -269,7 +276,9 @@ where
                     self.dropped("it names an uplink audio format other than the locked one");
                     return None;
                 }
-                (None, Some(named)) if !self.mirrored => switch = Some(named),
+                (None, Some(named)) if !self.mirrored && Self::configure_kind(&read) => {
+                    switch = Some(named);
+                }
                 _ => {}
             }
             if self.locked_config.is_some() && self.codec.authors_instructions(frame) {
