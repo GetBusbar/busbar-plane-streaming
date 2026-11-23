@@ -113,6 +113,9 @@ impl Duplex {
         self.settings_losses(to);
         self.caller.session(true, &self.cfg, to)
     }
+    pub fn lock_sent(&self) -> bool {
+        !self.needs_configure()
+    }
     pub fn needs_configure(&self) -> bool {
         self.phase == Phase::Opened
     }
