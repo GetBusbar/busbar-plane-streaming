@@ -254,3 +254,8 @@ fn the_barge_in_mark_and_truncate_are_documented_frames() {
         panic!("{why}\n{truncate}");
     }
 }
+
+/// STREAMS-P3-S3-COVERAGE: every caller x member pair replayed through the unit the plane builds for
+/// it, every frame it synthesizes held to these documents by the same checker.
+#[path = "coverage.rs"]
+mod coverage;
