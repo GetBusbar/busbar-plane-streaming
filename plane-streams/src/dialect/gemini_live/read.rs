@@ -833,6 +833,18 @@ fn count(node: Node<'_>) -> Option<u64> {
     read_count_u64(node.value)
 }
 
+// The production projection only exposes the cached scalar. A same-dialect
+// edit must also respect every cache token that the untouched native rows retain.
+fn cache_detail_count(array: Node<'_>) -> Option<u64> {
+    if !matches!(array.value, Lite::Arr(_)) {
+        return None;
+    }
+    array.children().iter().try_fold(0u64, |sum, (_, row)| {
+        let (_, tokens) = row.fields(["tokenCount"])?.next()?;
+        sum.checked_add(count(tokens)?)
+    })
+}
+
 #[derive(Default)]
 struct TokenDetails {
     audio: u64,
@@ -877,6 +889,7 @@ impl<'f> Reader<'f> {
             return None;
         }
         let mut prompt = TokenDetails::default();
+        let mut has_prompt_details = false;
         let mut tool = TokenDetails::default();
         let mut response = TokenDetails::default();
         let (mut prompt_count, mut response_count, mut cached, mut total) =
@@ -897,6 +910,7 @@ impl<'f> Reader<'f> {
         ])? {
             let field = match key {
                 "promptTokensDetails" => {
+                    has_prompt_details = true;
                     input_breakdown = true;
                     prompt = self.detail_counts(node, event)?;
                     continue;
@@ -935,10 +949,11 @@ impl<'f> Reader<'f> {
             .unwrap_or(0)
             .max(response.total)
             .saturating_add(thoughts);
+        let tool_tokens = tool_count.max(tool.total);
         let input = prompt_count
             .unwrap_or(0)
             .max(prompt.total)
-            .saturating_add(tool_count.max(tool.total))
+            .saturating_add(tool_tokens)
             .max(total.unwrap_or(0).saturating_sub(output));
         let audio_in = prompt.audio.saturating_add(tool.audio);
         let image_in = prompt.image.saturating_add(tool.image);
@@ -957,15 +972,28 @@ impl<'f> Reader<'f> {
             floor: false,
         };
         let consistent_total = total.is_none() || total == input.checked_add(output);
+        // A native prompt scalar and a total both constrain new cache counts.
+        // In a partial report, use only attributed prompt tokens; the old cache
+        // by itself supports a decrease but says nothing about room for growth.
+        let residual_prompt = total.map(|n| n.saturating_sub(output).saturating_sub(tool_tokens));
+        let reported_prompt = prompt_count.or(has_prompt_details.then_some(prompt.total));
+        let prompt_limit = match (reported_prompt, residual_prompt) {
+            (Some(prompt), Some(residual)) => prompt.min(residual),
+            (Some(limit), None) | (None, Some(limit)) => limit,
+            (None, None) => original.cached,
+        };
+        let (cache_detail_count, editable_cached) = match report
+            .fields(["cacheTokensDetails"])
+            .map(|mut fields| fields.next())
+        {
+            Some(None) => (Some(0), cached.is_some()),
+            Some(Some((_, array))) => (cache_detail_count(array), false),
+            None => (None, false),
+        };
         let shape = self.arena.alloc(UsageShape {
             original,
-            // Tool-use prompts are billed separately and cannot contribute to the cache.
-            prompt_limit: prompt_count.or_else(|| {
-                total.map(|n| {
-                    n.saturating_sub(output)
-                        .saturating_sub(tool_count.max(tool.total))
-                })
-            }),
+            prompt_limit,
+            cache_detail_count,
             // With no prompt count or breakdown the native total itself carries
             // the residual text input. A conflicting explicit prompt is ambiguous.
             editable_input: !input_breakdown
@@ -974,7 +1002,7 @@ impl<'f> Reader<'f> {
             editable_output: !output_breakdown
                 && consistent_total
                 && response_count == Some(output),
-            editable_cached: cached.is_some() && report.get("cacheTokensDetails").is_none(),
+            editable_cached,
         });
         self.bind_open(report, event, Fact::UsageObject(shape));
         for (node, field) in scalars {

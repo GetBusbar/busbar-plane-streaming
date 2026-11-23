@@ -149,11 +149,17 @@ fn usage_value<'f>(usage: &IrDuplexUsage, field: Fact<'f>) -> Result<Value<'f>, 
             let cached_changed = usage.cached != original.cached;
             // A writable input replaces the native prompt or its total-only residual.
             // Otherwise its original bound excludes tool-use tokens.
-            let prompt_limit = if input_changed {
-                Some(usage.text_in)
-            } else {
-                shape.prompt_limit
-            };
+            if input_changed || cached_changed {
+                let prompt_limit = if input_changed {
+                    usage.text_in
+                } else {
+                    shape.prompt_limit
+                };
+                let retained_cache = shape.cache_detail_count.ok_or(Unrepresentable)?;
+                if usage.cached.max(retained_cache) > prompt_limit {
+                    return Err(Unrepresentable);
+                }
+            }
             if usage.floor != original.floor
                 || (
                     usage.audio_in,
@@ -169,8 +175,6 @@ fn usage_value<'f>(usage: &IrDuplexUsage, field: Fact<'f>) -> Result<Value<'f>, 
                 || (input_changed && !shape.editable_input)
                 || (usage.text_out != original.text_out && !shape.editable_output)
                 || (cached_changed && !shape.editable_cached)
-                || ((input_changed || cached_changed)
-                    && prompt_limit.is_some_and(|n| usage.cached > n))
             {
                 return Err(Unrepresentable);
             }
