@@ -339,6 +339,7 @@ const fn design<const N: usize>(from: u32, to: u32) -> [f32; N] {
 }
 
 /// One rate pair's filter: L branches of `taps` coefficients each.
+#[derive(Debug)]
 struct Kernel {
     up: usize,
     down: usize,
@@ -381,6 +382,7 @@ fn kernel_for(from: u32, to: u32) -> Option<&'static Kernel> {
 /// One direction of one session's audio, resampled. It holds the last `taps` input samples (twice,
 /// so the window is always one contiguous slice) and the position of the next output between input
 /// samples; nothing else, and nothing on the heap.
+#[derive(Debug)]
 pub(crate) struct Resampler {
     kernel: &'static Kernel,
     history: [f32; 2 * MAX_TAPS],

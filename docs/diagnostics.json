@@ -20,5 +20,16 @@
     "action": "None: informational. The reason names why core ended the session.",
     "since": "1.6.0",
     "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-streaming-7117",
+    "number": 7117,
+    "plugin": "busbar-plane-streaming",
+    "slug": "bridge-queue-overflow",
+    "title": "Caller input exceeded the bridge queue",
+    "summary": "The carrier sent more audio than the bridge can hold while the provider completes setup. The session closes and queued audio incurs no input seconds.",
+    "action": "Check the provider setup latency and the size and pacing of carrier media frames.",
+    "since": "1.6.0",
+    "retired": false
   }
 ]

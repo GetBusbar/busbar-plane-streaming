@@ -88,9 +88,7 @@ impl Object<'_> {
         Some(())
     }
     fn audio(&mut self, key: &str, chunk: &Chunk<'_>) -> Option<()> {
-        if !audio_format(chunk.format) {
-            return None;
-        }
+        audio_mime(chunk.format)?;
         let Payload::Base64(data) = chunk.payload else {
             return None;
         };

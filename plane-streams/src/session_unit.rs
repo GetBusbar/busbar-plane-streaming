@@ -9,7 +9,7 @@ use crate::codec::ir::codec::peek::Head;
 use crate::codec::ir::codec::DuplexReader;
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::usage::IrDuplexUsage;
-use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
+use crate::dialect::{CallerStep, CarrierBridge};
 use crate::door::Door;
 use crate::meta;
 use crate::playback::Playback;
@@ -112,7 +112,7 @@ pub struct SessionUnit<C> {
     pump: SessionPump<C>,
     caller: Option<Door>,
     units: CumulativeUnits,
-    twilio: Option<TwilioBridge>,
+    carrier: Option<CarrierBridge>,
     /// How much of the model's audio the telephony caller heard, by the carrier's echoed marks:
     /// the call's own state, whatever envelope reads and writes the carrier's frames.
     playback: Playback,
@@ -155,7 +155,7 @@ where
             pump: SessionPump::new(codec, Some(locked)),
             caller: None,
             units: CumulativeUnits::default(),
-            twilio: telephony.then(TwilioBridge::default),
+            carrier: telephony.then(|| CarrierBridge::new(C::DIALECT)),
             playback: Playback::default(),
             locked_told: false,
             lock_owed: false,
@@ -170,7 +170,7 @@ where
     /// call busbar placed, whose own session already meters the provider's events (a mirrored
     /// usage report or tool call is never billed twice; docs/voice.md, the sideband door).
     pub fn open_for(codec: C, locked: SessionConfig, door: Door) -> Self {
-        let mut session = Self::open(codec, locked, door == Door::Twilio);
+        let mut session = Self::open(codec, locked, crate::dialect::is_carrier(door));
         session.caller = Some(door);
         session.mirrored = door == Door::Sideband;
         session
@@ -220,7 +220,7 @@ where
         if self.ended {
             return false;
         }
-        let Some(bridge) = self.twilio.as_mut() else {
+        let Some(bridge) = self.carrier.as_mut() else {
             self.relay_native(bytes, to);
             return false;
         };
@@ -245,14 +245,8 @@ where
             }
         }
         if let Some((frame, audio_len)) = append {
-            // The carrier's append was counted as it was written: the pump does not read it again
-            // where the far end's dialect is the one the append is written in.
-            if C::KNOWN_APPEND {
-                self.pump.client_append(audio_len);
-                to.far_end(&frame);
-            } else {
-                relay_caller(&mut self.pump, &frame, to);
-            }
+            self.pump.client_append(audio_len);
+            to.far_end(&frame);
         }
         false
     }
@@ -280,20 +274,28 @@ where
                 .pump
                 .server_frame(head.as_ref(), bytes, &mut self.units);
         }
-        match self.twilio.as_mut() {
+        match self.carrier.as_mut() {
             Some(bridge) => {
                 // The item the caller spoke over is cut, in the far end's dialect, at what they
                 // heard; a dialect with no such frame cuts its own turn.
                 if bridge.rewrite_for_caller(bytes, &mut self.playback, to) {
-                    if let Some(cut) = self.playback.barge_in(TwilioBridge::AUDIO) {
+                    if let Some(cut) = self.playback.barge_in(CarrierBridge::AUDIO) {
                         if let Some(w) = self.pump.truncate(cut.item_id, cut.audio_end_ms) {
                             to.far_end(&w.0);
                         }
                     }
                 }
+                self.pump.client_append(bridge.flush_ready(to));
+                if bridge.closed {
+                    self.end_session();
+                }
             }
             None => to.caller(bytes),
         }
+    }
+
+    pub fn closed(&self) -> bool {
+        self.ended
     }
 
     /// Whether the session owes the per-session fee once its far end accepts it. One call bills one
@@ -334,7 +336,7 @@ where
         };
         // The telephony carrier's envelope has no frame for an error: its caller is told by the
         // close alone.
-        if let (Some(told), None) = (told, &self.twilio) {
+        if let (Some(told), None) = (told, &self.carrier) {
             to.caller(&told.0);
         }
     }

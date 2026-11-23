@@ -31,13 +31,6 @@ plane.rs	use crate::codec::ir::codec::OpenAiRealtimeCodec;
 plane.rs	use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 plane.rs	} else if door != Door::Gemini {
 reply.rs	pub const GEMINI_EGRESS: &str = "gemini_live";
-session_unit.rs	if let (Some(told), None) = (told, &self.twilio) {
-session_unit.rs	let Some(bridge) = self.twilio.as_mut() else {
-session_unit.rs	let mut session = Self::open(codec, locked, door == Door::Twilio);
-session_unit.rs	match self.twilio.as_mut() {
-session_unit.rs	twilio: Option<TwilioBridge>,
-session_unit.rs	twilio: telephony.then(TwilioBridge::default),
-session_unit.rs	use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
 splice.rs	config::gemini_configure_rule(locked)
 splice.rs	config::gemini_locked_frame_into(locked, (&mut *out).writer())?;
 splice.rs	impl LockedKeys for GeminiLiveCodec {

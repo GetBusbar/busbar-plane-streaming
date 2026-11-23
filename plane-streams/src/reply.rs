@@ -141,8 +141,11 @@ pub const FIELD_DROPPED: u16 = 7110;
 /// PLANE_NEST_CROSS_CLAIM, is a different namespace and stays unchanged).
 pub const SESSION_END_RENDERED: u16 = 7113;
 
+/// Carrier input exceeded the bridge's pre-ready queue.
+pub const BRIDGE_QUEUE_OVERFLOW: u16 = 7117;
+
 /// The diagnostics this plane declares (`Describe::errors`); text in `docs/diagnostics.json`.
-pub const ERRORS: &[u16] = &[FIELD_DROPPED, SESSION_END_RENDERED];
+pub const ERRORS: &[u16] = &[FIELD_DROPPED, SESSION_END_RENDERED, BRIDGE_QUEUE_OVERFLOW];
 
 /// The audit action a mint the plane refuses is recorded under.
 pub const MINT_AUDIT_ACTION: &str = "realtime_ticket.mint";

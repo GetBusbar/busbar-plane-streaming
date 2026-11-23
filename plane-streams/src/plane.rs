@@ -175,7 +175,11 @@ macro_rules! each {
 impl Unit {
     /// A session of `door` locked to `locked` (the sideband's mirrors its call: `open_for`).
     fn open(door: Door, locked: SessionConfig) -> Unit {
-        match door {
+        Self::for_provider(door, door, locked)
+    }
+
+    fn for_provider(door: Door, far: Door, locked: SessionConfig) -> Unit {
+        match far {
             Door::Gemini => Unit::Gemini(SessionUnit::open_for(GeminiLiveCodec, locked, door)),
             _ => Unit::Realtime(SessionUnit::open_for(OpenAiRealtimeCodec, locked, door)),
         }
@@ -208,6 +212,7 @@ fn core_ending(bytes: &[u8]) -> Option<(&'static str, u64)> {
 struct Live {
     drops: crate::ir::seam::Drops,
     door: Door,
+    far: Door,
     /// The session params, locked at the open (the unit is built per attempt, over the wire model).
     locked: SessionConfig,
     unit: Option<Unit>,
@@ -222,8 +227,6 @@ struct Live {
     /// The far end refused this attempt's upgrade and the plane told core so (ATTEMPT): the rest of
     /// that attempt's exchange is not the session's, until core dials the next attempt.
     refused_attempt: bool,
-    /// Format refusal to return if the member walk ends without a dial.
-    incompatible_audio: Option<&'static str>,
     /// The session is over: no frame is relayed after it.
     ended: bool,
     /// The usage core was last told.
@@ -580,7 +583,8 @@ fn attempt_verdict(status: u32) -> (u32, u32) {
 /// A dialect word core states for a member that `door` can dial: the door's own realtime dialect,
 /// or none stated.
 fn speaks(door: Door, dialect: &str) -> bool {
-    door.provider()
+    crate::dialect::far_door(door, dialect)
+        .provider()
         .is_none_or(|provider| dialect.is_empty() || dialect == provider)
 }
 
@@ -598,9 +602,7 @@ fn decline_foreign(door: Door, dialect: &str, out: &mut impl Writer) -> Result<b
             class: p::FC_NONE,
             retry_after_s: 0,
         },
-        crate::dialect::incompatible_audio(door, dialect)
-            .unwrap_or("the member does not speak this door's provider protocol")
-            .as_bytes(),
+        b"the member does not speak this door's provider protocol",
     )?;
     Ok(true)
 }
@@ -1056,13 +1058,13 @@ impl Streaming {
             state: State::Live(Box::new(Live {
                 drops: crate::ir::seam::Drops::default(),
                 door,
+                far: door,
                 locked,
                 unit: None,
                 attach,
                 accepted: false,
                 committed: false,
                 refused_attempt: false,
-                incompatible_audio: None,
                 ended: false,
                 told: Told::default(),
             })),
@@ -1496,6 +1498,7 @@ impl Streaming {
                 live.accepted = true;
                 crate::dialect::note_locked(
                     live.door,
+                    live.far.provider().expect("a socket has a provider"),
                     &self.cfg.session,
                     &live.locked,
                     &mut live.drops,
@@ -1531,7 +1534,11 @@ impl Streaming {
                 let mut writer = PieceWriter::new(out, to_far, to_client);
                 each!(unit, |u| u.far_end_piece_into(bytes, &mut writer));
                 writer.result?;
+                live.ended = each!(unit, |u| u.closed());
                 Self::live_usage(live, out)?;
+                if live.ended {
+                    finish(out)?;
+                }
             }
             p::FROM_CORE if flags & p::P_TIMER != 0 => {
                 if let (Some(secs), Some(unit)) = (self.cfg.session_max_secs, live.unit.as_mut()) {
@@ -1555,33 +1562,17 @@ impl Streaming {
                 } else {
                     // The client never had its 101: it is told why (core's refusal when core gave
                     // up on every member, else the far end's failure), then the session ends.
-                    let format_refusal = live.incompatible_audio.filter(|_| {
-                        from == p::FROM_CORE && flags & p::P_EXHAUSTED != 0 && live.unit.is_none()
-                    });
-                    let (status, body) =
-                        match (first::<p::RefusalRec>(bytes, t::REFUSAL), format_refusal) {
-                            (Some((refusal, _)), Some(reason))
-                                if refusal.code == refused::R_NO_ROUTE =>
-                            {
-                                (
-                                    reply::CALL_FAILED_STATUS,
-                                    reply::refusal_render(
-                                        reply::CALL_FAILED_STATUS,
-                                        refusal.code,
-                                        reason,
-                                    ),
-                                )
-                            }
-                            (Some((refusal, text)), _) => (
+                    let (status, body) = match first::<p::RefusalRec>(bytes, t::REFUSAL) {
+                        Some((refusal, text)) => (
+                            refusal.status,
+                            reply::refusal_render(
                                 refusal.status,
-                                reply::refusal_render(
-                                    refusal.status,
-                                    refusal.code,
-                                    std::str::from_utf8(text).unwrap_or_default(),
-                                ),
+                                refusal.code,
+                                std::str::from_utf8(text).unwrap_or_default(),
                             ),
-                            (None, _) => (reply::CALL_FAILED_STATUS, reply::call_failed(0)),
-                        };
+                        ),
+                        None => (reply::CALL_FAILED_STATUS, reply::call_failed(0)),
+                    };
                     respond_json(out, status, &body)?;
                     out.put(t::FINISH, &[])?;
                 }
@@ -1643,11 +1634,8 @@ impl Plane for Streaming {
         // An unstated dialect establishes no transcription capability. Both supported
         // dialects supply output transcripts: OpenAI intrinsically, Gemini by the forced
         // setup setting. A provider unable to honor that setup must refuse the session.
-        let incompatible_audio = crate::dialect::incompatible_audio(door, target.dialect.get());
-        if let State::Live(live) = &mut s.state {
-            live.incompatible_audio = incompatible_audio;
-        }
-        if incompatible_audio.is_none() && gated && door.provider() != Some(target.dialect.get()) {
+        let far = crate::dialect::far_door(door, target.dialect.get());
+        if gated && far.provider() != Some(target.dialect.get()) {
             return Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 "the gated voice session requires a far end with output transcription",
@@ -1660,16 +1648,12 @@ impl Plane for Streaming {
             State::Live(live) => {
                 let wire = Some(target.model.get()).filter(|m| !m.is_empty());
                 let locked = self.cfg.wire_session(live.locked.clone(), wire);
-                live.unit = Some(Unit::open(live.door, locked));
+                live.far = far;
+                live.unit = Some(Unit::for_provider(live.door, far, locked));
                 live.accepted = false;
                 live.refused_attempt = false;
                 let model = wire.or(self.cfg.session.model.as_deref());
-                let path = dial_target(
-                    target.base_path.get(),
-                    live.door,
-                    model,
-                    live.attach.as_deref(),
-                );
+                let path = dial_target(target.base_path.get(), far, model, live.attach.as_deref());
                 out.put_pod(
                     t::UP_CARRIER,
                     &p::UpCarrier {

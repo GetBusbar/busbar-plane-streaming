@@ -5,6 +5,7 @@
 //! and its translation rules. Dialect readers and writers import it; core never does.
 
 // busbar:request-path
+pub(crate) mod carrier_audio;
 #[cfg_attr(
     not(test),
     deny(
