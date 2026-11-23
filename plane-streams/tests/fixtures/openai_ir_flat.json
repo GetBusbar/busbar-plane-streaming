@@ -224,6 +224,16 @@
   },
   {
     "side": "Down",
+    "variant": "Committed",
+    "event": {
+      "type": "input_audio_buffer.committed",
+      "event_id": "evt_1",
+      "item_id": "item_2",
+      "previous_item_id": "item_1"
+    }
+  },
+  {
+    "side": "Down",
     "variant": "TranscriptDelta",
     "event": {
       "type": "conversation.item.input_audio_transcription.delta",
