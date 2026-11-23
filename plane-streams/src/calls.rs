@@ -10,7 +10,21 @@
 //! record and attach: no tick runs for it. Calls beyond [`MAX_CALLS_PER_SUBJECT`] are refused without
 //! evicting live work, and at [`MAX_BROKERED_CALLS`] unexpired rows a new offer is refused instead.
 
+use std::sync::Arc;
+
 use foldhash::HashMap;
+
+use crate::codec::ir::config::SessionConfig;
+use crate::reply::MintTarget;
+
+/// The accepted provider call and policy a sideband inherits after its owner is verified.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Attachment {
+    pub call_id: String,
+    pub origin: MintTarget,
+    pub member: Option<String>,
+    pub locked: SessionConfig,
+}
 
 /// The most live calls busbar has placed for its SDP door that an instance keeps the owner of.
 pub const MAX_BROKERED_CALLS: usize = 4096;
@@ -26,8 +40,8 @@ pub const REALTIME_CALL_MAX_MS: u64 = 60 * 60 * 1000;
 struct Row {
     /// The verified subject whose offer created the call.
     owner: String,
-    /// The provider's call id, once the provider's answer to busbar's call named it.
-    upstream: Option<String>,
+    /// Published once the provider accepts the call and names it.
+    attachment: Option<Arc<Attachment>>,
     /// The monotonic reading (milliseconds) when the call was recorded.
     recorded: u64,
 }
@@ -100,7 +114,7 @@ impl Calls {
             crate::cold::owned(call),
             Row {
                 owner: crate::cold::owned(subject),
-                upstream: None,
+                attachment: None,
                 recorded: now_ms,
             },
         );
@@ -108,21 +122,29 @@ impl Calls {
         true
     }
 
-    /// Associate `upstream` with a live call that its owner can attach to.
-    pub fn named(&mut self, call: &str, upstream: &str, now_ms: u64) -> bool {
+    /// Publish the attachment once, while the reservation is live and owned.
+    pub(crate) fn named(&mut self, call: &str, attachment: Attachment, now_ms: u64) -> bool {
         let Some(row) = self.rows.get_mut(call) else {
             return false;
         };
-        if row.owner.is_empty() || now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS {
+        if row.attachment.is_some()
+            || row.owner.is_empty()
+            || now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS
+        {
             return false;
         }
-        row.upstream = Some(crate::cold::owned(upstream));
+        row.attachment = Some(Arc::new(attachment));
         true
     }
 
     /// The provider's call busbar's call `call` resolves to, when `call` is live at `now_ms` and
     /// `subject`'s.
-    pub fn attach(&mut self, call: &str, subject: &str, now_ms: u64) -> Option<String> {
+    pub(crate) fn attach(
+        &mut self,
+        call: &str,
+        subject: &str,
+        now_ms: u64,
+    ) -> Option<Arc<Attachment>> {
         let live = self
             .rows
             .get(call)
@@ -134,7 +156,7 @@ impl Calls {
         self.rows
             .get(call)
             .filter(|row| !subject.is_empty() && row.owner == subject)
-            .and_then(|row| row.upstream.clone())
+            .and_then(|row| row.attachment.clone())
     }
 
     /// Whether busbar's call `call` is held at all (any subject's): the tests' reading.
