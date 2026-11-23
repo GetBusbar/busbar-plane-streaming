@@ -239,6 +239,7 @@ fn gemini_pcm_rate_uses_mime_parameters_and_tracks_converted_audio() {
     );
 
     for mime in [
+        r#"audio/pcm;profile="unterminated;rate=24000"#,
         "audio/pcm;rate=16000;RATE=24000",
         "audio/opus",
         "audio/pcm;rate=0",

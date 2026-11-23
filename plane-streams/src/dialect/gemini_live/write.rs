@@ -278,8 +278,10 @@ fn render<'f>(
                 Value::PcmRate { original, rate } => {
                     // Keep unrelated MIME parameters when the session changes the rate.
                     let mut parts = crate::codec::ir::media::mime_parts(original);
-                    let mut mime = String::from(parts.next().unwrap_or_default());
+                    let mut mime =
+                        String::from(parts.next().and_then(Result::ok).ok_or(Unrepresentable)?);
                     for parameter in parts {
+                        let parameter = parameter.map_err(|()| Unrepresentable)?;
                         if !parameter
                             .split_once('=')
                             .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("rate"))
