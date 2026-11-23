@@ -22,6 +22,28 @@ fn discarded_session_fields_do_not_reserve_input_sized_scratch() {
 }
 
 #[test]
+fn the_last_nested_member_selects_the_object_to_merge() {
+    let rule = GeminiLiveCodec.configure_rule(&crate::config::StreamsCfg::default().session);
+    for (settings, expected) in [
+        (
+            r#""realtimeInputConfig":{"future":1},"realtime_input_config":null"#,
+            None,
+        ),
+        (
+            r#""realtimeInputConfig":null,"realtime_input_config":{"future":2}"#,
+            Some(2),
+        ),
+    ] {
+        let frame = format!(r#"{{"setup":{{{settings}}}}}"#);
+        let output = splice(frame.as_bytes(), &rule).unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        let config = &value["setup"]["realtimeInputConfig"];
+        assert_eq!(config.get("future").and_then(Value::as_u64), expected);
+        assert_eq!(config["activityHandling"], "START_OF_ACTIVITY_INTERRUPTS");
+    }
+}
+
+#[test]
 fn gemini_caller_setup_cannot_disable_locked_vad_or_barge_in() {
     let locked = crate::config::StreamsCfg::default().session;
     let rule = GeminiLiveCodec.configure_rule(&locked);
