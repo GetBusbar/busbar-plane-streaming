@@ -63,6 +63,7 @@ pub enum TwilioError {
     BadPayload,
     /// The `start` event's negotiated media format is not `g711_ulaw` / 8000 Hz / mono — refused so the
     /// wrong-format bytes never reach the barge-in truncate math.
+    #[cfg(test)]
     FormatMismatch {
         /// The encoding Twilio actually negotiated.
         encoding: String,
@@ -80,6 +81,7 @@ impl std::fmt::Display for TwilioError {
             #[cfg(test)]
             TwilioError::UnknownEvent(e) => write!(f, "unknown Twilio event: {}", Loggable(e)),
             TwilioError::BadPayload => write!(f, "Twilio media payload is not valid base64"),
+            #[cfg(test)]
             TwilioError::FormatMismatch {
                 encoding,
                 sample_rate,
