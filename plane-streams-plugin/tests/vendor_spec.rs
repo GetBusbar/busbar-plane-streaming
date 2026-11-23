@@ -391,6 +391,20 @@ mod vendor_spec {
             &json!({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": "AQID"}}})
         )
         .is_ok());
+        let usage = json!({"responseTokenCount": 3});
+        assert!(doc
+            .check(Side::Server, &json!({"usageMetadata": usage}))
+            .is_ok());
+        assert!(doc
+            .check(
+                Side::Server,
+                &json!({
+                    "serverContent": {"turnComplete": true},
+                    "usageMetadata": usage,
+                    "voiceActivity": {"audioOffset": "0.25s"},
+                }),
+            )
+            .is_ok());
         for (side, message, why) in [
             (
                 Side::Client,
@@ -416,6 +430,11 @@ mod vendor_spec {
                 Side::Server,
                 json!({"serverContent": {"turnFinished": true}}),
                 "a serverContent member the reference does not name",
+            ),
+            (
+                Side::Server,
+                json!({"serverContent": {"turnComplete": true}, "toolCall": {"functionCalls": []}}),
+                "two server messageType members",
             ),
             (
                 Side::Server,
