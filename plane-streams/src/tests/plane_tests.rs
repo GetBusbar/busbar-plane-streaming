@@ -268,6 +268,7 @@ fn accepted_live(door: Door) -> Live {
     let locked = locked_for(door, &cfg, cfg.session.clone(), None);
     Live {
         drops: crate::ir::seam::Drops::default(),
+        incompatible_audio: None,
         door,
         unit: Some(Unit::open(door, locked.clone())),
         locked,

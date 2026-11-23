@@ -73,11 +73,9 @@ fn media_for_another_stream_and_unmodelled_events_reach_no_one() {
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
     assert_eq!(s.from_caller(&media("MZ-forged", &[1; 8])), Plan::default());
-    assert_eq!(
-        s.from_caller(&json(serde_json::json!({"event":"something-new"}))),
-        Plan::default(),
-        "an event this reader does not model is dropped, not a session end"
-    );
+    let unknown = s.from_caller(&json(serde_json::json!({"event":"something-new"})));
+    assert!(!unknown.audit.is_empty());
+    assert!(unknown.to_caller.is_empty() && unknown.to_far_end.is_empty());
     assert!(!s.ended());
 }
 
@@ -788,4 +786,63 @@ fn session_end_frames_belong_to_the_callers_dialect() {
     assert_eq!(value["goAway"]["timeLeft"], "0s");
     let mut twilio = SessionUnit::open_for(GeminiLiveCodec, SessionConfig::default(), Door::Twilio);
     assert!(twilio.close_at_ceiling(2).to_caller.is_empty());
+}
+
+#[test]
+fn telephony_transcript_emits_exactly_the_declared_degraded_rows() {
+    use busbar_plugin_abi::plane::{self as p, tag};
+    use busbar_plugin_abi::records::Records;
+    let case: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../plane-streams-plugin/tests/vendor_spec/xdialect/cases/session.json"
+    ))
+    .unwrap();
+    let mut session = telephony();
+    let mut audit = Vec::new();
+    for (side, dialect) in [
+        ("caller", "twilio_media_streams"),
+        ("upstream", "openai_realtime"),
+    ] {
+        for step in case[side][dialect]["whole"]["session"].as_array().unwrap() {
+            if let Some(send) = step.get("send") {
+                let wire = serde_json::to_vec(send).unwrap();
+                let plan = if side == "caller" {
+                    session.from_caller(&wire)
+                } else {
+                    session.from_far_end(&wire)
+                };
+                audit.extend_from_slice(&plan.audit);
+            }
+        }
+    }
+    let mut actual = Vec::new();
+    for record in Records::new(&audit) {
+        let record = record.unwrap();
+        assert_eq!(record.tag, tag::AUDIT);
+        let (row, tail) = record.pod_tail::<p::AuditRec>().unwrap();
+        assert_eq!(row.verdict, p::AUDIT_DEGRADED);
+        let (action, detail) = tail.split_at(row.action_len as usize);
+        actual.push((
+            std::str::from_utf8(action).unwrap().to_owned(),
+            std::str::from_utf8(detail).unwrap().to_owned(),
+        ));
+    }
+    let mut declared = Vec::new();
+    for drop in case["dropped"].as_array().unwrap().iter().filter(|drop| {
+        drop["caller"] == "twilio_media_streams" && drop["upstream"] == "openai_realtime"
+    }) {
+        let action = drop["audit"].as_str().unwrap();
+        let path = drop["fact"].as_str().unwrap();
+        let direction = match action {
+            "streams.request_unrepresentable" => "on",
+            "streams.response_unrepresentable" => "from",
+            other => panic!("unexpected action {other}"),
+        };
+        declared.push((
+            action.to_owned(),
+            format!("{path} {direction} openai_realtime"),
+        ));
+    }
+    actual.sort();
+    declared.sort();
+    assert_eq!(actual, declared);
 }

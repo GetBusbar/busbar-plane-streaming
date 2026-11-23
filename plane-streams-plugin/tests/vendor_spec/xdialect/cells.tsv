@@ -26,4 +26,4 @@ gemini_live	gemini_live	session	whole	session	served	-	-
 gemini_live	openai_realtime	session	whole	session	refused	502 server_error the member does not speak this door's provider protocol	-
 # twilio_media_streams door: TRANSLATED to an OpenAI Realtime member, REFUSED for a Gemini Live member
 twilio_media_streams	openai_realtime	session	whole	session	served	-	-
-twilio_media_streams	gemini_live	session	whole	session	refused	502 server_error the member does not speak this door's provider protocol	-
+twilio_media_streams	gemini_live	session	whole	session	refused	502 server_error Twilio g711_ulaw/8000Hz/mono cannot be relayed to Gemini Live PCM16	-
