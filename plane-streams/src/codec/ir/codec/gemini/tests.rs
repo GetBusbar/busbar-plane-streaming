@@ -167,7 +167,6 @@ fn transcription_audio_and_unknown_frames_meter_nothing() {
         json!({ "serverContent": { "inputTranscription": { "text": "hi" } } }),
         json!({ "serverContent": { "interrupted": true } }),
         json!({ "setupComplete": {} }),
-        json!({ "setupComplete": {}, "usageMetadata": { "promptTokenCount": 5 } }),
         json!({ "toolCallCancellation": { "ids": ["fc_1"] } }),
         json!({ "goAway": { "timeLeft": "10s" } }),
     ] {
@@ -223,9 +222,9 @@ fn usage_metadata_extracts_split_token_classes() {
     assert_eq!(u.cached, 5);
 }
 
-/// Top-level `usageMetadata` riding on a content frame is billed.
+/// Top-level `usageMetadata` can accompany a message type, including setup completion.
 #[test]
-fn usage_metadata_riding_on_a_content_frame_is_billed() {
+fn usage_metadata_alongside_a_message_type_is_metered() {
     let usage = json!({
         "promptTokenCount": 95,
         "responseTokenCount": 50,
@@ -245,9 +244,11 @@ fn usage_metadata_riding_on_a_content_frame_is_billed() {
             "toolCall": { "functionCalls": [ { "id": "fc_1", "name": "f", "args": {} } ] },
             "usageMetadata": usage
         }),
+        json!({ "setupComplete": {}, "usageMetadata": usage }),
+        json!({ "setup_complete": {}, "usage_metadata": usage }),
     ];
     // The frame that ends the turn says so after its report: the report is that turn's last.
-    for (src, (opened, ended)) in frames.into_iter().zip([(0, 1), (1, 0)]) {
+    for (src, (opened, ended)) in frames.into_iter().zip([(0, 1), (1, 0), (0, 0), (0, 0)]) {
         let ir = down(&src);
         let usages: Vec<&IrDuplexUsage> = ir
             .iter()
