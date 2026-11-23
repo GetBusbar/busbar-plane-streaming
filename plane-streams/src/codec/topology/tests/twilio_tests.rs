@@ -376,7 +376,7 @@ fn audit_twilio_owned_decode_and_item_paths_enforce_node_budget() {
 /// for every audio a far end sends.
 #[test]
 fn the_written_envelopes_are_the_templates_bytes() {
-    use crate::codec::ir::codec::wire;
+    use crate::codec::ir::codec::openai_wire::INPUT_AUDIO_APPEND;
     use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
 
     for sid in [
@@ -433,8 +433,7 @@ fn the_written_envelopes_are_the_templates_bytes() {
             &append.0[..],
             format!(
                 r#"{{"type":"{}","audio":"{}"}}"#,
-                wire::INPUT_AUDIO_APPEND,
-                "AQID"
+                INPUT_AUDIO_APPEND, "AQID"
             )
             .as_bytes()
         );

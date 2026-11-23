@@ -14,7 +14,7 @@ use crate::media::{base64_decode, base64_encode};
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::codec::ir::codec::peek::{base64_len, Head, Lite};
-use crate::codec::ir::codec::{wire, WireEvent};
+use crate::codec::ir::codec::{openai_wire::INPUT_AUDIO_APPEND, WireEvent};
 use crate::codec::ir::media::AudioFormat;
 use crate::playback::{Cut, Mark, Playback, PlaybackLimit};
 use crate::session_unit::Carry;
@@ -607,7 +607,7 @@ impl TwilioBridge {
         const HEAD: &[u8] = br#"{"type":""#;
         const MIDDLE: &[u8] = br#"","audio":""#;
         const TAIL: &[u8] = br#""}"#;
-        let kind = wire::INPUT_AUDIO_APPEND.as_bytes();
+        let kind = INPUT_AUDIO_APPEND.as_bytes();
         self.out
             .reserve(HEAD.len() + kind.len() + MIDDLE.len() + audio.len() + TAIL.len());
         self.out.put_slice(HEAD);

@@ -1,3 +1,4 @@
+codec/topology/twilio.rs	use crate::codec::ir::codec::{openai_wire::INPUT_AUDIO_APPEND, WireEvent};
 config.rs	{SESSION_CEILING_SECS} s (the longest session OpenAI Realtime allows)"
 door.rs	Door::Gemini => "/v1/realtime/gemini/{call_id}",
 door.rs	Door::Gemini => GEMINI_SOCKET_PATH,
@@ -35,6 +36,7 @@ session_pump.rs	Some(Door::Gemini) => GeminiLiveCodec
 session_pump.rs	Some(Door::Realtime | Door::Sideband | Door::Sdp) => OpenAiRealtimeCodec
 session_pump.rs	Some(Door::Twilio | Door::Mint) => None,
 session_pump.rs	use crate::codec::ir::codec::{gemini::GeminiLiveCodec, OpenAiRealtimeCodec};
+session_unit.rs	== Some(crate::codec::ir::codec::openai_wire::RATE_LIMITS_UPDATED)
 session_unit.rs	if let (Some(told), None) = (told, &self.twilio) {
 session_unit.rs	let Some(bridge) = self.twilio.as_mut() else {
 session_unit.rs	let mut session = Self::open(codec, locked, door == Door::Twilio);
@@ -48,4 +50,4 @@ splice.rs	config::gemini_locked_frame_into(locked, (&mut *out).writer())?;
 splice.rs	impl LockedKeys for GeminiLiveCodec {
 splice.rs	impl LockedKeys for OpenAiRealtimeCodec {
 splice.rs	use crate::codec::ir::codec::gemini::GeminiLiveCodec;
-splice.rs	use crate::codec::ir::codec::{wire, OpenAiRealtimeCodec};
+splice.rs	use crate::codec::ir::codec::{openai_wire::ITEM_TRUNCATE, OpenAiRealtimeCodec};

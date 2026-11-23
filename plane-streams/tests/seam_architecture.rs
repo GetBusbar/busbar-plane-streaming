@@ -134,3 +134,17 @@ fn example() {
     foreign_paths(source.parse().unwrap(), own, false, &mut lines);
     assert_eq!(lines, BTreeSet::from([3, 6, 8]));
 }
+
+#[test]
+fn gemini_can_reference_its_own_wire_module() {
+    let own = dialect("codec/ir/codec/gemini/mod.rs").expect("production Gemini codec");
+    let source = r#"use super::openai_wire as foreign;
+use crate::codec::ir::codec::{openai_wire::RESPONSE_DONE, DuplexReader};
+fn example() {
+    crate::codec::ir::codec::openai_wire::RESPONSE_DONE;
+    self::wire::USAGE_METADATA;
+}"#;
+    let mut lines = BTreeSet::new();
+    foreign_paths(source.parse().unwrap(), own, false, &mut lines);
+    assert_eq!(lines, BTreeSet::from([1, 2, 4]));
+}
