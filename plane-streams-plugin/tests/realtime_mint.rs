@@ -101,17 +101,21 @@ impl Output {
 #[test]
 fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     // Provider expiry is at 120 seconds. Exercise core expiry on each side of it.
-    for (host_expiry, public_expiry) in [(110, 110), (130, 120)] {
-        assert_upstream_mint(host_expiry, public_expiry);
+    for (requested_ttl, host_expiry, public_expiry) in
+        [(600, 110, 110), (600, 130, 120), (60, 60, 60)]
+    {
+        assert_upstream_mint(requested_ttl, host_expiry, public_expiry);
     }
 }
 
-fn assert_upstream_mint(host_expiry: u64, public_expiry: u64) {
+fn assert_upstream_mint(requested_ttl: u64, host_expiry: u64, public_expiry: u64) {
     let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
     let port = harness.open_plane("realtime", SETTINGS).expect("open");
     let mut output = Output::default();
+    let body = serde_json::to_vec(&serde_json::json!({"expires_after":{"seconds":requested_ttl}}))
+        .unwrap();
     let mut session = port
-        .request(&request(Door::Mint, &[]), b"{}", &mut |o| output.take(o))
+        .request(&request(Door::Mint, &[]), &body, &mut |o| output.take(o))
         .expect("request");
     assert!(!output.forward);
     assert_eq!(output.issues, 0);
@@ -148,6 +152,7 @@ fn assert_upstream_mint(host_expiry: u64, public_expiry: u64) {
     assert_eq!(output.outbound, Some(p::OUTBOUND_DEFAULT));
     let sent: serde_json::Value = serde_json::from_slice(&output.up_body).expect("mint request");
     assert_eq!(sent["session"]["model"], "gpt-realtime");
+    assert_eq!(sent["expires_after"]["seconds"], requested_ttl);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
@@ -192,6 +197,9 @@ fn assert_upstream_mint(host_expiry: u64, public_expiry: u64) {
     .expect("end");
     assert_eq!(output.issues, 1);
     assert!(output.ttl > 0 && output.ttl <= 120);
+    if requested_ttl == 60 {
+        assert_eq!(output.ttl, requested_ttl);
+    }
     assert!(
         output.body.is_empty(),
         "provider secret must not be forwarded"
@@ -273,6 +281,12 @@ fn assert_upstream_mint(host_expiry: u64, public_expiry: u64) {
     assert!(form.contains(r#""model":"gpt-realtime""#), "{form}");
     assert!(redemption.body.is_empty());
     port.end(call, &mut |_| {}).expect("end call");
+
+    let mut expired = record.clone();
+    expired["expires_at"] = 0.into();
+    let expired = serde_json::to_vec(&expired).unwrap();
+    let result = port.request(&request(Door::Sdp, &expired), b"v=0\r\n", &mut |_| {});
+    assert!(matches!(result, Err(PortError::Refused { code, .. }) if code == refused::R_EXPIRED));
 
     // The unmodified record redeemed above. Change only its version.
     record["version"] = 99.into();
