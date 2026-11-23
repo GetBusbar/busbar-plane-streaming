@@ -248,7 +248,23 @@ fn redeemed_calls_retain_the_minted_member_and_history_policy_after_a_refresh() 
     fields.remove("context_window_tokens");
     let (base, grant) = session_base(&serde_json::to_vec(&old).unwrap(), &refreshed.session)
         .expect("previous version-two record");
-    assert!(grant.expect("provider grant").member.is_none());
+    let mut grant = grant.expect("provider grant");
+    assert!(grant.member.is_none());
+    let mut identity = Reply::new();
+    identity
+        .put_pair(gt::ID_CLAIM, "scope", b"streams:voice-eu")
+        .unwrap();
+    restore_ticket_member(&mut grant, identity.as_bytes()).expect("verified ticket scope");
+    let mut forward = Reply::new();
+    forward_call(&mut forward, grant.member.as_deref()).unwrap();
+    let want = recs(&forward);
+    assert_eq!(want[0].tag, t::FORWARD);
+    assert_eq!(want[1].tag, gt::FACT_TEXT);
+    let (head, value) = want[1]
+        .pod_tail::<busbar_plugin_abi::records::FactTextRec>()
+        .unwrap();
+    assert_eq!(head.key, p::W_MODEL);
+    assert_eq!(value, b"voice-eu");
     let rebound = admit_lock(Door::Sdp, &refreshed, base).expect("admitted");
     assert_eq!(rebound.context_window_tokens, Some(1024));
     assert_eq!(rebound.max_output_tokens, Some(MaxOutputTokens::Limit(128)));
