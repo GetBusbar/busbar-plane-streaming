@@ -74,7 +74,7 @@ fn the_describe_lists_exactly_the_two_far_end_dialect_words() {
         [OPENAI_REALTIME, GEMINI_LIVE, TWILIO_MEDIA_STREAMS],
         ["openai_realtime", "gemini_live", "twilio_media_streams"]
     );
-    let rows: Vec<&str> = DIALECT_AUTH.iter().map(|(word, _)| *word).collect();
+    let rows: Vec<&str> = PROTOCOL_AUTH.iter().map(|(word, _, _)| *word).collect();
     assert_eq!(rows, [OPENAI_REALTIME, GEMINI_LIVE]);
 }
 
