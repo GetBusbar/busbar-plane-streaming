@@ -11,7 +11,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::Serialize;
 
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
-use crate::codec::ir::codec::{wire, OpenAiRealtimeCodec};
+use crate::codec::ir::codec::{openai_wire::ITEM_TRUNCATE, OpenAiRealtimeCodec};
 use crate::codec::ir::config::{self, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
 
@@ -280,7 +280,7 @@ impl LockedKeys for OpenAiRealtimeCodec {
         serde_json::to_writer(
             (&mut *out).writer(),
             &TruncateEvent {
-                kind: wire::ITEM_TRUNCATE,
+                kind: ITEM_TRUNCATE,
                 item_id,
                 content_index: 0,
                 audio_end_ms,
