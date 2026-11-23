@@ -141,6 +141,14 @@ fn model_audio(item: &str, bytes: usize) -> Vec<u8> {
         "item_id":item,"output_index":0,"content_index":0}))
 }
 
+/// The provider finished generating a model item's audio content.
+fn model_audio_done(kind: &str, item: &str, content_index: u64) -> Vec<u8> {
+    json(
+        serde_json::json!({"type":kind,"response_id":"r1","item_id":item,
+        "output_index":0,"content_index":content_index}),
+    )
+}
+
 /// The far end heard the caller start to speak.
 fn speech_started() -> Vec<u8> {
     json(
@@ -267,6 +275,64 @@ fn a_barge_in_after_the_whole_item_played_truncates_nothing() {
         barge.to_far_end.is_empty(),
         "the caller heard all of the item: nothing is truncated"
     );
+    let completed = model_audio_done("response.output_audio.done", "it3", 0);
+    assert_eq!(s.from_far_end(&completed), Plan::default());
+}
+
+#[test]
+fn a_fully_played_item_is_truncated_on_audio_done_if_later_audio_was_suppressed() {
+    for kind in ["response.output_audio.done", "response.audio.done"] {
+        let mut s = telephony();
+        let _ = s.from_caller(&start("audio/x-mulaw"));
+        let first = s.from_far_end(&model_audio("it1", 160));
+        let heard = s.from_far_end(&model_audio("it1", 80));
+        assert_eq!(
+            s.from_caller(&echo_of(&heard.to_caller[1])),
+            Plan::default()
+        );
+
+        for _ in 0..2 {
+            let barge = s.from_far_end(&speech_started());
+            assert_eq!(
+                values(&barge.to_caller),
+                [serde_json::json!({"event":"clear","streamSid":"MZ1"})]
+            );
+            assert!(barge.to_far_end.is_empty());
+        }
+
+        assert_eq!(
+            s.from_caller(&echo_of(&first.to_caller[1])),
+            Plan::default()
+        );
+        for bytes in [0, 160, 80] {
+            assert_eq!(s.from_far_end(&model_audio("it1", bytes)), Plan::default());
+        }
+        assert_eq!(
+            s.from_far_end(&model_audio_done(kind, "other", 0)),
+            Plan::default()
+        );
+        assert_eq!(
+            s.from_far_end(&model_audio_done(kind, "it1", 1)),
+            Plan::default()
+        );
+
+        let completed = model_audio_done(kind, "it1", 0);
+        let plan = s.from_far_end(&completed);
+        assert!(plan.to_caller.is_empty());
+        assert_eq!(
+            values(&plan.to_far_end),
+            [serde_json::json!({
+                "type":"conversation.item.truncate","item_id":"it1",
+                "content_index":0,"audio_end_ms":30
+            })]
+        );
+        assert_eq!(s.from_far_end(&completed), Plan::default());
+
+        let next = s.from_far_end(&model_audio("it2", 80));
+        assert_eq!(next.to_caller.len(), 2);
+        assert!(next.to_far_end.is_empty());
+        assert_eq!(s.from_far_end(&completed), Plan::default());
+    }
 }
 
 /// The truncate is written in the far end's dialect: a far end whose dialect has no way to cut an
