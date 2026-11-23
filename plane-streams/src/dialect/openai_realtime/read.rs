@@ -633,7 +633,7 @@ impl<'f> SessionReader<'f> {
                         for entry in *entries {
                             modalities.push(text(entry)?);
                         }
-                        Some(&*modalities.into_bump_slice())
+                        Some(modalities.into_bump_slice())
                     })?
                 }
                 "tools" => self.patch.tools = supplied(field, || self.tools(span, field))?,
@@ -709,19 +709,22 @@ impl<'f> SessionReader<'f> {
         value: &'f Lite<'f>,
         path: &'f [PathPart<'f>],
     ) -> Option<AudioFormat<'f>> {
-        let (encoding, rate) = match string(value, "type")? {
-            "audio/pcm" => ("pcm_s16le", 24_000),
-            "audio/pcmu" => ("g711_ulaw", 8_000),
-            "audio/pcma" => ("g711_alaw", 8_000),
+        let format = match string(value, "type")? {
+            "audio/pcm" => super::PCM,
+            "audio/pcmu" => super::PCMU,
+            "audio/pcma" => super::PCMA,
             _ => return None,
         };
-        // A format object can omit its implied rate. Keep that wire distinction.
-        self.paths.push(path);
+        // Only PCM declares a rate. Remember whether that optional member
+        // was supplied so a synthesized PCM format can still state its rate.
+        if format == super::PCM {
+            self.paths.push(path);
+        }
         members(frame, value, |name, field, span| {
             match name {
                 "type" => {}
-                "rate" => {
-                    if field.as_number()?.0? != u64::from(rate) {
+                "rate" if format == super::PCM => {
+                    if field.as_number()?.0? != u64::from(format.rate) {
                         return None;
                     }
                     self.paths
@@ -731,11 +734,7 @@ impl<'f> SessionReader<'f> {
             }
             Some(())
         })?;
-        Some(AudioFormat {
-            encoding,
-            rate,
-            channels: 1,
-        })
+        Some(format)
     }
 
     fn tools(&mut self, frame: &'f [u8], value: &'f Lite<'f>) -> Option<&'f [ToolDeclaration<'f>]> {
@@ -746,11 +745,19 @@ impl<'f> SessionReader<'f> {
         let mut tools = ArenaVec::new_in(self.arena);
         for (index, entry) in entries.iter().enumerate() {
             let span = spans.next()?;
-            let Lite::Obj(_) = entry else { return None };
+            let Lite::Obj(fields) = entry else {
+                return None;
+            };
+            if !span.starts_with(b"{") {
+                return None;
+            }
             let kind = optional_string(entry, "type")?;
-            let name = optional_string(entry, "name")?;
-            let declaration = match (kind, name) {
-                (Some("function") | None, Some(name)) => {
+            let name = match kind {
+                Some("function") | None => optional_string(entry, "name")?,
+                _ => None,
+            };
+            let declaration = match name {
+                Some(name) => {
                     let path = self.arena.alloc_slice_copy(&[
                         PathPart::Member("session"),
                         PathPart::Member("tools"),
@@ -780,7 +787,12 @@ impl<'f> SessionReader<'f> {
                     })?;
                     ToolDeclaration::Function(tool)
                 }
-                _ => ToolDeclaration::Native(RawJson(span)),
+                None => {
+                    for (name, _) in *fields {
+                        entry.only(name).ok()?;
+                    }
+                    ToolDeclaration::Native(RawJson(span))
+                }
             };
             tools.push(declaration);
         }
