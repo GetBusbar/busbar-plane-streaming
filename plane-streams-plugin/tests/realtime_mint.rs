@@ -498,3 +498,31 @@ fn denied_grants_and_failed_provider_mints_issue_no_ticket() {
         port.end(session, &mut |_| {}).expect("end");
     }
 }
+
+#[test]
+fn granted_mint_validates_the_requested_session_before_forwarding() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("realtime", SETTINGS).expect("open");
+    let mut output = Output::default();
+    let mut session = port
+        .request(
+            &request(Door::Mint, &[]),
+            br#"{"session":{"model":"different-member"}}"#,
+            &mut |o| output.take(o),
+        )
+        .expect("open pending grant");
+    assert!(output.status.is_none());
+    port.piece(
+        &mut session,
+        p::FROM_CORE,
+        0,
+        p::P_ENTITLE,
+        entitled(1).as_bytes(),
+        &mut |o| output.take(o),
+    )
+    .expect("handle authorized request");
+    assert_eq!(output.status, Some(400));
+    assert!(!output.forward);
+    assert_eq!(output.issues, 0);
+    port.end(session, &mut |_| {}).expect("end");
+}
