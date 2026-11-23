@@ -42,19 +42,25 @@ use event::{Down, Up};
 use serde_json::{json, Value};
 
 fn roundtrip(value: &Value, up: bool) {
-    let bytes = serde_json::to_vec(value).unwrap();
+    roundtrip_bytes(&serde_json::to_vec(value).unwrap(), up);
+}
+
+fn roundtrip_bytes(bytes: &[u8], up: bool) {
     let arena = Bump::new();
     let mut output = bytes::BytesMut::new();
     if up {
-        let mut frame = gemini_live::read::up(&bytes, &arena).expect("modeled caller frame");
+        let mut frame = gemini_live::read::up(bytes, &arena).expect("modeled caller frame");
         frame.event.origin.bytes = &[];
         gemini_live::write::up(&frame, &mut output).unwrap();
     } else {
-        let mut frame = gemini_live::read::down(&bytes, &arena).expect("modeled server frame");
+        let mut frame = gemini_live::read::down(bytes, &arena).expect("modeled server frame");
         frame.event.origin.bytes = &[];
         gemini_live::write::down(&frame, &mut output).unwrap();
     }
-    assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), *value);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output).unwrap(),
+        serde_json::from_slice::<Value>(bytes).unwrap()
+    );
 }
 
 #[test]
@@ -64,11 +70,12 @@ fn gemini_corpus_reconstructs_without_origin() {
     for file in std::fs::read_dir(dir).unwrap() {
         let path = file.unwrap().path();
         if path.extension().is_some_and(|ext| ext == "json") {
-            let value: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
             let up = ["setup", "clientContent", "realtimeInput", "toolResponse"]
                 .iter()
                 .any(|key| value.get(key).is_some());
-            roundtrip(&value, up);
+            roundtrip_bytes(&bytes, up);
         }
     }
     let session: Value = serde_json::from_str(include_str!(
@@ -348,7 +355,9 @@ fn staged_gemini_usage_accepts_only_counts_that_fit_the_wire_type() {
     let arena = Bump::new();
     for metadata in [
         json!({"responseTokenCount":2147483648u64}),
+        json!({"response_token_count":2147483648u64}),
         json!({"promptTokensDetails":[{"modality":"AUDIO", "tokenCount":2147483648u64}]}),
+        json!({"prompt_tokens_details":[{"modality":"AUDIO", "token_count":2147483648u64}]}),
     ] {
         let frame = serde_json::to_vec(&json!({"usageMetadata":metadata})).unwrap();
         assert!(gemini_live::read::down(&frame, &arena).is_none());
@@ -358,4 +367,333 @@ fn staged_gemini_usage_accepts_only_counts_that_fit_the_wire_type() {
     assert!(
         matches!(read.event.kind, Down::Batch([Down::Usage(u)]) if u.text_out == i32::MAX as u64)
     );
+}
+
+#[test]
+fn gemini_proto_names_project_the_last_spelling_and_keep_wire_order() {
+    let arena = Bump::new();
+    let source = br#"{"serverContent":{"interrupted":true},"usage_metadata":{"promptTokenCount":1,"prompt_token_count":7,"tool_use_prompt_token_count":3,"thoughts_token_count":2,"response_token_count":4,"prompt_tokens_details":[{"modality":"AUDIO","token_count":3}],"tool_use_prompt_tokens_details":[{"modality":"VIDEO","token_count":3}],"response_tokens_details":[{"modality":"AUDIO","token_count":2}],"cached_content_token_count":1},"server_content":{"model_turn":{"parts":[{"inline_data":{"mime_type":"image/jpeg","data":"AA=="}}]},"turn_complete":true}}"#;
+    let frame = gemini_live::read::down(source, &arena).unwrap();
+    let Down::Batch([Down::Usage(u), Down::ItemAdded(item), Down::TurnComplete]) = frame.event.kind
+    else {
+        panic!("expected usage followed by the selected server content")
+    };
+    assert_eq!(
+        (
+            u.text_in,
+            u.audio_in,
+            u.video_in,
+            u.text_out,
+            u.audio_out,
+            u.cached
+        ),
+        (4, 3, 3, 4, 2, 1)
+    );
+    assert!(matches!(item.parts, [event::Part::Media(blob)] if blob.mime_type == "image/jpeg"));
+    roundtrip_bytes(source, false);
+
+    let source = br#"{"client_content":{"turns":[{"parts":[{"function_call":{"id":"a","args":{"go_away":9}}}]}],"turn_complete":true},"realtime_input":{"media_chunks":[{"mime_type":"audio/pcm;rate=16000","data":"AAA="}],"audio_stream_end":true}}"#;
+    let frame = gemini_live::read::up(source, &arena).unwrap();
+    let Up::Batch([Up::Item(item), Up::Respond(_), Up::Audio(_), Up::AudioStreamEnd]) =
+        frame.event.kind
+    else {
+        panic!("expected typed client events")
+    };
+    assert!(
+        matches!(item.parts,[event::Part::ToolCall(call)] if call.structured_arguments == Some(event::RawJson(br#"{"go_away":9}"#)))
+    );
+    roundtrip_bytes(source, true);
+}
+
+#[test]
+fn gemini_instruction_paragraphs_keep_vendor_members_and_embedded_breaks() {
+    let source = br#"{"setup":{"system_instruction":{"parts":[{"text":"a\n\nb","note":1},{"unrelated":2},{"text":"c","other":3}],"role":"system"}}}"#;
+    let arena = Bump::new();
+    let mut frame = gemini_live::read::up(source, &arena).unwrap();
+    let Up::Batch([Up::Configure(patch)]) = &frame.event.kind else {
+        panic!("expected settings")
+    };
+    assert_eq!(patch.instructions, event::Field::Value("a\n\nb\n\nc"));
+    frame.event.origin.bytes = &[];
+    let mut output = bytes::BytesMut::new();
+    gemini_live::write::up(&frame, &mut output).unwrap();
+    assert_eq!(&output[..], source);
+    let replacement = br#"{"setup":{"systemInstruction":{"parts":[{"text":"first\n\nlast"}]}}}"#;
+    frame.event.kind = gemini_live::read::up(replacement, &arena)
+        .unwrap()
+        .event
+        .kind;
+    output.clear();
+    gemini_live::write::up(&frame, &mut output).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output).unwrap(),
+        json!({"setup":{"system_instruction":{"parts":[{"text":"first","note":1},{"unrelated":2},{"text":"last","other":3}],"role":"system"}}})
+    );
+    output.clear();
+    output.extend_from_slice(b"prefix");
+    for source in [
+        br#"{"setup":{"systemInstruction":{"parts":[{"text":"only"}]}}}"#.as_slice(),
+        br#"{"setup":{"systemInstruction":{"parts":[{"text":"a\n\nb\n\nchanged"}]}}}"#,
+    ] {
+        frame.event.kind = gemini_live::read::up(source, &arena).unwrap().event.kind;
+        assert!(gemini_live::write::up(&frame, &mut output).is_err());
+        assert_eq!(&output[..], b"prefix");
+    }
+}
+
+#[test]
+fn gemini_usage_edits_update_native_scalars_preserving_aliases_and_extensions() {
+    let arena = Bump::new();
+    let source = br#"{"server_content":{"turn_complete":true},"usage_metadata":{"promptTokenCount":1,"prompt_token_count":7,"response_token_count":3,"total_token_count":10,"cached_content_token_count":1,"future":{"x":3}}}"#;
+    let mut frame = gemini_live::read::down(source, &arena).unwrap();
+    let Down::Batch([Down::TurnComplete, Down::Usage(original)]) = frame.event.kind else {
+        panic!("expected final turn and usage")
+    };
+    let mut usage = *original;
+    usage.text_in = 8;
+    usage.cached = 2;
+    frame.event.kind =
+        Down::Batch(arena.alloc_slice_fill_iter([Down::TurnComplete, Down::Usage(usage)]));
+    frame.event.origin.bytes = &[];
+    let mut output = bytes::BytesMut::new();
+    gemini_live::write::down(&frame, &mut output).unwrap();
+    assert_eq!(&output[..],br#"{"server_content":{"turn_complete":true},"usage_metadata":{"promptTokenCount":1,"prompt_token_count":8,"response_token_count":3,"total_token_count":11,"cached_content_token_count":2,"future":{"x":3}}}"#);
+    let next = gemini_live::read::down(&output, &arena).unwrap();
+    assert!(
+        matches!(next.event.kind,Down::Batch([Down::TurnComplete, Down::Usage(u)]) if *u == usage)
+    );
+}
+
+#[test]
+fn gemini_total_alone_can_carry_a_replacement_residual() {
+    let arena = Bump::new();
+    let mut frame = gemini_live::read::down(
+        br#"{"usageMetadata":{"totalTokenCount":7,"responseTokenCount":2}}"#,
+        &arena,
+    )
+    .unwrap();
+    let Down::Batch([Down::Usage(u)]) = frame.event.kind else {
+        panic!("expected usage")
+    };
+    assert_eq!(u.text_in, 5);
+    let mut edited = *u;
+    edited.text_in = 8;
+    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    let mut output = bytes::BytesMut::new();
+    gemini_live::write::down(&frame, &mut output).unwrap();
+    assert_eq!(
+        &output[..],
+        br#"{"usageMetadata":{"totalTokenCount":10,"responseTokenCount":2}}"#
+    );
+}
+
+#[test]
+fn gemini_refuses_underdetermined_or_missing_usage_without_partial_output() {
+    let arena = Bump::new();
+    let archived =
+        include_bytes!("../../testing/voice-conformance/fixtures/gemini/usageMetadata.json");
+    let mut frame = gemini_live::read::down(archived, &arena).unwrap();
+    let Down::Batch([Down::Usage(u)]) = frame.event.kind else {
+        panic!("expected archived usage")
+    };
+    assert_eq!((u.text_in, u.audio_in, u.audio_out), (40, 100, 80));
+    let mut edited = *u;
+    edited.audio_in += 1;
+    let mut output = bytes::BytesMut::from(&b"prefix"[..]);
+    for events in [
+        &*arena.alloc_slice_fill_iter([Down::Usage(edited)]),
+        &*arena.alloc_slice_fill_iter([Down::Native("changed")]),
+        &[],
+    ] {
+        frame.event.kind = Down::Batch(events);
+        assert!(gemini_live::write::down(&frame, &mut output).is_err());
+        assert_eq!(&output[..], b"prefix");
+    }
+    for source in [
+        br#"{"usageMetadata":null,"usage_metadata":{}}"#.as_slice(),
+        br#"{"usageMetadata":{"promptTokenCount":null,"prompt_token_count":7}}"#,
+    ] {
+        assert!(gemini_live::read::down(source, &arena).is_none());
+    }
+    let mut empty =
+        gemini_live::read::down(br#"{"usage_metadata":{"vendor":true}}"#, &arena).unwrap();
+    empty.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    assert!(gemini_live::write::down(&empty, &mut output).is_err());
+    assert_eq!(&output[..], b"prefix");
+}
+
+#[test]
+fn gemini_usage_layout_keeps_nested_extensions_at_their_wire_paths() {
+    use event::PathPart::{Index, Member};
+    let arena = Bump::new();
+    let source = br#"{"usage_metadata":{"prompt_tokens_details":[{"modality":"AUDIO","token_count":3,"extra":{"original":true}}],"future":1}}"#;
+    let frame = gemini_live::read::down(source, &arena).unwrap();
+    assert!(frame
+        .event
+        .unmodeled
+        .iter()
+        .any(|member| member.name == "extra"
+            && member.path
+                == [
+                    Member("usage_metadata"),
+                    Member("prompt_tokens_details"),
+                    Index(0)
+                ]
+            && member.value.0 == br#"{"original":true}"#));
+    assert!(frame
+        .event
+        .unmodeled
+        .iter()
+        .any(|member| member.name == "future" && member.path == [Member("usage_metadata")]));
+    roundtrip_bytes(source, false);
+}
+
+#[test]
+fn gemini_blob_string_aliases_validate_every_occurrence() {
+    let arena = Bump::new();
+    for fields in [
+        r#""mime_type":null,"mimeType":"audio/pcm;rate=16000""#,
+        r#""mimeType":"image/jpeg","mime_type":null"#,
+        r#""mimeType":1,"mime_type":"image/jpeg""#,
+        r#""mime_type":"image/jpeg","data":null,"data":"AA==""#,
+    ] {
+        let source = format!(r#"{{"realtime_input":{{"media_chunks":[{{{fields}}}]}}}}"#);
+        assert!(gemini_live::read::up(source.as_bytes(), &arena).is_none());
+    }
+    let source = br#"{"realtime_input":{"media_chunks":[{"mimeType":"image/jpeg","mime_type":"audio/pcm;rate=16000","data":null}]}}"#;
+    let frame = gemini_live::read::up(source, &arena).unwrap();
+    assert!(
+        matches!(frame.event.kind, Up::Batch([Up::Audio(chunk)]) if chunk.format.rate == 16000)
+    );
+    roundtrip_bytes(source, true);
+}
+
+#[test]
+fn gemini_cache_edits_stay_within_the_native_prompt() {
+    let arena = Bump::new();
+    let source = br#"{"usage_metadata":{"prompt_token_count":5,"tool_use_prompt_token_count":10,"cached_content_token_count":2}}"#;
+    let mut frame = gemini_live::read::down(source, &arena).unwrap();
+    let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
+        panic!("expected usage")
+    };
+    assert_eq!(original.text_in, 15);
+    let mut edited = *original;
+    edited.cached = 6;
+    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    let mut output = bytes::BytesMut::from(&b"prefix"[..]);
+    assert!(gemini_live::write::down(&frame, &mut output).is_err());
+    assert_eq!(&output[..], b"prefix");
+
+    edited.cached = 5;
+    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    output.clear();
+    gemini_live::write::down(&frame, &mut output).unwrap();
+    assert_eq!(&output[..], br#"{"usage_metadata":{"prompt_token_count":5,"tool_use_prompt_token_count":10,"cached_content_token_count":5}}"#);
+
+    // A prompt-only edit can also make the retained cache impossible.
+    let source = br#"{"usageMetadata":{"promptTokenCount":5,"cachedContentTokenCount":4}}"#;
+    let mut frame = gemini_live::read::down(source, &arena).unwrap();
+    let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
+        panic!("expected usage")
+    };
+    let mut edited = *original;
+    edited.text_in = 3;
+    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    output.clear();
+    assert!(gemini_live::write::down(&frame, &mut output).is_err());
+    assert!(output.is_empty());
+    edited.cached = 3;
+    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    gemini_live::write::down(&frame, &mut output).unwrap();
+    assert_eq!(
+        &output[..],
+        br#"{"usageMetadata":{"promptTokenCount":3,"cachedContentTokenCount":3}}"#
+    );
+}
+
+#[test]
+fn gemini_cache_bounds_in_partial_native_reports() {
+    // Each pair exercises a representable scalar replacement and a refusal that
+    // would overstate cache capacity or strand retained cached modality tokens.
+    for (metadata, field, allowed, denied) in [
+        (
+            json!({"promptTokenCount":5,"cache_tokens_details":[{"token_count":3,"extra":true},{"tokenCount":1}]}),
+            "promptTokenCount",
+            4,
+            3,
+        ),
+        (
+            json!({"prompt_tokens_details":[{"token_count":5}],"toolUsePromptTokenCount":5,"cachedContentTokenCount":2}),
+            "cachedContentTokenCount",
+            5,
+            7,
+        ),
+        (
+            json!({"totalTokenCount":20,"responseTokenCount":6,"tool_use_prompt_tokens_details":[{"token_count":8}],"cachedContentTokenCount":2}),
+            "cachedContentTokenCount",
+            6,
+            7,
+        ),
+        (
+            json!({"totalTokenCount":20,"responseTokenCount":6,"toolUsePromptTokenCount":8,"promptTokensDetails":[{"tokenCount":3}],"cachedContentTokenCount":2}),
+            "cachedContentTokenCount",
+            3,
+            4,
+        ),
+        (
+            json!({"toolUsePromptTokenCount":5,"cachedContentTokenCount":2}),
+            "cachedContentTokenCount",
+            1,
+            3,
+        ),
+    ] {
+        let source = json!({"usageMetadata": metadata});
+        let bytes = serde_json::to_vec(&source).unwrap();
+        let arena = Bump::new();
+        let mut frame = gemini_live::read::down(&bytes, &arena).unwrap();
+        let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
+            panic!("expected usage")
+        };
+        let mut usage = *original;
+        frame.event.origin.bytes = &[];
+        for n in [denied, allowed] {
+            if field == "promptTokenCount" {
+                usage.text_in = n;
+            } else {
+                usage.cached = n;
+            }
+            frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(usage)]));
+            let mut output = bytes::BytesMut::from(&b"prefix"[..]);
+            let result = gemini_live::write::down(&frame, &mut output);
+            if n == denied {
+                assert!(result.is_err(), "{source}");
+                assert_eq!(&output[..], b"prefix");
+            } else {
+                result.unwrap();
+                let mut expected = source.clone();
+                expected["usageMetadata"][field] = json!(n);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&output[6..]).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gemini_unreadable_retained_cache_only_restricts_mutations() {
+    let source = br#"{"usageMetadata":{"promptTokenCount":5,"cacheTokensDetails":[{"modality":"TEXT","tokenCount":"future"}]}}"#;
+    roundtrip_bytes(source, false);
+    let arena = Bump::new();
+    let mut frame = gemini_live::read::down(source, &arena).unwrap();
+    let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
+        panic!("expected usage")
+    };
+    let mut edited = *original;
+    edited.text_in = 4;
+    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    let mut output = bytes::BytesMut::from(&b"prefix"[..]);
+    assert!(gemini_live::write::down(&frame, &mut output).is_err());
+    assert_eq!(&output[..], b"prefix");
 }
