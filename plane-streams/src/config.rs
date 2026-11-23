@@ -86,6 +86,13 @@ fn unknown_session_key(session: &serde_json::Value) -> Option<String> {
     if let Some(key) = session.keys().find(|k| !SESSION_KEYS.contains(&k.as_str())) {
         return Some(format!("session.{key}"));
     }
+    if let Some(key) = session
+        .get("voice")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|voice| voice.keys().find(|key| key.as_str() != "id"))
+    {
+        return Some(format!("session.voice.{key}"));
+    }
     let vad = session.get("turn_detection")?.as_object()?;
     let ty = vad.get("type")?.as_str()?;
     let (_, keys) = VAD_KEYS.iter().find(|(t, _)| *t == ty)?;
