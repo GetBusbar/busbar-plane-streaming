@@ -340,6 +340,8 @@ struct Mint {
     locked: SessionConfig,
     /// The member the ticket's call will be routed to, when the section names a model.
     entry: Option<String>,
+    /// Retained only until the member entitlement decision.
+    request: Option<reply::MintRequest>,
     /// The validated client lifetime, also enforced if the provider returns a longer expiry.
     ttl_s: u64,
     target: Option<reply::MintTarget>,
@@ -1150,28 +1152,34 @@ impl Streaming {
 
     fn open_mint(&self, body: &[u8], out: &mut Out<'_>) -> Result<Session, Fail> {
         let locked = admit_lock(Door::Mint, &self.cfg, self.cfg.session.clone())?;
-        let ttl_s = reply::mint_ttl(body, &locked)
+        let request = reply::MintRequest::parse(body)
             .map_err(|reason| Fail::refused_because(refused::R_INVALID, reason))?;
         let entry = self.cfg.session.model.clone();
-        match &entry {
-            // Nothing is dialled or issued until the caller's grant has been checked.
-            Some(entry) => ask_entitle(out, entry)?,
-            None => respond_json(
-                out,
-                reply::MINT_FAILED_STATUS,
-                &reply::mint_failed(reply::NO_SESSION_MEMBER_TEXT),
-            )?,
-        }
+        let stage = match &entry {
+            Some(entry) => {
+                ask_entitle(out, entry)?;
+                MintStage::Grant
+            }
+            None => {
+                respond_json(
+                    out,
+                    reply::MINT_FAILED_STATUS,
+                    &reply::mint_failed(reply::NO_SESSION_MEMBER_TEXT),
+                )?;
+                MintStage::Done
+            }
+        };
         Ok(Session {
             state: State::Mint(Box::new(Mint {
                 locked,
                 entry,
-                ttl_s,
+                ttl_s: request.ttl_s,
+                request: (stage == MintStage::Grant).then_some(request),
                 target: None,
                 status: 0,
                 remote: Vec::new(),
                 minted: None,
-                stage: MintStage::Grant,
+                stage,
             })),
         })
     }
@@ -1348,7 +1356,17 @@ impl Streaming {
         if from == p::FROM_CORE && flags & p::P_ENTITLE != 0 && m.stage == MintStage::Grant {
             let granted = first::<p::EntitleAns>(bytes, t::ENTITLE_ANS)
                 .is_some_and(|(ans, _)| ans.check == CHECK && ans.granted == 1);
+            let request = m.request.take().ok_or_else(internal)?;
             if granted {
+                if let Err(reason) = request.validate_session(&m.locked) {
+                    m.stage = MintStage::Done;
+                    respond_json(
+                        out,
+                        400,
+                        &reply::refusal_render(400, refused::R_INVALID, reason),
+                    )?;
+                    return Ok(());
+                }
                 m.stage = MintStage::Upstream;
                 out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
                 if let Some(entry) = &m.entry {
