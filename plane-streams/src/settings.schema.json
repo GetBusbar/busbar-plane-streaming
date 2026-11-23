@@ -22,7 +22,7 @@
           "description": "Legacy outer catalogue. Declare the streaming members used by session.model in streams.models."
         },
         "providers": {
-          "description": "Legacy outer provider catalogue retained by the host. The streaming section reads its own models map."
+          "description": "Legacy host-owned outer provider catalogue. The streaming section reads its own models map."
         },
         "public_url": {
           "anyOf": [
