@@ -42,7 +42,7 @@ tracing = { workspace = true }
 # The request-path maps' hasher (the fleet's shared alias): no SipHash per lookup.
 foldhash = { workspace = true }
 # THE FRAME READ'S ARENA (`codec::ir::codec::peek`): a meter read lays a frame's objects, arrays and
-# escaped strings out in one bump arena made for that read and released with it.
+# escaped strings out in a bump arena. Caller reads reuse a bounded chunk between frames.
 bumpalo = { workspace = true, features = ["collections"] }
 
 [dev-dependencies]
