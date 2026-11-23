@@ -261,15 +261,31 @@ fn a_second_start_does_not_rebind_the_calls_stream() {
 
 #[test]
 fn audit_carrier_diagnostics_escape_and_bound_input() {
-    let error = TwilioError::FormatMismatch {
-        encoding: format!("bad\n{}", "x".repeat(1000)),
+    let format = super::MediaFormat {
+        encoding: format!("bad\n{}", "é".repeat(1000)),
         sample_rate: 1,
         channels: 1,
     };
+    let error = assert_g711_ulaw(&format).expect_err("invalid audio format");
+    assert_eq!(
+        error,
+        TwilioError::FormatMismatch {
+            encoding: format.encoding.clone(),
+            sample_rate: format.sample_rate,
+            channels: format.channels,
+        }
+    );
+    let borrowed = super::FormatRefusal {
+        encoding: &format.encoding,
+        sample_rate: format.sample_rate,
+        channels: format.channels,
+    };
     let text = error.to_string();
+    assert_eq!(borrowed.to_string(), text);
     assert!(!text.contains('\n'));
     assert!(text.contains("\\n"));
-    assert!(text.len() < 200);
+    let prefix = format!(r"bad\n{}...", "é".repeat(60));
+    assert!(text.contains(prefix.as_str()));
 }
 
 #[test]
