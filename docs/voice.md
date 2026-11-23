@@ -69,11 +69,9 @@ The plane speaks three caller dialects:
 - **OpenAI Realtime**: a plain realtime socket, the browser's ephemeral secret, the SDP offer of a
   WebRTC call and its sideband socket.
 - **Gemini Live**: a native full-duplex WebSocket proxy.
-- **Twilio Media Streams**: telephony, bridged to OpenAI Realtime.
+- **Twilio Media Streams**: telephony, bridged to OpenAI Realtime or Gemini Live.
 
-It dials the member of `streams.models` the session names. The OpenAI Realtime and Twilio doors
-need a provider whose `protocol` is `openai_realtime`; the Gemini door needs `gemini_live`. A member
-whose provider speaks the other realtime dialect is refused at the door before any dial.
+The session dials its configured member in `streams.models`. Twilio can use either provider protocol. The native OpenAI Realtime and Gemini Live doors each dial their own protocol.
 
 ### Selecting a model for a call
 
@@ -83,7 +81,7 @@ For a support line, set `streams.session.model` to the name of a configured `str
 | --- | --- | --- |
 | OpenAI Realtime | Native | Refused |
 | Gemini Live | Refused | Native |
-| Twilio Media Streams | Media and playback bridge | Refused |
+| Twilio Media Streams | 8 kHz µ-law passthrough | 16 kHz PCM input, 24 kHz PCM output |
 
 The session configuration and usage have a plane-owned intermediate representation (IR). On the Twilio bridge, audio and playback acknowledgements have mappings. A keypad digit has no equivalent OpenAI Realtime event: the first such loss in a session produces a warning and an `AUDIT_DEGRADED` record with action `streams.request_unrepresentable` and detail `dtmf on openai_realtime`. A repeated digit does not produce another warning for that path. A missing dialect pairing is a refusal before dialing, never permission to drop an entire conversation.
 
@@ -101,8 +99,9 @@ invalid one) the plane is not given a base to claim and mounts nothing. `streams
 
 | Key | Type | Default | What it is |
 |---|---|---|---|
-| `models` | map | none | The plane's own members: each entry is one model (`provider`, optional `model` wire name, or an inline connection, in core's member grammar), served on this plane only. `session.model` must name one of them: a model declared only in another plane's block is refused at load, naming `streams.models`. |
-| `session` | object | the locked session defaults below | The session every live session opens with. It is the plane's flat session configuration with these keys only: `model`, `modalities`, `instructions`, `voice`, `input_audio_format`, `output_audio_format`, `turn_detection`, `tools`, `tool_choice`, `max_output_tokens`. The plane translates them into each provider's wire format. |
+| `models` | map | none | Streams entries, each naming a provider and optionally an `upstream_model`. Clients may select an entry by either name. |
+| `doors` | map | none | The default entry for each enabled door. Use `realtime`, `gemini`, `twilio` and `sdp`. The last controls client secrets, calls and sideband together. |
+| `session` | object | the locked session defaults below | The shared instructions, modalities, audio formats, turn detection, tools, tool choice and output limit. The optional `voice` map names one voice per served provider protocol. |
 | `session_max_secs` | integer (seconds) | 3600 (the plane ceiling) | Hard wall-clock ceiling of one session. Absent means the plane's own ceiling of 3600 s (`D_SESSION_CEILING_S`, the longest session OpenAI Realtime allows), which the engine enforces. A larger value, a negative one and `0` are refused. |
 | `context_window_tokens` | integer | `32768` | Context-window ceiling. |
 | `max_output_tokens` | integer | `4096` | Per-response output ceiling. Must be **below** `context_window_tokens`; `0` is refused. |
@@ -126,11 +125,13 @@ streams:
   models:
     my-realtime-model:
       provider: openai-rt           # a provider that speaks the realtime dialect
+      upstream_model: gpt-realtime
+  doors: {realtime: my-realtime-model, sdp: my-realtime-model}
   session:
-    model: my-realtime-model        # a member of `streams.models`
-    voice: marin
+    voice: {openai_realtime: marin}
     instructions: You are a support agent for Acme. Be concise.
     turn_detection:
+      type: server_vad
       threshold: 0.6
       prefix_padding_ms: 300
       silence_duration_ms: 400
@@ -152,8 +153,7 @@ tokens.
 `gemini` entries are not reachable from `streams:`; `twilio_media_streams` is a caller-side word,
 read on the telephony door and never dialled, so it is not a provider protocol and an entry stating
 it is refused), with its own `base_url` and its own outbound
-credential binding (`auth`): `streams.session.model` names a member of `streams.models`, and that
-member names the realtime provider entry.
+credential binding (`auth`). Each door selects an entry in `streams.models`, which names its provider.
 How the key is presented upstream is that binding's, not the plane's: OpenAI Realtime takes a
 bearer, and a Gemini Live provider's binding names the `x-goog-api-key` header.
 
@@ -176,9 +176,11 @@ request. Every door but the telephony door admits a credential holder, verified 
 every other plane uses; a token issued for a different resource is refused before any hook, lease or
 dial runs. The SDP door's holder may present the short-lived ticket core issued through the mint
 door: core issues it single-use, bound to the session's model (`streams:<model>`), keeps the locked
-session with it, and hands that session back to the plane with the call that presents it. The mint
-needs `streams.session.model` set: with no model there is nothing a ticket could be bound to, and
-the mint answers `502 mint_failed`. The telephony door's caller is a signed sender (below).
+session with it, and hands that session back to the plane with the call that presents it. The mint takes `session.model` from the request body or uses `doors.sdp`. A browser can post
+its ticket to `/v1/realtime/calls` without a model query. Key-authenticated offers and plain
+realtime sockets take an optional `?model=`. Unknown names return 400 and denied grants
+return 403. Gemini checks its caller’s `setup.model` against the entry already admitted for
+the door. A rejected first setup closes before the plane charges the session fee. The telephony door's caller is a signed sender (below).
 
 A key reaches this plane only through its `allowed_streams` grant, the plane's one grant kind, named
 from its root term `streams`: a list names the members the key may open sessions on, `["*"]` grants
@@ -239,21 +241,20 @@ Six doors, all behind the same audience and key check. The four socket doors are
 | `/v1/realtime/sideband/{call_id}` | GET (upgrade) | The browser session's control socket. It attaches only to a call the same caller's offer placed (otherwise `404`), inherits that call's lock and does not bill mirrored provider usage again. |
 | `/v1/realtime` | GET (upgrade) | Plain server-to-server OpenAI Realtime over a socket. |
 | `/v1/realtime/gemini/{call_id}` | GET (upgrade) | Gemini Live: a native full-duplex proxy, client socket on one side, the provider's on the other, Busbar metering and governing in the middle. Gemini has no mint or SDP concept, so it gains one route. |
-| `/twilio/{call_id}` | GET (upgrade) | Twilio Media Streams telephony, bridged to OpenAI Realtime. The session is locked to 8 kHz G.711 µ-law both ways, so audio passes straight through with no resample. |
+| `/twilio/{call_id}` | GET (upgrade) | Twilio Media Streams telephony. The carrier sends and receives mono 8 kHz G.711 µ-law on either backend. |
 
 **Browser sideband.** Because the browser's media terminates at Busbar, the sideband carries control
 and mirrored events; audio injected directly on the sideband still contributes ingress seconds. A
 sideband exposes no new session parameters and cannot rewrite the existing call; ownership is checked
 when attaching.
 
-**Telephony.** The telephony door carries the carrier's envelope to and from OpenAI Realtime events, and
-only a member whose provider speaks OpenAI Realtime serves it (a Gemini Live member is declined).
-What crosses, in each direction:
+**Telephony.** On OpenAI Realtime, the lock requests µ-law in both directions. On Gemini Live, the bridge converts caller audio to 16 kHz PCM16 and model audio from 24 kHz PCM16 back to µ-law. It sends setup on carrier start and buffers up to two seconds or 64 media frames until `setupComplete`. Input seconds count the source audio forwarded to the provider. Exceeding the queue closes the call with diagnostic 7117.
 
 - The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.
 - A `media` frame's `streamSid` names the call and is read by the plane; only its `media.payload` is sent to the provider.
 - Model audio reaches the carrier as `media`, each chunk followed by a `mark`; the marks the carrier echoes say how much of the model's item the caller heard.
-- The provider's `input_audio_buffer.speech_started` (barge-in) reaches the carrier as `clear`, and the provider is sent `conversation.item.truncate` for the item the carrier was playing, at the audio the caller heard (`audio_end_ms`), so the model's conversation holds only what was played. None of that item's later audio reaches the carrier.
+- OpenAI Realtime's `input_audio_buffer.speech_started` (barge-in) reaches the carrier as `clear`, and the provider is sent `conversation.item.truncate` for the item the carrier was playing, at the audio the caller heard (`audio_end_ms`), so the model's conversation holds only what was played. None of that item's later audio reaches the carrier.
+- Gemini Live interruption clears carrier playback. When a mark is still outstanding, the bridge drops the truncate request and emits diagnostic 7110 with one `truncate on gemini_live` degraded audit row per session. Unplayed audio stays in Gemini’s conversation context.
 - A tool call the model makes on a telephony session is filtered, not relayed: the carrier speaks only media, mark and clear.
 
 ### Every door runs the governed open
@@ -335,10 +336,14 @@ interoperability.
 
 ### Translation losses
 
-Twilio `mark` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.
+The bridge consumes playback acknowledgements. A mark with an unrecognized name emits one `mark on openai_realtime` degraded audit row per session.
 Twilio `dtmf` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.
-The request audit action is `streams.request_unrepresentable`, with text `mark on openai_realtime` or `dtmf on openai_realtime`.
+The request audit action is `streams.request_unrepresentable`. The bridge records the omitted carrier envelopes (`connected`, `start`), media identity (`media.streamSid`), unrecognized marks (`mark`), keypresses (`dtmf`) and unknown event discriminators (`event`) once each, with text `<path> on openai_realtime`.
 Operator-written `tools` and `tool_choice` are omitted on the telephony door and each emits the same warning and audit action once per session.
 Gemini Live cannot carry operator-written VAD `threshold`, `create_response`, `eagerness` or `idle_timeout_ms`; each emits diagnostic 7110 and `streams.request_unrepresentable` once per session, with text `<setting> on gemini_live`.
+On Gemini Live, an unrecognized carrier mark emits one `mark on gemini_live` degraded audit row per session.
+A carrier keypress emits one `dtmf on gemini_live` degraded audit row per session.
+An unsolicited Gemini tool call is metered and emits one `function_call from gemini_live` degraded audit row. The carrier receives no tool payload.
 Explicit values equal to the OpenAI defaults still count as operator-written; omitted values never warn.
-Response losses use `streams.response_unrepresentable`, with text `<member> from <source dialect>`.
+A filtered function call emits one `streams.response_unrepresentable` row per session with text `function_call from openai_realtime`. Its name and arguments stay off the carrier connection.
+The carrier cannot render provider text, transcripts or errors. An omitted `delta`, `text`, `transcript` or `error` has the same response action, once per path. A model audio delta with an invalid payload also uses `delta from openai_realtime`.

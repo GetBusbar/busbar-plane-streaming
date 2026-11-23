@@ -5,7 +5,7 @@
     "plugin": "busbar-plane-streaming",
     "slug": "field-dropped",
     "title": "A field or event was dropped at the session translation seam",
-    "summary": "A source event or operator-written session setting has no peer in the destination dialect. Twilio mark/dtmf and locked tools/tool_choice, and Gemini Live VAD settings, are served without that member. The first loss of each type per session raises this coded warning and one streams.request_unrepresentable audit row. Response losses use streams.response_unrepresentable. Omitted settings never raise it.",
+    "summary": "A source event or operator-written session setting has no peer in the destination dialect. The bridge records carrier envelope fields omitted upstream, provider content the carrier cannot render, and unsupported operator settings. The first loss per direction and path in a session raises this warning and one streams.request_unrepresentable or streams.response_unrepresentable audit row. Omitted settings never raise it.",
     "action": "Remove the setting from the session configuration, or serve the session on a backend that carries it. The session itself is unaffected otherwise.",
     "since": "1.6.0",
     "retired": false
@@ -18,6 +18,17 @@
     "title": "A session-end control frame was rendered to the caller",
     "summary": "Core ended a live voice session (budget exhausted, server draining, credential revoked, session deadline or policy block) and the plane told the caller in its own dialect: an OpenAI Realtime error event or a Gemini Live goAway naming the reason and the drain window.",
     "action": "None: informational. The reason names why core ended the session.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-streaming-7117",
+    "number": 7117,
+    "plugin": "busbar-plane-streaming",
+    "slug": "bridge-queue-overflow",
+    "title": "Caller input exceeded the bridge queue",
+    "summary": "The carrier sent more audio than the bridge can hold while the provider completes setup. The session closes and queued audio incurs no input seconds.",
+    "action": "Check the provider setup latency and the size and pacing of carrier media frames.",
     "since": "1.6.0",
     "retired": false
   }

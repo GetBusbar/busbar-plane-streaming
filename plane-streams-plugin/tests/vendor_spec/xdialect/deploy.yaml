@@ -41,8 +41,8 @@ config: |
       gemini_live:
         provider: gemini_live
         upstream_model: gemini-live-test
+    doors: {realtime: openai_realtime, gemini: gemini_live, twilio: openai_realtime}
     session:
-      model: openai_realtime
       modalities: [audio]
       instructions: "Answer in one word."
     context_window_tokens: 16384

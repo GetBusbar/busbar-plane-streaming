@@ -95,12 +95,24 @@ impl Playback {
         })
     }
 
+    /// Media without provider item ids still gets a distinct mark after every
+    /// frame. A clear starts a new sequence so its discarded echoes are stale.
+    pub fn relay_unnamed(&mut self, bytes: usize) -> Mark {
+        if self.cut {
+            self.item += 1;
+            self.sent = 0;
+            self.played = 0;
+            self.cut = false;
+        }
+        self.relay("", bytes).expect("the anonymous item is active")
+    }
+
     /// The carrier played (or, at a clear, discarded) the audio sent before `mark`: where the
     /// mark follows the item still playing, that much of it was heard. An earlier item's mark,
     /// a cut item's, or one past what was sent moves nothing.
     pub fn echoed(&mut self, mark: Mark) {
         if self.item != 0 && !self.cut && mark.item == self.item && mark.sent <= self.sent {
-            self.played = mark.sent;
+            self.played = self.played.max(mark.sent);
         }
     }
 
