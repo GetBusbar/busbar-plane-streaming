@@ -3,6 +3,58 @@
 
 //! Media: the audio formats a session meters in.
 
+/// Split a media type and its parameters, reporting an unterminated quoted value.
+pub(crate) fn mime_parts(mime: &str) -> impl Iterator<Item = Result<&str, ()>> {
+    let mut rest = Some(mime);
+    std::iter::from_fn(move || {
+        let part = rest.take()?;
+        let mut quoted = false;
+        let mut escaped = false;
+        for (i, byte) in part.bytes().enumerate() {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' && quoted {
+                escaped = true;
+            } else if byte == b'"' {
+                quoted = !quoted;
+            } else if byte == b';' && !quoted {
+                rest = Some(&part[i + 1..]);
+                return Some(Ok(&part[..i]));
+            }
+        }
+        Some(if quoted { Err(()) } else { Ok(part) })
+    })
+}
+
+/// Read the PCM sample-rate parameter under Gemini’s MIME rules. A missing rate means 16 kHz.
+pub(crate) fn pcm_rate_parameter(mime: &str) -> Option<&str> {
+    let mut parts = mime_parts(mime);
+    if !parts.next()?.ok()?.trim().eq_ignore_ascii_case("audio/pcm") {
+        return None;
+    }
+    let mut rate: Option<&str> = None;
+    for param in parts {
+        let param = param.ok()?;
+        if param.trim().is_empty() {
+            continue;
+        }
+        let (name, value) = param.split_once('=')?;
+        if !name.trim().eq_ignore_ascii_case("rate") {
+            continue;
+        }
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(value);
+        if rate.is_some_and(|stated| stated != value) {
+            return None;
+        }
+        rate = Some(value);
+    }
+    Some(rate.unwrap_or("16000"))
+}
+
 /// The negotiated PCM wire format. Two dialect-normalized shapes
 /// a session negotiates: signed-16-bit little-endian PCM at 24 kHz (the Realtime default) and G.711
 /// µ-law at 8 kHz (the telephony format); and a third a frame's own wire states: signed-16-bit PCM
