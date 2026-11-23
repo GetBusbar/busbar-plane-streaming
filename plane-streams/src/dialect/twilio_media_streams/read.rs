@@ -2,25 +2,40 @@
 //! Read the carrier identity and caller event together from one bounded JSON read.
 
 use super::FORMAT;
-use crate::ir::event::{Carrier, Chunk, Dialect, Event, Origin, Payload, Up};
+use crate::ir::event::{
+    AudioFormat, Carrier, Chunk, Dialect, Event, Origin, PathPart, Payload, RawJson, RawMember, Up,
+};
 use crate::ir::Lite;
 use bumpalo::Bump;
 use std::fmt;
 
+/// Typed caller event and the connection identity to which it belongs.
 #[derive(Debug)]
-pub(crate) struct Frame<'f> {
+pub struct Frame<'f> {
+    pub(super) fields: &'f [Binding<'f>],
+    pub(super) tail: &'f [u8],
+    /// Carrier stream identity, empty before the handshake binds the stream.
     pub stream_sid: &'f str,
+    /// Borrowed caller facts.
     pub event: Event<'f, Up<'f>>,
 }
 
+/// The reason a carrier envelope cannot be read or relayed.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Error<'f> {
+pub enum Error<'f> {
+    /// Invalid JSON or a missing required member.
     Malformed,
+    /// Unrecognized event discriminator.
     Unknown(&'f str),
+    /// Invalid base64 payload.
     BadPayload,
+    /// Negotiation outside the accepted telephony format.
     FormatMismatch {
+        /// Supplied media encoding.
         encoding: &'f str,
+        /// Supplied sampling frequency in Hz.
         sample_rate: u64,
+        /// Supplied channel count.
         channels: u64,
     },
 }
@@ -64,7 +79,8 @@ fn count(value: &Lite<'_>, key: &str) -> u64 {
         .unwrap_or_default()
 }
 
-pub(crate) fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Result<Frame<'f>, Error<'f>> {
+/// Read a caller envelope with its source members and typed audio or lifecycle facts.
+pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Result<Frame<'f>, Error<'f>> {
     let top = arena.alloc(Lite::read_in(bytes, arena).ok_or(Error::Malformed)?);
     let mut stream_sid = top.str_at("streamSid");
     let wire_kind = text(top, "event").ok_or(Error::Malformed)?;
@@ -72,24 +88,36 @@ pub(crate) fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Result<Frame<'f>, Erro
         "connected" => Up::Carrier(Carrier::Connected),
         "start" => {
             let start = top.get("start").ok_or(Error::Malformed)?;
-            stream_sid = text(start, "streamSid").unwrap_or(stream_sid);
+            if let Some(nested_sid) = text(start, "streamSid") {
+                if !stream_sid.is_empty() && stream_sid != nested_sid {
+                    return Err(Error::Malformed);
+                }
+                stream_sid = nested_sid;
+            }
             let media = start.get("mediaFormat").ok_or(Error::Malformed)?;
             let encoding = media.str_at("encoding");
             let sample_rate = count(media, "sampleRate");
             let channels = count(media, "channels");
-            if encoding != "audio/x-mulaw"
-                || sample_rate != u64::from(FORMAT.rate)
-                || channels != u64::from(FORMAT.channels)
-            {
-                return Err(Error::FormatMismatch {
-                    encoding,
-                    sample_rate,
-                    channels,
-                });
+            let mismatch = Error::FormatMismatch {
+                encoding,
+                sample_rate,
+                channels,
+            };
+            let (Ok(rate), Ok(channels)) = (u32::try_from(sample_rate), u16::try_from(channels))
+            else {
+                return Err(mismatch);
+            };
+            // Translate only the carrier's negotiated spelling into the IR codec word.
+            if encoding != "audio/x-mulaw" {
+                return Err(mismatch);
             }
             Up::Carrier(Carrier::Start {
                 call_id: text(start, "callSid"),
-                format: FORMAT,
+                format: AudioFormat {
+                    encoding: FORMAT.encoding,
+                    rate,
+                    channels,
+                },
             })
         }
         "media" => Up::Audio(Chunk {
@@ -113,7 +141,18 @@ pub(crate) fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Result<Frame<'f>, Erro
         "stop" => Up::Carrier(Carrier::Stop),
         other => return Err(Error::Unknown(other)),
     };
+    let mut layout = Layout {
+        fields: bumpalo::collections::Vec::new_in(arena),
+        raw: bumpalo::collections::Vec::new_in(arena),
+        bytes,
+        cursor: 0,
+    };
+    layout
+        .object(0, top, &[], wire_kind)
+        .ok_or(Error::Malformed)?;
     Ok(Frame {
+        fields: layout.fields.into_bump_slice(),
+        tail: &bytes[layout.cursor..],
         stream_sid,
         event: Event {
             origin: Origin {
@@ -123,7 +162,117 @@ pub(crate) fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Result<Frame<'f>, Erro
             event_id: None,
             wire_kind,
             kind,
-            unmodeled: &[],
+            unmodeled: layout.raw.into_bump_slice(),
         },
     })
+}
+
+/// A source layout keeps only punctuation and unbound values. Modeled values
+/// must be supplied by the IR even when the writer receives no original bytes.
+#[derive(Debug)]
+pub(super) struct Binding<'f> {
+    pub before: &'f [u8],
+    pub field: Field,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Field {
+    Kind,
+    Stream,
+    Call,
+    Encoding,
+    Rate,
+    Channels,
+    Audio,
+    Mark,
+    Digit,
+}
+
+struct Layout<'f> {
+    fields: bumpalo::collections::Vec<'f, Binding<'f>>,
+    raw: bumpalo::collections::Vec<'f, crate::ir::event::RawMember<'f>>,
+    bytes: &'f [u8],
+    cursor: usize,
+}
+
+impl<'f> Layout<'f> {
+    fn object(
+        &mut self,
+        at: usize,
+        object: &'f Lite<'f>,
+        path: &'static [PathPart<'static>],
+        kind: &str,
+    ) -> Option<()> {
+        let Lite::Obj(members) = object else {
+            return None;
+        };
+        let mut members = members.iter();
+        let mut valid = true;
+        crate::ir::scan(self.bytes, at, |span| {
+            let Some((name, value)) = members.next() else {
+                valid = false;
+                return;
+            };
+            if !valid {
+                return;
+            }
+            let name = name.as_ref();
+            let field = match (path, name) {
+                ([], "event") => Field::Kind,
+                ([], "streamSid") | ([PathPart::Member("start")], "streamSid") => Field::Stream,
+                ([PathPart::Member("start")], "callSid") if matches!(value, Lite::Str(_)) => {
+                    Field::Call
+                }
+                ([PathPart::Member("start"), PathPart::Member("mediaFormat")], "encoding") => {
+                    Field::Encoding
+                }
+                ([PathPart::Member("start"), PathPart::Member("mediaFormat")], "sampleRate") => {
+                    Field::Rate
+                }
+                ([PathPart::Member("start"), PathPart::Member("mediaFormat")], "channels") => {
+                    Field::Channels
+                }
+                ([PathPart::Member("media")], "payload") => Field::Audio,
+                ([PathPart::Member("mark")], "name") if matches!(value, Lite::Str(_)) => {
+                    Field::Mark
+                }
+                ([PathPart::Member("dtmf")], "digit") if matches!(value, Lite::Str(_)) => {
+                    Field::Digit
+                }
+                _ => {
+                    let nested: Option<&'static [PathPart<'static>]> = match (path, name, kind) {
+                        ([], "start", "start") => Some(&[PathPart::Member("start")]),
+                        ([], "media", "media") => Some(&[PathPart::Member("media")]),
+                        ([], "mark", "mark") => Some(&[PathPart::Member("mark")]),
+                        ([], "dtmf", "dtmf") => Some(&[PathPart::Member("dtmf")]),
+                        ([PathPart::Member("start")], "mediaFormat", "start") => {
+                            Some(&[PathPart::Member("start"), PathPart::Member("mediaFormat")])
+                        }
+                        _ => None,
+                    };
+                    if let Some(nested) = nested.filter(|_| matches!(value, Lite::Obj(_))) {
+                        valid &= object.only(name).is_ok()
+                            && self.object(span.value_start, value, nested, kind).is_some();
+                    } else {
+                        self.raw.push(RawMember {
+                            path,
+                            name,
+                            value: RawJson(&self.bytes[span.value_start..span.value_end]),
+                        });
+                    }
+                    return;
+                }
+            };
+            if object.only(name).is_err() {
+                valid = false;
+                return;
+            }
+            self.fields.push(Binding {
+                before: &self.bytes[self.cursor..span.value_start],
+                field,
+            });
+            self.cursor = span.value_end;
+        })?;
+        (valid && members.next().is_none()).then_some(())
+    }
 }

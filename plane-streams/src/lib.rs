@@ -10,7 +10,7 @@
 //! ([`reply`]), the calls busbar brokered ([`calls`]), and one live session as the driver serves it
 //! (`session_unit` over the frame pump `session_pump`). The meter's reads of each dialect (OpenAI
 //! Realtime, Gemini Live) and the session config they lock are this crate's own `codec` module; the
-//! Twilio Media Streams envelope is [`codec::topology::twilio`]. No wire format is written twice.
+//! Twilio Media Streams envelope is [`dialect::twilio_media_streams`].
 //!
 //! ## What this crate is not
 //!

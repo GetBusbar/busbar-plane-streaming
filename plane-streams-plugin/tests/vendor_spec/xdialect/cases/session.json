@@ -60,6 +60,7 @@
           {"send": {"event_id": "evt_server_0002", "type": "session.updated", "session": {"id": "sess_ABC123", "object": "realtime.session", "tool_choice": "auto"}}},
           {"await": {"pointer": "/type", "value": "input_audio_buffer.append"}},
           {"send": {"event_id": "evt_server_0010", "type": "response.output_audio.delta", "response_id": "resp_001", "item_id": "item_asst_002", "output_index": 0, "content_index": 0, "delta": "UklGRhwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="}},
+          {"send": {"event_id": "evt_server_item", "type": "response.output_item.added", "response_id": "resp_001", "output_index": 1, "item": {"id": "item_fncall_001", "type": "function_call", "call_id": "call_weather_abc", "name": "get_weather", "arguments": ""}}},
           {"send": {"event_id": "evt_server_0009", "type": "response.function_call_arguments.done", "response_id": "resp_001", "item_id": "item_fncall_001", "output_index": 1, "call_id": "call_weather_abc", "name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}},
           {"send": {"event_id": "evt_server_0016", "type": "response.done", "response": {"id": "resp_001", "object": "realtime.response", "status": "completed", "output": [{"id": "item_fncall_001", "object": "realtime.item", "type": "function_call", "name": "get_weather", "call_id": "call_weather_abc", "arguments": "{\"city\":\"Paris\"}"}], "usage": {"total_tokens": 220, "input_tokens": 140, "output_tokens": 80, "input_token_details": {"text_tokens": 40, "audio_tokens": 100}, "output_token_details": {"text_tokens": 0, "audio_tokens": 80}}}}},
           {"send": {"event_id": "evt_server_0004", "type": "input_audio_buffer.speech_started", "audio_start_ms": 210, "item_id": "item_user_002"}}
@@ -88,9 +89,9 @@
     {"id": "open_model", "on": "request", "at": {"gemini_live": "/frames/0/setup/model"}},
     {"id": "mark", "on": "request", "at": {"twilio_media_streams": "/frames/2"}},
     {"id": "dtmf", "on": "request", "at": {"twilio_media_streams": "/frames/3"}},
-    {"id": "carrier_connected", "on": "request", "at": {"twilio_media_streams": "/frames/0", "openai_realtime": "@route"}, "value": {"openai_realtime": "WebSocket connection"}},
-    {"id": "carrier_start", "on": "request", "at": {"twilio_media_streams": "/frames/1", "openai_realtime": "/frames/0/type"}, "value": {"openai_realtime": "session.update"}},
-    {"id": "carrier_stream_id", "on": "request", "at": {"twilio_media_streams": "/frames/4/streamSid", "openai_realtime": "@route"}, "value": {"openai_realtime": "bound session"}},
+    {"id": "connected", "on": "request", "at": {"twilio_media_streams": "/frames/0"}},
+    {"id": "start", "on": "request", "at": {"twilio_media_streams": "/frames/1"}},
+    {"id": "media.streamSid", "on": "request", "at": {"twilio_media_streams": "/frames/4/streamSid"}},
     {"id": "audio_in_event", "on": "request",
      "at": {"openai_realtime": "/frames/1/type", "twilio_media_streams": "/frames/4/event"},
      "value": {"openai_realtime": "input_audio_buffer.append"}},
@@ -101,15 +102,16 @@
     {"id": "tool_result", "on": "request", "at": {"openai_realtime": "/frames/2/item", "gemini_live": "/frames/2/toolResponse"}},
     {"id": "audio_out", "on": "answer",
      "at": {"openai_realtime": "/frames/2/delta", "gemini_live": "/frames/1/serverContent/modelTurn/parts/0/inlineData/data", "twilio_media_streams": "/frames/0/media/payload"}},
-    {"id": "tool_call", "on": "answer",
-     "at": {"openai_realtime": "/frames/3/name", "gemini_live": "/frames/2/toolCall/functionCalls/0/name"}},
+    {"id": "function_call", "on": "answer",
+     "at": {"openai_realtime": "/frames/4/name", "gemini_live": "/frames/2/toolCall/functionCalls/0/name"}},
     {"id": "barge_in", "on": "answer",
-     "at": {"openai_realtime": "/frames/5/type", "gemini_live": "/frames/4/serverContent/interrupted", "twilio_media_streams": "/frames/2/event"},
+     "at": {"openai_realtime": "/frames/6/type", "gemini_live": "/frames/4/serverContent/interrupted", "twilio_media_streams": "/frames/2/event"},
      "value": {"openai_realtime": "input_audio_buffer.speech_started", "gemini_live": true, "twilio_media_streams": "clear"}}
   ],
   "set": {
     "openai_realtime": [
-      {"at": "/frames/0", "why": "the plane's first frame to the provider is the session locked by streams.session, written over the caller's own session.update (docs/voice.md, Configuration)"}
+      {"at": "/frames/0", "why": "the plane's first frame to the provider is the session locked by streams.session, written over the caller's own session.update (docs/voice.md, Configuration)"},
+      {"at": "/frames/2", "why": "On the telephony route a barge-in can generate a truncate at the carrier playback position (docs/voice.md, Telephony). On the native route the caller supplies this frame."}
     ],
     "gemini_live": [
       {"at": "/frames/0", "why": "the plane's first frame to the provider is the setup locked by streams.session, merged over the caller's own setup (docs/voice.md, Configuration)"}
@@ -118,8 +120,11 @@
   "dropped": [
     {"fact":"mark","caller":"twilio_media_streams","upstream":"openai_realtime","doc":"docs/voice.md","says":"The bridge consumes playback acknowledgements. A mark with an unrecognized name emits one `mark on openai_realtime` degraded audit row per session.","audit":"streams.request_unrepresentable"},
     {"fact":"dtmf","caller":"twilio_media_streams","upstream":"openai_realtime","doc":"docs/voice.md","says":"Twilio `dtmf` events have no OpenAI Realtime peer and are dropped with diagnostic 7110 and one degraded audit row per session and event type.","audit":"streams.request_unrepresentable"},
-    {"fact": "tool_call", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
-     "says": "A tool call the model makes on a telephony session is filtered, not relayed: the carrier speaks only media, mark and clear.", "audit": "streams.response_unrepresentable"}
+    {"fact":"connected","caller":"twilio_media_streams","upstream":"openai_realtime","doc":"docs/voice.md","says":"The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.","audit":"streams.request_unrepresentable"},
+    {"fact":"start","caller":"twilio_media_streams","upstream":"openai_realtime","doc":"docs/voice.md","says":"The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.","audit":"streams.request_unrepresentable"},
+    {"fact":"media.streamSid","caller":"twilio_media_streams","upstream":"openai_realtime","doc":"docs/voice.md","says":"A `media` frame's `streamSid` names the call and is read by the plane; only its `media.payload` is sent to the provider.","audit":"streams.request_unrepresentable"},
+    {"fact": "function_call", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
+     "says": "A filtered function call emits one `streams.response_unrepresentable` row per session with text `function_call from openai_realtime`. Its name and arguments stay off the carrier connection.", "audit": "streams.response_unrepresentable"}
   ],
   "units": {"audio_tokens_in": 100, "audio_tokens_out": 80, "text_tokens_in": 40, "audio_seconds_in": 1, "tool_calls": 1}
 }

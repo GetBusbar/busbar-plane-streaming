@@ -218,22 +218,21 @@ fn render<T>(
     result
 }
 
+/// Write a translated audio chunk after the session has accounted for the source envelope.
+pub fn append_audio(chunk: &Chunk<'_>, out: &mut BytesMut) -> Option<()> {
+    let start = out.len();
+    out.extend_from_slice(br#"{"type":"input_audio_buffer.append""#);
+    let mut object = Object { out, first: false };
+    if object.audio("audio", chunk).is_none() {
+        object.out.truncate(start);
+        return None;
+    }
+    object.out.extend_from_slice(b"}");
+    Some(())
+}
+
 /// Append a caller event, or refuse a variant this dialect cannot represent.
 pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
-    if event.origin.dialect != Dialect("openai_realtime") {
-        let Up::Audio(chunk) = &event.kind else {
-            return None;
-        };
-        let start = out.len();
-        out.extend_from_slice(br#"{"type":"input_audio_buffer.append""#);
-        let mut object = Object { out, first: false };
-        if object.audio("audio", chunk).is_none() {
-            object.out.truncate(start);
-            return None;
-        }
-        object.out.extend_from_slice(b"}");
-        return Some(());
-    }
     render(event, out, None, |object| {
         match &event.kind {
             Up::Commit | Up::Clear => {}

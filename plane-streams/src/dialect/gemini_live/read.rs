@@ -582,7 +582,7 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
                             if let Some(text) = node.get("text") {
                                 events.push(Down::TranscriptDelta {
                                     position: POSITION,
-                                    text: reader.text(text, index, Fact::Text)?,
+                                    text: Some(reader.text(text, index, Fact::Text)?),
                                     input: *key != "outputTranscription",
                                 });
                             }
