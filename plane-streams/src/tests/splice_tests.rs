@@ -419,3 +419,14 @@ fn core_session_end_frames_state_the_reason_and_drain_window() {
         );
     }
 }
+
+#[test]
+fn core_budget_ending_uses_the_admission_quota_error_type() {
+    let frame = OpenAiRealtimeCodec
+        .ceiling_frame("budget_exhausted", 0)
+        .expect("budget error");
+    let value: Value = serde_json::from_slice(&frame).expect("json");
+    assert_eq!(value["type"], "error");
+    assert_eq!(value["error"]["code"], "budget_exhausted");
+    assert_eq!(value["error"]["type"], crate::reply::QUOTA_EXHAUSTED_TYPE);
+}

@@ -254,5 +254,5 @@ fn core_ending_is_declared_by_the_admitted_streaming_plane() {
     let plane = harness
         .open_plane("ending", SETTINGS)
         .expect("open streaming");
-    assert_eq!(plane.ending(), true);
+    assert!(plane.ending());
 }
