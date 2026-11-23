@@ -127,17 +127,18 @@ impl Door {
 
     /// The door's record (`route_record`): what the key is judged against, and whether money moves.
     ///
-    /// The mint door checks its grant explicitly, mints at the provider, then asks core to seal
-    /// the result: scope none, money none. The SDP door is entered with a key or with the ticket the mint door sold: scope
-    /// none (a ticket names its own session) and a unit. Each socket door opens a live session on
+    /// The mint door checks its grant explicitly, then mints at the provider over core's walk and
+    /// asks core to seal the result: scope none and a unit, since a provider is dialled and only a
+    /// unit forwards (its limits run; a gate hook refuses before the walk). The SDP door is entered
+    /// with a key or with the ticket the mint door sold: scope none (a ticket names its own
+    /// session) and a unit. Each socket door opens a live session on
     /// a member core's walk picks: the member's name is judged against the key under the plane's
     /// one grant kind, its root term ([`crate::settings::ROOT_TERM`]: a key granted
     /// `voice-eu` of it opens sessions on that member and no other), and the session is a unit.
     #[must_use]
     pub(crate) const fn admission(self) -> Admission {
         match self {
-            Door::Mint => Admission::free(),
-            Door::Sdp => Admission::principal(),
+            Door::Mint | Door::Sdp => Admission::principal(),
             Door::Sideband | Door::Gemini | Door::Twilio | Door::Realtime => {
                 Admission::walk(crate::settings::ROOT_TERM)
             }
@@ -189,8 +190,8 @@ mod record_tests {
     use super::*;
     use crate::route_record::{Money, Scope};
 
-    /// Every door states a record that fits it: the mint door moves no money and judges nothing;
-    /// the SDP door (a credential holder) judges nothing and opens a unit; every socket door is a
+    /// Every door states a record that fits it: the mint door (it dials the provider) judges
+    /// nothing and opens a unit; the SDP door (a credential holder) judges nothing and opens a unit; every socket door is a
     /// GET upgrade route that walks the root term with a unit.
     #[test]
     fn every_door_states_a_record_that_fits_it() {
@@ -208,7 +209,7 @@ mod record_tests {
                 assert_eq!(admission.scope, Scope::None, "{door:?}");
             }
         }
-        assert_eq!(Door::Mint.admission().money, Money::None);
+        assert_eq!(Door::Mint.admission().money, Money::Unit);
         assert_eq!(Door::Sdp.admission().money, Money::Unit);
         // The SDP door admits a credential holder, core's issued ticket included, and states scope
         // none: a ticket names its own session.

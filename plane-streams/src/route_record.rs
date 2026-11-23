@@ -10,7 +10,6 @@
 
 const SCOPE_NONE: u32 = 1;
 const SCOPE_WALK: u32 = 2;
-const MONEY_NONE: u32 = 1;
 const MONEY_UNIT: u32 = 2;
 /// No route of this plane keeps state per caller: the callers word is always "shared".
 const CALLERS_SHARED: u32 = 1;
@@ -27,7 +26,6 @@ pub(crate) enum Scope {
 /// Whether money moves on the route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Money {
-    None,
     /// A unit: limits and money run, and a 2xx before money was admitted is this plane's fault.
     Unit,
 }
@@ -56,14 +54,6 @@ impl Admission {
         }
     }
 
-    /// Scope none and money none: a route that judges no scope and moves no money.
-    pub(crate) const fn free() -> Self {
-        Self {
-            scope: Scope::None,
-            money: Money::None,
-        }
-    }
-
     /// The body of this route's `D_ROUTE_ADMISSION` item.
     pub(crate) fn item(&self, route: u32) -> Vec<u8> {
         let (scope, kind) = match self.scope {
@@ -71,7 +61,6 @@ impl Admission {
             Scope::Walk(kind) => (SCOPE_WALK, kind),
         };
         let money = match self.money {
-            Money::None => MONEY_NONE,
             Money::Unit => MONEY_UNIT,
         };
         let mut body = Vec::with_capacity(16 + kind.len());
@@ -95,9 +84,9 @@ mod tests {
         assert_eq!(&body[8..12], &MONEY_UNIT.to_le_bytes());
         assert_eq!(&body[12..16], &CALLERS_SHARED.to_le_bytes());
         assert_eq!(&body[16..], b"member");
-        let free = Admission::free().item(1);
-        assert_eq!(free.len(), 16);
-        assert_eq!(&free[4..8], &SCOPE_NONE.to_le_bytes());
-        assert_eq!(&free[8..12], &MONEY_NONE.to_le_bytes());
+        let principal = Admission::principal().item(1);
+        assert_eq!(principal.len(), 16);
+        assert_eq!(&principal[4..8], &SCOPE_NONE.to_le_bytes());
+        assert_eq!(&principal[8..12], &MONEY_UNIT.to_le_bytes());
     }
 }
