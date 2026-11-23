@@ -16,7 +16,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use crate::codec::ir::codec::peek::{base64_len, Head, Lite};
 use crate::codec::ir::codec::{wire, WireEvent};
 use crate::codec::ir::media::AudioFormat;
-use crate::playback::{Cut, Mark, Playback};
+use crate::playback::{Cut, Mark, Playback, PlaybackLimit};
 use crate::session_unit::Carry;
 
 /// The most characters of a carrier-chosen string a log line repeats.
@@ -652,7 +652,9 @@ impl TwilioBridge {
         // The frame's type is read first, borrowing it: only a frame the carrier is told of is
         // read whole.
         if let Some(head) = Head::read(frame) {
-            let _ = self.rewrite_for_caller(&head, frame, &mut Playback::default(), &mut plan);
+            plan.end = self
+                .rewrite_for_caller(&head, frame, &mut Playback::default(), &mut plan, |_, _| {})
+                .is_err();
         }
         plan
     }
@@ -671,53 +673,64 @@ impl TwilioBridge {
     /// One far-end frame whose head the caller already read as `head`, rewritten into the
     /// carrier's envelope and written to `to` as the caller's: model audio becomes a Twilio media
     /// event and the mark `playback` names for it, and the far end's barge-in clears the carrier.
-    /// Returns the cut, if one is due, for the session to write in the far end's dialect.
-    pub fn rewrite_for_caller<'p>(
+    /// Give each requested cut to the session to write in the far end's dialect.
+    pub fn rewrite_for_caller(
         &mut self,
         head: &Head<'_>,
         frame: &[u8],
-        playback: &'p mut Playback,
+        playback: &mut Playback,
         to: &mut dyn Carry,
-    ) -> Option<Cut<'p>> {
-        let kind = head.ty?;
-        // Function-call frames are not forwarded: the carrier speaks only media, mark and clear,
-        // and relaying tool names or arguments would leak data to the telephony transport.
-        if kind.starts_with(FUNCTION_CALL_ARGUMENTS) || ITEM_EVENTS.contains(&kind) {
-            return None;
-        }
-        match kind {
-            "response.output_audio.delta" | "response.audio.delta" => {
-                self.relay_audio(frame, playback, to);
-                None
+        mut truncate: impl FnMut(Cut<'_>, &mut dyn Carry),
+    ) -> Result<(), PlaybackLimit> {
+        match head.ty {
+            Some("response.output_audio.delta" | "response.audio.delta") => {
+                self.relay_audio(frame, playback, to)?;
             }
-            "response.output_audio.done" | "response.audio.done" => {
+            Some("response.output_audio.done" | "response.audio.done") => {
                 let arena = bumpalo::Bump::new();
-                let top = Lite::read_in(frame, &arena)?;
-                if !truncatable_content(&top) {
-                    return None;
+                if let Some(top) = Lite::read_in(frame, &arena).filter(truncatable_content) {
+                    if let Some(cut) =
+                        text(&top, "item_id").and_then(|id| playback.audio_done(id, Self::AUDIO))
+                    {
+                        truncate(cut, to);
+                    }
                 }
-                playback.audio_done(text(&top, "item_id")?)
             }
-            "input_audio_buffer.speech_started" => {
+            Some("response.output_item.done") => {
+                let arena = bumpalo::Bump::new();
+                if let Some(top) = Lite::read_in(frame, &arena) {
+                    if let Some(id) = top.get("item").and_then(|item| text(item, "id")) {
+                        playback.item_done(id);
+                    }
+                }
+            }
+            Some("input_audio_buffer.speech_started") => {
                 if let Some(envelope) = self.envelope.as_ref() {
                     to.caller(&envelope.clear);
                 }
-                playback.barge_in(Self::AUDIO)
+                playback.barge_in(Self::AUDIO, |cut| truncate(cut, to));
             }
-            _ => None,
+            // Tool names, arguments and other provider events stay off the carrier.
+            _ => {}
         }
+        Ok(())
     }
 
     /// Model audio goes to the carrier as media followed by a mark for named items. A cut
     /// item's audio stays suppressed.
-    fn relay_audio(&mut self, frame: &[u8], playback: &mut Playback, to: &mut dyn Carry) {
+    fn relay_audio(
+        &mut self,
+        frame: &[u8],
+        playback: &mut Playback,
+        to: &mut dyn Carry,
+    ) -> Result<(), PlaybackLimit> {
         let Some(envelope) = self.envelope.as_ref() else {
-            return;
+            return Ok(());
         };
         // The frame is read whole (as `Lite::read` reads it), for its `delta` and `item_id`.
         let arena = bumpalo::Bump::new();
         let Some(top) = Lite::read_in(frame, &arena) else {
-            return;
+            return Ok(());
         };
         let audio = match top.get("delta") {
             Some(Lite::Str(audio)) => base64_len(audio).map(|len| (audio, len)),
@@ -730,12 +743,12 @@ impl TwilioBridge {
                      gap, and no later such frame on this call is said"
                 );
             }
-            return;
+            return Ok(());
         };
         let mark = match text(&top, "item_id") {
-            Some(item_id) => match playback.relay(item_id, len, truncatable_content(&top)) {
+            Some(item_id) => match playback.relay(item_id, len, truncatable_content(&top))? {
                 Some(mark) => Some(mark),
-                None => return,
+                None => return Ok(()),
             },
             None => None,
         };
@@ -761,6 +774,7 @@ impl TwilioBridge {
             }
             self.out.clear();
         }
+        Ok(())
     }
 }
 
@@ -781,18 +795,6 @@ const MEDIA_SUFFIX: &[u8] = br#""}}"#;
 
 /// The tail a mark frame closes its name, `mark` object and frame with.
 const MARK_SUFFIX: &[u8] = br#""}}"#;
-
-/// The far end's events streaming a tool call's arguments, by their type's prefix.
-const FUNCTION_CALL_ARGUMENTS: &str = "response.function_call_arguments.";
-
-/// The far end's item events: a tool call the model made is one whose item is a function call.
-const ITEM_EVENTS: &[&str] = &[
-    wire::OUTPUT_ITEM_ADDED,
-    "response.output_item.done",
-    "conversation.item.created",
-    "conversation.item.added",
-    "conversation.item.done",
-];
 
 #[cfg(test)]
 #[path = "tests/twilio_tests.rs"]

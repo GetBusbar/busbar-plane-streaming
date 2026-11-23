@@ -287,6 +287,194 @@ fn a_repeated_older_mark_preserves_the_latest_heard_offset() {
     );
 }
 
+fn truncate_at(item: &str, ms: u64) -> serde_json::Value {
+    serde_json::json!({"type":"conversation.item.truncate","item_id":item,
+        "content_index":0,"audio_end_ms":ms})
+}
+
+fn item_done(item: &str) -> Vec<u8> {
+    json(
+        serde_json::json!({"type":"response.output_item.done","response_id":"r1","output_index":0,
+        "item":{"type":"message","role":"assistant","id":item,"status":"completed","content":[]}}),
+    )
+}
+
+#[test]
+fn interleaved_items_keep_their_own_marks_and_frozen_offsets() {
+    let mut s = telephony();
+    s.from_caller(&start("audio/x-mulaw"));
+    let first_a = s.from_far_end(&model_audio("a", 160));
+    let first_b = s.from_far_end(&model_audio("b", 80));
+    let second_a = s.from_far_end(&model_audio("a", 80));
+    let second_b = s.from_far_end(&model_audio("b", 80));
+    let last_a = s.from_far_end(&model_audio("a", 80));
+    s.from_caller(&echo_of(&first_b.to_caller[1]));
+    s.from_caller(&echo_of(&second_a.to_caller[1]));
+    s.from_caller(&echo_of(&first_a.to_caller[1]));
+
+    let barge = s.from_far_end(&speech_started());
+    assert_eq!(
+        values(&barge.to_caller),
+        [serde_json::json!({"event":"clear","streamSid":"MZ1"})]
+    );
+    assert_eq!(
+        values(&barge.to_far_end),
+        [truncate_at("a", 30), truncate_at("b", 10)]
+    );
+
+    s.from_caller(&echo_of(&last_a.to_caller[1]));
+    s.from_caller(&echo_of(&second_b.to_caller[1]));
+    let next = s.from_far_end(&model_audio("c", 80));
+    assert_eq!(next.to_caller.len(), 2);
+    for id in ["a", "b"] {
+        assert_eq!(s.from_far_end(&model_audio(id, 80)), Plan::default());
+        assert_eq!(
+            s.from_far_end(&model_audio_done("response.output_audio.done", id, 0)),
+            Plan::default()
+        );
+    }
+    assert_eq!(
+        values(&s.from_far_end(&speech_started()).to_far_end),
+        [truncate_at("c", 0)]
+    );
+}
+
+#[test]
+fn a_deferred_cut_survives_another_item_and_counts_only_the_first_content_part() {
+    let mut s = telephony();
+    s.from_caller(&start("audio/x-mulaw"));
+    let part = |id: &str, index: u64| {
+        json(serde_json::json!({"type":"response.audio.delta",
+        "item_id":id,"content_index":index,"delta":crate::media::base64_encode(&[1;80])}))
+    };
+    s.from_far_end(&part("a", 0));
+    let heard = s.from_far_end(&part("a", 1));
+    s.from_caller(&echo_of(&heard.to_caller[1]));
+    s.from_far_end(&part("a", 1));
+    s.from_far_end(&part("b", 1));
+    s.from_far_end(&part("c", 1));
+    let pre_cut = s.from_far_end(&part("c", 0));
+    s.from_caller(&echo_of(&pre_cut.to_caller[1]));
+    s.from_far_end(&part("c", 0));
+    assert_eq!(
+        values(&s.from_far_end(&speech_started()).to_far_end),
+        [truncate_at("c", 10)]
+    );
+
+    assert_eq!(s.from_far_end(&part("b", 1)), Plan::default());
+    assert_eq!(s.from_far_end(&part("a", 0)), Plan::default());
+    assert_eq!(s.from_far_end(&part("d", 0)).to_caller.len(), 2);
+    let done = model_audio_done("response.audio.done", "a", 0);
+    assert_eq!(
+        s.from_far_end(&model_audio_done("response.audio.done", "b", 0)),
+        Plan::default()
+    );
+    assert_eq!(
+        s.from_far_end(&model_audio_done("response.audio.done", "a", 1)),
+        Plan::default()
+    );
+    assert_eq!(
+        values(&s.from_far_end(&done).to_far_end),
+        [truncate_at("a", 10)]
+    );
+    assert_eq!(s.from_far_end(&done), Plan::default());
+}
+
+#[test]
+fn item_completion_holds_queued_audio_and_releases_settled_slots() {
+    let mut s = telephony();
+    s.from_caller(&start("audio/x-mulaw"));
+    let pending = s.from_far_end(&model_audio("pending", 16));
+    s.from_far_end(&item_done("pending"));
+    // Every item after the pending one finishes and plays, in either event order.
+    for n in 0..crate::playback::MAX_ITEMS + 1 {
+        let id = format!("played-{n}");
+        let played = s.from_far_end(&model_audio(&id, 8));
+        assert_eq!(played.to_caller.len(), 2);
+        if n % 2 == 0 {
+            s.from_far_end(&item_done(&id));
+            s.from_caller(&echo_of(&played.to_caller[1]));
+        } else {
+            s.from_caller(&echo_of(&played.to_caller[1]));
+            s.from_far_end(&item_done(&id));
+        }
+    }
+    assert_eq!(
+        values(&s.from_far_end(&speech_started()).to_far_end),
+        [truncate_at("pending", 0)]
+    );
+    assert_eq!(s.from_far_end(&model_audio("new", 16)).to_caller.len(), 2);
+    s.from_caller(&echo_of(&pending.to_caller[1]));
+    assert_eq!(
+        values(&s.from_far_end(&speech_started()).to_far_end),
+        [truncate_at("new", 0)]
+    );
+}
+
+#[test]
+fn outstanding_ids_share_the_byte_budget_and_completed_ids_release_their_bytes() {
+    let mut s = telephony();
+    s.from_caller(&start("audio/x-mulaw"));
+    let long_id = "x".repeat(crate::playback::MAX_ID_BYTES - 1);
+    let long = s.from_far_end(&model_audio(&long_id, 16));
+    s.from_far_end(&item_done(&long_id));
+    assert_eq!(s.from_far_end(&model_audio("a", 8)).to_caller.len(), 2);
+    s.from_caller(&echo_of(&long.to_caller[1]));
+    let replacement = "y".repeat(crate::playback::MAX_ID_BYTES - 1);
+    assert_eq!(
+        s.from_far_end(&model_audio(&replacement, 16))
+            .to_caller
+            .len(),
+        2
+    );
+    assert_eq!(
+        s.from_far_end(&model_audio("b", 8)),
+        Plan {
+            end: true,
+            ..Plan::default()
+        }
+    );
+}
+
+#[test]
+fn playback_limits_end_once_before_relay_and_empty_chunks_take_no_slots() {
+    for oversized_id in [false, true] {
+        let mut s = telephony();
+        s.from_caller(&start("audio/x-mulaw"));
+        s.from_caller(&media("MZ1", &[0x7f; 8000]));
+        let running = s.units();
+        assert_ne!(running, CumulativeUnits::default());
+        for n in 0..=crate::playback::MAX_ITEMS {
+            assert_eq!(
+                s.from_far_end(&model_audio(&format!("empty-{n}"), 0)),
+                Plan::default()
+            );
+        }
+        let id = if oversized_id {
+            "x".repeat(crate::playback::MAX_ID_BYTES + 1)
+        } else {
+            for n in 0..crate::playback::MAX_ITEMS {
+                let pending = s.from_far_end(&model_audio(&format!("active-{n}"), 16));
+                assert_eq!(pending.to_caller.len(), 2);
+            }
+            String::from("overflow")
+        };
+        assert_eq!(
+            s.from_far_end(&model_audio(&id, 16)),
+            Plan {
+                end: true,
+                ..Plan::default()
+            }
+        );
+        assert!(s.ended());
+        assert_eq!(s.units, running);
+        assert!(s.pump.open_turn().is_empty());
+        assert_eq!(s.from_far_end(&speech_started()), Plan::default());
+        s.end_session();
+        assert_eq!(s.units(), running);
+    }
+}
+
 /// O12/T3: each chunk of model audio relayed to the carrier is followed by a mark; the marks the
 /// carrier echoes say how much of the item the caller heard; a barge-in clears the carrier and
 /// truncates the item at that point, so the model does not believe the caller heard what was cut.
