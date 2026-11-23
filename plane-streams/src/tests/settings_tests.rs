@@ -68,8 +68,8 @@ fn the_public_url_is_core_s_and_a_canonical_bag_writes_nothing_back() {
 /// The 1.5 wrapper is lifted, and handed back as the bare section.
 #[test]
 fn the_wrapped_section_is_lifted_and_handed_back_canonical() {
-    let old = br#"{"streams":{"session":{"model":"realtime","voice":"alloy"}},
-        "models":{"realtime":{"provider":"openai"}},"providers":{"openai":{}}}"#;
+    let old = br#"{"streams":{"models":{"realtime":{"provider":"rt"}},"session":{"model":"realtime","voice":"alloy"}},
+        "models":{"lane":{"provider":"openai"}},"providers":{"openai":{}}}"#;
     let read = read(old).unwrap();
     let canonical = read.canonical.expect("an older shape is converted");
     let again = super::read(canonical.as_bytes()).unwrap();
@@ -133,7 +133,10 @@ fn the_schema_and_the_reader_agree() {
         (r#"{}"#, true),
         (r#"{"public_url":"https://gw.example"}"#, true),
         (r#"{"public_url":null,"session_max_secs":600}"#, true),
-        (r#"{"session":{"model":"realtime","voice":"alloy"}}"#, true),
+        (
+            r#"{"models":{"realtime":{"provider":"rt"}},"session":{"model":"realtime","voice":"alloy"}}"#,
+            true,
+        ),
         (
             r#"{"streams":{"session":{}},"models":{},"providers":{}}"#,
             true,

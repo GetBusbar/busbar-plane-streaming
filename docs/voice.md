@@ -47,9 +47,9 @@ The plane speaks three caller dialects:
 - **Gemini Live**: a native full-duplex WebSocket proxy.
 - **Twilio Media Streams**: telephony, bridged to OpenAI Realtime.
 
-It dials the catalog model the session names. The OpenAI Realtime and Twilio doors need a provider
-that speaks OpenAI Realtime; the Gemini door needs Gemini Live. When the model's provider protocol is
-known, an incompatible door is refused before any dial.
+It dials the member of `streams.models` the session names. The OpenAI Realtime and Twilio doors
+need a provider whose `protocol` is `openai_realtime`; the Gemini door needs `gemini_live`. A member
+whose provider speaks the other realtime dialect is refused at the door before any dial.
 
 ### A deployment with no `public_url` fronts nothing
 
@@ -65,7 +65,7 @@ invalid one) the plane is not given a base to claim and mounts nothing. `streams
 
 | Key | Type | Default | What it is |
 |---|---|---|---|
-| `models` | map | none | The plane's members: each entry is one model (`provider`, optional `model` wire name and the rest of core's member grammar, as in `pools.models`), served on this plane only. `session.model` names one of them. |
+| `models` | map | none | The plane's own members: each entry is one model (`provider`, optional `model` wire name, or an inline connection, in core's member grammar), served on this plane only. `session.model` must name one of them: a model declared only in another plane's block is refused at load, naming `streams.models`. |
 | `session` | object | the locked session defaults below | The session every live session opens with. It is the plane's flat session configuration with these keys only: `model`, `modalities`, `instructions`, `voice`, `input_audio_format`, `output_audio_format`, `turn_detection`, `tools`, `tool_choice`, `max_output_tokens`. The plane translates them into each provider's wire format. |
 | `session_max_secs` | integer (seconds) | none (unlimited) | Hard wall-clock ceiling of one session. Absent means no limit. `0` is refused. |
 | `context_window_tokens` | integer | `32768` | Context-window ceiling. |
@@ -81,10 +81,15 @@ than silently ignored).
 ```yaml
 public_url: https://gateway.example.com
 
+providers:
+  openai-rt:
+    protocol: openai_realtime       # the realtime provider: its own entry, owned by this plane
+    base_url: https://api.openai.com
+
 streams:
   models:
     my-realtime-model:
-      provider: openai              # a provider that speaks the realtime dialect
+      provider: openai-rt           # a provider that speaks the realtime dialect
   session:
     model: my-realtime-model        # a member of `streams.models`
     voice: marin
@@ -106,10 +111,14 @@ meter the separate transcription model. Unsupported or malformed uplink audio is
 bounded diagnostic. OpenAI response limits are clamped to the provider's supported range of 1 to 4096
 tokens.
 
-`streams:` carries no credential field. The realtime provider's key is the one your deployment already
-declares for that provider: `streams.session.model` names a member of `streams.models`, that member names its
-provider, and the `providers:` entry carries the `base_url` and its outbound credential binding
-(`auth`). How the key is presented upstream is that binding's, not the plane's: OpenAI Realtime takes a
+`streams:` carries no credential field. The realtime provider is its own `providers:` entry, whose
+`protocol` is `openai_realtime` or `gemini_live` (this plane's words; the model plane's `openai` and
+`gemini` entries are not reachable from `streams:`; `twilio_media_streams` is a caller-side word,
+read on the telephony door and never dialled, so it is not a provider protocol and an entry stating
+it is refused), with its own `base_url` and its own outbound
+credential binding (`auth`): `streams.session.model` names a member of `streams.models`, and that
+member names the realtime provider entry.
+How the key is presented upstream is that binding's, not the plane's: OpenAI Realtime takes a
 bearer, and a Gemini Live provider's binding names the `x-goog-api-key` header.
 
 The browser's WebRTC media listener is core route configuration (`routes.<id>.media`, the `ip:port`

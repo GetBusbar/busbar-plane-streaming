@@ -22,7 +22,9 @@ use busbar_plugin_test::suites::{self, MigrateExpect, PlaneCase, PlaneIn};
 use busbar_plugin_test::FakeNeeds;
 
 /// The operator's settings: core's `public_url` is written at `/public_url` before `check` and `open`.
-const SETTINGS: &[u8] = br#"{"public_url":"https://gw.example","session":{"model":"realtime"}}"#;
+const SETTINGS: &[u8] =
+    br#"{"public_url":"https://gw.example","models":{"realtime":{"provider":"rt"}},
+    "session":{"model":"realtime"}}"#;
 
 /// The verified subject of a request, as core's auth answer states it: one `ID_SUBJECT` record.
 const SUBJECT: &[u8] = &[
@@ -102,11 +104,14 @@ fn the_doors_answer_as_declared() {
 fn the_wrapper_and_the_media_listener_are_converted_by_open() {
     suites::migrate(
         &PLUGIN,
-        br#"{"streams":{"session":{"model":"realtime"},"media":{"listen":"203.0.113.5:4000"}},
-            "models":{"realtime":{"provider":"openai"}},"providers":{"openai":{}}}"#,
+        br#"{"streams":{"models":{"realtime":{"provider":"rt"}},"session":{"model":"realtime"},
+            "media":{"listen":"203.0.113.5:4000"}},
+            "models":{"lane":{"provider":"openai"}},"providers":{"openai":{}}}"#,
         FakeNeeds::new(),
         MigrateExpect::Settled {
-            config: Some(br#"{"session":{"model":"realtime"}}"#),
+            config: Some(
+                br#"{"models":{"realtime":{"provider":"rt"}},"session":{"model":"realtime"}}"#,
+            ),
             core_cfg: &[(ROUTE_MEDIA, "2", br#"{"listen":"203.0.113.5:4000"}"#)],
         },
     );
@@ -114,8 +119,9 @@ fn the_wrapper_and_the_media_listener_are_converted_by_open() {
 
 /// Core gives a plane its configured models only through the provider catalog, which it builds only
 /// for an admitted plane image that states D_PROVIDER_SCHEMA (IF §8.6 provider keys): the admitted
-/// image states exactly one, and a realtime model whose provider speaks `openai` or `openai_realtime`
-/// meets a dialect the same image declares, so the model has a walk to this plane. A provider
+/// image states exactly one, and a realtime model whose provider speaks `openai_realtime` or
+/// `gemini_live` meets a dialect the same image declares, so the model has a walk to this plane (the
+/// model plane's `openai` and `gemini` are not this plane's words). A provider
 /// `protocol` is core's key (never projected to a plane): a word outside the declared dialects is
 /// refused by core at resolve, so the describe states no word it cannot speak.
 #[test]
@@ -143,16 +149,18 @@ fn the_admitted_images_describe_states_its_provider_schema_and_a_realtime_model_
         .expect("the admitted image has a describe");
     assert_eq!(described.paths(D_PROVIDER_SCHEMA).count(), 1);
     let dialects: Vec<&str> = described.paths(D_DIALECT).collect();
-    for protocol in ["openai", "openai_realtime", "gemini", "gemini_live"] {
+    assert_eq!(
+        dialects,
+        ["openai_realtime", "gemini_live"],
+        "a model on an `openai_realtime` or `gemini_live` provider resolves to this plane"
+    );
+    // The telephony caller word is an ingress dialect, never dialled: no provider protocol.
+    for word in ["openai", "gemini", "anthropic", "twilio_media_streams"] {
         assert!(
-            dialects.contains(&protocol),
-            "a model on a `{protocol}` provider resolves to this plane"
+            !dialects.contains(&word),
+            "`{word}` is not this plane's, so core refuses it here at resolve"
         );
     }
-    assert!(
-        !dialects.contains(&"anthropic"),
-        "a protocol the plane cannot speak is not declared, so core refuses it at resolve"
-    );
 }
 
 /// The plane's members sit in its own block (ROOT-TERM-CUT G4): core builds a plane's provider catalog
@@ -191,8 +199,8 @@ fn the_plane_states_its_members_at_models_and_a_section_holding_them_opens() {
 /// A 1.5.5 keyed provider whose `protocol` this plane declares and that states no `auth:` is migrated,
 /// never refused: core picks its outbound presentation from the admitted image's D_DIALECT_AUTH row
 /// for that dialect (core's auth bindings), so the image states one row per far-end dialect: OpenAI
-/// Realtime and `openai` present the key as `Authorization: Bearer` (no key header), Gemini Live and
-/// `gemini` in `x-goog-api-key`. The telephony dialect dials no keyed provider and states none.
+/// Realtime presents the key as `Authorization: Bearer` (no key header), Gemini Live in
+/// `x-goog-api-key`. The telephony dialect dials no keyed provider and states none.
 #[test]
 fn the_admitted_image_states_the_outbound_presentation_of_each_far_end_dialect() {
     let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
@@ -212,7 +220,7 @@ fn the_admitted_image_states_the_outbound_presentation_of_each_far_end_dialect()
     dialects.sort_unstable();
     assert_eq!(
         dialects,
-        ["gemini", "gemini_live", "openai", "openai_realtime"],
+        ["gemini_live", "openai_realtime"],
         "one row per far-end dialect, none for the telephony dialect"
     );
     for (dialect, present) in &rows {

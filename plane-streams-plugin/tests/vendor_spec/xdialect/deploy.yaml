@@ -15,10 +15,11 @@ far_ends:
 
 stage: [ws-transport, webhook-signature]
 
-# A streaming member's provider is a non-LLM provider on the protocol its dialect names (`openai`, `gemini`: Door::provider()).
+# A streaming member's provider is this plane's own providers: entry, on the protocol its dialect names
+# (`openai_realtime`, `gemini_live`: Door::provider()).
 providers:
-  openai_realtime: {protocol: openai, far_end: openai_realtime}
-  gemini_live: {protocol: gemini, far_end: gemini_live}
+  openai_realtime: {protocol: openai_realtime, far_end: openai_realtime}
+  gemini_live: {protocol: gemini_live, far_end: gemini_live}
 
 # Each cell's key: granted exactly the member of the cell's upstream dialect under the plane's one grant kind (docs/voice.md
 # "Authentication and identity": `allowed_streams`).
