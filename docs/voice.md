@@ -130,8 +130,9 @@ streams:
 
 Caller updates cannot replace the locked instructions, tools, voice, modality, tool choice or
 ceilings. Input transcription is refused by removing its configuration, because the plane does not
-meter the separate transcription model. Unsupported or malformed uplink audio is dropped with a
-bounded diagnostic. OpenAI response limits are clamped to the provider's supported range of 1 to 4096
+meter the separate transcription model. The native OpenAI and Gemini doors drop an uplink frame
+whose audio they cannot meter and log a bounded diagnostic. The Twilio bridge ends the call on a
+malformed media envelope or invalid audio payload. OpenAI response limits are clamped to the provider's supported range of 1 to 4096
 tokens.
 
 `streams:` carries no credential field. The realtime provider is its own `providers:` entry, whose
@@ -284,7 +285,9 @@ amounts for provider-reported and estimated output text.
 Gemini's reference gives `usageMetadata` no turn identifier and does not specify whether successive
 reports cover a turn or the session so far. A standalone report after an already billed completion
 starts a new pending report under Busbar's rule. If the provider intended it as a revision, or
-reports session-wide totals across turns, the resulting charge can exceed provider usage.
+reports session-wide totals across turns, the resulting charge can exceed provider usage. If one
+turn ends without usage and the next turn sends several reports, its first report can be charged
+to the previous turn and its final report charged to the new one.
 
 Core checks the presenting key's budget and each ancestor group's budget. An exhausted applicable
 budget prevents admission. A caller with no applicable cap opens an uncapped session. During a
