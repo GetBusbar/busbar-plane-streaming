@@ -9,7 +9,7 @@ fn a_call_attaches_only_for_its_own_subject_once_named() {
     let mut calls = Calls::default();
     assert!(calls.record("rtc_a", "alice", 0));
     assert_eq!(calls.attach("rtc_a", "alice", 1), None, "not named yet");
-    calls.named("rtc_a", "rtc_provider");
+    assert!(calls.named("rtc_a", "rtc_provider", 0));
     assert_eq!(
         calls.attach("rtc_a", "alice", 1).as_deref(),
         Some("rtc_provider")
@@ -49,7 +49,7 @@ fn an_expired_call_frees_its_subjects_capacity_below_the_instance_limit() {
     for n in 1..MAX_CALLS_PER_SUBJECT {
         assert!(calls.record(&format!("rtc_{n}"), "alice", 1));
     }
-    calls.named("rtc_1", "rtc_provider");
+    assert!(calls.named("rtc_1", "rtc_provider", 1));
 
     assert!(calls.record("rtc_new", "alice", REALTIME_CALL_MAX_MS));
     assert!(!calls.holds("rtc_old"));
@@ -97,7 +97,7 @@ fn live_subject_cap_refusals_skip_sweeps_until_the_next_possible_expiry() {
 fn a_call_older_than_the_provider_limit_is_gone() {
     let mut calls = Calls::default();
     assert!(calls.record("rtc_a", "alice", 0));
-    calls.named("rtc_a", "rtc_provider");
+    assert!(calls.named("rtc_a", "rtc_provider", 0));
     assert!(calls.holds("rtc_a"));
     assert_eq!(
         calls.attach("rtc_a", "alice", REALTIME_CALL_MAX_MS),

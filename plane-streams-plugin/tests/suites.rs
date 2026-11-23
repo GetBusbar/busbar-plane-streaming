@@ -234,6 +234,15 @@ fn sideband_checks_call_ownership_before_openai_vad_settings() {
         &mut |_| {},
     )
     .expect("provider answer head");
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        1,
+        p::P_BODY,
+        b"v=0\r\n",
+        &mut |_| {},
+    )
+    .expect("provider SDP answer");
     let mut location = String::new();
     port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, &[], &mut |out| {
         if let PlaneOut::Header("location", value) = out {
@@ -274,7 +283,7 @@ fn sideband_checks_call_ownership_before_openai_vad_settings() {
 }
 
 #[test]
-fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
+fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
     use busbar_plugin_abi::plane as p;
     use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
     use busbar_plugin_test::PlaneOut;
@@ -285,7 +294,11 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
     const CLIENT_EXCHANGE: u32 = 1;
     const PROVIDER_HTTP_EXCHANGE: u32 = 1;
 
-    for stream in [None, Some(7u64)] {
+    for (end_flag, stream) in [
+        (p::P_TIMER, None),
+        (p::P_TIMER, Some(7u64)),
+        (p::P_RV_FAILED, Some(7u64)),
+    ] {
         let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
         let plane = harness
             .open_plane("sdp-deadline", SETTINGS_WITH_DEADLINE)
@@ -301,6 +314,16 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
             })
             .expect("timer before placement");
         assert_eq!(early_outputs, 0);
+        plane
+            .piece(
+                &mut session,
+                p::FROM_CORE,
+                CLIENT_EXCHANGE,
+                p::P_RENDEZVOUS,
+                b"v=0\r\n",
+                &mut |_| {},
+            )
+            .expect("browser SDP answer");
 
         let mut head = Reply::new();
         head.put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
@@ -308,17 +331,25 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
         let mut wakes = Vec::new();
         let mut replies = Vec::new();
         let mut fees = Vec::new();
-        for flags in [p::P_HEAD | p::P_END, p::P_END] {
+        for (flags, data) in [
+            (p::P_HEAD, head.as_bytes()),
+            (p::P_BODY, b"v=0\r\n".as_slice()),
+            (p::P_END, b"".as_slice()),
+            (p::P_END, b"".as_slice()),
+        ] {
             plane
                 .piece(
                     &mut session,
                     p::FROM_UPSTREAM,
                     PROVIDER_HTTP_EXCHANGE,
                     flags,
-                    head.as_bytes(),
+                    data,
                     &mut |out| match out {
                         PlaneOut::WakeAt(at) => wakes.push(at),
                         PlaneOut::Respond { status } => replies.push(status),
+                        PlaneOut::Header("location", _) => {
+                            panic!("a media-only call has no sideband")
+                        }
                         PlaneOut::Usage {
                             class: "session",
                             amount,
@@ -329,7 +360,7 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
                 )
                 .expect("place call");
         }
-        assert_eq!(replies, [201]);
+        assert_eq!(replies, [200]);
         assert_eq!(fees, [1]);
         assert_eq!(wakes.len(), 1);
         assert!(wakes[0] >= 3_000_000_000);
@@ -359,7 +390,7 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
                     &mut session,
                     p::FROM_CORE,
                     0,
-                    p::P_TIMER,
+                    end_flag,
                     &[],
                     &mut |out| match out {
                         PlaneOut::ExMsg {
@@ -374,16 +405,17 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
                         }
                         PlaneOut::Finish => finishes += 1,
                         PlaneOut::Respond { .. } | PlaneOut::End => {
-                            panic!("call expiry follows the completed HTTP response");
+                            panic!("the call had already answered the browser");
                         }
                         _ => {}
                     },
                 )
-                .expect("deadline");
+                .expect("finish the call");
         }
         assert_eq!(finishes, 1);
-        assert_eq!(controls.len(), usize::from(stream.is_some()));
-        if let Some(stream) = stream {
+        let expects_control = end_flag == p::P_TIMER && stream.is_some();
+        assert_eq!(controls.len(), usize::from(expects_control));
+        if let Some(stream) = stream.filter(|_| expects_control) {
             let (exchange, channel, control) = &controls[0];
             assert_eq!((*exchange, *channel), (CLIENT_EXCHANGE, stream));
             assert_eq!(control["error"]["code"], "session_expired");
@@ -392,7 +424,20 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
                 .unwrap()
                 .contains("3 s"));
         }
-        plane.end(session, &mut |_| {}).expect("release session");
+        let mut final_fees = Vec::new();
+        plane
+            .end(session, &mut |out| {
+                if let PlaneOut::Usage {
+                    class: "session",
+                    amount,
+                    ..
+                } = out
+                {
+                    final_fees.push(amount);
+                }
+            })
+            .expect("release session");
+        assert_eq!(final_fees, [1], "the final totals retain the accepted fee");
     }
 }
 
