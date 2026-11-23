@@ -222,8 +222,8 @@ pub struct SessionConfig {
 
 impl SessionConfig {
     /// Refuse policies Gemini Live cannot express rather than silently dropping the lock.
-    /// Its setup has no tool-choice or audio format field. The plane can enforce PCM16
-    /// uplink on individual blobs, and PCM16 is the native 24 kHz output format.
+    /// PCM16 input is checked on each consumed blob. Native output passes through, and the
+    /// provider's AUDIO_L16 setting does not establish the lock's little-endian mono layout.
     pub fn validate_gemini(&self) -> Result<(), &'static str> {
         if self.tool_choice.is_some() {
             Err("streams.session.tool_choice is not supported by Gemini Live; omit it")
@@ -232,11 +232,8 @@ impl SessionConfig {
             .is_some_and(|format| format != AudioFormat::Pcm16)
         {
             Err("streams.session.input_audio_format must be pcm16 or omitted for Gemini Live")
-        } else if self
-            .output_audio_format
-            .is_some_and(|format| format != AudioFormat::Pcm16)
-        {
-            Err("streams.session.output_audio_format must be pcm16 or omitted for Gemini Live")
+        } else if self.output_audio_format.is_some() {
+            Err("streams.session.output_audio_format cannot be locked for native Gemini Live output; omit it")
         } else {
             Ok(())
         }
