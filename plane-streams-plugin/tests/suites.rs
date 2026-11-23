@@ -103,6 +103,24 @@ fn output_gated_sdp_is_refused_before_media_or_upstream_intents() {
     suites::plane(&PLUGIN, SETTINGS, FakeNeeds::new(), &[call]);
 }
 
+fn grant_answer() -> busbar_plugin_abi::records::Reply {
+    use busbar_plugin_abi::{
+        plane as p,
+        records::{Reply, Writer},
+    };
+    let mut answer = Reply::new();
+    answer
+        .put_pod(
+            p::tag::ENTITLE_ANS,
+            &p::EntitleAns {
+                check: 1,
+                granted: 1,
+            },
+        )
+        .expect("grant answer");
+    answer
+}
+
 /// Older flags alone must keep the existing SDP rendezvous path available.
 #[test]
 fn sdp_without_an_output_gate_still_opens_media() {
@@ -114,13 +132,27 @@ fn sdp_without_an_output_gate_still_opens_media() {
         let mut call = case(Door::Sdp, "/v1/realtime/calls", &[], 200);
         call.req.flags = flags;
         let mut rendezvous = 0;
-        let session = port
+        let mut session = port
             .request(&call.req, b"v=0\r\n", &mut |out| {
                 if let busbar_plugin_test::PlaneOut::Rendezvous { .. } = out {
                     rendezvous += 1;
                 }
             })
             .expect("an ungated call still opens");
+        assert_eq!(rendezvous, 0, "wait for the selected grant");
+        port.piece(
+            &mut session,
+            busbar_plugin_abi::plane::FROM_CORE,
+            0,
+            busbar_plugin_abi::plane::P_ENTITLE,
+            grant_answer().as_bytes(),
+            &mut |out| {
+                if matches!(out, busbar_plugin_test::PlaneOut::Rendezvous { .. }) {
+                    rendezvous += 1;
+                }
+            },
+        )
+        .expect("entitled offer");
         assert_eq!(rendezvous, 1);
         drop(session);
     }
@@ -477,6 +509,18 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         let mut session = plane
             .request(&input.req, b"v=0\r\n", &mut |_| {})
             .expect("session");
+        if door == Door::Sdp {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CORE,
+                    0,
+                    p::P_ENTITLE,
+                    grant_answer().as_bytes(),
+                    &mut |_| {},
+                )
+                .expect("admit offer");
+        }
         let audio = br#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#;
         let frame = if door == Door::Sdp {
             [1u64.to_le_bytes().as_slice(), audio].concat()

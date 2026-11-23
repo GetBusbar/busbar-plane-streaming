@@ -9,10 +9,10 @@ fn a_call_attaches_only_for_its_own_subject_once_named() {
     let mut calls = Calls::default();
     assert!(calls.record("rtc_a", "alice", 0));
     assert_eq!(calls.attach("rtc_a", "alice", 1), None, "not named yet");
-    calls.named("rtc_a", "rtc_provider");
+    calls.named("rtc_a", "rtc_provider", "voice-alt");
     assert_eq!(
-        calls.attach("rtc_a", "alice", 1).as_deref(),
-        Some("rtc_provider")
+        calls.attach("rtc_a", "alice", 1),
+        Some(("rtc_provider".into(), "voice-alt".into()))
     );
     assert_eq!(calls.attach("rtc_a", "bob", 1), None, "another subject's");
     assert_eq!(
@@ -21,8 +21,8 @@ fn a_call_attaches_only_for_its_own_subject_once_named() {
         "no subject owns nothing"
     );
     assert_eq!(
-        calls.attach("rtc_a", "alice", 2).as_deref(),
-        Some("rtc_provider"),
+        calls.attach("rtc_a", "alice", 2),
+        Some(("rtc_provider".into(), "voice-alt".into())),
         "a sideband may attach again after its first closes"
     );
 }
@@ -48,7 +48,7 @@ fn a_subject_is_held_to_its_cap_and_an_ended_call_frees_a_place() {
 fn a_call_older_than_the_provider_limit_is_gone() {
     let mut calls = Calls::default();
     assert!(calls.record("rtc_a", "alice", 0));
-    calls.named("rtc_a", "rtc_provider");
+    calls.named("rtc_a", "rtc_provider", "voice-alt");
     assert!(calls.holds("rtc_a"));
     assert_eq!(
         calls.attach("rtc_a", "alice", REALTIME_CALL_MAX_MS),

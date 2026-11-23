@@ -344,3 +344,95 @@ fn denied_grants_and_failed_provider_mints_issue_no_ticket() {
         port.end(session, &mut |_| {}).expect("end");
     }
 }
+
+#[test]
+fn door_selection_never_substitutes_a_default_for_an_explicit_name() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("selection", br#"{"models":{"first":{"provider":"rt"},"second":{"provider":"rt","upstream_model":"vendor"}},
+        "doors":{"realtime":"first","sdp":"first"}}"#).expect("open");
+    for (query, expected) in [
+        ("", "first"),
+        ("model=second", "second"),
+        ("model=vendor", "second"),
+    ] {
+        let mut req = request(Door::Realtime, &[]);
+        req.query = query;
+        let mut walked = None;
+        let session = port
+            .request(&req, b"", &mut |out| {
+                if let PlaneOut::Want(p::W_MODEL, name) = out {
+                    walked = Some(format!("{name:?}"));
+                }
+            })
+            .expect("realtime request");
+        assert_eq!(walked, Some(format!("Text({expected:?})")));
+        port.end(session, &mut |_| {}).expect("end");
+    }
+    for (door, query, code) in [
+        (Door::Realtime, "model=absent", refused::R_INVALID),
+        (Door::Sdp, "model=", refused::R_INVALID),
+        (Door::Gemini, "", refused::R_NOT_FOUND),
+        (Door::Twilio, "", refused::R_NOT_FOUND),
+    ] {
+        let mut req = request(door, &[]);
+        req.query = query;
+        let result = port.request(&req, b"", &mut |_| panic!("refusal emitted an intent"));
+        assert!(matches!(result, Err(PortError::Refused {code: actual,..}) if actual == code));
+    }
+    for (body, entry) in [
+        (b"{}".as_slice(), "first"),
+        (br#"{"session":{"model":"vendor"}}"#, "second"),
+    ] {
+        let mut asked = None;
+        let mut session = port
+            .request(&request(Door::Mint, &[]), body, &mut |o| {
+                if let PlaneOut::Entitle { grant, .. } = o {
+                    asked = Some(grant.to_string());
+                }
+            })
+            .expect("grant requested");
+        assert_eq!(asked, Some(format!("streams:{entry}")));
+        let mut denied = Output::default();
+        port.piece(
+            &mut session,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            entitled(0).as_bytes(),
+            &mut |o| denied.take(o),
+        )
+        .expect("denied");
+        assert_eq!(denied.status, Some(403));
+        assert!(!denied.forward && denied.issues == 0);
+        port.end(session, &mut |_| {}).expect("end");
+    }
+}
+
+#[test]
+fn key_authenticated_sdp_checks_the_selected_entry_before_accepting_media() {
+    let h = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let p = h.open_plane("sdp", br#"{"doors":{"sdp":"base"},"models":{"base":{"provider":"rt"},"alternate":{"provider":"rt","upstream_model":"vendor"}}}"#).expect("open");
+    for (query, expected) in [("", "base"), ("model=vendor", "alternate")] {
+        let mut req = request(Door::Sdp, &[]);
+        req.query = query;
+        let mut session = p
+            .request(&req, b"v=0", &mut |out| match out {
+                PlaneOut::Entitle { grant, .. } => assert_eq!(grant, format!("streams:{expected}")),
+                _ => panic!("SDP media opened before entitlement"),
+            })
+            .expect("entitle");
+        let mut denied = Output::default();
+        p.piece(
+            &mut session,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            entitled(0).as_bytes(),
+            &mut |o| denied.take(o),
+        )
+        .expect("deny");
+        assert_eq!(denied.status, Some(403));
+        assert!(!denied.forward);
+        p.end(session, &mut |_| {}).expect("end");
+    }
+}

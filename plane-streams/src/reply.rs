@@ -24,7 +24,7 @@ const MINT_SESSION_CONFLICT_TEXT: &str =
 /// The client-secrets request body: the ticket's lifetime and the session it should sell.
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
-struct MintAsk {
+pub(crate) struct MintAsk {
     expires_after: Option<ExpiresAfter>,
     session: Option<serde_json::Map<String, serde_json::Value>>,
 }
@@ -45,19 +45,42 @@ struct ExpiresAfter {
 /// # Errors
 /// The reason the mint refuses the body.
 pub fn mint_ttl(body: &[u8], locked: &SessionConfig) -> Result<u64, &'static str> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(TTL_SECS);
+    MintAsk::read(body)?.ttl(locked)
+}
+
+impl MintAsk {
+    pub(crate) fn read(body: &[u8]) -> Result<Self, &'static str> {
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self::default());
+        }
+        serde_json::from_slice(body).map_err(|_| MINT_BODY_UNREAD_TEXT)
     }
-    let ask: MintAsk = serde_json::from_slice(body).map_err(|_| MINT_BODY_UNREAD_TEXT)?;
-    if let Some(session) = &ask.session {
-        if !said_by(session, &locked.ga_session()) {
-            return Err(MINT_SESSION_CONFLICT_TEXT);
+
+    pub(crate) fn take_model(&mut self) -> Result<Option<String>, &'static str> {
+        match self
+            .session
+            .as_mut()
+            .and_then(|fields| fields.remove("model"))
+        {
+            None => Ok(None),
+            Some(serde_json::Value::String(name)) => Ok(Some(name)),
+            Some(_) => Err("session.model must be a model name"),
         }
     }
-    match ask.expires_after {
-        None => Ok(TTL_SECS),
-        Some(ExpiresAfter { seconds: 0 }) => Err(MINT_NO_LIFETIME_TEXT),
-        Some(ExpiresAfter { seconds }) => Ok(seconds.min(TTL_SECS)),
+
+    pub(crate) fn ttl(self, locked: &SessionConfig) -> Result<u64, &'static str> {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| !said_by(s, &locked.ga_session()))
+        {
+            return Err(MINT_SESSION_CONFLICT_TEXT);
+        }
+        match self.expires_after {
+            None => Ok(TTL_SECS),
+            Some(ExpiresAfter { seconds: 0 }) => Err(MINT_NO_LIFETIME_TEXT),
+            Some(ExpiresAfter { seconds }) => Ok(seconds.min(TTL_SECS)),
+        }
     }
 }
 

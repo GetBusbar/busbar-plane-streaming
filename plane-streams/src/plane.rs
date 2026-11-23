@@ -226,7 +226,8 @@ struct Live {
 
 /// The SDP door's call: busbar terminates the browser's media and places its own call.
 struct Call {
-    entry: Option<String>,
+    entry: String,
+    pending_offer: Option<Vec<u8>>,
     locked: SessionConfig,
     /// Core-redeemed provider credential, presented only on the matching provider leg.
     grant: Option<reply::ProviderGrant>,
@@ -272,7 +273,7 @@ impl Drop for Call {
 struct Mint {
     locked: SessionConfig,
     /// The member the ticket's call will be routed to, when the section names a model.
-    entry: Option<String>,
+    entry: String,
     /// The validated client lifetime, also enforced if the provider returns a longer expiry.
     ttl_s: u64,
     target: Option<reply::MintTarget>,
@@ -324,6 +325,7 @@ const CALL_EXCHANGE: u32 = 1;
 pub struct Streaming {
     log: tracing::Dispatch,
     cfg: StreamsCfg,
+    selection: crate::selection::Selection,
     calls: std::sync::Arc<Mutex<Calls>>,
     /// The canonical settings, when `open` converted an older shape.
     canonical: Option<String>,
@@ -626,6 +628,7 @@ impl Open for Streaming {
         Ok(Self {
             log: crate::log_bridge::LogBridge::dispatch(h),
             cfg: read.cfg,
+            selection: read.selection,
             calls: std::sync::Arc::new(Mutex::new(Calls::default())),
             canonical: read.canonical,
             media,
@@ -895,30 +898,49 @@ fn session_base(
         .map_err(|_| Fail::refused_because(refused::R_EXPIRED, reply::TICKET_UNREAD_TEXT))
 }
 
+fn accept_offer(out: &mut Out<'_>, offer: &[u8]) -> Result<(), Full> {
+    out.put_pod_tail(
+        t::RENDEZVOUS,
+        &p::RendezvousRec {
+            exchange: CLIENT_EXCHANGE,
+            flags: p::RV_ACCEPT,
+        },
+        offer,
+    )
+}
+
+fn granted(bytes: &[u8]) -> bool {
+    first::<p::EntitleAns>(bytes, t::ENTITLE_ANS)
+        .is_some_and(|(ans, _)| ans.check == CHECK && ans.granted == 1)
+}
+
 impl Streaming {
     /// The host's monotonic clock in milliseconds: the broker's age.
     fn now_ms(h: &Host) -> u64 {
         h.mono_ns() / 1_000_000
     }
 
-    fn open_mint(&self, body: &[u8], out: &mut Out<'_>) -> Result<Session, Fail> {
-        let locked = locked_for(Door::Mint, &self.cfg, self.cfg.session.clone(), None);
-        let ttl_s = reply::mint_ttl(body, &locked)
-            .map_err(|reason| Fail::refused_because(refused::R_INVALID, reason))?;
-        let entry = self.cfg.session.model.clone();
-        match &entry {
-            // Nothing is dialled or issued until the caller's grant has been checked.
-            Some(entry) => ask_entitle(out, entry)?,
-            None => respond_json(
-                out,
-                reply::MINT_FAILED_STATUS,
-                &reply::mint_failed(reply::NO_SESSION_MEMBER_TEXT),
-            )?,
+    fn selected_lock(&self, door: Door, entry: &str) -> SessionConfig {
+        let mut base = self.cfg.session.clone();
+        base.model = Some(crate::cold::owned(entry));
+        if let Some(voice) = self.selection.voice(door) {
+            base.voice = Some(crate::cold::owned(voice));
         }
+        locked_for(door, &self.cfg, base, None)
+    }
+
+    fn open_mint(&self, body: &[u8], out: &mut Out<'_>) -> Result<Session, Fail> {
+        let invalid = |reason| Fail::refused_because(refused::R_INVALID, reason);
+        let mut ask = reply::MintAsk::read(body).map_err(invalid)?;
+        let model = ask.take_model().map_err(invalid)?;
+        let entry = self.selection.requested(Door::Mint, model.as_deref())?;
+        let locked = self.selected_lock(Door::Mint, entry);
+        let ttl_s = ask.ttl(&locked).map_err(invalid)?;
+        ask_entitle(out, entry)?;
         Ok(Session {
             state: State::Mint(Box::new(Mint {
                 locked,
-                entry,
+                entry: crate::cold::owned(entry),
                 ttl_s,
                 target: None,
                 status: 0,
@@ -961,11 +983,39 @@ impl Streaming {
                 reply::TICKET_UNREAD_TEXT,
             ));
         }
-        let entry = grant
-            .as_ref()
-            .and_then(|grant| grant.entry.clone())
-            .or_else(|| self.cfg.session.model.clone());
-        let mut locked = locked_for(Door::Sdp, &self.cfg, base, None);
+        let (entry, mut locked) = match &grant {
+            Some(grant) => {
+                let entry = match grant.entry.as_deref() {
+                    Some(entry) if self.selection.resolve(Door::Sdp, entry) == Some(entry) => entry,
+                    None => base
+                        .model
+                        .as_deref()
+                        .and_then(|model| self.selection.resolve(Door::Sdp, model))
+                        .or(self.cfg.session.model.as_deref())
+                        .ok_or_else(|| {
+                            Fail::refused_because(refused::R_EXPIRED, reply::TICKET_UNREAD_TEXT)
+                        })?,
+                    _ => {
+                        return Err(Fail::refused_because(
+                            refused::R_EXPIRED,
+                            reply::TICKET_UNREAD_TEXT,
+                        ))
+                    }
+                };
+                (entry, locked_for(Door::Sdp, &self.cfg, base, None))
+            }
+            None => {
+                if req.auth == p::AUTH_TICKET {
+                    return Err(Fail::refused_because(
+                        refused::R_EXPIRED,
+                        reply::TICKET_UNREAD_TEXT,
+                    ));
+                }
+                let model = crate::selection::query_model(req.query.get())?;
+                let entry = self.selection.requested(Door::Sdp, model.as_deref())?;
+                (entry, self.selected_lock(Door::Sdp, entry))
+            }
+        };
         locked.output_transcription = req.flags & RQ_OUTPUT != 0;
         let offer = std::str::from_utf8(body.get())
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
@@ -977,17 +1027,17 @@ impl Streaming {
                 reply::CALLS_FULL_TEXT,
             ));
         }
-        out.put_pod_tail(
-            t::RENDEZVOUS,
-            &p::RendezvousRec {
-                exchange: CLIENT_EXCHANGE,
-                flags: p::RV_ACCEPT,
-            },
-            offer.as_bytes(),
-        )?;
+        let pending_offer = if grant.is_none() {
+            ask_entitle(out, entry)?;
+            Some(offer.as_bytes().to_vec())
+        } else {
+            accept_offer(out, offer.as_bytes())?;
+            None
+        };
         Ok(Session {
             state: State::Call(Box::new(Call {
-                entry,
+                entry: crate::cold::owned(entry),
+                pending_offer,
                 unit: Unit::open(Door::Sdp, locked.clone()),
                 locked,
                 grant,
@@ -1029,7 +1079,16 @@ impl Streaming {
         } else {
             None
         };
-        let mut locked = locked_for(door, &self.cfg, self.cfg.session.clone(), None);
+        let model = if door == Door::Realtime {
+            crate::selection::query_model(req.query.get())?
+        } else {
+            None
+        };
+        let entry = match &attach {
+            Some((_, entry)) => entry.as_str(),
+            None => self.selection.requested(door, model.as_deref())?,
+        };
+        let mut locked = self.selected_lock(door, entry);
         locked.output_transcription = req.flags & RQ_OUTPUT != 0;
         if door == Door::Gemini {
             if let Err(why) = locked.validate_gemini() {
@@ -1046,9 +1105,7 @@ impl Streaming {
                 _r: 0,
             },
         )?;
-        if let Some(model) = &self.cfg.session.model {
-            out.put_fact_text(p::W_MODEL, model)?;
-        }
+        out.put_fact_text(p::W_MODEL, entry)?;
         out.put_fact(p::W_STREAM, 1)?;
         Ok(Session {
             state: State::Live(Box::new(Live {
@@ -1056,7 +1113,7 @@ impl Streaming {
                 door,
                 locked,
                 unit: None,
-                attach,
+                attach: attach.map(|(call, _)| call),
                 accepted: false,
                 committed: false,
                 refused_attempt: false,
@@ -1076,17 +1133,13 @@ impl Streaming {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         if from == p::FROM_CORE && flags & p::P_ENTITLE != 0 && m.stage == MintStage::Grant {
-            let granted = first::<p::EntitleAns>(bytes, t::ENTITLE_ANS)
-                .is_some_and(|(ans, _)| ans.check == CHECK && ans.granted == 1);
-            if granted {
+            if granted(bytes) {
                 m.stage = MintStage::Upstream;
                 out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
-                if let Some(entry) = &m.entry {
-                    out.put_fact_text(p::W_MODEL, entry)?;
-                }
+                out.put_fact_text(p::W_MODEL, &m.entry)?;
             } else {
                 m.stage = MintStage::Done;
-                let entry = m.entry.as_deref().unwrap_or_default();
+                let entry = &m.entry;
                 let resource = reply::entry_resource(entry);
                 out.put_pod_tail(
                     t::AUDIT,
@@ -1136,7 +1189,7 @@ impl Streaming {
                         ask_issue(
                             out,
                             &m.locked,
-                            m.entry.as_deref(),
+                            Some(&m.entry),
                             &minted,
                             target,
                             now_s,
@@ -1176,6 +1229,19 @@ impl Streaming {
     ) -> Result<(), Fail> {
         let (from, exchange) = source;
         if call.ended {
+            return Ok(());
+        }
+        if call.pending_offer.is_some() {
+            if from == p::FROM_CORE && flags & p::P_ENTITLE != 0 {
+                let offer = call.pending_offer.take().ok_or_else(internal)?;
+                if granted(bytes) {
+                    accept_offer(out, &offer)?;
+                } else {
+                    call.ended = true;
+                    respond_json(out, 403, &reply::mint_not_granted(&call.entry))?;
+                    out.put(t::FINISH, &[])?;
+                }
+            }
             return Ok(());
         }
         match from {
@@ -1219,9 +1285,7 @@ impl Streaming {
                 // Busbar's answer to the browser's offer is held until the provider's call is up.
                 call.answer = std::str::from_utf8(bytes).ok().map(crate::cold::owned);
                 out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
-                if let Some(model) = &call.entry {
-                    out.put_fact_text(p::W_MODEL, model)?;
-                }
+                out.put_fact_text(p::W_MODEL, &call.entry)?;
             }
             p::FROM_CORE if flags & p::P_RENDEZVOUS != 0 && exchange == RTC_EXCHANGE => {
                 // The RTC leg's local offer: placed as busbar's own call to the provider.
@@ -1354,7 +1418,7 @@ impl Streaming {
             remote.as_bytes(),
         )?;
         if let Some(provider) = call.provider_call.as_deref() {
-            lock(&call.calls).named(&call.id, provider);
+            lock(&call.calls).named(&call.id, provider, &call.entry);
         }
         call.accepted = true;
         let answer = call.answer.take().unwrap_or_default();
@@ -1590,6 +1654,7 @@ impl Plane for Streaming {
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
         let door = Door::of_route(req.route).ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
+        self.selection.requested(door, None)?;
         match door {
             Door::Mint => self.open_mint(body.get(), out),
             Door::Sdp => self.open_call(h, req, body, out),
@@ -1633,7 +1698,7 @@ impl Plane for Streaming {
                 live.unit = Some(Unit::open(live.door, locked));
                 live.accepted = false;
                 live.refused_attempt = false;
-                let model = wire.or(self.cfg.session.model.as_deref());
+                let model = wire.or(live.locked.model.as_deref());
                 let path = dial_target(
                     target.base_path.get(),
                     live.door,
@@ -1652,6 +1717,9 @@ impl Plane for Streaming {
                 Ok(())
             }
             State::Call(call) => {
+                if call.pending_offer.is_some() || call.ended {
+                    return Err(internal());
+                }
                 if let Some(grant) = &call.grant {
                     if grant.expires_at <= h.now_s()
                         || call.locked.model.as_deref() != Some(target.model.get())
@@ -1664,6 +1732,12 @@ impl Plane for Streaming {
                             reply::TICKET_UNREAD_TEXT,
                         ));
                     }
+                }
+                if call.grant.is_none() {
+                    call.locked = self
+                        .cfg
+                        .wire_session(std::mem::take(&mut call.locked), Some(target.model.get()));
+                    call.unit = Unit::open(Door::Sdp, call.locked.clone());
                 }
                 call.base_path = crate::cold::owned(target.base_path.get());
                 // Exchange 0 is the RTC leg busbar dials, mirroring the browser's accepted leg.

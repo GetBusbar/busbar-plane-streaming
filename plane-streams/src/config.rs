@@ -238,10 +238,8 @@ impl StreamsCfg {
     /// reaches a provider). Any other session is unchanged.
     #[must_use]
     pub fn wire_session(&self, mut session: SessionConfig, wire: Option<&str>) -> SessionConfig {
-        if let (Some(wire), Some(model)) = (wire.filter(|w| !w.is_empty()), &self.session.model) {
-            if session.model.as_ref() == Some(model) {
-                session.model = Some(wire.to_owned());
-            }
+        if let Some(wire) = wire.filter(|wire| !wire.is_empty()) {
+            session.model = Some(wire.to_owned());
         }
         session
     }
