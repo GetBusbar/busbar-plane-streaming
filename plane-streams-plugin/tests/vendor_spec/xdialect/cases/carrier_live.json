@@ -52,6 +52,7 @@
     {"id":"audio_in","on":"request","at":{"gemini_live":"/frames/1/realtimeInput/audio/data","twilio_media_streams":"/frames/4/media/payload"},"value":{"gemini_live":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}},
     {"id":"audio_out","on":"answer","at":{"gemini_live":"/frames/1/serverContent/modelTurn/parts/0/inlineData/data","twilio_media_streams":"/frames/0/media/payload"},"value":{"twilio_media_streams":"//////////8="}},
     {"id":"function_call","on":"answer","at":{"gemini_live":"/frames/2/toolCall/functionCalls/0/name"}},
+    {"id":"truncate","on":"answer","at":{"gemini_live":"/frames/4/serverContent/interrupted"}},
     {"id":"barge_in","on":"answer","at":{"gemini_live":"/frames/4/serverContent/interrupted","twilio_media_streams":"/frames/2/event"},"value":{"gemini_live":true,"twilio_media_streams":"clear"}}
   ],
   "set": {
@@ -63,6 +64,7 @@
     ]
   },
   "dropped": [
+    {"fact":"truncate","caller":"twilio_media_streams","upstream":"gemini_live","doc":"docs/voice.md","says":"Unplayed audio stays in Gemini’s conversation context.","audit":"streams.request_unrepresentable"},
     {"fact":"mark","caller":"twilio_media_streams","upstream":"gemini_live","doc":"docs/voice.md","says":"On Gemini Live, an unrecognized carrier mark emits one `mark on gemini_live` degraded audit row per session.","audit":"streams.request_unrepresentable"},
     {"fact":"dtmf","caller":"twilio_media_streams","upstream":"gemini_live","doc":"docs/voice.md","says":"A carrier keypress emits one `dtmf on gemini_live` degraded audit row per session.","audit":"streams.request_unrepresentable"},
     {"fact":"connected","caller":"twilio_media_streams","upstream":"gemini_live","doc":"docs/voice.md","says":"The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.","audit":"streams.request_unrepresentable"},

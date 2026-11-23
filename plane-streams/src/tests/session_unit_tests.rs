@@ -790,18 +790,34 @@ fn session_end_frames_belong_to_the_callers_dialect() {
 
 #[test]
 fn telephony_transcript_emits_exactly_the_declared_degraded_rows() {
+    compare_carrier_audit(
+        telephony(),
+        "openai_realtime",
+        include_str!("../../../plane-streams-plugin/tests/vendor_spec/xdialect/cases/session.json"),
+    );
+    compare_carrier_audit(
+        SessionUnit::open_for(
+            crate::codec::ir::codec::gemini::GeminiLiveCodec,
+            SessionConfig::default(),
+            Door::Twilio,
+        ),
+        "gemini_live",
+        include_str!(
+            "../../../plane-streams-plugin/tests/vendor_spec/xdialect/cases/carrier_live.json"
+        ),
+    );
+}
+
+fn compare_carrier_audit<C: DuplexReader + LockedKeys>(
+    mut session: SessionUnit<C>,
+    far: &str,
+    fixture: &str,
+) {
     use busbar_plugin_abi::plane::{self as p, tag};
     use busbar_plugin_abi::records::Records;
-    let case: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../plane-streams-plugin/tests/vendor_spec/xdialect/cases/session.json"
-    ))
-    .unwrap();
-    let mut session = telephony();
+    let case: serde_json::Value = serde_json::from_str(fixture).unwrap();
     let mut audit = Vec::new();
-    for (side, dialect) in [
-        ("caller", "twilio_media_streams"),
-        ("upstream", "openai_realtime"),
-    ] {
+    for (side, dialect) in [("caller", "twilio_media_streams"), ("upstream", far)] {
         for step in case[side][dialect]["whole"]["session"].as_array().unwrap() {
             if let Some(send) = step.get("send") {
                 let wire = serde_json::to_vec(send).unwrap();
@@ -827,9 +843,12 @@ fn telephony_transcript_emits_exactly_the_declared_degraded_rows() {
         ));
     }
     let mut declared = Vec::new();
-    for drop in case["dropped"].as_array().unwrap().iter().filter(|drop| {
-        drop["caller"] == "twilio_media_streams" && drop["upstream"] == "openai_realtime"
-    }) {
+    for drop in case["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|drop| drop["caller"] == "twilio_media_streams" && drop["upstream"] == far)
+    {
         let action = drop["audit"].as_str().unwrap();
         let path = drop["fact"].as_str().unwrap();
         let direction = match action {
@@ -837,10 +856,7 @@ fn telephony_transcript_emits_exactly_the_declared_degraded_rows() {
             "streams.response_unrepresentable" => "from",
             other => panic!("unexpected action {other}"),
         };
-        declared.push((
-            action.to_owned(),
-            format!("{path} {direction} openai_realtime"),
-        ));
+        declared.push((action.to_owned(), format!("{path} {direction} {far}")));
     }
     actual.sort();
     declared.sort();
