@@ -232,6 +232,10 @@ Five doors accept credential holders. The SDP door also accepts the single-use b
 
 Busbar buffers up to 32 MiB for a provider mint response or SDP answer. An oversized response fails the request before a ticket or call is returned.
 
+Busbar reassembles socket messages through the final fragment before applying session settings, counting usage or relaying the event. Each direction can hold up to 32 MiB minus 24 bytes of unfinished payload buffers across up to eight streams. A single message has the same byte limit. Exceeding either limit ends the session. A completed binary message with invalid UTF-8 is dropped. An upstream retry releases fragments from the replaced provider leg.
+
+The 24 bytes leave room for the largest message record header in the default 32 MiB plane output buffer. Rewritten events, additional records and a smaller configured `limits.request_body_max_bytes` can reduce the usable payload size. If a complete answer exceeds the host output limit, the host discards that answer and cancels the session.
+
 **Browser sideband.** Because the browser's media terminates at Busbar, the sideband carries control
 and mirrored events; audio injected directly on the sideband still contributes ingress seconds. A
 sideband exposes no new session parameters and cannot rewrite the existing call; ownership is checked
