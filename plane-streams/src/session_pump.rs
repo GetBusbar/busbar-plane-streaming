@@ -153,6 +153,10 @@ where
         self.configure
             .as_ref()
             .is_some_and(|rule| crate::splice::holds_object(frame, rule.at))
+            && C::CONFIGURE_TYPE.is_none_or(|kind| {
+                let arena = bumpalo::Bump::new();
+                Head::read_naming_in(frame, &[], &arena).is_some_and(|head| head.ty == Some(kind))
+            })
     }
 
     /// A frame from the far end whose head the caller already read as `head` (`None`: it is not

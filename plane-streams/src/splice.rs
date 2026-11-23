@@ -125,6 +125,8 @@ pub trait LockedKeys {
     /// Every top-level member a rule governs or a check below reads: a JSON object naming none of
     /// them passes every rule and every check as it came.
     const GOVERNED: &'static [&'static str];
+    /// Discriminator required for a native configuration event, if the dialect has one.
+    const CONFIGURE_TYPE: Option<&'static str> = None;
     /// The rule for the object that configures the session (`session.update`'s `session`, `setup`),
     /// locked to `locked`.
     fn configure_rule(&self, locked: &SessionConfig) -> Rule;
@@ -207,6 +209,7 @@ struct TruncateEvent<'a> {
 }
 
 impl LockedKeys for OpenAiRealtimeCodec {
+    const CONFIGURE_TYPE: Option<&'static str> = Some("session.update");
     const GOVERNED: &'static [&'static str] = &["session", "response", "item"];
 
     /// The locked keys in the GA `session` shape the GA socket reads; each locked key's pre-GA

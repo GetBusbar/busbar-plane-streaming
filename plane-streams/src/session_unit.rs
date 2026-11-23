@@ -121,6 +121,8 @@ pub struct SessionUnit<C> {
     locked_told: bool,
     /// A native socket's far end accepted it and has not yet been told the locked session.
     lock_owed: bool,
+    /// A prepared first-frame prefix, retained if the candidate caller frame is discarded.
+    prepared_lock: Option<crate::codec::ir::codec::WireEvent>,
     /// A turn of the session billed the plane's floor (its output tokens): the far end's usage
     /// report could not be read.
     floored: bool,
@@ -159,6 +161,7 @@ where
             playback: Playback::default(),
             locked_told: false,
             lock_owed: false,
+            prepared_lock: None,
             floored: false,
             mirrored: false,
             ended: false,
@@ -200,18 +203,25 @@ where
 
     /// A native socket's caller frame, the owed lock settled first.
     fn relay_native(&mut self, bytes: &[u8], to: &mut dyn Carry) {
+        if !self.lock_owed {
+            relay_caller(&mut self.pump, bytes, to);
+            return;
+        }
         let configures = self.pump.configures(bytes);
-        if self.lock_owed && !configures {
-            self.lock_owed = false;
-            self.locked_told = true;
-            if let Some(w) = self.pump.locked_update() {
-                to.far_end(&w.0);
+        if !configures && self.prepared_lock.is_none() {
+            self.prepared_lock = self.pump.locked_update();
+        }
+        let Some(relayed) = self.pump.client_frame(bytes) else {
+            return;
+        };
+        if let Some(lock) = self.prepared_lock.take() {
+            if !configures {
+                to.far_end(&lock.0);
             }
         }
-        if relay_caller(&mut self.pump, bytes, to) && configures {
-            self.lock_owed = false;
-            self.locked_told = true;
-        }
+        to.far_end(relayed.unwrap_or(bytes));
+        self.lock_owed = false;
+        self.locked_told = true;
     }
 
     /// A piece from the caller: what it owes the far end goes to `to`. Answers whether the
