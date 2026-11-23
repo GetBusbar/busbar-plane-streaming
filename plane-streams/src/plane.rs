@@ -154,7 +154,23 @@ pub fn locked_for(
 
 /// The effective lock admitted for a new session, including an SDP ticket's recovered settings.
 fn admit_lock(door: Door, cfg: &StreamsCfg, base: SessionConfig) -> Result<SessionConfig, Fail> {
-    let locked = locked_for(door, cfg, base, None);
+    // A sealed SDP ticket retains its admitted history allowance and wire model. A tighter
+    // current output cap still applies, without increasing history by the freed output reserve.
+    let issued_limits = (base.context_window_tokens, base.max_output_tokens);
+    let mut locked = locked_for(door, cfg, base, None);
+    if let (Door::Sdp, (Some(window), Some(issued)), Some(current)) =
+        (door, issued_limits, locked.max_output_tokens)
+    {
+        if let (MaxOutputTokens::Limit(issued), MaxOutputTokens::Limit(current)) =
+            (issued.realtime(), current.realtime())
+        {
+            let history = window.saturating_sub(issued);
+            locked.context_window_tokens = Some(
+                cfg.context_window_tokens
+                    .min(history.saturating_add(current)),
+            );
+        }
+    }
     let validation = match door {
         Door::Gemini => locked.validate_gemini(),
         _ => locked.validate_openai(),
@@ -815,7 +831,7 @@ fn ask_issue(
             &reply::mint_failed("provider mint expired"),
         );
     }
-    let record = match reply::ticket_record(locked, minted, target) {
+    let record = match reply::ticket_record(locked, entry, minted, target) {
         Ok(record) if u64::try_from(record.len()).is_ok_and(|len| len <= p::MAX_ISSUED_RECORD) => {
             record
         }
@@ -1237,8 +1253,13 @@ impl Streaming {
                 // Busbar's answer to the browser's offer is held until the provider's call is up.
                 call.answer = std::str::from_utf8(bytes).ok().map(crate::cold::owned);
                 out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
-                if let Some(model) = &self.cfg.session.model {
-                    out.put_fact_text(p::W_MODEL, model)?;
+                let member = call
+                    .grant
+                    .as_ref()
+                    .and_then(|grant| grant.member.as_deref())
+                    .or(self.cfg.session.model.as_deref());
+                if let Some(member) = member {
+                    out.put_fact_text(p::W_MODEL, member)?;
                 }
             }
             p::FROM_CORE if flags & p::P_RENDEZVOUS != 0 && exchange == RTC_EXCHANGE => {

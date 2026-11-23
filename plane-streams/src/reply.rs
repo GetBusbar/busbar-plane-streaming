@@ -383,6 +383,8 @@ pub(crate) struct MintTarget {
 pub(crate) struct TicketRecord {
     version: u32,
     pub locked: SessionConfig,
+    /// Stored outside the public session grammar so callers cannot set this policy field.
+    context_window_tokens: Option<u32>,
     #[serde(flatten)]
     pub grant: ProviderGrant,
 }
@@ -393,6 +395,8 @@ pub(crate) struct ProviderGrant {
     pub provider_secret: String,
     pub expires_at: u64,
     pub target: MintTarget,
+    /// Public catalog member approved at issue. Earlier version-two records omit it.
+    pub member: Option<String>,
 }
 
 impl std::fmt::Debug for ProviderGrant {
@@ -404,12 +408,13 @@ impl std::fmt::Debug for ProviderGrant {
 impl TicketRecord {
     pub fn read(bytes: &[u8]) -> Result<Self, &'static str> {
         // Decode through Value for the locked session's tagged floating-point VAD settings.
-        let ticket: Self = serde_json::from_slice::<serde_json::Value>(bytes)
+        let mut ticket: Self = serde_json::from_slice::<serde_json::Value>(bytes)
             .and_then(serde_json::from_value)
             .map_err(|_| TICKET_UNREAD_TEXT)?;
         if ticket.version != 2 || !valid_secret(&ticket.grant.provider_secret) {
             return Err(TICKET_UNREAD_TEXT);
         }
+        ticket.locked.context_window_tokens = ticket.context_window_tokens;
         Ok(ticket)
     }
 }
@@ -418,6 +423,7 @@ impl TicketRecord {
 /// public mint answer, describe, metrics or logs (D9105).
 pub(crate) fn ticket_record(
     locked: &SessionConfig,
+    member: &str,
     minted: &ProviderMint,
     target: &MintTarget,
 ) -> Result<Vec<u8>, String> {
@@ -425,6 +431,8 @@ pub(crate) fn ticket_record(
     struct Record<'a> {
         version: u32,
         locked: &'a SessionConfig,
+        context_window_tokens: Option<u32>,
+        member: &'a str,
         provider_secret: &'a str,
         expires_at: u64,
         target: &'a MintTarget,
@@ -432,6 +440,8 @@ pub(crate) fn ticket_record(
     crate::cold::locked_record(&Record {
         version: 2,
         locked,
+        context_window_tokens: locked.context_window_tokens,
+        member,
         provider_secret: &minted.value,
         expires_at: minted.expires_at,
         target,
