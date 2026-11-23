@@ -7,10 +7,11 @@
 //! read by the same checker: what the plane renders is held to what the vendors publish, never the
 //! other way round.
 //!
-//! - OpenAI Realtime: the locked `session.update`, the uplink `input_audio_buffer.append` and the
-//!   session-ceiling `error` event, each an instance of its documented event schema.
+//! - OpenAI Realtime: the locked `session.update`, the uplink `input_audio_buffer.append`, the
+//!   barge-in `conversation.item.truncate` and the session-ceiling `error` event, each an instance
+//!   of its documented event schema.
 //! - Gemini Live: the locked `setup`, naming only what the Live API reference names.
-//! - Twilio Media Streams: the `media` and `clear` frames sent to Twilio carry exactly the
+//! - Twilio Media Streams: the `media`, `mark` and `clear` frames sent to Twilio carry exactly the
 //!   documented members, and `connected`, `start` and the rest the plane reads are the documented
 //!   frames' shape.
 
@@ -186,7 +187,7 @@ fn the_locked_gemini_setup_names_only_what_the_reference_names() {
 #[test]
 fn the_frames_sent_to_twilio_carry_exactly_the_documented_members() {
     let doc = TwilioDoc::pinned();
-    let bridge = started_bridge();
+    let mut bridge = started_bridge();
     let mut sent = vec![(
         "media from the model",
         bridge
@@ -208,5 +209,48 @@ fn the_frames_sent_to_twilio_carry_exactly_the_documented_members() {
         if let Err(why) = doc.check(false, &frame, true) {
             panic!("{what}: {why}\n{frame}");
         }
+    }
+}
+
+/// The barge-in frames: the `mark` that follows each relayed chunk of model audio carries exactly
+/// Twilio's documented members, and the truncate the far end is told is a documented client event.
+#[test]
+fn the_barge_in_mark_and_truncate_are_documented_frames() {
+    use crate::session_unit::SessionUnit;
+    let doc = TwilioDoc::pinned();
+    let openai = OpenAi::new();
+    let locked = SessionConfig {
+        input_audio_format: Some(AudioFormat::G711Ulaw),
+        output_audio_format: Some(AudioFormat::G711Ulaw),
+        ..SessionConfig::default()
+    };
+    let mut session = SessionUnit::open(OpenAiRealtimeCodec, locked, true);
+    let start = json!({"event": "start", "sequenceNumber": "1", "start": {
+        "accountSid": "AC1", "streamSid": "MZ1", "callSid": "CA1", "tracks": ["inbound"],
+        "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1}},
+        "streamSid": "MZ1"});
+    let _ = session.from_caller(start.to_string().as_bytes());
+    let delta = json!({"type": "response.output_audio.delta", "event_id": "ev1",
+        "response_id": "resp1", "item_id": "item1", "output_index": 0, "content_index": 0,
+        "delta": "AQID"});
+    let down = session.from_far_end(delta.to_string().as_bytes()).to_caller;
+    assert_eq!(down.len(), 2, "the media, then its mark");
+    let mark = parsed(&down[1]);
+    assert_eq!(mark["event"], "mark", "{mark}");
+    if let Err(why) = doc.check(false, &mark, true) {
+        panic!("mark after media: {why}\n{mark}");
+    }
+    let barge = json!({"type": "input_audio_buffer.speech_started", "event_id": "ev2",
+        "audio_start_ms": 0, "item_id": "in1"});
+    let up = session
+        .from_far_end(barge.to_string().as_bytes())
+        .to_far_end;
+    assert_eq!(up.len(), 1, "the far end is told what the caller heard");
+    let truncate = parsed(&up[0]);
+    let side = openai
+        .side_of("conversation.item.truncate")
+        .expect("the document gives conversation.item.truncate one side");
+    if let Err(why) = openai.check(side, &truncate) {
+        panic!("{why}\n{truncate}");
     }
 }

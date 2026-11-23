@@ -100,7 +100,7 @@
     {"id": "tool_call", "on": "answer",
      "at": {"openai_realtime": "/frames/3/name", "gemini_live": "/frames/2/toolCall/functionCalls/0/name"}},
     {"id": "barge_in", "on": "answer",
-     "at": {"openai_realtime": "/frames/5/type", "gemini_live": "/frames/4/serverContent/interrupted", "twilio_media_streams": "/frames/1/event"},
+     "at": {"openai_realtime": "/frames/5/type", "gemini_live": "/frames/4/serverContent/interrupted", "twilio_media_streams": "/frames/2/event"},
      "value": {"openai_realtime": "input_audio_buffer.speech_started", "gemini_live": true, "twilio_media_streams": "clear"}}
   ],
   "set": {
