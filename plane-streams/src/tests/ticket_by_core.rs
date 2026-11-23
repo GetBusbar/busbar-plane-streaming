@@ -17,13 +17,20 @@ fn recs(answer: &Reply) -> Vec<Rec<'_>> {
         .collect()
 }
 
-/// A provider response already validated by the mint codec; these unit tests isolate core issuance.
+/// A native mint with provider-assigned session metadata, read through the production codec.
 fn provider_mint(locked: &SessionConfig) -> reply::ProviderMint {
-    reply::ProviderMint {
-        value: "ek_provider_fixture".to_owned(),
-        expires_at: 1_800_000_000,
-        session: locked.ga_session(),
-    }
+    use serde_json::json;
+
+    let mut session = locked.ga_session();
+    session.insert("id".into(), json!("sess_native_123"));
+    session.insert("object".into(), json!("realtime.session"));
+    let body = serde_json::to_vec(&json!({
+        "value": "ek_provider_fixture",
+        "expires_at": 1_800_000_000,
+        "session": session,
+    }))
+    .expect("provider body");
+    reply::ProviderMint::read(&body, 1).expect("valid provider mint")
 }
 
 #[test]
@@ -388,8 +395,7 @@ fn every_door_states_its_caller_class_and_only_the_sdp_door_a_ticket_mask() {
 }
 
 /// The mint answers the dialect's client secret in its specification's shape: `value`, `expires_at`
-/// and the `session` the ticket is bound to, the locked one (the lane and settings core keeps with
-/// the ticket), never the credential beyond `value`.
+/// and the native session returned by the provider.
 #[test]
 fn the_mint_answer_carries_the_session_the_ticket_is_bound_to() {
     let mut cfg = section();
@@ -409,7 +415,8 @@ fn the_mint_answer_carries_the_session_the_ticket_is_bound_to() {
         )
         .is_ok());
     let mut out = Reply::new();
-    assert!(answer_issued(&mut out, &provider_mint(&locked), r.as_bytes(), 1).is_ok());
+    let native = provider_mint(&locked);
+    assert!(answer_issued(&mut out, &native, r.as_bytes(), 1).is_ok());
     let body = recs(&out)
         .iter()
         .find(|rec| rec.tag == t::BODY)
@@ -423,8 +430,9 @@ fn the_mint_answer_carries_the_session_the_ticket_is_bound_to() {
     assert_eq!(session["model"], "voice-eu");
     assert_eq!(session["output_modalities"], serde_json::json!(["audio"]));
     assert_eq!(session["instructions"], "be brief");
-    // The session is the locked one, key for key.
-    assert_eq!(session, &serde_json::Value::Object(locked.ga_session()));
+    assert_eq!(session["id"], "sess_native_123");
+    assert_eq!(session["object"], "realtime.session");
+    assert_eq!(session.as_object(), Some(&native.session));
     // Nothing of the credential outside `value`.
     let rest = body.windows(13).filter(|w| *w == b"bbt1.cred_abc").count();
     assert_eq!(rest, 1);

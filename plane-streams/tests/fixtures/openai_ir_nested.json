@@ -47,7 +47,6 @@
         "id": "resp_1",
         "status": "in_progress",
         "output": [],
-        "usage": null,
         "metadata": null,
         "output_modalities": [
           "audio"
