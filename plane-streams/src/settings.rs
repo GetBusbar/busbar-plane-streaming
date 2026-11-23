@@ -28,7 +28,7 @@ const MEDIA_KEY: &str = "media";
 
 /// The one root config key this plane owns (`D_ROOT_TERM`): core hands the plane the whole
 /// `streams:` block, opaque. It is also the key a 1.5 section wrapper held the section under.
-pub const ROOT_TERM: &str = "streams";
+pub const ROOT_TERM: &str = crate::plane::ROOT_TERM;
 
 /// The key of the section's member map: core's, read at [`MEMBER_PATH`].
 const MEMBERS_KEY: &str = "models";
