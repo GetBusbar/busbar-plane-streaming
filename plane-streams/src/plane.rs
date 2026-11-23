@@ -43,7 +43,7 @@ use busbar_plugin_abi::Plane;
 use crate::calls::Calls;
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 use crate::codec::ir::codec::OpenAiRealtimeCodec;
-use crate::codec::ir::config::{gemini_dropped_vad, MaxOutputTokens, SessionConfig};
+use crate::codec::ir::config::{MaxOutputTokens, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
 use crate::config::StreamsCfg;
 use crate::door::{sideband_call_id, Door};
@@ -173,6 +173,7 @@ impl Unit {
 /// One live duplex session on a socket door.
 #[derive(Debug)]
 struct Live {
+    drops: crate::ir::seam::Drops,
     door: Door,
     /// The session params, locked at the open (the unit is built per attempt, over the wire model).
     locked: SessionConfig,
@@ -269,6 +270,7 @@ const CALL_EXCHANGE: u32 = 1;
 
 /// The plugin: the section it runs on, and the live calls it brokered.
 pub struct Streaming {
+    log: tracing::Dispatch,
     cfg: StreamsCfg,
     calls: std::sync::Arc<Mutex<Calls>>,
     /// The canonical settings, when `open` converted an older shape.
@@ -453,6 +455,12 @@ where
     F: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
     N: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
 {
+    fn degraded(&mut self, dropped: crate::ir::seam::Dropped) {
+        if self.result.is_ok() {
+            self.result = dropped.audit(self.out);
+        }
+    }
+
     fn far_end(&mut self, frame: &[u8]) {
         if self.result.is_ok() {
             self.result = (self.far)(self.out, frame);
@@ -556,7 +564,7 @@ fn dial_target(base_path: &str, door: Door, model: Option<&str>, attach: Option<
 }
 
 impl Open for Streaming {
-    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let read = config.with(settings::read).map_err(config_refusal)?;
         let media = read
             .media
@@ -564,6 +572,7 @@ impl Open for Streaming {
             .and_then(crate::cold::json)
             .map(|json| String::from_utf8_lossy(&json).into_owned());
         Ok(Self {
+            log: crate::log_bridge::LogBridge::dispatch(h),
             cfg: read.cfg,
             calls: std::sync::Arc::new(Mutex::new(Calls::default())),
             canonical: read.canonical,
@@ -924,6 +933,7 @@ impl Streaming {
         out.put_fact(p::W_STREAM, 1)?;
         Ok(Session {
             state: State::Live(Box::new(Live {
+                drops: crate::ir::seam::Drops::default(),
                 door,
                 locked,
                 unit: None,
@@ -1221,9 +1231,13 @@ impl Streaming {
                     live.committed = true;
                 }
                 live.accepted = true;
-                if live.door == Door::Gemini {
-                    Self::gemini_degraded(h, &live.locked, out)?;
-                }
+                crate::dialect::note_locked(
+                    live.door,
+                    &self.cfg.session,
+                    &live.locked,
+                    &mut live.drops,
+                    out,
+                )?;
                 // The native sockets owe the far end the locked session from its acceptance: it
                 // rides the caller's own configuration where that is the caller's first frame, and
                 // goes ahead of any other (`SessionUnit::owe_lock`), so the far end sees one client
@@ -1294,30 +1308,6 @@ impl Streaming {
                 }
             }
             _ => {}
-        }
-        Ok(())
-    }
-
-    /// A Gemini Live session whose locked voice detection sets knobs the far end's `setup` cannot
-    /// carry is served without them: say so in the log (diagnostic 7110) and on the audit chain,
-    /// one `degraded` row per knob (`<knob> on gemini_live`), never for a knob left at its default.
-    fn gemini_degraded(h: &Host, locked: &SessionConfig, out: &mut Out<'_>) -> Result<(), Fail> {
-        for knob in gemini_dropped_vad(locked) {
-            let text = crate::cold::words(format_args!("{knob} on {}", reply::GEMINI_EGRESS));
-            h.log_error(level::WARN, reply::FIELD_DROPPED, &text);
-            out.put_pod_tail(
-                t::AUDIT,
-                &p::AuditRec {
-                    verdict: p::AUDIT_DEGRADED,
-                    action_len: u32::try_from(reply::REQUEST_UNREPRESENTABLE_ACTION.len())
-                        .map_err(|_| internal())?,
-                },
-                &[
-                    reply::REQUEST_UNREPRESENTABLE_ACTION.as_bytes(),
-                    text.as_bytes(),
-                ]
-                .concat(),
-            )?;
         }
         Ok(())
     }
@@ -1422,11 +1412,11 @@ impl Plane for Streaming {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let bytes = bytes.get();
-        match &mut s.state {
+        tracing::dispatcher::with_default(&self.log, || match &mut s.state {
             State::Mint(m) => Self::piece_mint(m, flags, bytes, out),
             State::Call(call) => self.piece_call(call, from, exchange, flags, bytes, out),
             State::Live(live) => self.piece_live(h, live, from, flags, bytes, out),
-        }
+        })
     }
 
     fn end(&self, _h: &Host, s: Session, out: &mut Out<'_>) -> Result<(), Fail> {

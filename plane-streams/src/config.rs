@@ -107,7 +107,22 @@ fn strict_session<'de, D: Deserializer<'de>>(d: D) -> Result<SessionConfig, D::E
     let default_vad = value
         .as_object()
         .is_some_and(|v| !v.contains_key("turn_detection"));
+    let authored_vad = value
+        .get("turn_detection")
+        .and_then(serde_json::Value::as_object)
+        .map(|vad| {
+            [
+                "threshold",
+                "create_response",
+                "eagerness",
+                "idle_timeout_ms",
+            ]
+            .into_iter()
+            .filter(|key| vad.contains_key(*key) && !vad[*key].is_null())
+            .collect()
+        });
     let mut session = SessionConfig::deserialize(value).map_err(D::Error::custom)?;
+    session.authored_vad = Some(authored_vad.unwrap_or_default());
     if default_vad {
         session.turn_detection = default_session().turn_detection;
     }

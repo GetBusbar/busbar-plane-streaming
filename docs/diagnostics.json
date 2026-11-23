@@ -4,8 +4,8 @@
     "number": 7110,
     "plugin": "busbar-plane-streaming",
     "slug": "field-dropped",
-    "title": "A session setting was dropped at the seam because the far dialect cannot carry it",
-    "summary": "The operator wrote a session setting (for Gemini Live: a voice-detection threshold, create_response, eagerness or idle_timeout_ms) that the far end's setup message has no member for. The session is served without it. One warning is logged and one degraded audit row (streams.request_unrepresentable, text '<setting> on gemini_live') is written per setting; settings left at their default never raise it.",
+    "title": "A field or event was dropped at the session translation seam",
+    "summary": "A source event or operator-written session setting has no peer in the destination dialect. Twilio mark/dtmf and locked tools/tool_choice, and Gemini Live VAD settings, are served without that member. The first loss of each type per session raises this coded warning and one streams.request_unrepresentable audit row. Response losses use streams.response_unrepresentable. Omitted settings never raise it.",
     "action": "Remove the setting from the session configuration, or serve the session on a backend that carries it. The session itself is unaffected otherwise.",
     "since": "1.6.0",
     "retired": false

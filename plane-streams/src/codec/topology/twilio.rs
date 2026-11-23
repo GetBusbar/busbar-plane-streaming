@@ -420,6 +420,7 @@ fn format_mismatch(encoding: &str, sample_rate: u64, channels: u64) -> TwilioErr
 /// unchanged and only the envelope is rewritten.
 #[derive(Debug, Default)]
 pub struct TwilioBridge {
+    drops: crate::ir::seam::Drops,
     stream_sid: Option<String>,
     /// The call's envelope pieces, written once at the admitted `start`.
     envelope: Option<Envelope>,
@@ -433,6 +434,8 @@ pub struct TwilioBridge {
 /// What one caller frame on the telephony leg is.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CallerStep {
+    /// A newly observed loss, to be written on the session audit chain.
+    Dropped(crate::ir::seam::Dropped),
     /// Caller audio, as the far end's dialect frames an uplink append, with the decoded length of
     /// its audio the bridge counted while reading the carrier's frame.
     Append {
@@ -516,9 +519,21 @@ impl TwilioBridge {
                 }
             }
             Ok(Event::Stop) => CallerStep::Stop,
-            Ok(Event::Connected | Event::Mark { .. } | Event::Dtmf { .. }) | Err(Some(_)) => {
-                CallerStep::Nothing
+            Ok(event @ (Event::Mark { .. } | Event::Dtmf { .. })) => {
+                let path = match event {
+                    Event::Mark { .. } => "mark",
+                    _ => "dtmf",
+                };
+                self.drops
+                    .scope(crate::ir::seam::Seam {
+                        direction: crate::ir::seam::Direction::Request,
+                        ingress: "twilio_media_streams",
+                        egress: "openai_realtime",
+                    })
+                    .note(path)
+                    .map_or(CallerStep::Nothing, CallerStep::Dropped)
             }
+            Ok(Event::Connected) | Err(Some(_)) => CallerStep::Nothing,
             Err(None) => refused(&TwilioError::Malformed),
         }
     }
