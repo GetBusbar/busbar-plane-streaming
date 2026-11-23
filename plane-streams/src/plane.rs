@@ -1505,9 +1505,14 @@ impl Streaming {
                             |o, f| on_exchange(o, RTC_EXCHANGE, stream, f),
                             |o, f| on_exchange(o, CLIENT_EXCHANGE, near, f),
                         );
-                        each!(&mut call.unit, |u| u.far_end_piece_into(frame, &mut writer));
+                        let ended =
+                            each!(&mut call.unit, |u| u.far_end_piece_into(frame, &mut writer));
                         writer.result?;
                         Self::call_usage(call, out)?;
+                        if ended {
+                            call.ended = true;
+                            finish(out)?;
+                        }
                     }
                 } else if flags & (p::P_END | p::P_ERROR) != 0 {
                     call.ended = true;
@@ -1774,9 +1779,13 @@ impl Streaming {
                     return Ok(());
                 };
                 let mut writer = PieceWriter::new(out, to_far, to_client);
-                each!(unit, |u| u.far_end_piece_into(bytes, &mut writer));
+                let ended = each!(unit, |u| u.far_end_piece_into(bytes, &mut writer));
                 writer.result?;
                 Self::live_usage(live, out)?;
+                if ended {
+                    live.ended = true;
+                    finish(out)?;
+                }
             }
             p::FROM_CORE if flags & p::P_TIMER != 0 => {
                 if let (Some(secs), Some(unit)) = (self.cfg.session_max_secs, live.unit.as_mut()) {

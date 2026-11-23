@@ -247,13 +247,22 @@ What crosses, in each direction:
 
 - The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.
 - A `media` frame's `streamSid` names the call and is read by the plane; only its `media.payload` is sent to the provider.
-- Model audio reaches the carrier as `media`, each chunk followed by a `mark`; the marks the carrier echoes say how much of the model's item the caller heard.
-- The provider's `input_audio_buffer.speech_started` (barge-in) clears the carrier's queue and
-  suppresses later audio for the item being played. If the queue had unplayed audio, Busbar
-  immediately requests `conversation.item.truncate` at what the caller heard (`audio_end_ms`).
-  If the caller had heard all available audio from the first content part, and further audio
-  from that part is suppressed, Busbar requests the truncate when the provider finishes generating
-  the part.
+- Model audio reaches the carrier as `media`. Each nonempty chunk of a named item gets a
+  `mark`; its echo confirms playback through that chunk. Busbar tracks each item separately,
+  including when their chunks interleave.
+- The provider's `input_audio_buffer.speech_started` event clears the carrier's queue and
+  suppresses further audio for each interrupted item. For every item with unacknowledged audio
+  in content part zero, Busbar requests `conversation.item.truncate` at the last acknowledged
+  offset in that part, rounded down to milliseconds. Marks returned after the clear can report
+  discarded audio and leave this offset frozen. If all known audio in part zero was acknowledged
+  and additional audio from that part is suppressed, Busbar requests the truncate on its matching
+  audio-done event. A request records the bridge's decision. Provider acceptance requires a
+  separate response.
+- A call can track 32 outstanding items whose IDs together occupy up to 8 KiB of UTF-8. These bounds
+  limit per-call memory and the size of a single barge-in's truncate batch. An item's slot
+  becomes reusable after `response.output_item.done` when its playback and any owed truncate
+  have settled. If another named chunk exceeds either bound, Busbar ends the call before
+  sending that chunk to the carrier.
 - A tool call the model makes on a telephony session is filtered, not relayed: the carrier speaks only media, mark and clear.
 
 ### Every door runs the governed open
