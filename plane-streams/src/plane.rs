@@ -263,11 +263,8 @@ struct Call {
     /// The browser's data channel stream, and the provider's, as first seen.
     client_stream: Option<u64>,
     far_stream: Option<u64>,
-    /// The browser has its answer: the call is placed.
-    answered: bool,
-    accepted: bool,
     ended: bool,
-    /// The usage core was last told.
+    /// The usage core was last told, including whether the browser has its SDP answer.
     told: Told,
 }
 
@@ -567,9 +564,21 @@ fn read_head(bytes: &[u8]) -> (u32, Option<&str>) {
     (status, location)
 }
 
-/// The far end accepted the upgrade or the call.
-fn accepted_status(status: u32) -> bool {
-    (101..300).contains(&status)
+/// The provider switched the WebSocket carrier to its upgraded protocol.
+fn upgrade_accepted(status: u32) -> bool {
+    status == 101
+}
+
+/// A final HTTP success for a provider SDP call.
+fn sdp_accepted(status: u32) -> bool {
+    (200..300).contains(&status)
+}
+
+/// A usable description envelope. The RTC transport checks the SDP grammar.
+fn description(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// The attempt verdict and failure class for a far end that refused a socket door's upgrade with
@@ -1025,8 +1034,6 @@ impl Streaming {
                 remote: Vec::new(),
                 client_stream: None,
                 far_stream: None,
-                answered: false,
-                accepted: false,
                 ended: false,
                 told: Told::default(),
             })),
@@ -1212,7 +1219,7 @@ impl Streaming {
             p::FROM_CORE if flags & p::P_ENDING != 0 => {
                 Self::finish_call(h, call, core_ending(bytes), out)?;
             }
-            p::FROM_CORE if flags & p::P_TIMER != 0 && call.accepted => {
+            p::FROM_CORE if flags & p::P_TIMER != 0 && call.told.accepted => {
                 if let Some(secs) = self.cfg.session_max_secs {
                     Self::finish_call(
                         h,
@@ -1229,20 +1236,36 @@ impl Streaming {
             // once-crossing observations; leave the unsettled turn and its usage untouched.
             p::FROM_CORE if flags & p::P_LOW_BALANCE != 0 => {}
             p::FROM_CORE if flags & p::P_RV_FAILED != 0 || flags & p::P_EXHAUSTED != 0 => {
-                call.ended = true;
-                respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(0))?;
-                out.put(t::FINISH, &[])?;
+                if call.told.accepted {
+                    Self::finish_call(h, call, None, out)?;
+                } else {
+                    Self::fail_call(call, 0, out)?;
+                }
             }
-            p::FROM_CORE if flags & p::P_RENDEZVOUS != 0 && exchange == CLIENT_EXCHANGE => {
+            p::FROM_CORE
+                if flags & p::P_RENDEZVOUS != 0
+                    && exchange == CLIENT_EXCHANGE
+                    && !call.told.accepted =>
+            {
                 // Busbar's answer to the browser's offer is held until the provider's call is up.
-                call.answer = std::str::from_utf8(bytes).ok().map(crate::cold::owned);
+                let Some(answer) = description(bytes) else {
+                    return Self::fail_call(call, 0, out);
+                };
+                call.answer = Some(crate::cold::owned(answer));
                 out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
                 if let Some(model) = &self.cfg.session.model {
                     out.put_fact_text(p::W_MODEL, model)?;
                 }
             }
-            p::FROM_CORE if flags & p::P_RENDEZVOUS != 0 && exchange == RTC_EXCHANGE => {
+            p::FROM_CORE
+                if flags & p::P_RENDEZVOUS != 0
+                    && exchange == RTC_EXCHANGE
+                    && !call.told.accepted =>
+            {
                 // The RTC leg's local offer: placed as busbar's own call to the provider.
+                if description(bytes).is_none() {
+                    return Self::fail_call(call, 0, out);
+                }
                 let mut form = if call.grant.is_some() {
                     reply::call_form(&call.locked)
                 } else {
@@ -1389,23 +1412,27 @@ impl Streaming {
         Ok(())
     }
 
+    /// Answer a call whose browser response has yet to be committed.
+    fn fail_call(call: &mut Call, status: u32, out: &mut Out<'_>) -> Result<(), Fail> {
+        respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(status))?;
+        out.put(t::FINISH, &[])?;
+        call.ended = true;
+        Ok(())
+    }
+
     /// The provider's answer to busbar's call is whole: the browser is answered, or told why not.
     fn call_placed(&self, h: &Host, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        if call.answered {
+        if call.told.accepted {
             return Ok(());
         }
-        call.answered = true;
-        if !accepted_status(call.status) {
-            call.ended = true;
-            respond_json(
-                out,
-                reply::CALL_FAILED_STATUS,
-                &reply::call_failed(call.status),
-            )?;
-            out.put(t::FINISH, &[])?;
-            return Ok(());
+        if !sdp_accepted(call.status) {
+            let status = call.status;
+            return Self::fail_call(call, status, out);
         }
-        let remote = String::from_utf8_lossy(&call.remote);
+        let (Some(answer), Some(remote)) = (call.answer.as_deref(), description(&call.remote))
+        else {
+            return Self::fail_call(call, 0, out);
+        };
         out.put_pod_tail(
             t::RENDEZVOUS,
             &p::RendezvousRec {
@@ -1414,37 +1441,47 @@ impl Streaming {
             },
             remote.as_bytes(),
         )?;
-        if let Some(provider) = call.provider_call.as_deref() {
-            lock(&call.calls).named(&call.id, provider);
-        }
-        call.accepted = true;
-        let answer = call.answer.take().unwrap_or_default();
+        let sideband = call
+            .provider_call
+            .as_deref()
+            .is_some_and(|provider| lock(&call.calls).named(&call.id, provider, Self::now_ms(h)));
         out.put_pod(
             t::RESPOND,
             &p::Respond {
-                status: 201,
+                status: if sideband { 201 } else { 200 },
                 flags: 0,
             },
         )?;
         out.put_pair(gt::PAIR, "content-type", reply::SDP_CONTENT_TYPE.as_bytes())?;
-        out.put_pair(
-            gt::PAIR,
-            "location",
-            reply::call_location(&call.id).as_bytes(),
-        )?;
+        if sideband {
+            out.put_pair(
+                gt::PAIR,
+                "location",
+                reply::call_location(&call.id).as_bytes(),
+            )?;
+        }
         out.put(t::BODY, answer.as_bytes())?;
         out.put(t::END, &[])?;
         self.schedule_session_ceiling(h, out)?;
-        Self::call_usage(call, out)?;
+        let now = Told {
+            accepted: true,
+            ..Self::call_totals(call)
+        };
+        usage(out, &mut call.told, now)?;
+        call.answer = None;
         Ok(())
     }
 
-    fn call_usage(call: &mut Call, out: &mut Out<'_>) -> Result<(), Full> {
-        let now = Told {
+    fn call_totals(call: &Call) -> Told {
+        Told {
             units: each!(&call.unit, |u| u.units()),
             floored: each!(&call.unit, |u| u.floored()),
-            accepted: call.accepted,
-        };
+            accepted: call.told.accepted,
+        }
+    }
+
+    fn call_usage(call: &mut Call, out: &mut Out<'_>) -> Result<(), Full> {
+        let now = Self::call_totals(call);
         usage(out, &mut call.told, now)
     }
 
@@ -1524,7 +1561,7 @@ impl Streaming {
             p::FROM_UPSTREAM if live.refused_attempt => {}
             p::FROM_UPSTREAM if flags & p::P_HEAD != 0 => {
                 let (status, _) = read_head(bytes);
-                if !accepted_status(status) {
+                if !upgrade_accepted(status) {
                     if live.committed {
                         live.ended = true;
                         return finish(out).map_err(Fail::from);
@@ -1832,8 +1869,7 @@ impl Plane for Streaming {
             }
             State::Call(mut call) => {
                 each!(&mut call.unit, |u| u.end_session());
-                call.told = Told::default();
-                Self::call_usage(&mut call, out).map_err(Fail::from)
+                usage(out, &mut Told::default(), Self::call_totals(&call)).map_err(Fail::from)
             }
         }
     }
