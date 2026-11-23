@@ -1,0 +1,75 @@
+[
+  {
+    "schema": "RealtimeServerEventError",
+    "event": {
+      "type": "error",
+      "event_id": "evt_server",
+      "error": {
+        "type": "invalid_request_error",
+        "code": "invalid_event",
+        "message": "Invalid input",
+        "param": null,
+        "event_id": "evt_client"
+      }
+    }
+  },
+  {
+    "schema": "RealtimeServerEventError",
+    "event": {
+      "type": "error",
+      "event_id": "evt_server",
+      "error": {
+        "type": "server_error",
+        "code": null,
+        "message": "Try again",
+        "event_id": null
+      }
+    }
+  },
+  {
+    "schema": "RealtimeServerEventError",
+    "event": {
+      "type": "error",
+      "event_id": "evt_server",
+      "error": {
+        "type": "server_error",
+        "message": "Try again"
+      }
+    }
+  },
+  {
+    "schema": "RealtimeServerEventResponseCreated",
+    "event": {
+      "type": "response.created",
+      "event_id": "evt_start",
+      "response": {
+        "object": "realtime.response",
+        "id": "resp_1",
+        "status": "in_progress",
+        "output": [],
+        "usage": null,
+        "metadata": null,
+        "output_modalities": [
+          "audio"
+        ],
+        "audio": {
+          "output": {
+            "format": {
+              "type": "audio/pcm",
+              "rate": 24000
+            },
+            "voice": "marin"
+          }
+        }
+      }
+    }
+  },
+  {
+    "schema": "RealtimeServerEventResponseCreated",
+    "event": {
+      "type": "response.created",
+      "event_id": "evt_start",
+      "response": {}
+    }
+  }
+]

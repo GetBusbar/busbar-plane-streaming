@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Borrowed OpenAI event facts; protocol members outside the model retain raw spans.
+
+use crate::codec::ir::codec::peek::Lite;
+use crate::ir::event::*;
+use bumpalo::{collections::Vec as ArenaVec, Bump};
+
+/// Read a caller event. The caller supplies the negotiated input audio format.
+pub fn up<'f>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    format: AudioFormat<'f>,
+) -> Option<Event<'f, Up<'f>>> {
+    let value = arena.alloc(Lite::read_in(frame, arena)?);
+    let kind = string(value, "type")?;
+    let (event, modeled): (Up<'f>, &[&str]) = match kind {
+        "input_audio_buffer.append" => (
+            Up::Audio(Chunk {
+                format,
+                payload: Payload::Base64(string(value, "audio")?),
+            }),
+            &["audio"],
+        ),
+        "conversation.item.retrieve" => (Up::Retrieve(string(value, "item_id")?), &["item_id"]),
+        "conversation.item.delete" => (Up::Delete(string(value, "item_id")?), &["item_id"]),
+        "conversation.item.truncate" => (
+            Up::Truncate {
+                item_id: string(value, "item_id")?,
+                content_index: number(value, "content_index")?,
+                end_ms: number(value, "audio_end_ms")?,
+            },
+            &["item_id", "content_index", "audio_end_ms"],
+        ),
+        "response.cancel" => (Up::Cancel(string(value, "response_id")), &["response_id"]),
+        "input_audio_buffer.commit" => (Up::Commit, &[]),
+        "input_audio_buffer.clear" => (Up::Clear, &[]),
+        _ if native("Up", kind) => (Up::Native(kind), &[]),
+        _ => return None,
+    };
+
+    envelope(frame, arena, value, event, modeled, false)
+}
+
+/// Read a provider event. Audio uses the actual negotiated output format.
+pub fn down<'f>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    format: AudioFormat<'f>,
+) -> Option<Event<'f, Down<'f>>> {
+    let value = arena.alloc(Lite::read_in(frame, arena)?);
+    let kind = string(value, "type")?;
+    let position = position(value);
+    let (event, modeled): (Down<'f>, &[&str]) = match kind {
+        "error" => {
+            let error = value.only("error").ok()??;
+            return nested_envelope(
+                frame,
+                arena,
+                value,
+                Down::Error {
+                    class: Some(string(error, "type")?),
+                    code: string(error, "code"),
+                    message: string(error, "message")?,
+                    client_event_id: string(error, "event_id"),
+                },
+                "error",
+                &["type", "message"],
+                &["code", "event_id"],
+            );
+        }
+        "response.created" => {
+            let response = value.only("response").ok()??;
+            return nested_envelope(
+                frame,
+                arena,
+                value,
+                Down::RespStart {
+                    id: string(response, "id"),
+                },
+                "response",
+                &[],
+                &["id"],
+            );
+        }
+        "response.output_text.delta" => (
+            Down::TextDelta {
+                position,
+                text: string(value, "delta")?,
+            },
+            &["delta"],
+        ),
+        "response.output_text.done" => (
+            Down::TextDone {
+                position,
+                text: string(value, "text")?,
+            },
+            &["text"],
+        ),
+        "response.output_audio.delta" => (
+            Down::AudioDelta {
+                position,
+                chunk: Chunk {
+                    format,
+                    payload: Payload::Base64(string(value, "delta")?),
+                },
+            },
+            &["delta"],
+        ),
+        "response.output_audio.done" => (Down::AudioDone(position), &[]),
+        "response.output_audio_transcript.delta"
+        | "conversation.item.input_audio_transcription.delta" => (
+            Down::TranscriptDelta {
+                position,
+                text: if kind.starts_with("conversation.") {
+                    string(value, "delta")
+                } else {
+                    Some(string(value, "delta")?)
+                },
+                input: kind.starts_with("conversation."),
+            },
+            &["delta"],
+        ),
+        "response.output_audio_transcript.done"
+        | "conversation.item.input_audio_transcription.completed" => (
+            Down::TranscriptDone {
+                position,
+                text: string(value, "transcript")?,
+                input: kind.starts_with("conversation."),
+            },
+            &["transcript"],
+        ),
+        "response.function_call_arguments.delta" | "response.function_call_arguments.done" => (
+            Down::ToolCall {
+                position,
+                call: ToolCall {
+                    call_id: string(value, "call_id"),
+                    name: string(value, "name"),
+                    arguments: string(
+                        value,
+                        if kind.ends_with(".done") {
+                            "arguments"
+                        } else {
+                            "delta"
+                        },
+                    ),
+                    structured_arguments: None,
+                    done: kind.ends_with(".done"),
+                },
+            },
+            if kind.ends_with(".done") {
+                &["call_id", "name", "arguments"]
+            } else {
+                &["call_id", "name", "delta"]
+            },
+        ),
+        "input_audio_buffer.speech_started" => (
+            Down::SpeechStarted {
+                ms: number(value, "audio_start_ms"),
+            },
+            &["audio_start_ms"],
+        ),
+        "input_audio_buffer.speech_stopped" => (
+            Down::SpeechStopped {
+                ms: number(value, "audio_end_ms"),
+            },
+            &["audio_end_ms"],
+        ),
+        "input_audio_buffer.committed" => (
+            Down::Committed {
+                item_id: string(value, "item_id"),
+                previous_id: string(value, "previous_item_id"),
+            },
+            if string(value, "previous_item_id").is_some() {
+                &["item_id", "previous_item_id"]
+            } else {
+                &["item_id"]
+            },
+        ),
+        _ if native("Down", kind) => (Down::Native(kind), &[]),
+        _ => return None,
+    };
+
+    let positioned = matches!(
+        &event,
+        Down::TextDelta { .. }
+            | Down::TextDone { .. }
+            | Down::TranscriptDelta { .. }
+            | Down::TranscriptDone { .. }
+            | Down::AudioDelta { .. }
+            | Down::AudioDone(_)
+            | Down::ToolCall { .. }
+    );
+    envelope(frame, arena, value, event, modeled, positioned)
+}
+
+fn native(direction: &str, kind: &str) -> bool {
+    matches!(
+        (direction, kind),
+        ("Down", "conversation.created")
+            | ("Down", "conversation.item.deleted")
+            | ("Down", "conversation.item.input_audio_transcription.failed")
+            | (
+                "Down",
+                "conversation.item.input_audio_transcription.segment"
+            )
+            | ("Down", "conversation.item.retrieved")
+            | ("Down", "conversation.item.truncated")
+            | ("Down", "input_audio_buffer.cleared")
+            | ("Down", "input_audio_buffer.dtmf_event_received")
+            | ("Down", "input_audio_buffer.timeout_triggered")
+            | ("Down", "mcp_list_tools.completed")
+            | ("Down", "mcp_list_tools.failed")
+            | ("Down", "mcp_list_tools.in_progress")
+            | ("Down", "output_audio_buffer.cleared")
+            | ("Down", "output_audio_buffer.started")
+            | ("Down", "output_audio_buffer.stopped")
+            | ("Down", "rate_limits.updated")
+            | ("Down", "response.mcp_call.completed")
+            | ("Down", "response.mcp_call.failed")
+            | ("Down", "response.mcp_call.in_progress")
+            | ("Down", "response.mcp_call_arguments.delta")
+            | ("Down", "response.mcp_call_arguments.done")
+            | ("Down", "session.closed")
+            | ("Down", "session.input_transcript.delta")
+            | ("Down", "session.output_audio.delta")
+            | ("Down", "session.output_transcript.delta")
+            | ("Down", "transcription_session.created")
+            | ("Down", "transcription_session.updated")
+            | ("Up", "output_audio_buffer.clear")
+            | ("Up", "session.close")
+            | ("Up", "session.input_audio_buffer.append")
+            | ("Up", "transcription_session.update")
+    )
+}
+
+fn string<'f>(value: &'f Lite<'f>, name: &str) -> Option<&'f str> {
+    match value.only(name).ok()?? {
+        Lite::Str(s) => Some(s.as_ref()),
+        _ => None,
+    }
+}
+
+fn number(value: &Lite<'_>, name: &str) -> Option<u64> {
+    value.only(name).ok()??.as_number()?.0
+}
+
+fn position<'f>(value: &'f Lite<'f>) -> Position<'f> {
+    Position {
+        response_id: string(value, "response_id"),
+        item_id: string(value, "item_id"),
+        output_index: number(value, "output_index"),
+        content_index: number(value, "content_index"),
+    }
+}
+
+fn envelope<'f, T>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    value: &'f Lite<'f>,
+    kind: T,
+    modeled: &[&str],
+    positioned: bool,
+) -> Option<Event<'f, T>> {
+    build_envelope(
+        frame,
+        arena,
+        value,
+        kind,
+        Projection {
+            modeled,
+            optional: &[],
+            positioned,
+            nested: None,
+        },
+    )
+}
+
+struct Projection<'a> {
+    modeled: &'a [&'a str],
+    optional: &'a [&'a str],
+    positioned: bool,
+    nested: Option<(&'static str, &'a [&'a str], &'a [&'a str])>,
+}
+
+fn build_envelope<'f, T>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    value: &'f Lite<'f>,
+    kind: T,
+    projection: Projection<'_>,
+) -> Option<Event<'f, T>> {
+    let mut raw = ArenaVec::new_in(arena);
+    collect_raw(frame, arena, value, &mut raw, &[], projection)?;
+    Some(Event {
+        origin: Origin {
+            dialect: Dialect("openai_realtime"),
+            bytes: frame,
+        },
+        wire_kind: string(value, "type")?,
+        event_id: string(value, "event_id"),
+        kind,
+        unmodeled: raw.into_bump_slice(),
+    })
+}
+
+// Locate each original value once. Only the modeled object's children need a
+// deeper pass; unknown subtrees remain one borrowed raw span.
+fn collect_raw<'f>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    value: &'f Lite<'f>,
+    raw: &mut ArenaVec<'f, RawMember<'f>>,
+    path: &'f [PathPart<'f>],
+    projection: Projection<'_>,
+) -> Option<()> {
+    let Lite::Obj(members) = value else {
+        return None;
+    };
+    let mut cursor = frame.iter().position(|b| !b.is_ascii_whitespace())? + 1;
+    for (name, field) in *members {
+        while frame
+            .get(cursor)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b',')
+        {
+            cursor += 1;
+        }
+        cursor = span_end(frame, cursor)?;
+        while frame
+            .get(cursor)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b':')
+        {
+            cursor += 1;
+        }
+        let start = cursor;
+        cursor = span_end(frame, start)?;
+        value.only(name).ok()?;
+        if let Some((nested, required, optional)) = projection.nested {
+            if name == nested {
+                let nested_path = arena.alloc_slice_copy(&[PathPart::Member(nested)]);
+                collect_raw(
+                    &frame[start..cursor],
+                    arena,
+                    field,
+                    raw,
+                    nested_path,
+                    Projection {
+                        modeled: required,
+                        optional,
+                        positioned: false,
+                        nested: None,
+                    },
+                )?;
+                continue;
+            }
+        }
+        if !(path.is_empty() && matches!(name.as_ref(), "type" | "event_id"))
+            && !projection.modeled.contains(&name.as_ref())
+            && !(projection.optional.contains(&name.as_ref()) && matches!(field, Lite::Str(_)))
+            && !(projection.positioned
+                && matches!(
+                    name.as_ref(),
+                    "response_id" | "item_id" | "output_index" | "content_index"
+                ))
+        {
+            raw.push(RawMember {
+                path,
+                name: name.as_ref(),
+                value: RawJson(&frame[start..cursor]),
+            });
+        }
+    }
+    Some(())
+}
+
+fn span_end(frame: &[u8], start: usize) -> Option<usize> {
+    let mut values = serde_json::Deserializer::from_slice(frame.get(start..)?)
+        .into_iter::<serde::de::IgnoredAny>();
+    values.next()?.ok()?;
+    Some(start + values.byte_offset())
+}
+
+// Null and future non-string optional fields stay raw: None must not erase them.
+fn nested_envelope<'f, T>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    value: &'f Lite<'f>,
+    kind: T,
+    name: &'static str,
+    required: &[&str],
+    optional: &[&str],
+) -> Option<Event<'f, T>> {
+    build_envelope(
+        frame,
+        arena,
+        value,
+        kind,
+        Projection {
+            modeled: &[],
+            optional: &[],
+            positioned: false,
+            nested: Some((name, required, optional)),
+        },
+    )
+}
