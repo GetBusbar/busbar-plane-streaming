@@ -184,7 +184,9 @@ enum Event<'l> {
         #[cfg(test)]
         digit: &'l str,
     },
-    Stop,
+    Stop {
+        stream_sid: Option<&'l str>,
+    },
 }
 
 /// The string member `key` of `v`; `None` where it is absent or no string.
@@ -247,7 +249,9 @@ fn read_event<'l>(v: &'l Lite<'_>) -> Result<Event<'l>, Option<&'l str>> {
                 .and_then(|d| text(d, "digit"))
                 .unwrap_or_default(),
         }),
-        "stop" => Ok(Event::Stop),
+        "stop" => Ok(Event::Stop {
+            stream_sid: text(v, "streamSid"),
+        }),
         other => Err(Some(other)),
     }
 }
@@ -295,7 +299,7 @@ impl TwilioEnvelope {
                 stream_sid: stream_sid.to_string(),
                 digit: digit.to_string(),
             }),
-            Ok(Event::Stop) => Ok(TwilioEvent::Stop),
+            Ok(Event::Stop { .. }) => Ok(TwilioEvent::Stop),
             Err(Some(other)) => Err(TwilioError::UnknownEvent(other.to_string())),
             Err(None) => Err(TwilioError::Malformed),
         }
@@ -526,7 +530,10 @@ impl TwilioBridge {
                     audio_len,
                 }
             }
-            Ok(Event::Stop) => CallerStep::Stop,
+            Ok(Event::Stop { stream_sid }) => match self.stream_sid.as_deref().zip(stream_sid) {
+                Some((bound, stated)) if bound != stated => CallerStep::Nothing,
+                _ => CallerStep::Stop,
+            },
             Ok(Event::Mark { stream_sid, name })
                 if !stream_sid.is_empty()
                     && self.stream_sid.as_deref() == Some(stream_sid)
