@@ -158,6 +158,59 @@ mod vendor_spec {
         assert_none(&failures);
     }
 
+    #[test]
+    fn openai_transcript_enables_input_transcription_before_reporting_it() {
+        fn assert_settings(requested: &Value, effective: &Value, path: &str) {
+            if let Some(fields) = requested.as_object() {
+                for (name, value) in fields {
+                    let child = effective
+                        .get(name)
+                        .unwrap_or_else(|| panic!("missing {path}/{name}"));
+                    assert_settings(value, child, &format!("{path}/{name}"));
+                }
+            } else {
+                assert_eq!(requested, effective, "{path}");
+            }
+        }
+
+        let transcript = cases("openai");
+        let mut requested = None;
+        let mut enabled = false;
+        let mut completions = 0;
+        for case in transcript
+            .iter()
+            .filter(|case| case.file == "transcript.jsonl")
+        {
+            let event = &case.message;
+            match event["type"].as_str() {
+                Some("session.update") => {
+                    requested = Some(&event["session"]);
+                    enabled = false;
+                }
+                Some("session.updated") => {
+                    let settings = requested
+                        .take()
+                        .expect("session.updated must follow its request");
+                    assert_settings(settings, &event["session"], &case.at);
+                    enabled = settings
+                        .pointer("/audio/input/transcription/model")
+                        .and_then(Value::as_str)
+                        .is_some();
+                }
+                Some("conversation.item.input_audio_transcription.completed") => {
+                    assert!(
+                        enabled,
+                        "{}: expected acknowledged input transcription",
+                        case.at
+                    );
+                    completions += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(completions > 0, "expected an input transcription");
+    }
+
     /// The members the beta Realtime API kept flat on a session; GA nests audio under `audio` and
     /// renames `modalities` to `output_modalities` (the vendored GA schema has none of these).
     const BETA_FLAT_SESSION: &[&str] = &[
