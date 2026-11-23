@@ -267,3 +267,31 @@ fn content_extensions_survive_item_edits_and_require_their_slot() {
     assert!(openai::write::down(&event, &mut out).is_none());
     assert_eq!(out, before);
 }
+
+#[test]
+fn item_edits_refuse_colliding_extension_names_atomically() {
+    let bytes = br#"{"type":"response.output_item.done","item":{"type":"message","name":"native","content":[{"type":"output_text","text":"first","transcript":"native"}]}}"#;
+    let arena = Bump::new();
+    let mut event = openai::read::down(bytes, &arena, format()).unwrap();
+    event.origin.bytes = &[];
+    let parts = [event::Part::Text {
+        text: "updated",
+        kind: "output_audio",
+    }];
+    let call = [event::Part::ToolCall(event::ToolCall {
+        call_id: Some("call"),
+        name: Some("tool"),
+        arguments: Some("{}"),
+        structured_arguments: None,
+        done: true,
+    })];
+    let mut out = BytesMut::from(b"prefix".as_slice());
+    for replacement in [&parts[..], &call[..]] {
+        let Down::ItemDone(item) = &mut event.kind else {
+            panic!("item")
+        };
+        item.parts = replacement;
+        assert!(openai::write::down(&event, &mut out).is_none());
+        assert_eq!(&out[..], b"prefix");
+    }
+}

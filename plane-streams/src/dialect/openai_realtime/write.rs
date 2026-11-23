@@ -73,8 +73,16 @@ impl Object<'_> {
         Some(())
     }
 
-    fn extensions(&mut self, members: &[RawMember<'_>], path: &[PathPart<'_>]) -> Option<()> {
+    fn extensions(
+        &mut self,
+        members: &[RawMember<'_>],
+        path: &[PathPart<'_>],
+        modeled: &[&str],
+    ) -> Option<()> {
         for member in members.iter().filter(|m| m.path == path) {
+            if modeled.contains(&member.name) {
+                return None;
+            }
             self.key(member.name)?;
             self.out.extend_from_slice(member.value.0);
         }
@@ -94,13 +102,14 @@ impl Object<'_> {
         if let Some(role) = item.role {
             object.field("role", role)?;
         }
-        if let [Part::ToolCall(call)] = item.parts {
+        let modeled: &[&str] = if let [Part::ToolCall(call)] = item.parts {
             object.field("type", "function_call")?;
             object.field("call_id", call.call_id?)?;
             object.field("name", call.name?)?;
             if let Some(arguments) = call.arguments {
                 object.field("arguments", arguments)?;
             }
+            &["type", "id", "role", "call_id", "name", "arguments"]
         } else {
             object.field("type", "message")?;
             object.key("content")?;
@@ -132,12 +141,14 @@ impl Object<'_> {
                         PathPart::Member("content"),
                         PathPart::Index(index),
                     ],
+                    &["type", key],
                 )?;
                 content.out.extend_from_slice(b"}");
             }
             object.out.extend_from_slice(b"]");
-        }
-        object.extensions(extensions, &[PathPart::Member("item")])?;
+            &["type", "id", "role", "content"]
+        };
+        object.extensions(extensions, &[PathPart::Member("item")], modeled)?;
         object.out.extend_from_slice(b"}");
         Some(())
     }
