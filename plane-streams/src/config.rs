@@ -33,6 +33,7 @@ fn default_session() -> SessionConfig {
             silence_duration_ms: 500,
             create_response: true,
             interrupt_response: true,
+            idle_timeout_ms: None,
         })),
         ..SessionConfig::default()
     }
@@ -63,9 +64,19 @@ pub(crate) const VAD_KEYS: &[(&str, &[&str])] = &[
             "silence_duration_ms",
             "create_response",
             "interrupt_response",
+            "idle_timeout_ms",
         ],
     ),
-    ("semantic_vad", &["type", "eagerness"]),
+    (
+        "semantic_vad",
+        &[
+            "type",
+            "eagerness",
+            "create_response",
+            "interrupt_response",
+            "idle_timeout_ms",
+        ],
+    ),
 ];
 
 /// The first key under `streams.session` the plane does not model, as its path; `None` when
