@@ -129,6 +129,14 @@ streams:
   max_output_tokens: 2048
 ```
 
+The native WebSocket doors send the configured session before dependent caller traffic. They
+preserve pipelined frames and can forward those frames before the provider acknowledges setup.
+For OpenAI Realtime, send an initial `session.update`, then wait for `session.updated` and use
+the effective input format it reports. Do the same after requesting a format change. A rejected
+configuration produces an error and the provider can retain its previous settings. For Gemini
+Live, send the initial `setup`, then wait for `setupComplete` before sending audio or other
+session content.
+
 Caller updates cannot replace the locked instructions, tools, voice, modality, tool choice or
 ceilings. Input transcription is refused by removing its configuration, because the plane does not
 meter the separate transcription model. The native OpenAI and Gemini doors drop an uplink frame
