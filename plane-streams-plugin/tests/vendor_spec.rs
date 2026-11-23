@@ -160,33 +160,49 @@ mod vendor_spec {
 
     #[test]
     fn openai_transcript_enables_input_transcription_before_reporting_it() {
+        fn assert_settings(requested: &Value, effective: &Value, path: &str) {
+            if let Some(fields) = requested.as_object() {
+                for (name, value) in fields {
+                    let child = effective
+                        .get(name)
+                        .unwrap_or_else(|| panic!("missing {path}/{name}"));
+                    assert_settings(value, child, &format!("{path}/{name}"));
+                }
+            } else {
+                assert_eq!(requested, effective, "{path}");
+            }
+        }
+
+        let transcript = cases("openai");
         let mut requested = None;
-        let mut enabled = None;
+        let mut enabled = false;
         let mut completions = 0;
-        for case in cases("openai")
-            .into_iter()
+        for case in transcript
+            .iter()
             .filter(|case| case.file == "transcript.jsonl")
         {
             let event = &case.message;
-            let transcription = event.pointer("/session/audio/input/transcription");
             match event["type"].as_str() {
                 Some("session.update") => {
-                    if let Some(config) = transcription {
-                        requested = config["model"].as_str().map(str::to_owned);
-                    }
+                    requested = Some(&event["session"]);
+                    enabled = false;
                 }
                 Some("session.updated") => {
-                    enabled = transcription
-                        .and_then(|config| config["model"].as_str())
-                        .map(str::to_owned);
+                    let settings = requested
+                        .take()
+                        .expect("session.updated must follow its request");
+                    assert_settings(settings, &event["session"], &case.at);
+                    enabled = settings
+                        .pointer("/audio/input/transcription/model")
+                        .and_then(Value::as_str)
+                        .is_some();
                 }
                 Some("conversation.item.input_audio_transcription.completed") => {
                     assert!(
-                        requested.is_some(),
-                        "{}: missing transcription request",
+                        enabled,
+                        "{}: expected acknowledged input transcription",
                         case.at
                     );
-                    assert_eq!(requested, enabled, "{}: transcription setup", case.at);
                     completions += 1;
                 }
                 _ => {}
