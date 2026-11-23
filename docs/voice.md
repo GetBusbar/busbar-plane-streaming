@@ -228,6 +228,8 @@ Five doors accept credential holders. The SDP door also accepts the single-use b
 | `/v1/realtime/gemini/{call_id}` | GET (upgrade) | Gemini Live: a native full-duplex proxy, client socket on one side, the provider's on the other, Busbar metering and governing in the middle. Gemini has no mint or SDP concept, so it gains one route. |
 | `/twilio/{call_id}` | GET (upgrade) | Twilio Media Streams telephony, bridged to OpenAI Realtime. The session is locked to 8 kHz G.711 µ-law both ways, so audio passes straight through with no resample. |
 
+Busbar buffers up to 32 MiB for a provider mint response or SDP answer. An oversized response fails the request before a ticket or call is returned.
+
 **Browser sideband.** Because the browser's media terminates at Busbar, the sideband carries control
 and mirrored events; audio injected directly on the sideband still contributes ingress seconds. A
 sideband exposes no new session parameters and cannot rewrite the existing call; ownership is checked

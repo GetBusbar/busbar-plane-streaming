@@ -17,6 +17,16 @@ fn records(build: impl FnOnce(&mut Reply) -> Result<(), Full>) -> Reply {
 }
 
 #[test]
+fn control_response_pieces_share_one_bound() {
+    let mut body = Vec::new();
+    assert!(append_control_body(&mut body, b"ab", 4));
+    assert!(append_control_body(&mut body, b"cd", 4));
+    assert!(append_control_body(&mut body, b"", 4));
+    assert!(!append_control_body(&mut body, b"e", 4));
+    assert_eq!(body, b"abcd");
+}
+
+#[test]
 fn a_failed_rendezvous_write_releases_the_call_reservation() {
     use busbar_plugin_abi::{fail::failed, records::Fixed};
 
