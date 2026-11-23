@@ -581,8 +581,8 @@ const LEGACY_TRANSCRIPTION: &str = "input_audio_transcription";
 /// The members the lock writes whole: a tagged union (`turn_detection`) merged member by member
 /// would mix two variants' members.
 const WHOLE: &[&str] = &["turn_detection"];
-/// Gemini Live: `setup`'s system instruction and tools.
-const LIVE_CUT: &[&str] = &["systemInstruction", "tools"];
+/// Gemini Live: the `setup` members the caller cannot author.
+const LIVE_CUT: &[&str] = &["systemInstruction", "tools", "inputAudioTranscription"];
 
 /// The output ceiling `locked` states, as a whole number; `None` for none (or `"inf"`).
 fn output_ceiling(locked: &SessionConfig) -> Option<u64> {
