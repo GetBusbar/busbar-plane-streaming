@@ -719,8 +719,8 @@ fn object(b: &[u8], open: usize, node: &Node, proto: bool, out: &mut Vec<u8>) ->
 fn last_object(b: &[u8], open: usize, key: &str, proto: bool) -> Option<usize> {
     let mut last = None;
     each_member(b, open, |k, m| {
-        if named(k, proto, key) && b.get(m.at) == Some(&b'{') {
-            last = Some(m.at);
+        if named(k, proto, key) {
+            last = (b.get(m.at) == Some(&b'{')).then_some(m.at);
         }
         Ok::<(), Unmeterable>(())
     })?
