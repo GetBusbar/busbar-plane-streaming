@@ -167,3 +167,65 @@ fn the_schema_and_the_reader_agree() {
         }
     }
 }
+
+const EXAMPLE: &[u8] = br#"{
+  "models":{
+    "gpt-realtime-2":{"provider":"oai-rt","upstream_model":"gpt-realtime-2"},
+    "gemini-live":{"provider":"gem-live","upstream_model":"gemini-live-2.5-flash"}
+  },
+  "doors":{"realtime":"gpt-realtime-2","gemini":"gemini-live","twilio":"gpt-realtime-2","sdp":"gpt-realtime-2"},
+  "session":{"instructions":"You are a support agent for Acme.",
+    "voice":{"openai_realtime":"marin","gemini_live":"Puck"},
+    "tools":[{"type":"function","name":"lookup_order","description":"Look up an order",
+      "parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}]},
+  "media":{"listen":"127.0.0.1:0"}
+}"#;
+
+#[test]
+fn example_selects_its_own_members_and_far_voices() {
+    use crate::door::Door;
+    let read = read(EXAMPLE).expect("P2 example");
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../settings.schema.json")).unwrap();
+    assert!(jsonschema::validator_for(&schema)
+        .unwrap()
+        .is_valid(&serde_json::from_slice(EXAMPLE).unwrap()));
+    for (door, entry, voice) in [
+        (Door::Realtime, "gpt-realtime-2", "marin"),
+        (Door::Twilio, "gpt-realtime-2", "marin"),
+        (Door::Gemini, "gemini-live", "Puck"),
+        (Door::Mint, "gpt-realtime-2", "marin"),
+        (Door::Sdp, "gpt-realtime-2", "marin"),
+        (Door::Sideband, "gpt-realtime-2", "marin"),
+    ] {
+        assert_eq!(read.selection.default_entry(door), Some(entry));
+        assert_eq!(read.selection.voice(door), Some(voice));
+    }
+    for name in [
+        "gemini-live",
+        "gemini-live-2.5-flash",
+        "models/gemini-live-2.5-flash",
+    ] {
+        assert_eq!(
+            read.selection.resolve(Door::Gemini, name),
+            Some("gemini-live")
+        );
+    }
+    assert!(read.selection.resolve(Door::Realtime, "missing").is_none());
+}
+
+#[test]
+fn defaults_and_aliases_are_checked_at_load() {
+    for bag in [
+        r#"{"doors":{"other":"a"}}"#,
+        r#"{"doors":{"realtime":"missing"}}"#,
+        r#"{"doors":{"sdp":"a"},"models":{"a":{"provider":"p","protocol":"gemini_live"}}}"#,
+        r#"{"models":{"a":{"provider":"p","upstream_model":"m"},"b":{"provider":"p","upstream_model":"m"}}}"#,
+        r#"{"models":{"a":{"provider":"p","upstream_model":"b"},"b":{"provider":"q"}}}"#,
+        r#"{"models":{"a":{"provider":"p","protocol":"gemini_live","upstream_model":"models/m"},"b":{"provider":"q","protocol":"gemini_live","upstream_model":"m"}}}"#,
+        r#"{"doors":{"gemini":"a"},"models":{"a":{"provider":"p"}},"session":{"voice":{"openai_realtime":"marin"}}}"#,
+    ] {
+        assert!(read(bag.as_bytes()).is_err(), "{bag}");
+    }
+    assert!(read(br#"{"models":{"a":{"provider":"p","protocol":"gemini_live","upstream_model":"m"},"b":{"provider":"q","protocol":"openai_realtime","upstream_model":"m"}}}"#).is_ok());
+}
