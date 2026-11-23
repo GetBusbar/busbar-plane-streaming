@@ -289,7 +289,7 @@ fn a_record_is_found_by_tag_with_its_tail() {
 }
 
 /// The running totals are stated when they moved from what core was last told, whole (core keeps
-/// the last amount per class), and not again until they move: an answer whose usage is unchanged
+/// the last amount per class and source), and not again until they move: an answer whose usage is unchanged
 /// carries no USAGE record.
 #[test]
 fn usage_is_stated_only_when_it_moved() {
@@ -305,10 +305,9 @@ fn usage_is_stated_only_when_it_moved() {
     assert_eq!(stated(&out), 0, "nothing counted, nothing stated");
 
     let mut units = CumulativeUnits::default();
-    units.0[0] = 7;
+    units.totals[0] = 7;
     let first = Told {
         units,
-        floored: false,
         accepted: true,
     };
     assert!(usage(&mut out, &mut told, first).is_ok());
@@ -317,26 +316,17 @@ fn usage_is_stated_only_when_it_moved() {
     assert!(usage(&mut out, &mut told, first).is_ok());
     assert_eq!(stated(&out), 2, "the same totals are not stated again");
 
-    units.0[TEXT_TOKENS_OUT as usize] = 3;
+    units.totals[TEXT_TOKENS_OUT as usize] = 3;
     let moved = Told { units, ..first };
     assert!(usage(&mut out, &mut told, moved).is_ok());
     assert_eq!(stated(&out), 5, "one class moved: every total is restated");
-    let floored = Told {
-        floored: true,
-        ..moved
-    };
-    assert!(usage(&mut out, &mut told, floored).is_ok());
-    assert_eq!(stated(&out), 8, "the floor's source is a move of its own");
-    let (last_text_out, _) = Records::new(out.as_bytes())
-        .filter_map(Result::ok)
-        .filter(|rec| rec.tag == t::USAGE)
-        .filter_map(|rec| rec.pod_tail::<p::UsageRec>().ok())
-        .filter(|(_, class)| *class == meta::CLASS_TEXT_TOKENS_OUT.as_bytes())
-        .last()
-        .expect("the output text class is stated");
+    units.totals[TEXT_TOKENS_OUT as usize] += 2;
+    units.floor_text_out = 2;
+    assert!(usage(&mut out, &mut told, Told { units, ..first }).is_ok());
     assert_eq!(
-        (last_text_out.amount, last_text_out.source),
-        (3, p::SRC_FLOOR)
+        stated(&out),
+        9,
+        "both output text sources and the other units"
     );
 }
 

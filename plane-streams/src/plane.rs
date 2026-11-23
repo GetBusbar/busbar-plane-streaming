@@ -506,46 +506,42 @@ fn finish(out: &mut Out<'_>) -> Result<(), Full> {
     out.put(t::FINISH, &[])
 }
 
-/// What a session last told core of its usage: its cumulative units, whether a turn billed the
-/// floor, and whether the fee unit is incurred.
+/// What a session last told core of its usage: its units by class and source, and whether it owes the fee.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Told {
     units: CumulativeUnits,
-    floored: bool,
     accepted: bool,
 }
 
-/// The session's cumulative units, as `USAGE` records. Core keeps the last amount stated for a
-/// class, so the running total is stated only when it moved from what the session last `told`: a
-/// frame that closes no turn, opens no tool call and completes no second of audio states nothing.
-/// The fee unit is 1 once the far end first answered the session.
+/// Core keeps the last amount for each (class, source) pair. Whenever the session's totals
+/// change, restate all nonzero subtotals. The accepted session's fee is one unit.
 fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> {
     if *told == now {
         return Ok(());
     }
-    let Told {
-        units,
-        floored,
-        accepted,
-    } = now;
+    let Told { units, accepted } = now;
     for (index, amount) in units.reported_counts() {
         let Some(class) = usize::try_from(index).ok().and_then(|i| CLASSES.get(i)) else {
             continue;
         };
-        let source = if floored && index == TEXT_TOKENS_OUT {
-            p::SRC_FLOOR
+        let floor = if index == TEXT_TOKENS_OUT {
+            units.floor_text_out
         } else {
-            p::SRC_REPORTED
+            0
         };
-        out.put_pod_tail(
-            t::USAGE,
-            &p::UsageRec {
-                amount,
-                scale: 0,
-                source,
-            },
-            class.as_bytes(),
-        )?;
+        for (source, subtotal) in [(p::SRC_REPORTED, amount - floor), (p::SRC_FLOOR, floor)] {
+            if subtotal != 0 {
+                out.put_pod_tail(
+                    t::USAGE,
+                    &p::UsageRec {
+                        amount: subtotal,
+                        scale: 0,
+                        source,
+                    },
+                    class.as_bytes(),
+                )?;
+            }
+        }
     }
     if accepted {
         out.put_pod_tail(
@@ -1618,7 +1614,6 @@ impl Streaming {
     fn call_totals(call: &Call) -> Told {
         Told {
             units: each!(&call.unit, |u| u.units()),
-            floored: each!(&call.unit, |u| u.floored()),
             accepted: call.told.accepted,
         }
     }
@@ -1805,7 +1800,6 @@ impl Streaming {
         };
         let now = Told {
             units: each!(unit, |u| u.units()),
-            floored: each!(unit, |u| u.floored()),
             // A sideband's call already paid the session fee: one call, one fee.
             accepted: live.accepted && each!(unit, |u| u.owes_session_fee()),
         };
