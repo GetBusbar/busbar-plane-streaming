@@ -47,13 +47,13 @@ allow-wildcard-paths = true
 # version outside the line(s) busbar's own Cargo.lock resolves it to, at the pin. A range a
 # [bans].deny row already bans is listed once, as that row.
 deny = [
-    # ONE Ed25519 implementation. The version bounds below specify the supported dalek line: no older
-    # dalek and no other Ed25519 implementation may enter a plugin's closure.
-    { crate = "ed25519-dalek@1", reason = "ONE Ed25519 implementation: ed25519-dalek" },
-    { crate = "ed25519-dalek@0", reason = "ONE Ed25519 implementation: ed25519-dalek" },
-    { crate = "ed25519-compact", reason = "ONE Ed25519 implementation: ed25519-dalek" },
-    { crate = "ed25519-zebra", reason = "ONE Ed25519 implementation: ed25519-dalek" },
-    { crate = "ed25519-consensus", reason = "ONE Ed25519 implementation: ed25519-dalek" },
+    # Core owns signing and verification through its crypto facade. These rows exclude
+    # obsolete dalek releases and alternative Ed25519 crates from plugin dependencies.
+    { crate = "ed25519-dalek@1", reason = "obsolete dalek versions and additional Ed25519 crates are excluded from plugin dependencies" },
+    { crate = "ed25519-dalek@0", reason = "obsolete dalek versions and additional Ed25519 crates are excluded from plugin dependencies" },
+    { crate = "ed25519-compact", reason = "obsolete dalek versions and additional Ed25519 crates are excluded from plugin dependencies" },
+    { crate = "ed25519-zebra", reason = "obsolete dalek versions and additional Ed25519 crates are excluded from plugin dependencies" },
+    { crate = "ed25519-consensus", reason = "obsolete dalek versions and additional Ed25519 crates are excluded from plugin dependencies" },
     # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar cd197d58219f573fa55505d22ccc37a435809ea0 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
     { crate = "libloading", wrappers = ["busbar-ffi", "busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage and the busbar-ffi host boundary" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
