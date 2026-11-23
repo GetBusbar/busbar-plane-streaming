@@ -58,7 +58,16 @@ fn openai_nested_events_reconstruct_from_facts_and_match_vendor_schemas() {
             .unwrap_or_else(|| panic!("missing vendor schema {name}"))
             .clone();
         let event_type = input["type"].as_str().expect("event type");
-        assert!(name.starts_with("RealtimeServerEvent"), "{name}");
+        let reference = format!("#/components/schemas/{name}");
+        let members = document["components"]["schemas"]["RealtimeServerEvent"]["anyOf"]
+            .as_array()
+            .expect("GA server event union");
+        assert!(
+            members
+                .iter()
+                .any(|m| m["$ref"].as_str() == Some(reference.as_str())),
+            "{name}"
+        );
         assert_eq!(
             schema["properties"]["type"]["enum"],
             json!([event_type]),

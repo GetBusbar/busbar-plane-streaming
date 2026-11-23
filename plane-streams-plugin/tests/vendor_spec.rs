@@ -226,6 +226,20 @@ mod vendor_spec {
     }
 
     #[test]
+    fn the_ga_event_unions_exclude_legacy_transcription_session_events() {
+        let openai = OpenAi::new();
+        for (side, event_type) in [
+            (Side::Client, "transcription_session.update"),
+            (Side::Server, "transcription_session.updated"),
+        ] {
+            assert!(
+                openai.candidates(side, event_type).is_empty(),
+                "{event_type}"
+            );
+        }
+    }
+
+    #[test]
     fn the_openai_checker_refuses_what_the_document_does_not_say() {
         let openai = OpenAi::new();
         let append = json!({"type": "input_audio_buffer.append", "audio": "AQID"});
