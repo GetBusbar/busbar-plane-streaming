@@ -84,10 +84,13 @@ impl std::fmt::Display for TwilioError {
                 encoding,
                 sample_rate,
                 channels,
-            } => write!(
+            } => fmt::Display::fmt(
+                &FormatRefusal {
+                    encoding,
+                    sample_rate: *sample_rate,
+                    channels: *channels,
+                },
                 f,
-                "Twilio media format refused: {} {sample_rate}Hz {channels}ch is not g711_ulaw/8000Hz/mono",
-                Loggable(encoding)
             ),
         }
     }
@@ -408,11 +411,31 @@ fn is_g711_ulaw(encoding: &str, sample_rate: u64, channels: u64) -> bool {
 }
 
 /// The refusal of a negotiated media format that is not the locked carrier's.
+#[cfg(test)]
 fn format_mismatch(encoding: &str, sample_rate: u64, channels: u64) -> TwilioError {
     TwilioError::FormatMismatch {
         encoding: crate::cold::owned(encoding),
         sample_rate,
         channels,
+    }
+}
+
+/// A format refusal borrows the encoding until the bounded diagnostic is written.
+struct FormatRefusal<'a> {
+    encoding: &'a str,
+    sample_rate: u64,
+    channels: u64,
+}
+
+impl fmt::Display for FormatRefusal<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Twilio media format refused: {} {}Hz {}ch is not g711_ulaw/8000Hz/mono",
+            Loggable(self.encoding),
+            self.sample_rate,
+            self.channels,
+        )
     }
 }
 
@@ -459,7 +482,7 @@ pub enum CallerStep {
 }
 
 /// A carrier frame that ends the call, said in one log line naming why: the call drops, and the caller receives no further audio.
-fn refused(why: &TwilioError) -> CallerStep {
+fn refused(why: &impl fmt::Display) -> CallerStep {
     tracing::warn!("the telephony carrier's frame ends the call: {why}");
     CallerStep::Refused
 }
@@ -495,7 +518,11 @@ impl TwilioBridge {
                     return refused(&TwilioError::Malformed);
                 }
                 if !is_g711_ulaw(encoding, sample_rate, channels) {
-                    return refused(&format_mismatch(encoding, sample_rate, channels));
+                    return refused(&FormatRefusal {
+                        encoding,
+                        sample_rate,
+                        channels,
+                    });
                 }
                 let Some(envelope) = self.envelope(stream_sid) else {
                     return refused(&TwilioError::Malformed);
