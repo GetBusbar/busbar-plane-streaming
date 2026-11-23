@@ -477,6 +477,36 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         let mut session = plane
             .request(&input.req, b"v=0\r\n", &mut |_| {})
             .expect("session");
+        if door != Door::Sdp {
+            use busbar_plugin_abi::records::{tag, Reply, U32Rec, Writer};
+            let target = busbar_plugin_test::TargetIn {
+                attempt: 0,
+                flags: 0,
+                dialect: door.provider().expect("provider dialect"),
+                model: "realtime",
+                base_path: "",
+                upstream: "rt",
+                provider: "rt",
+                params: &[],
+                admission: &[],
+            };
+            plane
+                .upstream(&mut session, &target, &mut |_| {})
+                .expect("select provider");
+            let mut head = Reply::new();
+            head.put_pod(tag::H_STATUS, &U32Rec { value: 101, _r: 0 })
+                .expect("status");
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_UPSTREAM,
+                    0,
+                    p::P_HEAD,
+                    head.as_bytes(),
+                    &mut |_| {},
+                )
+                .expect("provider accepts the session");
+        }
         let audio = br#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#;
         let frame = if door == Door::Sdp {
             [1u64.to_le_bytes().as_slice(), audio].concat()
@@ -503,6 +533,7 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 .expect("start carrier");
         }
 
+        let mut charged_audio = None;
         plane
             .piece(
                 &mut session,
@@ -510,9 +541,23 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 exchange,
                 p::P_TEXT,
                 &frame,
-                &mut |_| {},
+                &mut |out| {
+                    if let PlaneOut::Usage {
+                        class: "audio_seconds_in",
+                        amount,
+                        ..
+                    } = out
+                    {
+                        charged_audio = Some(amount);
+                    }
+                },
             )
             .expect("open turn");
+        assert_eq!(
+            charged_audio,
+            Some(1),
+            "{door:?}: open turn has metered audio"
+        );
         let notice = [
             100u64.to_le_bytes().as_slice(),
             20u64.to_le_bytes().as_slice(),
