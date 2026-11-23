@@ -16,7 +16,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use crate::codec::ir::codec::peek::{base64_len, Head, Lite};
 use crate::codec::ir::codec::{wire, WireEvent};
 use crate::codec::ir::media::AudioFormat;
-use crate::playback::{Mark, Playback};
+use crate::playback::{Cut, Mark, Playback, Relay};
 use crate::session_unit::Carry;
 
 /// The most characters of a carrier-chosen string a log line repeats.
@@ -608,7 +608,7 @@ impl TwilioBridge {
         // The frame's type is read first, borrowing it: only a frame the carrier is told of is
         // read whole.
         if let Some(head) = Head::read(frame) {
-            self.rewrite_for_caller(&head, frame, &mut Playback::default(), &mut plan);
+            let _ = self.rewrite_for_caller(&head, frame, &mut Playback::default(), &mut plan);
         }
         plan
     }
@@ -627,50 +627,46 @@ impl TwilioBridge {
     /// One far-end frame whose head the caller already read as `head`, rewritten into the
     /// carrier's envelope and written to `to` as the caller's: model audio becomes a Twilio media
     /// event and the mark `playback` names for it, and the far end's barge-in clears the carrier.
-    /// Answers whether the frame was the far end's barge-in, so the session cuts the item playing
-    /// at what `playback` says was heard.
-    pub fn rewrite_for_caller(
+    /// Returns the cut, if one is due, for the session to write in the far end's dialect.
+    pub fn rewrite_for_caller<'p>(
         &mut self,
         head: &Head<'_>,
         frame: &[u8],
-        playback: &mut Playback,
+        playback: &'p mut Playback,
         to: &mut dyn Carry,
-    ) -> bool {
-        let Some(kind) = head.ty else {
-            return false;
-        };
+    ) -> Option<Cut<'p>> {
+        let kind = head.ty?;
         // Function-call frames are not forwarded: the carrier speaks only media, mark and clear,
         // and relaying tool names or arguments would leak data to the telephony transport.
         if kind.starts_with(FUNCTION_CALL_ARGUMENTS) || ITEM_EVENTS.contains(&kind) {
-            return false;
+            return None;
         }
         match kind {
             "response.output_audio.delta" | "response.audio.delta" => {
-                self.relay_audio(frame, playback, to);
-                false
+                self.relay_audio(frame, playback, to)
             }
             "input_audio_buffer.speech_started" => {
                 if let Some(envelope) = self.envelope.as_ref() {
                     to.caller(&envelope.clear);
                 }
-                true
+                playback.barge_in(Self::AUDIO)
             }
-            _ => false,
+            _ => None,
         }
     }
 
-    /// Model audio relayed to the carrier as a media event; where the far end names the item it
-    /// belongs to, the mark `playback` names for it follows, so the carrier's echo of the mark
-    /// says how much the caller heard. The audio of an item cut at a barge-in is not relayed.
-    fn relay_audio(&mut self, frame: &[u8], playback: &mut Playback, to: &mut dyn Carry) {
-        let Some(envelope) = self.envelope.as_ref() else {
-            return;
-        };
+    /// Model audio goes to the carrier as media followed by a mark for named items. A cut
+    /// item's audio stays suppressed, and a deferred cut can be returned with that decision.
+    fn relay_audio<'p>(
+        &mut self,
+        frame: &[u8],
+        playback: &'p mut Playback,
+        to: &mut dyn Carry,
+    ) -> Option<Cut<'p>> {
+        let envelope = self.envelope.as_ref()?;
         // The frame is read whole (as `Lite::read` reads it), for its `delta` and `item_id`.
         let arena = bumpalo::Bump::new();
-        let Some(top) = Lite::read_in(frame, &arena) else {
-            return;
-        };
+        let top = Lite::read_in(frame, &arena)?;
         let audio = match top.get("delta") {
             Some(Lite::Str(audio)) => base64_len(audio).map(|len| (audio, len)),
             _ => None,
@@ -682,12 +678,12 @@ impl TwilioBridge {
                      gap, and no later such frame on this call is said"
                 );
             }
-            return;
+            return None;
         };
         let mark = match text(&top, "item_id") {
             Some(item_id) => match playback.relay(item_id, len) {
-                Some(mark) => Some(mark),
-                None => return,
+                Relay::Send(mark) => Some(mark),
+                Relay::Suppress(cut) => return cut,
             },
             None => None,
         };
@@ -706,6 +702,7 @@ impl TwilioBridge {
             }
             self.out.clear();
         }
+        None
     }
 }
 

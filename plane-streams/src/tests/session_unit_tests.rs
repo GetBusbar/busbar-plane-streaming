@@ -252,6 +252,49 @@ fn a_barge_in_after_the_whole_item_played_truncates_nothing() {
     );
 }
 
+#[test]
+fn a_fully_played_item_is_truncated_once_if_more_audio_arrives_after_barge_in() {
+    let mut s = telephony();
+    let _ = s.from_caller(&start("audio/x-mulaw"));
+    let first = s.from_far_end(&model_audio("it1", 160));
+    let heard = s.from_far_end(&model_audio("it1", 80));
+    assert_eq!(
+        s.from_caller(&echo_of(&heard.to_caller[1])),
+        Plan::default()
+    );
+
+    for _ in 0..2 {
+        let barge = s.from_far_end(&speech_started());
+        assert_eq!(
+            values(&barge.to_caller),
+            [serde_json::json!({
+                "event":"clear","streamSid":"MZ1"
+            })]
+        );
+        assert!(barge.to_far_end.is_empty());
+    }
+
+    assert_eq!(
+        s.from_caller(&echo_of(&first.to_caller[1])),
+        Plan::default()
+    );
+    assert_eq!(s.from_far_end(&model_audio("it1", 0)), Plan::default());
+    let late = s.from_far_end(&model_audio("it1", 160));
+    assert!(late.to_caller.is_empty());
+    assert_eq!(
+        values(&late.to_far_end),
+        [serde_json::json!({
+            "type":"conversation.item.truncate","item_id":"it1",
+            "content_index":0,"audio_end_ms":30
+        })]
+    );
+    assert_eq!(s.from_far_end(&model_audio("it1", 160)), Plan::default());
+
+    let next = s.from_far_end(&model_audio("it2", 80));
+    assert_eq!(next.to_caller.len(), 2);
+    assert!(next.to_far_end.is_empty());
+}
+
 /// The truncate is written in the far end's dialect: a far end whose dialect has no way to cut an
 /// item at the audio the caller heard (Gemini Live) is never sent another dialect's truncate. The
 /// carrier is still cleared, and the cut item's later audio still never reaches it.
