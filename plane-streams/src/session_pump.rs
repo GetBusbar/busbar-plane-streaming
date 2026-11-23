@@ -3,6 +3,9 @@
 
 //! The session pump: what one live session does with each frame, in both directions, sans I/O.
 
+use std::sync::Arc;
+
+use crate::calls::CallInputFormat;
 use crate::codec::ir::codec::peek::{Head, Lite};
 use crate::codec::ir::codec::{DuplexReader, Metered, WireEvent};
 use crate::codec::ir::config::SessionConfig;
@@ -52,6 +55,8 @@ pub struct SessionPump<C> {
     /// The format uplink audio is counted in when a frame's wire states none: the locked config's
     /// input format, else the one the caller's session update states, else PCM16.
     audio_in: AudioFormat,
+    /// Shared only by a negotiable SDP call and the sidebands following its provider events.
+    pub(crate) negotiated_input: Option<Arc<CallInputFormat>>,
     /// The governed splice of the object that configures the session, built once at the lock.
     configure: Option<Rule>,
     /// The governed splice of the object that asks for one response, built once at the lock.
@@ -96,9 +101,15 @@ where
             report_owed: false,
             locked_config,
             audio_in,
+            negotiated_input: None,
             told_unmeterable: false,
             told_dropped: false,
         }
+    }
+
+    pub(crate) fn follow_call_input(&mut self, input: &Arc<CallInputFormat>) {
+        self.audio_in = input.current();
+        self.negotiated_input = Some(Arc::clone(input));
     }
 
     /// The error frame a session past its `ceiling_secs` ceiling is told before it closes, in
@@ -172,6 +183,22 @@ where
     ) -> bool {
         if frame.is_empty() {
             return false;
+        }
+        if let (Some(input), Some("session.created" | "session.updated")) =
+            (&self.negotiated_input, head.and_then(|head| head.ty))
+        {
+            // Only the primary consumes provider frames here. Reject ambiguous session
+            // envelopes before using the same format decoder as the uplink.
+            let arena = bumpalo::Bump::new();
+            let valid = Lite::read_in(frame, &arena).is_some_and(|event| {
+                event.only("type").is_ok()
+                    && matches!(event.only("session"), Ok(Some(Lite::Obj(_))))
+            });
+            if valid {
+                if let Ok(Some(format)) = self.codec.uplink_format(frame) {
+                    input.observe(format);
+                }
+            }
         }
         let mut unreadable = false;
         let mut metered = std::mem::take(&mut self.metered);
@@ -281,7 +308,13 @@ where
 
         // One read of the frame's audio: counted only once all of it is known to be countable.
         let mut counted = self.turn;
-        let audio_in = switch.unwrap_or(self.audio_in);
+        let audio_in = if self.mirrored {
+            self.negotiated_input
+                .as_ref()
+                .map_or(self.audio_in, |input| input.current())
+        } else {
+            switch.unwrap_or(self.audio_in)
+        };
         if self
             .codec
             .uplink_audio(&read, &mut |format, len| {

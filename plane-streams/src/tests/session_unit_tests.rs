@@ -60,6 +60,72 @@ fn sideband_controls_do_not_choose_the_input_meter_format() {
     assert_eq!(sideband.pump.open_turn().audio_ms_in, 10);
 }
 
+#[test]
+fn sidebands_meter_using_formats_observed_on_the_primary_data_channel() {
+    let mut primary =
+        SessionUnit::open_for(OpenAiRealtimeCodec, SessionConfig::default(), Door::Sdp);
+    let input = primary.negotiated_input().expect("negotiable input");
+    let attach = || {
+        let mut sideband = SessionUnit::open_for(
+            OpenAiRealtimeCodec,
+            SessionConfig::default(),
+            Door::Sideband,
+        );
+        sideband.follow_call_input(&input);
+        sideband
+    };
+    let created = br#"{"type":"session.created","session":{"audio":{"input":{"format":{"type":"audio/pcmu"}}}}}"#;
+    assert_eq!(
+        primary.from_far_end(created).to_caller[0].as_ref(),
+        created.as_slice()
+    );
+    let mut early = attach();
+    let append = append_audio(480);
+    assert_eq!(early.from_caller(&append).to_far_end.len(), 1);
+    assert_eq!(early.pump.open_turn().audio_ms_in, 60);
+
+    let request = br#"{"type":"session.update","session":{"input_audio_format":"pcm16"}}"#;
+    assert_eq!(primary.from_caller(request).to_far_end.len(), 1);
+    let updated = br#"{"type":"session.updated","session":{"input_audio_format":"pcm16"}}"#;
+    assert_eq!(early.from_far_end(updated).to_caller.len(), 1);
+    assert_eq!(early.from_caller(&append).to_far_end.len(), 1);
+    assert_eq!(
+        early.pump.open_turn().audio_ms_in,
+        120,
+        "only the primary's provider confirmation changes this rate"
+    );
+
+    assert_eq!(primary.from_far_end(updated).to_caller.len(), 1);
+    let mut late = attach();
+    for frame in [
+        br#"{"type":"session.updated","session":{"input_audio_format":"pcm16_16khz"}}"#.as_slice(),
+        br#"{"type":"session.updated","session":{"input_audio_format":"unknown"}}"#,
+        br#"{"type":"session.updated","session":{"input_audio_format":"g711_ulaw"}"#,
+        br#"{"type":"response.created","session":{"input_audio_format":"g711_ulaw"}}"#,
+    ] {
+        assert_eq!(primary.from_far_end(frame).to_caller.len(), 1);
+    }
+    assert_eq!(early.from_caller(&append).to_far_end.len(), 1);
+    assert_eq!(late.from_caller(&append).to_far_end.len(), 1);
+    assert_eq!(early.pump.open_turn().audio_ms_in, 130);
+    assert_eq!(late.pump.open_turn().audio_ms_in, 10);
+}
+
+#[test]
+fn explicitly_locked_call_formats_do_not_follow_provider_negotiation() {
+    let locked = SessionConfig {
+        input_audio_format: Some(AudioFormat::G711Alaw),
+        ..Default::default()
+    };
+    let mut primary = SessionUnit::open_for(OpenAiRealtimeCodec, locked.clone(), Door::Sdp);
+    let mut sideband = SessionUnit::open_for(OpenAiRealtimeCodec, locked, Door::Sideband);
+    let updated = br#"{"type":"session.updated","session":{"input_audio_format":"pcm16"}}"#;
+    assert_eq!(primary.from_far_end(updated).to_caller.len(), 1);
+    assert!(primary.negotiated_input().is_none());
+    assert_eq!(sideband.from_caller(&append_audio(480)).to_far_end.len(), 1);
+    assert_eq!(sideband.pump.open_turn().audio_ms_in, 60);
+}
+
 fn telephony() -> SessionUnit<OpenAiRealtimeCodec> {
     let g711 = SessionConfig {
         input_audio_format: Some(AudioFormat::G711Ulaw),
