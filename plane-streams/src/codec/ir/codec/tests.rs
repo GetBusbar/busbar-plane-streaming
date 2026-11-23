@@ -122,6 +122,47 @@ fn response_done_usage_extracts_split_token_classes() {
     assert_eq!(u.text_out, 10);
 }
 
+#[test]
+fn aggregate_usage_attributes_only_the_remainder_to_text() {
+    for (usage, expected) in [
+        (json!({"total_tokens": 21}), (21, 0)),
+        (
+            json!({"total_tokens": 21, "input_tokens": 0, "output_tokens": null}),
+            (0, 21),
+        ),
+        (json!({"total_tokens": 21, "output_tokens": 4}), (17, 4)),
+        (
+            json!({"total_tokens": 21, "input_tokens": 4, "output_tokens": 0}),
+            (21, 0),
+        ),
+        (
+            json!({"total_tokens": 5, "input_tokens": 4, "output_tokens": 3}),
+            (4, 3),
+        ),
+    ] {
+        let src = json!({"type": "response.done", "response": {"usage": usage}});
+        let u = usage_of(&src);
+        assert_eq!((u.text_in, u.text_out), expected, "{src}");
+        assert!(!u.floor, "{src}");
+    }
+
+    let src = json!({
+        "type": "response.done",
+        "response": {"usage": {
+            "total_tokens": 25,
+            "input_tokens": 10,
+            "input_token_details": {"audio_tokens": 6, "image_tokens": 2, "cached_tokens": 3},
+            "output_token_details": {"audio_tokens": 7, "text_tokens": 1}
+        }}
+    });
+    let u = usage_of(&src);
+    assert_eq!(
+        (u.audio_in, u.image_in, u.cached, u.audio_out),
+        (6, 2, 3, 7)
+    );
+    assert_eq!((u.text_in, u.text_out), (2, 8));
+}
+
 /// Realtime image input tokens are billed.
 #[test]
 fn image_input_tokens_are_billed() {
