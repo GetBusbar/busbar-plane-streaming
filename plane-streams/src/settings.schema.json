@@ -283,6 +283,21 @@
             }
           ]
         },
+        "bridge": {
+          "type": "object",
+          "description": "Per-session bounds of a translated (OpenAI Realtime caller, Gemini Live member) session.",
+          "properties": {
+            "configure_secs": {"type": "integer", "minimum": 1, "maximum": 4294967295, "default": 5, "x-busbar-integer-token": "unsigned"},
+            "held_audio_ms": {"type": "integer", "minimum": 1, "maximum": 4294967295, "default": 2000, "x-busbar-integer-token": "unsigned"},
+            "held_events": {"type": "integer", "minimum": 1, "default": 64, "x-busbar-integer-token": "unsigned"},
+            "held_bytes": {"type": "integer", "minimum": 1, "default": 4194304, "x-busbar-integer-token": "unsigned"},
+            "text_items": {"type": "integer", "minimum": 1, "default": 32, "x-busbar-integer-token": "unsigned"},
+            "text_bytes": {"type": "integer", "minimum": 1, "default": 65536, "x-busbar-integer-token": "unsigned"},
+            "calls": {"type": "integer", "minimum": 1, "default": 64, "x-busbar-integer-token": "unsigned"},
+            "item_ids": {"type": "integer", "minimum": 1, "default": 1024, "x-busbar-integer-token": "unsigned"}
+          },
+          "additionalProperties": false
+        },
         "context_window_tokens": {
           "type": "integer",
           "minimum": 2,

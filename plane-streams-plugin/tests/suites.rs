@@ -509,7 +509,7 @@ fn a_committed_session_ends_its_output_before_finishing_a_requested_close() {
             attempt: 0,
             flags: 0,
             dialect: "openai_realtime",
-            model: "voice",
+            model: "realtime",
             base_path: "",
             upstream: "voice",
             provider: "{}",
@@ -842,7 +842,11 @@ fn socket_pieces(door: Door, flags: u32, pieces: &[(u32, u32, &[u8])]) -> Vec<De
         attempt: 0,
         flags: 0,
         dialect: door.provider().unwrap(),
-        model: "voice",
+        model: if door == Door::Gemini {
+            "gemini-live"
+        } else {
+            "realtime"
+        },
         base_path: "",
         upstream: "voice",
         provider: "{}",
@@ -854,6 +858,15 @@ fn socket_pieces(door: Door, flags: u32, pieces: &[(u32, u32, &[u8])]) -> Vec<De
     if door == Door::Sideband {
         let offer = case(Door::Sdp, Door::Sdp.pattern(), &[], 201);
         let mut call = port.request(&offer.req, b"v=0\r\n", &mut |_| {}).unwrap();
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            grant_answer().as_bytes(),
+            &mut |_| {},
+        )
+        .expect("admit offer");
         port.piece(
             &mut call,
             p::FROM_CORE,

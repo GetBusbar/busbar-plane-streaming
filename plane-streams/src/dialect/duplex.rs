@@ -140,6 +140,15 @@ impl Duplex {
         true
     }
     pub fn owe_lock(&mut self) {} // Configure writes the lock with the first client patch.
+    /// A gated session is never bridged (the plane refuses it at the attempt), so the output
+    /// window's hooks only keep the bridge's own path: metering happens as the far frame is read.
+    pub fn meter_output(&mut self, _bytes: &[u8]) {}
+    /// A screened far frame is translated and metered exactly as an unscreened one.
+    pub fn deliver_output(&mut self, frame: &[u8], to: &mut dyn Carry) {
+        self.far_end_piece_into(frame, to)
+    }
+    /// The bridged caller is a socket client, which has no carrier playback checkpoint.
+    pub fn output_mark(&mut self, _to: &mut dyn Carry) {}
     fn settle(&mut self) {
         self.settled
             .turn_closed(self.report.take().as_ref(), self.turn.close());

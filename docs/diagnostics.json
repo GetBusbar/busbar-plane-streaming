@@ -5,7 +5,7 @@
     "plugin": "busbar-plane-streaming",
     "slug": "field-dropped",
     "title": "A field or event was dropped at the session translation seam",
-    "summary": "A source event or operator-written session setting has no peer in the destination dialect. Twilio mark/dtmf and locked tools/tool_choice, and Gemini Live VAD settings, are served without that member. The first loss of each type per session raises this coded warning and one streams.request_unrepresentable audit row. Response losses use streams.response_unrepresentable. Omitted settings never raise it.",
+    "summary": "A source event or operator-written session setting has no peer in the destination dialect. Twilio mark/dtmf and locked tools/tool_choice, Gemini Live VAD settings, and the OpenAI Realtime events and settings a Gemini Live member cannot carry (docs/voice.md, Translation losses), are served without that member or approximated. The first loss of each type per session raises this coded warning and one streams.request_unrepresentable audit row. Response losses use streams.response_unrepresentable. Omitted settings never raise it.",
     "action": "Remove the setting from the session configuration, or serve the session on a backend that carries it. The session itself is unaffected otherwise.",
     "since": "1.6.0",
     "retired": false
@@ -18,6 +18,39 @@
     "title": "A session-end control frame was rendered to the caller",
     "summary": "Core ended a live voice session (budget exhausted, server draining, credential revoked, session deadline or policy block) and the plane told the caller in its own dialect: an OpenAI Realtime error event or a Gemini Live goAway naming the reason and the drain window.",
     "action": "None: informational. The reason names why core ended the session.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-streaming-7111",
+    "number": 7111,
+    "plugin": "busbar-plane-streaming",
+    "slug": "bridge-unavailable",
+    "title": "The far end of a translated session refused or closed it before it was ready",
+    "summary": "An OpenAI Realtime caller was bridged to a Gemini Live member, and the member answered the plane's setup with an error, an unreadable frame, or a close before setupComplete. The caller receives an OpenAI Realtime error with code bridge_unavailable and the session ends.",
+    "action": "Check the member's model name, credential and Live API availability; the warning names the provider's own message.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-streaming-7112",
+    "number": 7112,
+    "plugin": "busbar-plane-streaming",
+    "slug": "backend-session-limit",
+    "title": "The far end of a translated session reached its own session limit",
+    "summary": "A Gemini Live member announced goAway and then closed a bridged session. The OpenAI Realtime caller receives an error with code session_expired before the close.",
+    "action": "None for the gateway: the caller may open a new session. Shorten streams.session_max_secs below the provider's limit to end sessions on the gateway's terms instead.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-streaming-7117",
+    "number": 7117,
+    "plugin": "busbar-plane-streaming",
+    "slug": "bridge-queue-overflow",
+    "title": "A translated session exceeded one of its bridge bounds",
+    "summary": "A bridged session held more caller input before readiness, queued more text items during a response, or kept more open tool calls than streams.bridge allows. The caller receives an OpenAI Realtime error with code bridge_queue_overflow and the session ends.",
+    "action": "Raise the named streams.bridge bound, or have the client wait for session.updated before sending input.",
     "since": "1.6.0",
     "retired": false
   }

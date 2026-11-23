@@ -212,6 +212,12 @@ impl StreamsCfg {
                  {SESSION_CEILING_SECS} s (the longest session OpenAI Realtime allows)"
             ));
         }
+        if let Some(key) = self.bridge.zero_bound() {
+            return Some(format!(
+                "streams.bridge.{key}: 0 is refused (a translated session could hold or wait for \
+                 nothing)"
+            ));
+        }
         if self.max_output_tokens == 0 {
             return Some(
                 "streams.max_output_tokens: 0 is refused (a response capped at no token cannot \
