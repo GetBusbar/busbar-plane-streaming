@@ -72,6 +72,75 @@ impl Object<'_> {
         }
         Some(())
     }
+
+    fn extensions(&mut self, members: &[RawMember<'_>], path: &[PathPart<'_>]) -> Option<()> {
+        for member in members.iter().filter(|m| m.path == path) {
+            self.key(member.name)?;
+            self.out.extend_from_slice(member.value.0);
+        }
+        Some(())
+    }
+
+    fn item(&mut self, item: &Item<'_>, extensions: &[RawMember<'_>]) -> Option<()> {
+        self.key("item")?;
+        self.out.extend_from_slice(b"{");
+        let mut object = Object {
+            out: self.out,
+            first: true,
+        };
+        if let Some(id) = item.id {
+            object.field("id", id)?;
+        }
+        if let Some(role) = item.role {
+            object.field("role", role)?;
+        }
+        if let [Part::ToolCall(call)] = item.parts {
+            object.field("type", "function_call")?;
+            object.field("call_id", call.call_id?)?;
+            object.field("name", call.name?)?;
+            if let Some(arguments) = call.arguments {
+                object.field("arguments", arguments)?;
+            }
+        } else {
+            object.field("type", "message")?;
+            object.key("content")?;
+            object.out.extend_from_slice(b"[");
+            for (index, part) in item.parts.iter().enumerate() {
+                if index != 0 {
+                    object.out.extend_from_slice(b",");
+                }
+                let Part::Text { text, kind } = part else {
+                    return None;
+                };
+                object.out.extend_from_slice(b"{");
+                let mut content = Object {
+                    out: object.out,
+                    first: true,
+                };
+                content.field("type", kind)?;
+                let key = match *kind {
+                    "text" | "output_text" => "text",
+                    "audio" | "output_audio" => "transcript",
+                    "refusal" => "refusal",
+                    _ => return None,
+                };
+                content.field(key, text)?;
+                content.extensions(
+                    extensions,
+                    &[
+                        PathPart::Member("item"),
+                        PathPart::Member("content"),
+                        PathPart::Index(index),
+                    ],
+                )?;
+                content.out.extend_from_slice(b"}");
+            }
+            object.out.extend_from_slice(b"]");
+        }
+        object.extensions(extensions, &[PathPart::Member("item")])?;
+        object.out.extend_from_slice(b"}");
+        Some(())
+    }
 }
 struct Buffer<'a>(&'a mut BytesMut);
 impl std::io::Write for Buffer<'_> {
@@ -215,6 +284,7 @@ pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
                     },
                 )?;
             }
+            Down::ItemAdded(item) | Down::ItemDone(item) => object.item(item, event.unmodeled)?,
             Down::TextDelta { position, text } => {
                 object.position(position)?;
                 object.field("delta", text)?;

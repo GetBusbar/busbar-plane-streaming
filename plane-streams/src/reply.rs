@@ -114,6 +114,10 @@ pub const CALLS_FULL_TEXT: &str =
 /// The words a realtime call whose ticket could not be read is refused with.
 pub const TICKET_UNREAD_TEXT: &str = "the realtime call's ticket could not be read";
 
+/// Named fail-closed refusal while SDP media cannot provide screened output.
+pub const OUTPUT_GATE_SDP_UNSUPPORTED_TEXT: &str =
+    "streams.output_gate_sdp_unsupported: output screening is unavailable for SDP media calls";
+
 /// Why no ticket is asked for when the section names no session model: a ticket is good only for
 /// the member its call is routed to.
 pub const NO_SESSION_MEMBER_TEXT: &str =

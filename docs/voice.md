@@ -33,6 +33,20 @@ control channel as a separate sideband socket; the socket doors proxy frames bot
 door below for session mutation, usage and reconnect behaviour. Protocol or loopback tests are not
 evidence of qualification against a real provider account.
 
+### Output gates and media
+
+The SDP call path does not yet support output screening. A call marked by core as
+requiring an output gate is refused before either media peer is opened, with policy
+reason `streams.output_gate_sdp_unsupported`. Calls without an output gate retain
+their existing media path. The plane does not advertise output projection support
+until session screening is complete, so core also refuses output-gate attachment
+at load rather than silently serving unscreened output.
+
+Session output screening must cover complete response items: text items, transcript
+items and whole tool calls. Audio plays before its transcript is available; it cannot
+be screened before playback or recalled after a later policy block. A policy block
+must stop subsequent events and media, not merely hide the transcript.
+
 ## What the plane is
 
 `streams:` is the streaming plane's one top-level section, beside `pools:` / `tools:` / `agents:`.
