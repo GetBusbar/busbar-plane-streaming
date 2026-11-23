@@ -241,7 +241,7 @@ where
                     self.dropped("it names an uplink audio format other than the locked one");
                     return None;
                 }
-                (None, Some(named)) => switch = Some(named),
+                (None, Some(named)) if !self.mirrored => switch = Some(named),
                 _ => {}
             }
             if self.locked_config.is_some() && self.codec.authors_instructions(frame) {
