@@ -22,16 +22,13 @@ Cross-references: [Circuit breaker](/docs/circuit-breaker/) · [Configuration](/
 
 ## Media and control paths
 
-<figure class="doc-diagram">
-<img src="/docs/diagrams/realtime-media-control.svg" alt="The browser's WebRTC media terminates at Busbar. Busbar places a separate provider call and exposes a sideband control socket." loading="lazy" />
-<figcaption><a href="/docs/diagrams/realtime-media-control.svg" download>Download SVG</a></figcaption>
-</figure>
+| Connection | Media or control path |
+| --- | --- |
+| Browser WebRTC media | The browser connects to Busbar. Busbar places a separate call to the provider and bridges media between the two calls. |
+| Browser call sideband | The application connects to Busbar’s sideband socket to exchange control messages for the existing provider call. |
+| Native WebSocket session | The caller and provider each connect to Busbar. Busbar relays messages, including audio, in both directions. |
 
-Do not assume all audio traverses Busbar in the same way on every door. The browser WebRTC door
-terminates the browser's media at Busbar (which dials the provider on its own call) and exposes the
-control channel as a separate sideband socket; the socket doors proxy frames both ways. Check each
-door below for session mutation, usage and reconnect behaviour. Protocol or loopback tests are not
-evidence of qualification against a real provider account.
+Each door below describes its session settings, metering and reconnection behavior.
 
 ### Output gates and media
 
