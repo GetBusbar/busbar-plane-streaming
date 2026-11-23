@@ -624,6 +624,25 @@ fn sdp_accepted(status: u32) -> bool {
     (200..300).contains(&status)
 }
 
+/// Maximum aggregate size of a provider mint envelope or SDP answer. Matches the host's
+/// default HTTP body allowance; the plane only buffers these two control responses.
+const CONTROL_BODY_MAX: usize = 32 * 1024 * 1024;
+
+fn append_control_body(buffer: &mut Vec<u8>, piece: &[u8], limit: usize) -> bool {
+    if piece.len() > limit.saturating_sub(buffer.len()) {
+        return false;
+    }
+    let end = buffer.len() + piece.len();
+    if end > buffer.capacity() {
+        let capacity = end.max(buffer.capacity().saturating_mul(2)).min(limit);
+        if buffer.try_reserve_exact(capacity - buffer.len()).is_err() {
+            return false;
+        }
+    }
+    buffer.extend_from_slice(piece);
+    true
+}
+
 /// A usable description envelope. The RTC transport checks the SDP grammar.
 fn description(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes)
@@ -1214,8 +1233,18 @@ impl Streaming {
             if flags & p::P_HEAD != 0 {
                 m.status = read_head(bytes).0;
             }
-            if flags & p::P_BODY != 0 && (200..300).contains(&m.status) {
-                m.remote.extend_from_slice(bytes);
+            if flags & p::P_BODY != 0
+                && (200..300).contains(&m.status)
+                && !append_control_body(&mut m.remote, bytes, CONTROL_BODY_MAX)
+            {
+                m.remote = Vec::new();
+                m.stage = MintStage::Done;
+                respond_json(
+                    out,
+                    reply::MINT_FAILED_STATUS,
+                    &reply::mint_failed("provider mint response exceeds available space"),
+                )?;
+                return Ok(());
             }
             if flags & (p::P_END | p::P_ERROR) != 0 {
                 m.stage = MintStage::Done;
@@ -1374,8 +1403,12 @@ impl Streaming {
                     call.status = status;
                     call.provider_call = location.and_then(reply::call_id_of);
                 }
-                if flags & p::P_BODY != 0 {
-                    call.remote.extend_from_slice(bytes);
+                if flags & p::P_BODY != 0
+                    && sdp_accepted(call.status)
+                    && !append_control_body(&mut call.remote, bytes, CONTROL_BODY_MAX)
+                {
+                    call.remote = Vec::new();
+                    return Self::fail_call(call, 0, out);
                 }
                 if flags & p::P_ERROR != 0 {
                     call.status = 0;
@@ -1489,8 +1522,8 @@ impl Streaming {
             let status = call.status;
             return Self::fail_call(call, status, out);
         }
-        let (Some(answer), Some(remote)) = (call.answer.as_deref(), description(&call.remote))
-        else {
+        let remote = std::mem::take(&mut call.remote);
+        let (Some(answer), Some(remote)) = (call.answer.as_deref(), description(&remote)) else {
             return Self::fail_call(call, 0, out);
         };
         out.put_pod_tail(
