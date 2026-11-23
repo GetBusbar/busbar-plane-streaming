@@ -76,7 +76,7 @@ struct Row {
     recorded: u64,
 }
 
-/// The calls an instance holds.
+/// Live calls held for a configured instance, shared across overlapping opens when possible.
 #[derive(Default)]
 pub struct Calls {
     rows: HashMap<String, Row>,

@@ -35,6 +35,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod call_registry;
 pub mod calls;
 #[allow(missing_docs)]
 mod codec;
