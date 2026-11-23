@@ -777,6 +777,123 @@ fn core_ending_is_declared_by_the_admitted_streaming_plane() {
     assert!(plane.ending());
 }
 
+#[test]
+fn a_socket_deadline_logs_once_when_it_renders_the_caller_frame() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+
+    for door in [Door::Realtime, Door::Twilio] {
+        let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+        let plane = harness
+            .open_plane("socket-deadline", br#"{"session_max_secs":3}"#)
+            .expect("open streaming");
+        let path = door.pattern().replace("{call_id}", "rtc_timer");
+        let input = case(door, &path, &[], 101);
+        let mut session = plane
+            .request(&input.req, b"", &mut |_| {})
+            .expect("request");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: "openai_realtime",
+            model: "gpt-realtime",
+            base_path: "",
+            upstream: "voice",
+            provider: "rt",
+            params: &[],
+            admission: &[],
+        };
+        plane
+            .upstream(&mut session, &target, &mut |_| {})
+            .expect("attempt");
+        let mut head = Reply::new();
+        head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+            .expect("status");
+        plane
+            .piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_HEAD,
+                head.as_bytes(),
+                &mut |_| {},
+            )
+            .expect("upgrade");
+
+        let mut finishes = 0;
+        for _ in 0..2 {
+            plane
+                .piece(&mut session, p::FROM_CORE, 0, p::P_TIMER, &[], &mut |out| {
+                    finishes += usize::from(matches!(out, PlaneOut::Finish));
+                })
+                .expect("deadline");
+        }
+        assert_eq!(finishes, 1);
+        let cuts = harness
+            .logs()
+            .iter()
+            .filter(|line| line.code.ends_with("-7113"))
+            .count();
+        assert_eq!(cuts, usize::from(door == Door::Realtime), "{door:?}");
+        plane.end(session, &mut |_| {}).expect("release session");
+    }
+}
+
+#[test]
+fn an_exhausted_socket_walk_returns_the_dialect_quota_status() {
+    use busbar_plugin_abi::{
+        fail::refused,
+        plane as p,
+        records::{Reply, Writer},
+    };
+    use busbar_plugin_test::PlaneOut;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let plane = harness
+        .open_plane("socket-budget", SETTINGS)
+        .expect("open streaming");
+    let input = case(Door::Realtime, "/v1/realtime", &[], 429);
+    let mut session = plane
+        .request(&input.req, b"", &mut |_| {})
+        .expect("request");
+    let mut refusal = Reply::new();
+    refusal
+        .put_pod_tail(
+            p::tag::REFUSAL,
+            &p::RefusalRec {
+                status: 402,
+                code: refused::R_BUDGET,
+            },
+            b"spent",
+        )
+        .expect("refusal");
+
+    let mut status = None;
+    let mut body = Vec::new();
+    let mut finishes = 0;
+    plane
+        .piece(
+            &mut session,
+            p::FROM_CORE,
+            0,
+            p::P_EXHAUSTED,
+            refusal.as_bytes(),
+            &mut |out| match out {
+                PlaneOut::Respond { status: code } => status = Some(code),
+                PlaneOut::Body(bytes) => body.extend_from_slice(bytes),
+                PlaneOut::Finish => finishes += 1,
+                _ => {}
+            },
+        )
+        .expect("exhausted walk");
+    assert_eq!(status, Some(429));
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("quota response");
+    assert_eq!(body["error"]["code"], "insufficient_quota");
+    assert_eq!(finishes, 1);
+    plane.end(session, &mut |_| {}).expect("release session");
+}
+
 /// Monetary notices are core observations, never synthetic vendor rate limits or turn ends.
 #[test]
 fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_once() {
