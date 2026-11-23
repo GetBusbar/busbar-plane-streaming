@@ -302,8 +302,30 @@ fn the_mint_honours_its_bodys_lifetime_under_the_ceiling() {
         ttl(r#"{"expires_after":{"anchor":"created_at","seconds":7200}}"#),
         Ok(reply::TTL_SECS)
     );
-    assert!(ttl(r#"{"expires_after":{"seconds":0}}"#).is_err());
-    assert!(ttl("not json").is_err());
+    for body in [
+        " \r\n",
+        r#"{"expires_after":{}}"#,
+        r#"{"expires_after":{"anchor":"created_at"}}"#,
+        r#"{"expires_after":{"extra":42}}"#,
+    ] {
+        assert_eq!(ttl(body), Ok(reply::TTL_SECS), "{body}");
+    }
+    assert_eq!(ttl(r#"{"expires_after":{"seconds":10}}"#), Ok(10));
+    for body in [
+        r#"{"expires_after":null}"#,
+        r#"{"expires_after":[]}"#,
+        r#"{"expires_after":{"seconds":null}}"#,
+        r#"{"expires_after":{"seconds":0}}"#,
+        r#"{"expires_after":{"seconds":9}}"#,
+        r#"{"expires_after":{"seconds":7201}}"#,
+        r#"{"expires_after":{"seconds":10.5}}"#,
+        r#"{"expires_after":{"seconds":"10"}}"#,
+        r#"{"expires_after":{"anchor":null}}"#,
+        r#"{"expires_after":{"anchor":"last_used_at"}}"#,
+        "not json",
+    ] {
+        assert!(ttl(body).is_err(), "{body}");
+    }
 }
 
 /// A body `session` the locked session agrees with is accepted; one naming anything the locked
