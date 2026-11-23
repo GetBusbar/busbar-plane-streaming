@@ -11,8 +11,8 @@ use crate::codec::ir::usage::IrDuplexUsage;
 pub mod peek;
 use peek::{base64_len, Head, Lite, Spelled};
 
-/// The dialect wire `type` tokens the meter reads — named once here.
-pub(crate) mod wire {
+/// OpenAI Realtime wire tokens shared by its meter and the bridges that emit its events.
+pub(crate) mod openai_wire {
     pub const INPUT_AUDIO_APPEND: &str = "input_audio_buffer.append";
     pub(crate) const ITEM_CREATE: &str = "conversation.item.create";
     pub(crate) const ITEM_TRUNCATE: &str = "conversation.item.truncate";
@@ -183,14 +183,18 @@ impl DuplexReader for OpenAiRealtimeCodec {
 
     /// A `response.done` (its usage) and a `response.output_item.added` that adds a function call are the billable events.
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
-        let metered = head
-            .is_none_or(|h| matches!(h.ty, Some(wire::RESPONSE_DONE | wire::OUTPUT_ITEM_ADDED)));
+        let metered = head.is_none_or(|h| {
+            matches!(
+                h.ty,
+                Some(openai_wire::RESPONSE_DONE | openai_wire::OUTPUT_ITEM_ADDED)
+            )
+        });
         if !metered {
             return;
         }
         let arena = bumpalo::Bump::new();
         let Some(v) = Lite::read_in(frame, &arena) else {
-            if head.is_some_and(|h| h.ty == Some(wire::RESPONSE_DONE)) {
+            if head.is_some_and(|h| h.ty == Some(openai_wire::RESPONSE_DONE)) {
                 out.push(Metered::Usage(usage_floor(
                     frame.len(),
                     "the response exceeds the bounded JSON reader",
@@ -199,13 +203,14 @@ impl DuplexReader for OpenAiRealtimeCodec {
             return;
         };
         match v.str_at("type") {
-            wire::OUTPUT_ITEM_ADDED
-                if v.get("item").map_or("", |item| item.str_at("type")) == wire::ITEM_FN_CALL =>
+            openai_wire::OUTPUT_ITEM_ADDED
+                if v.get("item").map_or("", |item| item.str_at("type"))
+                    == openai_wire::ITEM_FN_CALL =>
             {
                 out.push(Metered::ToolOpen);
             }
 
-            wire::RESPONSE_DONE => {
+            openai_wire::RESPONSE_DONE => {
                 let usage =
                     response_usage(&v).unwrap_or_else(|error| usage_floor(frame.len(), error));
                 out.push(Metered::Usage(usage));
@@ -224,11 +229,11 @@ impl DuplexReader for OpenAiRealtimeCodec {
         admit: &mut dyn FnMut(Option<AudioFormat>, usize),
     ) -> Result<(), crate::splice::Unmeterable> {
         match frame_type(top)? {
-            wire::INPUT_AUDIO_APPEND => {
+            openai_wire::INPUT_AUDIO_APPEND => {
                 admit(None, audio_len(top)?.ok_or(crate::splice::Unmeterable)?)
             }
-            wire::ITEM_CREATE => item_audio(only(top, "item")?, admit)?,
-            wire::RESPONSE_CREATE => {
+            openai_wire::ITEM_CREATE => item_audio(only(top, "item")?, admit)?,
+            openai_wire::RESPONSE_CREATE => {
                 let input = only(top, "response")?
                     .map(|response| only(response, "input"))
                     .transpose()?
@@ -260,7 +265,7 @@ fn frame_type<'l>(top: &'l Lite<'_>) -> Result<&'l str, crate::splice::Unmeterab
         return Ok("");
     };
     let mut types = members.iter().filter(|(k, _)| k == "type").map(|(_, v)| v);
-    let audio_bearing = |v: &Lite<'_>| matches!(v, Lite::Str(t) if matches!(t.as_ref(), wire::INPUT_AUDIO_APPEND | wire::ITEM_CREATE | wire::RESPONSE_CREATE | wire::INPUT_AUDIO_PART));
+    let audio_bearing = |v: &Lite<'_>| matches!(v, Lite::Str(t) if matches!(t.as_ref(), openai_wire::INPUT_AUDIO_APPEND | openai_wire::ITEM_CREATE | openai_wire::RESPONSE_CREATE | openai_wire::INPUT_AUDIO_PART));
     if types.clone().nth(1).is_some() && types.any(audio_bearing) {
         return Err(crate::splice::Unmeterable);
     }
@@ -288,7 +293,7 @@ fn item_audio(
     };
     if let Some(Lite::Arr(parts)) = only(item, "content")? {
         for part in parts.iter() {
-            if frame_type(part)? == wire::INPUT_AUDIO_PART {
+            if frame_type(part)? == openai_wire::INPUT_AUDIO_PART {
                 admit(None, audio_len(part)?.unwrap_or_default());
             }
         }

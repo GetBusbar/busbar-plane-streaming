@@ -46,6 +46,8 @@ foldhash = { workspace = true }
 bumpalo = { workspace = true, features = ["collections"] }
 
 [dev-dependencies]
+# Tokenize source with line locations for the dialect dependency guard.
+proc-macro2 = { workspace = true }
 # Standard base64 as the dialect wires carry audio: the tests' codec (`media`). The plane itself
 # counts a payload's decoded length and never decodes or encodes one.
 base64 = { workspace = true }
