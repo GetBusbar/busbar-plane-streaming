@@ -1014,3 +1014,58 @@ fn gemini_session_ending_mid_turn_bills_the_last_report_once() {
     assert_eq!(sink.closed.len(), 1, "one turn: {:?}", sink.closed);
     assert_eq!(billed_tokens(&sink), (40, 25));
 }
+
+#[test]
+fn gemini_report_on_completion_belongs_to_the_ending_turn_after_a_reportless_turn() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let tool = raw(r#"{"toolCall":{"functionCalls":[{"id":"f"}]}}"#);
+    let audio =
+        raw(r#"{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"AA=="}}}"#);
+
+    p.on_client_frame(audio.clone());
+    p.on_server_frame(tool.clone(), &mut sink);
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    assert!(p.open_turn().is_empty());
+
+    p.on_client_frame(audio.clone());
+    p.on_server_frame(tool.clone(), &mut sink);
+    p.on_server_frame(gemini_report(gemini_turn_complete(), 0, 20), &mut sink);
+    assert_eq!(billed_tokens(&sink), (0, 20));
+    assert!(p.open_turn().is_empty());
+
+    p.on_client_frame(audio);
+    p.on_server_frame(tool, &mut sink);
+    for revision in [5, 9] {
+        p.on_server_frame(gemini_report(serde_json::json!({}), 0, revision), &mut sink);
+        assert_eq!(billed_tokens(&sink), (0, 20));
+        assert_eq!(p.open_turn().tool_calls, 1);
+    }
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    assert!(p.open_turn().is_empty());
+    p.settle_open_turn(&mut sink);
+    assert_eq!(billed_tokens(&sink), (0, 29));
+    assert_eq!(sink.closed.len(), 3);
+    for (index, (_, counters)) in sink.closed.iter().enumerate() {
+        assert_eq!(counters.tool_calls, 1);
+        assert_eq!(counters.audio_seconds_in(), u64::from(index == 0));
+    }
+}
+
+#[test]
+fn delayed_gemini_report_leaves_the_next_turns_counters_open() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let tool = raw(r#"{"toolCall":{"functionCalls":[{"id":"f"}]}}"#);
+    p.on_server_frame(tool.clone(), &mut sink);
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    p.on_server_frame(tool, &mut sink);
+    let current = p.open_turn();
+    p.on_server_frame(gemini_report(serde_json::json!({}), 0, 8), &mut sink);
+    assert_eq!(p.open_turn(), current);
+    assert_eq!(sink.closed[0].1.tool_calls, 1);
+    assert_eq!(sink.closed[1].1, TurnCounters::default());
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed[2].1.tool_calls, 1);
+    assert_eq!(billed_tokens(&sink), (0, 8));
+}
