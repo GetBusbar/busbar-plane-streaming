@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! Exercise the private stacked modules without exporting them from the library.
+
+#[path = "../src/counts.rs"]
+pub mod counts;
+#[path = "../src/codec/ir/codec/peek.rs"]
+pub mod peek;
+#[path = "../src/codec/ir/usage.rs"]
+pub mod usage;
+/// The existing codec paths used by the shared IR and Lite reader.
+pub mod codec {
+    /// Existing borrowed codec model.
+    pub mod ir {
+        pub use crate::usage;
+        /// Existing Lite arena reader.
+        pub mod codec {
+            pub use crate::peek;
+        }
+    }
+}
+#[path = "../src/ir/event.rs"]
+pub mod event;
+/// The shared event model at its production path.
+pub mod ir {
+    pub use crate::event;
+}
+#[path = "../src/dialect/openai_realtime/mod.rs"]
+pub mod openai;
+
+use bumpalo::Bump;
+use bytes::BytesMut;
+use event::{AudioFormat, Down, Payload, Up};
+use serde_json::{json, Value};
+
+fn format() -> AudioFormat<'static> {
+    AudioFormat {
+        encoding: "pcm_s16le",
+        rate: 24_000,
+        channels: 1,
+    }
+}
+fn fixtures() -> Value {
+    serde_json::from_str(include_str!("fixtures/openai_ir_flat.json")).expect("fixture JSON")
+}
+fn variant_up(value: &Up<'_>) -> &'static str {
+    match value {
+        Up::Audio(_) => "Audio",
+        Up::Clear => "Clear",
+        Up::Commit => "Commit",
+        Up::Cancel(_) => "Cancel",
+        Up::Retrieve(_) => "Retrieve",
+        Up::Delete(_) => "Delete",
+        Up::Truncate { .. } => "Truncate",
+        _ => "unexpected",
+    }
+}
+fn variant_down(value: &Down<'_>) -> &'static str {
+    match value {
+        Down::AudioDelta { .. } => "AudioDelta",
+        Down::AudioDone(_) => "AudioDone",
+        Down::TextDelta { .. } => "TextDelta",
+        Down::TextDone { .. } => "TextDone",
+        Down::TranscriptDelta { .. } => "TranscriptDelta",
+        Down::TranscriptDone { .. } => "TranscriptDone",
+        Down::ToolCall { .. } => "ToolCall",
+        Down::Committed { .. } => "Committed",
+        Down::SpeechStarted { .. } => "SpeechStarted",
+        Down::SpeechStopped { .. } => "SpeechStopped",
+        _ => "unexpected",
+    }
+}
+
+#[test]
+fn openai_flat_fixtures_match_the_pinned_vendor_schemas() {
+    let document: Value = serde_json::from_str(include_str!(
+        "../../plane-streams-plugin/tests/vendor_spec/openai-realtime-schemas.json"
+    ))
+    .expect("vendor schemas");
+    for case in fixtures().as_array().expect("cases") {
+        let event = &case["event"];
+        let (name, schema) = document["components"]["schemas"]
+            .as_object()
+            .expect("schemas")
+            .iter()
+            .find(|(name, schema)| {
+                name.starts_with("Realtime")
+                    && !name.starts_with("RealtimeBeta")
+                    && name.contains(if case["side"] == "Up" {
+                        "ClientEvent"
+                    } else {
+                        "ServerEvent"
+                    })
+                    && schema["properties"]["type"]["enum"][0] == event["type"]
+            })
+            .expect("fixture event has a GA schema");
+        let mut root = schema.clone();
+        root["components"] = document["components"].clone();
+        jsonschema::validator_for(&root)
+            .expect("schema compiles")
+            .validate(event)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+#[test]
+fn openai_flat_events_reconstruct_from_typed_facts_without_origin_bytes() {
+    for case in fixtures().as_array().expect("cases") {
+        let frame = serde_json::to_vec(&case["event"]).expect("fixture bytes");
+        let arena = Bump::new();
+        let mut out = BytesMut::new();
+        if case["side"] == "Up" {
+            let mut event =
+                openai::read::up(&frame, &arena, format()).expect("modeled caller event");
+            assert_eq!(
+                variant_up(&event.kind),
+                case["variant"].as_str().expect("variant")
+            );
+            event.origin.bytes = &[];
+            openai::write::up(&event, &mut out).expect("reconstruct caller event");
+        } else {
+            let mut event =
+                openai::read::down(&frame, &arena, format()).expect("modeled provider event");
+            assert_eq!(
+                variant_down(&event.kind),
+                case["variant"].as_str().expect("variant")
+            );
+            event.origin.bytes = &[];
+            openai::write::down(&event, &mut out).expect("reconstruct provider event");
+        }
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out).expect("written JSON"),
+            case["event"]
+        );
+    }
+}
+
+#[test]
+fn openai_writer_uses_changed_hook_facts_and_borrowed_unknown_spans() {
+    let frame = br#"  {"type":"response.output_text.delta","event_id":"e","response_id":"r","item_id":"i","output_index":0,"content_index":1,"delta":"a\nb","future":{"huge":18446744073709551616,"escaped":"\u0061"}} "#;
+    let arena = Bump::new();
+    let mut event = openai::read::down(frame, &arena, format()).expect("read text delta");
+    let Down::TextDelta { text, .. } = &mut event.kind else {
+        panic!("text fact");
+    };
+    assert_eq!(*text, "a\nb");
+    *text = "changed";
+    let raw = event
+        .unmodeled
+        .iter()
+        .find(|m| m.name == "future")
+        .expect("unknown member");
+    assert_eq!(
+        raw.value.0,
+        br#"{"huge":18446744073709551616,"escaped":"\u0061"}"#
+    );
+    assert!(raw.value.0.as_ptr() >= frame.as_ptr());
+    assert!(raw.value.0.as_ptr_range().end <= frame.as_ptr_range().end);
+    event.origin.bytes = &[];
+    let mut out = BytesMut::new();
+    openai::write::down(&event, &mut out).expect("write changed text");
+    let mut expected: Value = serde_json::from_slice(frame).expect("JSON");
+    expected["delta"] = json!("changed");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out).expect("JSON"),
+        expected
+    );
+}
+
+#[test]
+fn openai_audio_and_tool_hooks_expose_negotiated_format_and_arguments() {
+    let arena = Bump::new();
+    let before = counts::get(&counts::LITE_READS);
+    let event = openai::read::up(
+        br#"{"type":"input_audio_buffer.append","audio":"AQID"}"#,
+        &arena,
+        format(),
+    )
+    .expect("audio");
+    let Up::Audio(chunk) = event.kind else {
+        panic!("audio fact");
+    };
+    assert_eq!(counts::get(&counts::LITE_READS) - before, 1);
+    assert_eq!(chunk.format, format());
+    assert_eq!(chunk.payload, Payload::Base64("AQID"));
+    let event = openai::read::down(br#"{"type":"response.function_call_arguments.done","call_id":"c","name":"weather","arguments":"{\"city\":\"Paris\"}"}"#, &arena, format()).expect("tool args");
+    let Down::ToolCall { call, .. } = event.kind else {
+        panic!("tool fact");
+    };
+    assert_eq!(call.name, Some("weather"));
+    assert_eq!(call.arguments, Some("{\"city\":\"Paris\"}"));
+    assert!(call.done);
+}
+
+#[test]
+fn openai_unknown_types_and_duplicate_members_are_refused() {
+    let arena = Bump::new();
+    assert!(openai::read::up(br#"{"type":"future.event"}"#, &arena, format()).is_none());
+    assert!(openai::read::up(
+        br#"{"type":"input_audio_buffer.commit","type":"input_audio_buffer.clear"}"#,
+        &arena,
+        format()
+    )
+    .is_none());
+    assert!(openai::read::down(
+        br#"{"type":"response.output_text.delta","delta":"a","delta":"b"}"#,
+        &arena,
+        format()
+    )
+    .is_none());
+}
+
+#[test]
+fn openai_audio_writers_refuse_foreign_formats_without_partial_output() {
+    let arena = Bump::new();
+    let mut event = openai::read::up(
+        br#"{"type":"input_audio_buffer.append","audio":"AQID"}"#,
+        &arena,
+        AudioFormat {
+            encoding: "g711_ulaw",
+            rate: 8_000,
+            channels: 1,
+        },
+    )
+    .expect("negotiated G711");
+    event.origin.bytes = &[];
+    let mut out = BytesMut::new();
+    openai::write::up(&event, &mut out).expect("G711 is an OpenAI format");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out).expect("JSON"),
+        json!({"type":"input_audio_buffer.append", "audio":"AQID"})
+    );
+    let Up::Audio(chunk) = &mut event.kind else {
+        panic!("audio fact");
+    };
+    chunk.format.rate = 16_000;
+    out.clear();
+    out.extend_from_slice(b"prefix");
+    assert_eq!(openai::write::up(&event, &mut out), None);
+    assert_eq!(out.as_ref(), b"prefix");
+}
+
+#[test]
+fn openai_native_exceptions_are_exactly_the_checked_in_list() {
+    for line in include_str!("../src/ir/events.tsv").lines() {
+        let fields: Vec<_> = line.split('\t').collect();
+        if fields.first() == Some(&"openai_realtime") && fields[3] == "Native" {
+            let frame = serde_json::to_vec(&json!({"type":fields[2]})).expect("JSON");
+            let arena = Bump::new();
+            if fields[1] == "Up" {
+                let event =
+                    openai::read::up(&frame, &arena, format()).expect("listed native caller event");
+                let Up::Native(kind) = event.kind else {
+                    panic!("explicit native event");
+                };
+                assert_eq!(kind, fields[2]);
+            } else {
+                let event = openai::read::down(&frame, &arena, format())
+                    .expect("listed native provider event");
+                let Down::Native(kind) = event.kind else {
+                    panic!("explicit native event");
+                };
+                assert_eq!(kind, fields[2]);
+            }
+        }
+    }
+}
