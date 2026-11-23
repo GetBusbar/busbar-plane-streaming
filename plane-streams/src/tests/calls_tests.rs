@@ -63,6 +63,34 @@ fn an_expired_call_frees_its_subjects_capacity_below_the_instance_limit() {
     assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS));
 }
 
+#[test]
+fn live_subject_cap_refusals_skip_sweeps_until_the_next_possible_expiry() {
+    let mut calls = Calls::default();
+    assert!(calls.record("rtc_first", "bob", 0));
+    assert!(calls.record("rtc_second", "bob", 10));
+    for n in 0..MAX_CALLS_PER_SUBJECT {
+        assert!(calls.record(&format!("rtc_{n}"), "alice", 20));
+    }
+
+    assert!(calls.end("rtc_first"));
+    assert_eq!(calls.oldest_recorded_at, Some(0));
+    assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS));
+    assert_eq!(calls.oldest_recorded_at, Some(10));
+
+    assert!(calls.end("rtc_second"));
+    for advance in 1..10 {
+        assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS + advance));
+        assert_eq!(calls.oldest_recorded_at, Some(10));
+    }
+    assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS + 10));
+    assert_eq!(calls.oldest_recorded_at, Some(20));
+
+    for n in 0..MAX_CALLS_PER_SUBJECT {
+        assert!(calls.end(&format!("rtc_{n}")));
+    }
+    assert_eq!(calls.oldest_recorded_at, None);
+}
+
 /// A call older than the provider's published limit has certainly ended: it no longer attaches, and
 /// at the instance bound its place is reclaimed rather than refusing a new offer.
 #[test]
