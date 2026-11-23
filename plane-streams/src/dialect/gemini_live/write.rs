@@ -84,10 +84,15 @@ fn patch<'f>(patch: &'f SessionPatch<'f>, field: Fact) -> Result<Value<'f>, Unre
             _ => Field::Absent,
         },
         Fact::ToolName(i) | Fact::ToolDescription(i) => match patch.tools {
-            Field::Value(tools) => tools.get(i).map_or(Field::Absent, |tool| match field {
-                Fact::ToolName(_) => Field::Value(tool.name),
-                _ => tool.description.map_or(Field::Absent, Field::Value),
-            }),
+            Field::Value(tools) => {
+                tools
+                    .get(i)
+                    .and_then(ToolDeclaration::function)
+                    .map_or(Field::Absent, |tool| match field {
+                        Fact::ToolName(_) => Field::Value(tool.name),
+                        _ => tool.description.map_or(Field::Absent, Field::Value),
+                    })
+            }
             _ => Field::Absent,
         },
         Fact::MaxTokens | Fact::TurnDetection | Fact::ToolSchema(_) => {
@@ -97,6 +102,7 @@ fn patch<'f>(patch: &'f SessionPatch<'f>, field: Fact) -> Result<Value<'f>, Unre
                 Fact::ToolSchema(i) => match patch.tools {
                     Field::Value(tools) => tools
                         .get(i)
+                        .and_then(ToolDeclaration::function)
                         .and_then(|tool| tool.parameters)
                         .map_or(Field::Absent, Field::Value),
                     _ => Field::Absent,
