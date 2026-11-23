@@ -2,7 +2,7 @@
 //! Render caller events. An active response owns its open items and parts until they are closed.
 use super::{
     negotiated::Negotiated,
-    wire::{encode, object, Fields},
+    wire::{encode, object, Fields, Member, Present},
 };
 use crate::session_unit::Carry;
 use serde::{ser::SerializeMap, Serialize, Serializer};
@@ -46,6 +46,26 @@ impl Emitter {
 enum Content {
     OutputAudio { transcript: String },
     OutputText { text: String },
+}
+/// A content part as the `response.content_part.added` and `.done` events carry it: their GA schema
+/// names the part `audio` or `text`, where the item's own content says `output_audio` or
+/// `output_text`.
+struct Part<'a>(&'a Content);
+impl Serialize for Part<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(Some(2))?;
+        match self.0 {
+            Content::OutputAudio { transcript } => {
+                m.serialize_entry("type", "audio")?;
+                m.serialize_entry("transcript", transcript)?;
+            }
+            Content::OutputText { text } => {
+                m.serialize_entry("type", "text")?;
+                m.serialize_entry("text", text)?;
+            }
+        }
+        m.end()
+    }
 }
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -291,7 +311,7 @@ impl Caller {
                     text: String::new(),
                 }
             };
-            self.events.send("response.content_part.added",object!("response_id"=>&r.id,"item_id"=>&item.id,"output_index"=>oi,"content_index"=>content.len(),"part"=>&part),to);
+            self.events.send("response.content_part.added",object!("response_id"=>&r.id,"item_id"=>&item.id,"output_index"=>oi,"content_index"=>content.len(),"part"=>Part(&part)),to);
             content.push(part);
         }
         let ci = content.len() - 1;
@@ -341,7 +361,7 @@ impl Caller {
             }
             Content::OutputText { text } => part_event!("response.output_text.done","text"=>text),
         }
-        part_event!("response.content_part.done","part"=>part);
+        part_event!("response.content_part.done","part"=>Part(part));
     }
     fn close_item(&mut self, interrupted: bool, to: &mut dyn Carry) {
         let Some(r) = &mut self.response else { return };
@@ -399,8 +419,27 @@ impl Caller {
             } else {
                 "completed"
             };
+            // The GA response types `status_details` an object: a completed response omits it.
             let details = reason.map(|s| object!("type"=>"cancelled","reason"=>s));
-            self.events.send("response.done",object!("response"=>object!("id"=>&r.id,"object"=>"realtime.response","status"=>status,"status_details"=>details,"metadata"=>&r.metadata,"output"=>&r.output)),to)
+            let response = Member(
+                "id",
+                &r.id,
+                Member(
+                    "object",
+                    "realtime.response",
+                    Member(
+                        "status",
+                        status,
+                        Present(
+                            "status_details",
+                            details,
+                            object!("metadata"=>&r.metadata,"output"=>&r.output),
+                        ),
+                    ),
+                ),
+            );
+            self.events
+                .send("response.done", object!("response"=>response), to)
         }
     }
 }
