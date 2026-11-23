@@ -1934,8 +1934,12 @@ impl Plane for Streaming {
             ));
         }
         // The output gate screens the far end's frames in the caller's own dialect, so a gated
-        // session is never bridged to a far end of another dialect.
-        if session_lock.output_transcription && door.provider() != Some(target.dialect.get()) {
+        // socket session is never bridged to a far end of another dialect. A carrier (Twilio) is
+        // not bridged: its unit relays the far end's own dialect and gates per far dialect.
+        if session_lock.output_transcription
+            && !crate::dialect::is_carrier(door)
+            && door.provider() != Some(target.dialect.get())
+        {
             return Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 GATED_TRANSLATION_TEXT,
