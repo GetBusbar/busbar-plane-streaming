@@ -5,9 +5,6 @@
 //! carrier's envelope where the session came in over the telephony door, the session's
 //! cumulative units and its wall-clock ceiling.
 
-#[cfg(test)]
-use bytes::Bytes;
-
 use crate::codec::ir::codec::peek::Head;
 use crate::codec::ir::codec::DuplexReader;
 use crate::codec::ir::config::SessionConfig;
@@ -83,9 +80,9 @@ pub trait Carry {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     /// Frames bound for the far end, in order.
-    pub to_far_end: Vec<Bytes>,
+    pub to_far_end: Vec<bytes::Bytes>,
     /// Frames bound for the caller, in order.
-    pub to_caller: Vec<Bytes>,
+    pub to_caller: Vec<bytes::Bytes>,
     /// The session ends after these frames.
     pub end: bool,
 }
@@ -93,10 +90,10 @@ pub struct Plan {
 #[cfg(test)]
 impl Carry for Plan {
     fn far_end(&mut self, frame: &[u8]) {
-        self.to_far_end.push(Bytes::copy_from_slice(frame));
+        self.to_far_end.push(bytes::Bytes::copy_from_slice(frame));
     }
     fn caller(&mut self, frame: &[u8]) {
-        self.to_caller.push(Bytes::copy_from_slice(frame));
+        self.to_caller.push(bytes::Bytes::copy_from_slice(frame));
     }
 }
 
