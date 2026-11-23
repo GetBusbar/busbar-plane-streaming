@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::gemini_live::read::{function, model_item, root, Node};
+use super::gemini_live::read::{function, model_item, root, transcription, Node};
 use super::output::{fields, unique, Delivery, Document, LIMIT};
 use crate::codec::ir::codec::peek::{base64_len, Lite};
-use crate::ir::event::{Part, Payload};
+use crate::ir::event::{Down, Part, Payload};
 use bumpalo::Bump;
 
 #[derive(Debug, Default)]
@@ -12,6 +12,7 @@ pub(crate) struct Turn {
     audio: bool,
     transcript: String,
     text: String,
+    thought: String,
     held: Vec<Vec<u8>>,
     bytes: usize,
 }
@@ -93,7 +94,11 @@ impl Turn {
             match fact {
                 Part::Text { text, .. } => {
                     self.account(frame.len())?;
-                    self.text.push_str(text);
+                    if thought {
+                        self.thought.push_str(text);
+                    } else {
+                        self.text.push_str(text);
+                    }
                     self.held.push(frame);
                 }
                 Part::Audio { chunk, .. } if !thought => {
@@ -125,6 +130,9 @@ impl Turn {
         if !self.text.is_empty() {
             out.facts.text("text", &self.text)?;
         }
+        if !self.thought.is_empty() {
+            out.facts.text("thought", &self.thought)?;
+        }
         if !self.transcript.is_empty() {
             out.facts.text("transcript", &self.transcript)?;
         }
@@ -153,8 +161,20 @@ impl Turn {
                             "modelTurn" => self.model(*field, &arena, &mut out)?,
                             "outputTranscription" => {
                                 fields(field.value, &["text", "finished"])?;
-                                let text =
-                                    field.get("text").map(|n| n.string()).unwrap_or(Some(""))?;
+                                let Down::TranscriptDelta { text, .. } =
+                                    transcription(*field, &arena, false)?
+                                else {
+                                    return None;
+                                };
+                                let text = text.unwrap_or_default();
+                                if field.get("text").is_none()
+                                    && !matches!(
+                                        field.get("finished").map(|n| n.value),
+                                        Some(Lite::Bool(true))
+                                    )
+                                {
+                                    return None;
+                                }
                                 if let Some(flag) = field.get("finished") {
                                     if !matches!(flag.value, Lite::Bool(_)) {
                                         return None;
@@ -184,8 +204,19 @@ impl Turn {
                             }
                             "inputTranscription" | "interimInputTranscription" => {
                                 fields(field.value, &["text", "finished"])?;
-                                out.facts
-                                    .text("input_transcript", field.get("text")?.string()?)?;
+                                let Down::TranscriptDelta {
+                                    text: Some(text), ..
+                                } = transcription(*field, &arena, true)?
+                                else {
+                                    return None;
+                                };
+                                if field
+                                    .get("finished")
+                                    .is_some_and(|n| !matches!(n.value, Lite::Bool(_)))
+                                {
+                                    return None;
+                                }
+                                out.facts.text("input_transcript", text)?;
                                 out.frames.push(member("serverContent", key, field.raw));
                             }
                             "generationComplete" | "waitingForInput"

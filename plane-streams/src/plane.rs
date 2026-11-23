@@ -1676,6 +1676,7 @@ impl Streaming {
             }
         }
         Self::live_usage(live, out)?;
+        live.unit = None;
         out.put(t::FINISH, &[])?;
         Ok(())
     }
@@ -1745,7 +1746,7 @@ impl Plane for Streaming {
             State::Live(live) => {
                 let wire = Some(target.model.get()).filter(|m| !m.is_empty());
                 let locked = self.cfg.wire_session(live.locked.clone(), wire);
-                if gated {
+                if gated && live.unit.is_some() {
                     live.output = Some(Box::new(SocketOutput::new(live.door)));
                 }
                 live.unit = Some(Unit::open(live.door, locked));

@@ -10,4 +10,5 @@ pub mod ir;
 // `TwilioBridge::from_caller` stays as on dev, which the marker's allow_attributes deny would refuse.
 pub mod topology {
     pub mod twilio;
+    pub(crate) use twilio::{CallerStep, TwilioBridge as MediaBridge};
 }

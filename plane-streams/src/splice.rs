@@ -11,7 +11,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::Serialize;
 
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
-use crate::codec::ir::codec::{wire, OpenAiRealtimeCodec};
+use crate::codec::ir::codec::wire;
+use crate::codec::ir::codec::OpenAiRealtimeCodec;
 use crate::codec::ir::config::{self, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
 

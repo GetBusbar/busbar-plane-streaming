@@ -615,25 +615,86 @@ fn socket_pieces(door: Door, flags: u32, pieces: &[(u32, u32, &[u8])]) -> Vec<De
 
     let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
     let port = harness.open_plane("socket-output", SETTINGS).expect("open");
-    let mut input = case(door, door.pattern(), &[], 101);
+    assert_eq!(port.output_content_type(), Some("streams.output+json-seq"));
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        dialect: door.provider().unwrap(),
+        model: "voice",
+        base_path: "",
+        upstream: "voice",
+        provider: "{}",
+        params: &[],
+        admission: &[],
+    };
+    let mut path = door.pattern().replace("{call_id}", "rtc_one");
+    let mut brokered = None;
+    if door == Door::Sideband {
+        let offer = case(Door::Sdp, Door::Sdp.pattern(), &[], 201);
+        let mut call = port.request(&offer.req, b"v=0\r\n", &mut |_| {}).unwrap();
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            1,
+            p::P_RENDEZVOUS,
+            b"browser answer",
+            &mut |_| {},
+        )
+        .unwrap();
+        port.upstream(&mut call, &target, &mut |_| {}).unwrap();
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            0,
+            p::P_RENDEZVOUS,
+            b"far offer",
+            &mut |_| {},
+        )
+        .unwrap();
+        let mut placed = Reply::new();
+        placed
+            .put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
+            .unwrap();
+        placed
+            .put_pair(gt::PAIR, "location", b"/v1/realtime/calls/rtc_provider")
+            .unwrap();
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_HEAD,
+            placed.as_bytes(),
+            &mut |_| {},
+        )
+        .unwrap();
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_BODY,
+            b"far answer",
+            &mut |_| {},
+        )
+        .unwrap();
+        port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, b"", &mut |out| {
+            if let PlaneOut::Header("location", value) = out {
+                let id = std::str::from_utf8(value)
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap();
+                path = door.pattern().replace("{call_id}", id);
+            }
+        })
+        .unwrap();
+        brokered = Some(call);
+    }
+    let headers = [line("x-twilio-signature", "c2lnbmF0dXJl")];
+    let mut input = case(door, &path, &headers, 101);
     input.req.flags = flags;
     let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
-    port.upstream(
-        &mut session,
-        &TargetIn {
-            attempt: 0,
-            flags: 0,
-            dialect: door.provider().unwrap(),
-            model: "voice",
-            base_path: "",
-            upstream: "voice",
-            provider: "{}",
-            params: &[],
-            admission: &[],
-        },
-        &mut |_| {},
-    )
-    .expect("dial");
+    port.upstream(&mut session, &target, &mut |_| {})
+        .expect("dial");
     let mut head = Reply::new();
     head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
         .unwrap();
@@ -646,7 +707,7 @@ fn socket_pieces(door: Door, flags: u32, pieces: &[(u32, u32, &[u8])]) -> Vec<De
         &mut |_| {},
     )
     .expect("upgrade");
-    pieces
+    let deliveries = pieces
         .iter()
         .map(|&(from, flags, bytes)| {
             let mut delivery = Delivery::default();
@@ -667,7 +728,12 @@ fn socket_pieces(door: Door, flags: u32, pieces: &[(u32, u32, &[u8])]) -> Vec<De
             .expect("piece");
             delivery
         })
-        .collect()
+        .collect();
+    port.end(session, &mut |_| {}).unwrap();
+    if let Some(call) = brokered {
+        port.end(call, &mut |_| {}).unwrap();
+    }
+    deliveries
 }
 
 #[test]
@@ -720,4 +786,162 @@ fn socket_hidden_transcript_is_screened_with_turn_completion() {
         visible,
         serde_json::json!({"serverContent":{"turnComplete":true}})
     );
+}
+
+#[test]
+fn mirrored_and_native_sockets_only_deliver_matching_complete_text() {
+    use busbar_plugin_abi::plane as p;
+    let up = p::FROM_UPSTREAM;
+    let fin = p::P_TEXT | p::P_FIN;
+    for door in [Door::Realtime, Door::Sideband] {
+        let first = br#"{"type":"response.output_text.delta","item_id":"i","delta":"secret"}"#;
+        let done = br#"{"type":"response.output_item.done","item":{"type":"message","id":"i","role":"assistant","content":[{"type":"output_text","text":"secret"}]}}"#;
+        let delivery = socket_pieces(
+            door,
+            p::RQ_OUTPUT,
+            &[
+                (up, p::P_TEXT, &first[..19]),
+                (up, fin, &first[19..]),
+                (up, fin, done),
+            ],
+        );
+        assert!(delivery[..2]
+            .iter()
+            .all(|d| d.messages.is_empty() && d.output.is_empty()));
+        assert_eq!(delivery[2].messages, vec![first.to_vec(), done.to_vec()]);
+        assert!(std::str::from_utf8(&delivery[2].output)
+            .unwrap()
+            .contains("secret"));
+        let blocked = socket_pieces(
+            door,
+            p::RQ_OUTPUT,
+            &[
+                (
+                    up,
+                    fin,
+                    br#"{"type":"response.output_text.delta","item_id":"i","delta":"undisclosed"}"#,
+                ),
+                (up, fin, done),
+                (up, fin, done),
+            ],
+        );
+        assert!(blocked[0].messages.is_empty());
+        assert!(blocked[1].finish);
+        assert!(!std::str::from_utf8(&blocked[1].messages.concat())
+            .unwrap()
+            .contains("undisclosed"));
+        assert!(blocked[2].messages.is_empty());
+    }
+}
+
+#[test]
+fn carrier_screens_the_transcript_at_a_playback_checkpoint() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    let deliveries = socket_pieces(Door::Twilio,p::RQ_OUTPUT,&[
+        (p::FROM_UPSTREAM,fin,br#"{"type":"session.created","session":{"id":"s"}}"#),
+        (p::FROM_CLIENT,fin,br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#),
+        (p::FROM_UPSTREAM,fin,br#"{"type":"response.output_audio.delta","item_id":"i","delta":"AAA="}"#),
+        (p::FROM_UPSTREAM,fin,br#"{"type":"response.output_item.done","item":{"id":"i","type":"message","content":[{"type":"audio","transcript":"sensitive"}]}}"#),
+    ]);
+    assert!(deliveries[0].messages.is_empty() && !deliveries[0].finish);
+    assert!(deliveries[2].unread);
+    assert!(deliveries[2]
+        .messages
+        .iter()
+        .any(|m| serde_json::from_slice::<serde_json::Value>(m).unwrap()["event"] == "media"));
+    assert!(std::str::from_utf8(&deliveries[3].output)
+        .unwrap()
+        .contains("sensitive"));
+    let checkpoint: serde_json::Value = serde_json::from_slice(&deliveries[3].messages[0]).unwrap();
+    assert_eq!(
+        checkpoint,
+        serde_json::json!({"event":"mark","streamSid":"MZ1","mark":{"name":"1:2"}})
+    );
+}
+
+#[test]
+fn socket_blocks_a_missing_transcript_and_unreadable_output() {
+    use busbar_plugin_abi::plane as p;
+    let up = p::FROM_UPSTREAM;
+    let fin = p::P_TEXT | p::P_FIN;
+    let audio = br#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAA="}}]}}}"#;
+    let end = br#"{"serverContent":{"turnComplete":true}}"#;
+    for boundary in [(up, fin, end.as_slice()), (up, p::P_END, b"".as_slice())] {
+        let d = socket_pieces(
+            Door::Gemini,
+            p::RQ_OUTPUT,
+            &[(up, fin, audio), boundary, (up, fin, audio)],
+        );
+        assert!(d[0].unread && !d[0].messages.is_empty());
+        assert!(d[1].finish);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&d[1].messages[0]).unwrap(),
+            serde_json::json!({"goAway":{"timeLeft":"0s"}})
+        );
+        assert!(d[2].messages.is_empty());
+    }
+    for bytes in [
+        br#"{"serverContent":{"modelTurn":{"parts":[{"text":"read","future":"unread"}]}}}"#
+            .as_slice(),
+        br#"{"toolCall":{"functionCalls":[{"id":"a","name":"one","name":"two","args":{}}]}}"#,
+        br#"{"serverContent":{"outputTranscription":{"text":false}}}"#,
+    ] {
+        let d = socket_pieces(Door::Gemini, p::RQ_OUTPUT, &[(up, fin, bytes)]);
+        assert!(d[0].finish && !d[0].unread);
+        assert!(!d[0].messages.iter().any(|m| m == bytes));
+    }
+}
+
+#[test]
+fn requested_transcripts_wait_for_the_gate_and_policy_ending_drops_pending_items() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    let up = p::FROM_UPSTREAM;
+    let d = socket_pieces(
+        Door::Gemini,
+        p::RQ_OUTPUT,
+        &[
+            (
+                p::FROM_CLIENT,
+                fin,
+                br#"{"setup":{"outputAudioTranscription":{}}}"#,
+            ),
+            (
+                up,
+                fin,
+                br#"{"serverContent":{"outputTranscription":{"text":"blue "}}}"#,
+            ),
+            (
+                up,
+                fin,
+                br#"{"serverContent":{"outputTranscription":{"text":"sky"},"turnComplete":true}}"#,
+            ),
+        ],
+    );
+    assert!(d[1].messages.is_empty());
+    assert!(std::str::from_utf8(&d[2].output)
+        .unwrap()
+        .contains("blue sky"));
+    assert_eq!(d[2].messages.len(), 3);
+    let ending = [p::END_POLICY_BLOCKED.to_le_bytes(), 0u32.to_le_bytes()].concat();
+    let delta = br#"{"type":"response.output_text.delta","item_id":"i","delta":"private"}"#;
+    let d = socket_pieces(
+        Door::Realtime,
+        p::RQ_OUTPUT,
+        &[
+            (up, fin, delta),
+            (p::FROM_CORE, p::P_ENDING, &ending),
+            (up, fin, delta),
+            (p::FROM_CORE, p::P_ENDING, &ending),
+        ],
+    );
+    assert!(d[0].messages.is_empty() && d[1].finish);
+    let error: serde_json::Value = serde_json::from_slice(&d[1].messages[0]).unwrap();
+    assert_eq!(error["error"]["code"], "policy_blocked");
+    let facts = std::str::from_utf8(&d[1].output).unwrap();
+    assert!(facts.contains("policy_blocked") && !facts.contains("private"));
+    assert!(d[2..]
+        .iter()
+        .all(|d| d.messages.is_empty() && !d.finish && d.output.is_empty()));
 }

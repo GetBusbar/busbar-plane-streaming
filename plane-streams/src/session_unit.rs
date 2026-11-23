@@ -9,7 +9,7 @@ use crate::codec::ir::codec::peek::Head;
 use crate::codec::ir::codec::DuplexReader;
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::usage::IrDuplexUsage;
-use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
+use crate::codec::topology::{CallerStep, MediaBridge};
 use crate::door::Door;
 use crate::meta;
 use crate::playback::Playback;
@@ -112,7 +112,7 @@ pub struct SessionUnit<C> {
     pump: SessionPump<C>,
     caller: Option<Door>,
     units: CumulativeUnits,
-    carrier: Option<TwilioBridge>,
+    carrier: Option<MediaBridge>,
     /// How much of the model's audio the telephony caller heard, by the carrier's echoed marks:
     /// the call's own state, whatever envelope reads and writes the carrier's frames.
     playback: Playback,
@@ -155,7 +155,7 @@ where
             pump: SessionPump::new(codec, Some(locked)),
             caller: None,
             units: CumulativeUnits::default(),
-            carrier: telephony.then(TwilioBridge::default),
+            carrier: telephony.then(MediaBridge::default),
             playback: Playback::default(),
             locked_told: false,
             lock_owed: false,
@@ -296,6 +296,10 @@ where
     }
 
     pub(crate) fn deliver_output(&mut self, frame: &[u8], to: &mut dyn Carry) {
+        if self.carrier.is_none() {
+            to.caller(frame);
+            return;
+        }
         let arena = bumpalo::Bump::new();
         let head = Head::read_naming_in(frame, C::METERED_MEMBERS, &arena);
         self.deliver(head.as_ref(), frame, to);
@@ -303,7 +307,7 @@ where
 
     pub(crate) fn output_mark(&mut self, to: &mut dyn Carry) {
         if let Some(bridge) = &mut self.carrier {
-            bridge.output_mark(to);
+            bridge.output_mark(self.playback.checkpoint(), to);
         }
     }
 
@@ -316,7 +320,7 @@ where
                 // The item the caller spoke over is cut, in the far end's dialect, at what they
                 // heard; a dialect with no such frame cuts its own turn.
                 if bridge.rewrite_for_caller(h, bytes, &mut self.playback, to) {
-                    if let Some(cut) = self.playback.barge_in(TwilioBridge::AUDIO) {
+                    if let Some(cut) = self.playback.barge_in(MediaBridge::AUDIO) {
                         if let Some(w) = self.pump.truncate(cut.item_id, cut.audio_end_ms) {
                             to.far_end(&w.0);
                         }

@@ -49,16 +49,6 @@ pub enum Num {
     Float(f64),
 }
 
-impl serde::Serialize for Num {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Unsigned(n) => serializer.serialize_u64(*n),
-            Self::Signed(n) => serializer.serialize_i64(*n),
-            Self::Float(n) => serializer.serialize_f64(*n),
-        }
-    }
-}
-
 impl Num {
     /// `serde_json::Number`'s `as_u64` and `as_f64` of this number.
     fn readings(self) -> (Option<u64>, Option<f64>) {

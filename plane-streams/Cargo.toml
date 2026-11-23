@@ -32,7 +32,7 @@ busbar-contract = { workspace = true }
 # the codecs' own dependencies (serde/serde_json/bytes) are this crate's own.
 serde = { workspace = true }
 # The object notation the dialect wire (OpenAI Realtime, Gemini Live, Twilio) is written in.
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 # THE MEDIA-FRAME CARRIER. `IrAudioFrame::media` and the tool IR's opaque payloads are `bytes::Bytes`.
 bytes = { workspace = true }
 # The dial path's query encoding (`plane::dial_target`).

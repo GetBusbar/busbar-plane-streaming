@@ -35,17 +35,28 @@ evidence of qualification against a real provider account.
 
 ### Output gates and media
 
-The SDP call path does not yet support output screening. A call marked by core as
-requiring an output gate is refused before either media peer is opened, with policy
-reason `streams.output_gate_sdp_unsupported`. Calls without an output gate retain
-their existing media path. The plane does not advertise output projection support
-until session screening is complete, so core also refuses output-gate attachment
-at load rather than silently serving unscreened output.
+A route with an output gate screens complete text, transcripts and function calls
+on the OpenAI Realtime, sideband, Gemini Live and Twilio sockets. The plane sends
+core one delivery with its borrowed-IR facts in `streams.output+json-seq`. Core
+releases the delivery only after the gate allows it. A function name and its
+complete argument object reach the gate together, before the caller can execute
+the call. An unreadable item, an incomplete turn at upstream close, or a
+contradiction between a delta and its completed item ends the session.
 
-Session output screening must cover complete response items: text items, transcript
-items and whole tool calls. Audio plays before its transcript is available; it cannot
-be screened before playback or recalled after a later policy block. A policy block
-must stop subsequent events and media, not merely hide the transcript.
+Audio uses the route's unread-media policy. By default core refuses it. On a
+route with `allow_unread_output: true`, audio can play immediately, before the
+transcript is available. **Audio already played cannot be recalled.** The plane
+requires a transcript for audio on a gated socket even when the route allows
+unread media. Gemini Live receives `outputAudioTranscription` on every setup.
+The gate sees the complete transcript at the turn boundary. The caller receives
+transcript events only if its own setup requested them. On Twilio, a playback
+mark accompanies the completed item's projection and carries no transcript text.
+
+A gate rejection ends the socket with `policy_blocked`. Held items are discarded
+and subsequent media and events stop. The sideband gate covers that socket's
+mirrored events. The SDP route refuses gated calls before opening either media
+peer, with policy reason `streams.output_gate_sdp_unsupported`. Ungated sockets
+keep their usual relay and metering path.
 
 ## What the plane is
 
