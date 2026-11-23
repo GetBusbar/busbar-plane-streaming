@@ -266,3 +266,91 @@ fn openai_native_exceptions_are_exactly_the_checked_in_list() {
         }
     }
 }
+
+#[test]
+fn output_gate_reads_complete_text_and_transcript_items() {
+    for kind in ["response.output_item.added", "response.output_item.done"] {
+        let frame = serde_json::to_vec(&json!({
+            "type":kind,"response_id":"r1","output_index":0,
+            "item":{"id":"i1","type":"message","role":"assistant","content":[
+                {"type":"output_text","text":"complete answer"},
+                {"type":"output_audio","transcript":"complete transcript"}
+            ]}
+        }))
+        .expect("JSON");
+        let arena = Bump::new();
+        let event = openai::read::down(&frame, &arena, format()).expect("output item facts");
+        let item = match (kind, event.kind) {
+            ("response.output_item.added", Down::ItemAdded(item)) => item,
+            ("response.output_item.done", Down::ItemDone(item)) => item,
+            other => panic!("item boundary: {other:?}"),
+        };
+        assert_eq!(item.id, Some("i1"));
+        assert_eq!(item.role, Some("assistant"));
+        assert_eq!(item.parts.len(), 2);
+        let event::Part::Text { text, kind } = item.parts[0] else {
+            panic!("text fact")
+        };
+        assert_eq!((text, kind), ("complete answer", "output_text"));
+        let start = frame.as_ptr() as usize;
+        assert!((start..start + frame.len()).contains(&(text.as_ptr() as usize)));
+        let event::Part::Text { text, kind } = item.parts[1] else {
+            panic!("transcript fact")
+        };
+        assert_eq!((text, kind), ("complete transcript", "output_audio"));
+    }
+}
+
+#[test]
+fn output_gate_reads_whole_tool_name_and_arguments_at_item_completion() {
+    let frame = br#"{"type":"response.output_item.done","item":{"id":"i2","type":"function_call","call_id":"c2","name":"transfer","arguments":"{\"amount\":123}"}}"#;
+    let arena = Bump::new();
+    let event = openai::read::down(frame, &arena, format()).expect("whole tool item");
+    let Down::ItemDone(item) = event.kind else {
+        panic!("completed item")
+    };
+    assert_eq!(item.parts.len(), 1);
+    let event::Part::ToolCall(call) = &item.parts[0] else {
+        panic!("tool fact")
+    };
+    assert_eq!(call.call_id, Some("c2"));
+    assert_eq!(call.name, Some("transfer"));
+    assert_eq!(call.arguments, Some("{\"amount\":123}"));
+    assert!(call.done);
+    assert_eq!(call.structured_arguments, None);
+}
+
+#[test]
+fn output_gate_never_reads_partial_or_ambiguous_items_as_complete() {
+    for frame in [
+        br#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"c","name":"f"}}"#.as_slice(),
+        br#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"c","name":"f","name":"g","arguments":"{}"}}"#,
+        br#"{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_audio"}]}}"#,
+        br#"{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"safe","text":"hidden"}]}}"#,
+        br#"{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"future_content","text":"hidden"}]}}"#,
+    ] {
+        let arena = Bump::new();
+        assert_eq!(openai::read::down(frame, &arena, format()).map(|_| ()), None);
+    }
+}
+
+#[test]
+fn output_gate_item_facts_reconstruct_with_nested_extensions() {
+    for item in [
+        json!({"id":"t","type":"function_call","call_id":"c","name":"f","arguments":"{}","status":"completed","extension":{"x":1}}),
+        json!({"id":"m","type":"message","role":"assistant","status":"completed","content":[
+            {"type":"output_text","text":"answer","annotations":[{"x":1}]},
+            {"type":"audio","transcript":"spoken","extension":true},
+            {"type":"refusal","refusal":"refused"}
+        ]}),
+    ] {
+        let value = json!({"type":"response.output_item.done","response_id":"r","output_index":1,"item":item});
+        let frame = serde_json::to_vec(&value).expect("JSON");
+        let arena = Bump::new();
+        let mut event = openai::read::down(&frame, &arena, format()).expect("item facts");
+        event.origin.bytes = &[];
+        let mut out = BytesMut::new();
+        openai::write::down(&event, &mut out).expect("reconstruct from facts");
+        assert_eq!(serde_json::from_slice::<Value>(&out).expect("JSON"), value);
+    }
+}
