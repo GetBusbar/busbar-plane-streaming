@@ -5,19 +5,25 @@
 # openai_realtime: the Realtime client and server event unions of the pinned schema closure (openai-openapi at 91cc0564f0e7).
 # gemini_live: the Live API WebSockets reference, read by the `members` reader (its message tables). Its server message is
 #   BidiGenerateContentServerMessage and the sections its members link; nested Content parts and function calls are linked `=*`
-#   (the document defines them by type only). The document names no client message wrapper (`setup`, `clientContent`,
-#   `realtimeInput`, `toolResponse` are the members of no section: check.rs derives them by the document's naming convention),
-#   so no `request` row can be read for gemini_live: every gemini_live frame the caller sends, and every frame the far end
-#   receives, fails check 1 or 2 with "shapes.tsv defines no request shape" (PLUGIN-NEEDS row xd4-members-wrapper: a `members`
-#   pointer that names a union wrapper). A harness gap, never the plane's fault.
+#   (the document defines them by type only). A client message is one member wrapping one of the document's client data
+#   models (`setup`: BidiGenerateContentSetup, `clientContent`, `realtimeInput`, `toolResponse`); the document names the
+#   wrapper in no section (check.rs derives the members by the document's naming convention: `setupComplete`,
+#   `serverContent`, `toolCall` name `BidiGenerateContentSetupComplete`, ...), so each `request` row names it itself:
+#   `<member>=<root heading>` from a member the root section does not document is the wrapper (the `members` reader:
+#   the message is that one member and nothing else). Types the document defines elsewhere (GenerationConfig, Content,
+#   Tool, Blob, FunctionResponse) are linked `=*`; the setup's own sub-messages are linked to their sections.
 # twilio_media_streams: the Media Streams WebSocket messages reference, read by `members`. A frame the carrier sends is one of the
 #   messages "from Twilio"; a frame the caller reads is one of the three "Send WebSocket messages to Twilio".
-# error: no row. The document each pre-101 refusal would be held to is not pinned: OpenAI's REST error object (the Realtime closure
-#   holds only the WebSocket `error` event), Google's error status, and Twilio's handshake failure are all absent from vendor_spec/
-#   (PLUGIN-NEEDS row xd4-error-documents). Until they are pinned every refused row fails check 4 with "defines no error shape".
+# error: no row. Every row of the table is served (cells.tsv), so no refusal is held to an error document; the document a
+#   pre-101 refusal would be held to (OpenAI's REST error object, Google's error status, Twilio's handshake failure) is not
+#   pinned in vendor_spec/ (PLUGIN-NEEDS row xd4-error-documents) and is needed only once a row is refused.
 dialect	op	kind	document	sha256	reader	pointer
 openai_realtime	session	request	openai-realtime-schemas.json	f6a13a4f10e39d834753563fe50fe506cdc019fce56795cf3c9067d2aec7a27d	schema	#/components/schemas/RealtimeClientEvent
 openai_realtime	session	event	openai-realtime-schemas.json	f6a13a4f10e39d834753563fe50fe506cdc019fce56795cf3c9067d2aec7a27d	schema	#/components/schemas/RealtimeServerEvent
+gemini_live	session	request	gemini-live-websockets-api.md	9064b020b88a8aca0e435761ece7ab740bc9a12191570a8033949e62bcce7689	members	BidiGenerateContentSetup; setup=BidiGenerateContentSetup; setup.generationConfig=*; setup.systemInstruction=*; setup.tools=*; setup.realtimeInputConfig=RealtimeInputConfig; setup.realtimeInputConfig.automaticActivityDetection=AutomaticActivityDetection; setup.sessionResumption=SessionResumptionConfig; setup.contextWindowCompression=ContextWindowCompressionConfig; setup.contextWindowCompression.slidingWindow=SlidingWindow; setup.inputAudioTranscription=AudioTranscriptionConfig; setup.outputAudioTranscription=AudioTranscriptionConfig; setup.proactivity=ProactivityConfig; setup.historyConfig=HistoryConfig; setup.labels=*
+gemini_live	session	request	gemini-live-websockets-api.md	9064b020b88a8aca0e435761ece7ab740bc9a12191570a8033949e62bcce7689	members	BidiGenerateContentClientContent; clientContent=BidiGenerateContentClientContent; clientContent.turns=*
+gemini_live	session	request	gemini-live-websockets-api.md	9064b020b88a8aca0e435761ece7ab740bc9a12191570a8033949e62bcce7689	members	BidiGenerateContentRealtimeInput; realtimeInput=BidiGenerateContentRealtimeInput; realtimeInput.mediaChunks=*; realtimeInput.audio=*; realtimeInput.video=*; realtimeInput.activityStart=*; realtimeInput.activityEnd=*
+gemini_live	session	request	gemini-live-websockets-api.md	9064b020b88a8aca0e435761ece7ab740bc9a12191570a8033949e62bcce7689	members	BidiGenerateContentToolResponse; toolResponse=BidiGenerateContentToolResponse; toolResponse.functionResponses=*
 gemini_live	session	event	gemini-live-websockets-api.md	9064b020b88a8aca0e435761ece7ab740bc9a12191570a8033949e62bcce7689	members	BidiGenerateContentServerMessage; setupComplete=*; serverContent=BidiGenerateContentServerContent; toolCall=BidiGenerateContentToolCall; toolCallCancellation=BidiGenerateContentToolCallCancellation; goAway=GoAway; sessionResumptionUpdate=SessionResumptionUpdate; usageMetadata=UsageMetadata; voiceActivity=VoiceActivity; serverContent.modelTurn=*; serverContent.inputTranscription=*; serverContent.outputTranscription=*; serverContent.groundingMetadata=*; serverContent.urlContextMetadata=*; toolCall.functionCalls=*; usageMetadata.promptTokensDetails=*; usageMetadata.cacheTokensDetails=*; usageMetadata.responseTokensDetails=*; usageMetadata.toolUsePromptTokensDetails=*
 twilio_media_streams	session	request	twilio-media-streams-websocket-messages.md	d0a0e79629f3cebd1484558f22e5f872e392dea6a93d05e3587fe897c0e22b2c	members	Connected message
 twilio_media_streams	session	request	twilio-media-streams-websocket-messages.md	d0a0e79629f3cebd1484558f22e5f872e392dea6a93d05e3587fe897c0e22b2c	members	Start message; start.customParameters=*
