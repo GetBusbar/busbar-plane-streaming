@@ -3,13 +3,8 @@
 
 //! Usage extraction.
 
-/// The neutral usage carrier: token classes the plane extracts from a duplex turn. Folded into a
-/// `CostBreakdown` whose top-level components sum to `total` (the one invariant core enforces), with
-/// audio/text as labeled opaque components core never interprets.
-///
-/// A plain token-class tally. The plane meters it through its own declared classes
-/// (`crate::session::class_counts`); `cached` is attribution only, a subset of the input it is part
-/// of, and never billed on its own.
+/// Provider token counts for one duplex turn. [`crate::session::class_amounts`] maps these
+/// counts to the plane's declared billing classes. Cached tokens are part of the input count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IrDuplexUsage {
     /// Audio input tokens consumed this turn.

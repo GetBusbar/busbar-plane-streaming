@@ -19,10 +19,10 @@
           ]
         },
         "models": {
-          "description": "Host model catalogue used to resolve session.model."
+          "description": "Legacy outer catalogue. Declare the streaming members used by session.model in streams.models."
         },
         "providers": {
-          "description": "Host provider catalogue used to resolve provider protocol."
+          "description": "Legacy host-owned outer provider catalogue. The streaming section reads its own models map."
         },
         "public_url": {
           "anyOf": [
@@ -156,10 +156,17 @@
                       "default": true
                     },
                     "idle_timeout_ms": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 4294967295,
-                      "x-busbar-integer-token": "signed"
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 4294967295,
+                          "x-busbar-integer-token": "signed"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "additionalProperties": false,
@@ -191,10 +198,17 @@
                       "default": true
                     },
                     "idle_timeout_ms": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 4294967295,
-                      "x-busbar-integer-token": "signed"
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 4294967295,
+                          "x-busbar-integer-token": "signed"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "additionalProperties": false,
@@ -214,7 +228,19 @@
             },
             "tools": {
               "type": "array",
-              "items": true,
+              "items": {
+                "not": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "const": "mcp"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                }
+              },
               "default": []
             },
             "tool_choice": {

@@ -33,10 +33,8 @@ const AUDIO_MIME_PREFIX: &str = "audio/";
 const PCM_MIME: &str = "audio/pcm";
 
 /// Map a Gemini UPLINK audio `mimeType` to the shared [`AudioFormat`] its bytes are metered at.
-/// The media type must be exactly `audio/pcm` (ignoring case; `audio/pcmu` and the like are not
-/// linear PCM), and its `rate` parameter (a token or a quoted string, named at most once with one
-/// value) 16000, 24000, or absent (Gemini Live's 16 kHz). Anything else is `None`: refused as
-/// audio the plane cannot meter, never counted at a rate it was not sent at.
+/// Counts `audio/pcm` case-insensitively at 16000 or 24000 Hz. A missing rate means 16000 Hz.
+/// Repeated rate parameters must agree, whether their values are tokens or quoted strings.
 #[must_use]
 pub fn audio_format_from_mime(mime: &str) -> Option<AudioFormat> {
     let mut parts = mime.split(';');
