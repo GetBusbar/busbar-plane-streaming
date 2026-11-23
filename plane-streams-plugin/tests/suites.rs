@@ -280,6 +280,54 @@ fn the_plane_states_its_members_at_models_and_a_section_holding_them_opens() {
     );
 }
 
+/// E01 phase 2: the admitted describe states no retired route mask. Every D_ROUTE's `RouteRec.auth`
+/// word is 0 and every route states exactly one D_ROUTE_CALLER: the class is the only statement of
+/// who calls a door (the SDP door's ticket holders included: a credential core issued for the mint
+/// door is a holder's), so the image loads unchanged once 1.6.0 refuses a non-zero mask.
+#[test]
+fn the_admitted_describe_states_every_route_by_its_class_and_no_auth_mask() {
+    use busbar_plugin_abi::plane::tag::{D_ROUTE, D_ROUTE_CALLER};
+    let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
+        Ok(harness) => harness,
+        Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
+    };
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let word = |body: &[u8], at: usize| {
+        u32::from_le_bytes(body[at..at + 4].try_into().expect("a four-byte word"))
+    };
+    let routes: Vec<(u32, u32)> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == D_ROUTE)
+        .map(|(_, body)| (word(body, 0), word(body, 12)))
+        .collect();
+    let callers: Vec<u32> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == D_ROUTE_CALLER)
+        .map(|(_, body)| word(body, 0))
+        .collect();
+    assert_eq!(routes.len(), Door::ALL.len());
+    for door in Door::ALL {
+        let auth = routes
+            .iter()
+            .find(|(route, _)| *route == door.route())
+            .map(|(_, auth)| *auth);
+        assert_eq!(auth, Some(0), "{door:?}: RouteRec.auth");
+        assert_eq!(
+            callers
+                .iter()
+                .filter(|route| **route == door.route())
+                .count(),
+            1,
+            "{door:?}: one D_ROUTE_CALLER"
+        );
+    }
+}
+
 /// A 1.5.5 keyed provider whose `protocol` this plane declares and that states no `auth:` is migrated,
 /// never refused: core picks its outbound presentation from the admitted image's D_DIALECT_AUTH row
 /// for that dialect (core's auth bindings), so the image states one row per far-end dialect: OpenAI
