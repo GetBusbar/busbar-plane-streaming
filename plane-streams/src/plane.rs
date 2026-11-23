@@ -93,6 +93,11 @@ const DIALECT_AUTH: [(&str, Option<&str>); 2] = [
     (crate::provider::GEMINI_LIVE, Some("x-goog-api-key")),
 ];
 
+/// The protocol word a socket far end is dialled under (`T_PROTOCOL`): core picks the client
+/// transport whose `D_PROTOCOL` is this word. A request/answer far end (the mint, the provider call)
+/// states no word: `CARRIER_DEFAULT` rides the member URL's own carrier.
+pub(crate) const WEBSOCKET_PROTOCOL: &str = "websocket";
+
 /// The presentation word of a header-carried key (core's `PRESENT_HEADER`).
 const PRESENT_HEADER: &str = "header";
 
@@ -1339,7 +1344,7 @@ impl Streaming {
                     t::UP_NEW,
                     &p::UpNew {
                         exchange: CALL_EXCHANGE,
-                        carrier: p::CARRIER_HTTP,
+                        carrier: p::CARRIER_DEFAULT,
                         outbound: if call.grant.is_some() {
                             p::OUTBOUND_NONE
                         } else {
@@ -2004,10 +2009,13 @@ impl Plane for Streaming {
                 out.put_pod(
                     t::UP_CARRIER,
                     &p::UpCarrier {
-                        carrier: p::CARRIER_WEBSOCKET,
+                        carrier: p::CARRIER_DEFAULT,
                         outbound: p::OUTBOUND_DEFAULT,
                     },
                 )?;
+                // The far end is a socket: the exchange names the protocol word, and core dials it
+                // on the transport that declares that word (T_PROTOCOL, right after its opener).
+                out.put_text(t::T_PROTOCOL, WEBSOCKET_PROTOCOL)?;
                 out.put_text(gt::H_METHOD, "GET")?;
                 out.put_text(gt::H_PATH, &path)?;
                 Ok(())
@@ -2033,7 +2041,7 @@ impl Plane for Streaming {
                 out.put_pod(
                     t::UP_CARRIER,
                     &p::UpCarrier {
-                        carrier: p::CARRIER_RTC,
+                        carrier: p::CARRIER_DATAGRAM,
                         outbound: p::OUTBOUND_DEFAULT,
                     },
                 )?;
@@ -2054,7 +2062,7 @@ impl Plane for Streaming {
                 out.put_pod(
                     t::UP_CARRIER,
                     &p::UpCarrier {
-                        carrier: p::CARRIER_HTTP,
+                        carrier: p::CARRIER_DEFAULT,
                         outbound: p::OUTBOUND_DEFAULT,
                     },
                 )?;
