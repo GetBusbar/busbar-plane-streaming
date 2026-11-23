@@ -68,8 +68,8 @@ evicting live calls.
 
 ## Diagnostics
 
-`declares.json` states the plane's needs (`http`, `webrtc`, `ws`) and no diagnostic code of its own:
-the plane raises only core-owned codes.
+`declares.json` states the supported ABI range. The plane's `describe()` response publishes its
+capabilities and the diagnostic codes listed in [docs/diagnostics.json](docs/diagnostics.json).
 
 ## Build
 
