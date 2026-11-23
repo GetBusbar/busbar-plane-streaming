@@ -234,7 +234,7 @@ fn xdialect(door: Door, caller: &str, far: &str, model: &str, script: &str) {
     // The lock and window from the xdialect deployment, resolved to the cell's member.
     let cfg = serde_json::from_value(json!({
         "context_window_tokens": 16384,
-        "session": {"model": far, "modalities": ["audio"], "instructions": "Answer in one word."}
+        "session": {"modalities": ["audio"], "instructions": "Answer in one word."}
     }))
     .expect("xdialect configuration");
     let mut unit = accepted_on(door, crate::dialect::far_door(door, far), &cfg, Some(model));
