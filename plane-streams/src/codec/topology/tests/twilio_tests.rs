@@ -335,7 +335,14 @@ fn the_written_envelopes_are_the_templates_bytes() {
             bridge.from_caller(&start_of(sid, "audio/x-mulaw", 8000)),
             CallerStep::Nothing
         );
-        for audio in ["", "AQID", "QU\\/D", "AQ ID", "QUJD\\u0041"] {
+        for audio in [
+            "",
+            "AQID",
+            "QU\\/D",
+            "AQ ID",
+            "A\\tQ\\r\\nID",
+            "QUJD\\u0041",
+        ] {
             let delta = format!(r#"{{"type":"response.output_audio.delta","delta":"{audio}"}}"#);
             let decoded: serde_json::Value = serde_json::from_str(&delta).expect("json");
             let decoded = decoded["delta"].as_str().expect("a string");
@@ -345,6 +352,9 @@ fn the_written_envelopes_are_the_templates_bytes() {
                     r#"{{"event":"media","streamSid":{},"media":{{"payload":"{}"}}}}"#,
                     serde_json::to_string(sid).expect("a string serializes"),
                     decoded
+                        .chars()
+                        .filter(|c| !c.is_ascii_whitespace())
+                        .collect::<String>()
                 )
                 .into_bytes()
             });
