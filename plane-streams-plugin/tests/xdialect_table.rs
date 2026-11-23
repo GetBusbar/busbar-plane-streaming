@@ -168,7 +168,9 @@ fn a_row_is_served_exactly_when_the_door_and_the_member_speak_one_provider_proto
                 (Expect::Refused(refusal), false) => {
                     assert_eq!(
                         (refusal.status, refusal.kind.as_str(), refusal.words.as_str()),
-                        REFUSAL,
+                        if door == Door::Twilio && upstream == "gemini_live" {
+                            (502, "server_error", "Twilio g711_ulaw/8000Hz/mono cannot be relayed to Gemini Live PCM16")
+                        } else { REFUSAL },
                         "{}: what the caller reads when every member is declined",
                         cell.label()
                     );
@@ -257,10 +259,10 @@ fn the_dropped_facts_of_the_translated_pair_name_a_documentation_line_and_an_aud
     let table = Table::load(&xdialect()).expect("the table loads");
     let case = &table.cases["session"];
     let tool = case
-        .dropped_for("tool_call", "twilio_media_streams", "openai_realtime")
+        .dropped_for("function_call", "twilio_media_streams", "openai_realtime")
         .expect("a tool call on a telephony session is filtered, and the case says so");
     assert_eq!(tool.doc, "docs/voice.md");
-    assert!(!tool.audit.is_empty(), "the filter names its audit action");
+    assert_eq!(tool.audit, "streams.response_unrepresentable");
     let relayed = case
         .dropped
         .iter()

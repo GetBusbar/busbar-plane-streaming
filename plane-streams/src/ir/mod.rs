@@ -22,3 +22,7 @@
 )]
 pub(crate) mod pcm;
 pub mod seam;
+
+pub mod event;
+pub(crate) use crate::codec::ir::codec::peek::{base64_len, Lite};
+pub(crate) use crate::spans::scan;

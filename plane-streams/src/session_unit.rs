@@ -224,7 +224,7 @@ where
             self.relay_native(bytes, to);
             return false;
         };
-        let step = bridge.from_caller(bytes);
+        let step = bridge.caller_piece(bytes, to);
         let started = bridge.started();
         let append = match step {
             CallerStep::Append { frame, audio_len } => Some((frame.0, audio_len)),
@@ -234,10 +234,6 @@ where
             }
             CallerStep::Played(mark) => {
                 self.playback.echoed(mark);
-                None
-            }
-            CallerStep::Dropped(dropped) => {
-                to.degraded(dropped);
                 None
             }
             CallerStep::Nothing => None,
@@ -286,12 +282,9 @@ where
         }
         match self.twilio.as_mut() {
             Some(bridge) => {
-                let Some(h) = head.as_ref() else {
-                    return;
-                };
                 // The item the caller spoke over is cut, in the far end's dialect, at what they
                 // heard; a dialect with no such frame cuts its own turn.
-                if bridge.rewrite_for_caller(h, bytes, &mut self.playback, to) {
+                if bridge.rewrite_for_caller(bytes, &mut self.playback, to) {
                     if let Some(cut) = self.playback.barge_in(TwilioBridge::AUDIO) {
                         if let Some(w) = self.pump.truncate(cut.item_id, cut.audio_end_ms) {
                             to.far_end(&w.0);

@@ -666,3 +666,76 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         plane.end(session, &mut |_| {}).expect("release session");
     }
 }
+
+#[test]
+fn twilio_format_decline_reaches_the_caller_only_on_route_exhaustion() {
+    use busbar_plugin_abi::fail::refused;
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{Reply, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let port = harness.open_plane("voice", SETTINGS).unwrap();
+    for (code, status, detail) in [
+        (refused::R_NO_ROUTE, 503, "no upstream is available"),
+        (refused::R_RATE_LIMITED, 429, "rate limit reached"),
+    ] {
+        let input = case(Door::Twilio, "/twilio/call", &[], 101);
+        let mut session = port.request(&input.req, b"", &mut |_| {}).unwrap();
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: "gemini_live",
+            model: "live",
+            base_path: "",
+            upstream: "gemini_live",
+            provider: "{}",
+            params: &[],
+            admission: &[],
+        };
+        port.upstream(&mut session, &target, &mut |output| {
+            assert!(matches!(
+                output,
+                PlaneOut::Attempt {
+                    verdict: p::ATT_DECLINE,
+                    ..
+                }
+            ));
+        })
+        .unwrap();
+
+        let mut exhaustion = Reply::new();
+        exhaustion
+            .put_pod_tail(
+                p::tag::REFUSAL,
+                &p::RefusalRec { status, code },
+                detail.as_bytes(),
+            )
+            .unwrap();
+        let mut answer = Vec::new();
+        let mut observed_status = None;
+        port.piece(
+            &mut session,
+            p::FROM_CORE,
+            0,
+            p::P_EXHAUSTED,
+            exhaustion.as_bytes(),
+            &mut |output| match output {
+                PlaneOut::Respond { status } => observed_status = Some(status),
+                PlaneOut::Body(bytes) => answer.extend_from_slice(bytes),
+                _ => {}
+            },
+        )
+        .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        if code == refused::R_NO_ROUTE {
+            assert_eq!(observed_status, Some(502));
+            assert_eq!(
+                answer["error"]["message"],
+                "Twilio g711_ulaw/8000Hz/mono cannot be relayed to Gemini Live PCM16"
+            );
+        } else {
+            assert_eq!(observed_status, Some(429));
+            assert_eq!(answer["error"]["message"], detail);
+        }
+    }
+}

@@ -42,11 +42,7 @@ impl Dropped {
                 "on",
                 self.seam.egress,
             ),
-            Direction::Response => (
-                "streams.response_unrepresentable",
-                "from",
-                self.seam.ingress,
-            ),
+            Direction::Response => ("streams.response_unrepresentable", "from", self.seam.egress),
         };
         let text = crate::cold::words(format_args!("{} {preposition} {dialect}", self.path));
         let verdict = p::AUDIT_DEGRADED.to_le_bytes();

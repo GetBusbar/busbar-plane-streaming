@@ -117,3 +117,14 @@ fn the_openai_doors_refuse_a_gemini_live_member_before_a_dial() {
         );
     }
 }
+
+#[test]
+fn telephony_declines_live_before_dial_naming_both_audio_formats() {
+    let mut out = Reply::new();
+    assert!(decline_foreign(Door::Twilio, GEMINI_LIVE, &mut out).unwrap());
+    let (_, reason) = first::<p::AttemptRec>(out.as_bytes(), t::ATTEMPT).unwrap();
+    assert_eq!(
+        reason,
+        b"Twilio g711_ulaw/8000Hz/mono cannot be relayed to Gemini Live PCM16"
+    );
+}
