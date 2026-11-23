@@ -794,6 +794,30 @@ fn a_caller_that_never_configures_the_session_is_preceded_by_the_lock() {
     );
 }
 
+#[test]
+fn session_member_on_a_different_event_does_not_satisfy_the_realtime_lock() {
+    let mut session = accepted_realtime();
+    let frame = br#"{"type":"response.create","session":{}}"#;
+    assert_eq!(
+        kinds(&session.from_caller(frame).to_far_end),
+        ["session.update", "response.create"]
+    );
+}
+
+#[test]
+fn a_dropped_first_frame_preserves_gemini_setup_for_the_callers_first_relay() {
+    use crate::codec::ir::codec::gemini::GeminiLiveCodec;
+    let mut session = SessionUnit::open(GeminiLiveCodec, SessionConfig::default(), false);
+    session.owe_lock();
+    assert!(session.from_caller(b"unreadable").to_far_end.is_empty());
+    let frames = session
+        .from_caller(br#"{"setup":{"model":"models/voice"}}"#)
+        .to_far_end;
+    assert_eq!(frames.len(), 1);
+    let setup: serde_json::Value = serde_json::from_slice(&frames[0]).unwrap();
+    assert_eq!(setup["setup"]["model"], "models/voice");
+}
+
 /// The lock owed to the far end goes nowhere until the caller speaks: the far end's own frames
 /// (its `session.created`) reach the caller and send nothing upstream.
 #[test]
