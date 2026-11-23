@@ -1028,13 +1028,11 @@ impl Streaming {
                 };
                 (entry, locked_for(Door::Sdp, &self.cfg, base, None))
             }
+            // No ticket record: a key holder's own call. A ticket is known by its record alone
+            // (`PlaneReq.ticket_record`, never the caller class): the mint door issues every
+            // credential with a non-empty IR_RECORD, so a ticket core admitted always arrives
+            // with one, and an unreadable one was refused by `session_base` above.
             None => {
-                if req.auth == p::AUTH_TICKET {
-                    return Err(Fail::refused_because(
-                        refused::R_EXPIRED,
-                        reply::TICKET_UNREAD_TEXT,
-                    ));
-                }
                 let model = crate::selection::query_model(req.query.get())?;
                 let entry = self.selection.requested(Door::Sdp, model.as_deref())?;
                 (entry, self.selected_lock(Door::Sdp, entry))

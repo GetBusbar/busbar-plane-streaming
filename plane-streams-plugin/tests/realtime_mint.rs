@@ -25,11 +25,9 @@ fn request(door: Door, record: &[u8]) -> PlaneIn<'_> {
     PlaneIn {
         route: door.route(),
         flags: 0,
-        auth: if record.is_empty() {
-            p::AUTH_PRINCIPAL
-        } else {
-            p::AUTH_TICKET
-        },
+        // Every caller is a credential holder; a ticket core issued is known by its record alone
+        // (the retired AUTH_TICKET class is never stated, so the plane cannot lean on it).
+        auth: p::CALLER_HOLDER,
         method: if door.methods() == busbar_plane_streams::door::POST {
             "POST"
         } else {
