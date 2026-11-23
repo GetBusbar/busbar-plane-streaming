@@ -127,6 +127,7 @@ fn check_scenario(stem: &str, dialect: &str, text: &str) -> Result<(), String> {
         }
         let ok = match ops[0] {
             "send" => o["send"].is_object(),
+            "silence_ms" => dialect == "gemini" && is_ms(&o["silence_ms"]),
             "wait_for" => o["wait_for"].is_string() && o.get("timeout_ms").is_some_and(is_ms),
             _ => is_ms(&o[ops[0]]),
         };
@@ -239,6 +240,7 @@ fn the_checker_rejects_each_kind_of_bad_scenario() {
         r#"{"scenario":"s","dialect":"openai","steps":[{"send":{},"wait_ms":1}]}"#,
         r#"{"scenario":"s","dialect":"openai","steps":[{"wait_for":"x"}]}"#,
         r#"{"scenario":"s","dialect":"openai","steps":[{"nap":1}]}"#,
+        r#"{"scenario":"s","dialect":"openai","steps":[{"silence_ms":96}]}"#,
     ];
     for text in bad {
         assert!(check_scenario("s", "openai", text).is_err(), "{text}");
