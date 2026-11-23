@@ -203,18 +203,40 @@ impl OpenAi {
     }
 
     /// The strict reading (STREAMS-P3-S3-COVERAGE): `Ok(schema name)` when `event` is an instance of
-    /// a documented schema of its `type` on `side` (as [`Self::check`]) and carries no member that
-    /// schema does not name, at any depth.
+    /// a documented GA schema of its `type` on `side` and carries no member that schema does not
+    /// name, at any depth. The plane speaks the GA Realtime interface only (`type: "realtime"`
+    /// sessions, `audio.input`/`audio.output`, `output_audio` content), on its doors and to its
+    /// members, so the frames it synthesizes are held to the GA schemas, never to the document's
+    /// `RealtimeBeta*` ones, whose sessions name neither `type` nor `audio`.
     pub fn check_strict(&self, side: Side, event: &Value) -> Result<String, String> {
-        let schema = self.check(side, event)?;
-        let extra = self.undocumented(&schema, event);
-        if extra.is_empty() {
-            Ok(schema)
-        } else {
-            Err(format!(
-                "{schema}: members the document does not name {extra:?}"
-            ))
+        let event_type = event["type"]
+            .as_str()
+            .ok_or_else(|| "the event has no string `type`".to_owned())?;
+        let candidates: Vec<String> = self
+            .candidates(side, event_type)
+            .into_iter()
+            .filter(|name| !name.starts_with("RealtimeBeta"))
+            .collect();
+        if candidates.is_empty() {
+            return Err(format!(
+                "the document has no GA {side:?} event with type `{event_type}`"
+            ));
         }
+        let mut why = Vec::new();
+        for schema in &candidates {
+            if let Err(e) = self.valid_against(schema, event) {
+                why.push(format!("{schema}: {e}"));
+                continue;
+            }
+            let extra = self.undocumented(schema, event);
+            if extra.is_empty() {
+                return Ok(schema.clone());
+            }
+            why.push(format!(
+                "{schema}: members the document does not name {extra:?}"
+            ));
+        }
+        Err(why.join(" | "))
     }
 
     /// The members of `event` (JSON pointers) the schema `schema` does not name. An object schema
