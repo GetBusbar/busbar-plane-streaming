@@ -36,8 +36,8 @@ section.
 
 - `session`: the locked session every live session opens with (the plane's flat session configuration:
   model, modalities, instructions, voice, audio formats, `turn_detection`, tools, `tool_choice`).
-  The plane translates the other keys into each provider's wire format; `tools` entries are passed
-  to the provider verbatim, not translated. OpenAI GA audio settings
+  The plane translates the other keys into each provider's wire format. It passes accepted
+  `tools` entries through verbatim and refuses provider-executed tools of type `mcp`. OpenAI GA audio settings
   become nested `audio.input`/`audio.output` objects. Default: server VAD, 500 ms of silence,
   including a written session that omits `turn_detection`; explicit `null` disables VAD. A key the plane does not model is refused, naming its path.
   Gemini Live has no tool-choice policy field: omit `tool_choice` for a Gemini model. An explicit
