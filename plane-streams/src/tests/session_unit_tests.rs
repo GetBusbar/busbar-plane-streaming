@@ -742,3 +742,24 @@ fn a_rate_limits_update_never_reaches_the_caller() {
         json(serde_json::json!({"type":"response.output_audio_transcript.delta","delta":"hi"}));
     assert!(text(&s.from_far_end(&delta).to_caller).contains("transcript.delta"));
 }
+
+#[test]
+fn session_end_frames_belong_to_the_callers_dialect() {
+    use crate::codec::ir::codec::gemini::GeminiLiveCodec;
+    let mut realtime =
+        SessionUnit::open_for(GeminiLiveCodec, SessionConfig::default(), Door::Realtime);
+    let plan = realtime.close_at_ceiling(2);
+    let value: serde_json::Value = serde_json::from_slice(&plan.to_caller[0]).expect("json");
+    assert_eq!(value["type"], "error");
+    assert_eq!(
+        value["error"]["code"],
+        crate::session_pump::SESSION_CEILING_REASON
+    );
+    let mut gemini =
+        SessionUnit::open_for(OpenAiRealtimeCodec, SessionConfig::default(), Door::Gemini);
+    let plan = gemini.close_at_ceiling(2);
+    let value: serde_json::Value = serde_json::from_slice(&plan.to_caller[0]).expect("json");
+    assert_eq!(value["goAway"]["timeLeft"], "0s");
+    let mut twilio = SessionUnit::open_for(GeminiLiveCodec, SessionConfig::default(), Door::Twilio);
+    assert!(twilio.close_at_ceiling(2).to_caller.is_empty());
+}

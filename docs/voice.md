@@ -255,6 +255,13 @@ settled. A budget limit that declares `on_exhaustion: finish` lets the sessions 
 dries (see [groups](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#groups)).
 `session_max_secs` additionally closes a session at a wall-clock ceiling, `finish` or not.
 
+Session-end control frames use the caller's dialect, including when the far end speaks another
+dialect. OpenAI Realtime receives an `error` event, Gemini Live receives `goAway`, and Twilio
+receives no control frame. The renderer accepts `budget_exhausted`, `server_draining`,
+`credential_revoked`, `session_deadline`, and `policy_blocked`. Gemini's `timeLeft` is the
+remaining drain window for `server_draining`, otherwise `"0s"`. These are renderer capabilities;
+delivery of core's end-reason and low-balance signals requires the engine signal wiring.
+
 ---
 
 ## Observability

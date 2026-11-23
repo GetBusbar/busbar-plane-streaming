@@ -408,3 +408,33 @@ fn a_locked_a_law_output_format_is_told_as_audio_pcma() {
         "audio/pcma"
     );
 }
+
+#[test]
+fn core_session_end_frames_state_the_reason_and_drain_window() {
+    for code in [
+        "budget_exhausted",
+        "server_draining",
+        "credential_revoked",
+        "session_deadline",
+        "policy_blocked",
+    ] {
+        let openai = OpenAiRealtimeCodec.ceiling_frame(code, 17).expect("error");
+        let value: Value = serde_json::from_slice(&openai).expect("json");
+        assert_eq!(value["type"], "error");
+        assert_eq!(value["error"]["code"], code);
+        assert!(!value["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("configured ceiling"));
+        let gemini = GeminiLiveCodec.ceiling_frame(code, 17).expect("goAway");
+        let value: Value = serde_json::from_slice(&gemini).expect("json");
+        assert_eq!(
+            value["goAway"]["timeLeft"],
+            if code == "server_draining" {
+                "17s"
+            } else {
+                "0s"
+            }
+        );
+    }
+}
