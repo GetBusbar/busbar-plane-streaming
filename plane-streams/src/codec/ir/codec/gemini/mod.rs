@@ -254,15 +254,12 @@ fn read_server<'l, 'a>(
     // The turn ends after the usage read above: a report riding on the frame that ends the turn
     // is that turn's last. Only an explicit `true` ends it, so no turn is ever ended early and
     // billed twice.
-    let ends_turn = kind.is_some_and(|(k, sc)| {
-        matches!(k, "serverContent" | "server_content")
-            && matches!(
-                proto_member(sc, &["turnComplete", "turn_complete"]),
-                Ok(Some((_, Lite::Bool(true))))
-            )
-    });
-    if ends_turn {
-        out.push(Metered::TurnEnd);
+    if let Some((_, sc)) = kind.filter(|(k, _)| matches!(*k, "serverContent" | "server_content")) {
+        match proto_value(sc, &["turnComplete", "turn_complete"]) {
+            Ok(Some(Lite::Bool(true))) => out.push(Metered::TurnEnd),
+            Ok(None | Some(Lite::Bool(false))) => {}
+            _ => tracing::warn!(delivered = len, "Gemini turnComplete is unreadable"),
+        }
     }
     Ok(())
 }
