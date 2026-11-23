@@ -56,6 +56,13 @@ use crate::settings;
 /// `check` accepts: the canonical section and the older ones `open` converts.
 const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
+/// Plugin-scoped code; core's 7113 (PLANE_NEST_CROSS_CLAIM) remains unchanged.
+pub const ERRORS: &[u16] = &[7113];
+
+fn rendered_cut(h: &Host) {
+    h.log_error(level::INFO, ERRORS[0], "session-end control frame rendered");
+}
+
 /// The per-session fee unit: a count of 0 or 1, reported 1 once the far end first answers the session.
 pub const PER_SESSION: &str = meta::CLASS_SESSION;
 
@@ -613,6 +620,7 @@ impl Open for Streaming {
             .schema(SETTINGS_SCHEMA)
             .public_url_path("/public_url");
         d.item(t::D_ENDING, &[]);
+        d.errors(ERRORS);
         d.item_text(t::D_ROOT_TERM, settings::ROOT_TERM);
         for door in Door::ALL {
             d.item(
@@ -992,13 +1000,14 @@ impl Streaming {
     /// The SDP door's piece.
     fn piece_call(
         &self,
+        h: &Host,
         call: &mut Call,
-        from: u32,
-        exchange: u32,
+        source: (u32, u32),
         flags: u32,
         bytes: &[u8],
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        let (from, exchange) = source;
         if call.ended {
             return Ok(());
         }
@@ -1010,7 +1019,11 @@ impl Streaming {
                         out,
                         |_, _| Ok(()),
                         |o, frame| match near {
-                            Some(stream) => on_exchange(o, CLIENT_EXCHANGE, stream, frame),
+                            Some(stream) => {
+                                on_exchange(o, CLIENT_EXCHANGE, stream, frame)?;
+                                rendered_cut(h);
+                                Ok(())
+                            }
                             None => Ok(()),
                         },
                     );
@@ -1027,6 +1040,9 @@ impl Streaming {
                 call.ended = true;
                 out.put(t::FINISH, &[])?;
             }
+            // No vendor dialect defines a monetary warning event. Core already owns the
+            // once-crossing observations; leave the unsettled turn and its usage untouched.
+            p::FROM_CORE if flags & p::P_LOW_BALANCE != 0 => {}
             p::FROM_CORE if flags & p::P_RV_FAILED != 0 || flags & p::P_EXHAUSTED != 0 => {
                 call.ended = true;
                 respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(0))?;
@@ -1212,7 +1228,11 @@ impl Streaming {
             p::FROM_CORE if flags & p::P_ENDING != 0 => {
                 if let Some(unit) = live.unit.as_mut() {
                     if let Some((code, seconds)) = core_ending(bytes) {
-                        let mut writer = PieceWriter::new(out, to_far, to_client);
+                        let mut writer = PieceWriter::new(out, to_far, |o, frame| {
+                            to_client(o, frame)?;
+                            rendered_cut(h);
+                            Ok(())
+                        });
                         each!(unit, |u| u.close_with_reason_into(
                             code,
                             seconds,
@@ -1228,6 +1248,9 @@ impl Streaming {
                 // Core owns transport close after the final messages and settlement.
                 out.put(t::FINISH, &[])?;
             }
+            // Request/token rate limits cannot represent money. Do not settle the turn or
+            // duplicate core's audit, metric and export observations on this notice.
+            p::FROM_CORE if flags & p::P_LOW_BALANCE != 0 => {}
             p::FROM_CLIENT if message => {
                 // The locked session is copied only where no attempt has opened the unit yet.
                 if live.unit.is_none() {
@@ -1461,7 +1484,7 @@ impl Plane for Streaming {
         let bytes = bytes.get();
         match &mut s.state {
             State::Mint(m) => Self::piece_mint(m, flags, bytes, out),
-            State::Call(call) => self.piece_call(call, from, exchange, flags, bytes, out),
+            State::Call(call) => self.piece_call(h, call, (from, exchange), flags, bytes, out),
             State::Live(live) => self.piece_live(h, live, from, flags, bytes, out),
         }
     }
