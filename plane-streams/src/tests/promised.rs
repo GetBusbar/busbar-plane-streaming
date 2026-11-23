@@ -84,7 +84,7 @@ mod c41 {
     /// The section's session with the operator's voice, instructions and `tools`, as `door` locks it.
     fn locked(door: Door, tools: serde_json::Value) -> SessionConfig {
         let mut cfg = StreamsCfg::default();
-        cfg.session.voice = Some(LOCKED_VOICE.to_owned());
+        cfg.session.voice = Some(LOCKED_VOICE.into());
         cfg.session.instructions = Some(LOCKED_INSTRUCTIONS.to_owned());
         cfg.session.tools = vec![tools];
         locked_for(door, &cfg, cfg.session.clone(), None)
