@@ -346,10 +346,11 @@ fn accepted_live(door: Door) -> Live {
     let cfg = StreamsCfg::default();
     let locked = locked_for(door, &cfg, cfg.session.clone(), None);
     Live {
+        drops: Default::default(),
         door,
         unit: Some(Unit::open(door, locked.clone())),
         locked,
-        attach: (door == Door::Sideband).then(|| "rtc_abc".to_owned()),
+        attach: None,
         accepted: true,
         committed: true,
         refused_attempt: false,

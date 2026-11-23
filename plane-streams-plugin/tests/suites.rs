@@ -164,8 +164,8 @@ fn invalid_openai_vad_is_refused_at_admission() {
 }
 
 #[test]
-fn sideband_checks_call_ownership_before_openai_vad_settings() {
-    use busbar_plugin_abi::fail::refused::{R_CONFIG, R_NOT_FOUND};
+fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin() {
+    use busbar_plugin_abi::fail::refused::R_NOT_FOUND;
     use busbar_plugin_abi::plane as p;
     use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
     use busbar_plugin_test::{PlaneOut, PortError, TargetIn};
@@ -178,7 +178,8 @@ fn sideband_checks_call_ownership_before_openai_vad_settings() {
     // Place an owned call with valid settings recovered from a ticket.
     let record = serde_json::to_vec(&serde_json::json!({
         "version": 2,
-        "locked": {"turn_detection": {"type": "server_vad"}},
+        "locked": {"turn_detection": {"type": "server_vad"}, "model": "ticket-wire", "max_output_tokens": 90},
+        "member": "ticket-alias",
         "provider_secret": "ek_fixture",
         "expires_at": u64::MAX,
         "target": {"provider": "rt", "upstream": "rt-upstream", "base_path": ""}
@@ -187,7 +188,7 @@ fn sideband_checks_call_ownership_before_openai_vad_settings() {
     let mut identity = Reply::new();
     identity.put_text(gt::ID_SUBJECT, "alice").unwrap();
     identity
-        .put_pair(gt::ID_CLAIM, "scope", b"streams:realtime")
+        .put_pair(gt::ID_CLAIM, "scope", b"streams:ticket-alias")
         .unwrap();
     let mut input = case(Door::Sdp, "/v1/realtime/calls", &[], 201);
     input.req.auth = p::AUTH_TICKET;
@@ -264,28 +265,120 @@ fn sideband_checks_call_ownership_before_openai_vad_settings() {
     let mut other = Reply::new();
     other.put_text(gt::ID_SUBJECT, "bob").unwrap();
 
-    for (path, identity, expected) in [
-        ("/v1/realtime/sideband/rtc_unknown", SUBJECT, R_NOT_FOUND),
-        (known.as_str(), other.as_bytes(), R_NOT_FOUND),
-        (known.as_str(), SUBJECT, R_CONFIG),
+    for (path, identity) in [
+        ("/v1/realtime/sideband/rtc_unknown", SUBJECT),
+        (known.as_str(), other.as_bytes()),
     ] {
         let mut input = case(Door::Sideband, path, &[], 404);
         input.req.identity = identity;
         let mut intents = 0;
         match port.request(&input.req, b"", &mut |_| intents += 1) {
             Err(PortError::Refused { code, text, .. }) => {
-                assert_eq!(code, expected);
-                if expected == R_NOT_FOUND {
-                    assert_eq!(text.as_ref(), "no such realtime call for this caller");
-                } else {
-                    assert!(text.contains("streams.session.turn_detection.idle_timeout_ms"));
-                }
+                assert_eq!(code, R_NOT_FOUND);
+                assert_eq!(text.as_ref(), "no such realtime call for this caller");
             }
             _ => panic!("sideband request must be refused"),
         }
         assert_eq!(intents, 0);
     }
 
+    let input = case(Door::Sideband, &known, &[], 101);
+    let mut member = None;
+    let mut sideband = port
+        .request(&input.req, b"", &mut |out| {
+            if let PlaneOut::Want(p::W_MODEL, value) = out {
+                // The test SDK re-exports the intent but keeps its FactRef type private.
+                member = Some(format!("{value:?}"));
+            }
+        })
+        .expect("owner inherits valid VAD despite invalid current settings");
+    assert_eq!(member.as_deref(), Some(r#"Text("ticket-alias")"#));
+
+    for candidate in [
+        TargetIn {
+            upstream: "other-upstream",
+            ..target
+        },
+        TargetIn {
+            provider: "other-provider",
+            ..target
+        },
+        TargetIn {
+            base_path: "/other",
+            ..target
+        },
+    ] {
+        let mut declines = 0;
+        port.upstream(&mut sideband, &candidate, &mut |out| match out {
+            PlaneOut::Attempt {
+                verdict: p::ATT_DECLINE,
+                ..
+            } => declines += 1,
+            _ => panic!("declined attempt must emit only its verdict"),
+        })
+        .expect("continue the walk");
+        assert_eq!(declines, 1);
+    }
+    let mut dialled = false;
+    port.upstream(&mut sideband, &target, &mut |out| {
+        if let PlaneOut::UpPath(path) = out {
+            assert_eq!(path, "/v1/realtime?call_id=rtc_provider");
+            dialled = true;
+        }
+    })
+    .expect("attach at the original provider");
+    assert!(dialled);
+    let mut upgrade = Reply::new();
+    upgrade
+        .put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
+    port.piece(
+        &mut sideband,
+        p::FROM_UPSTREAM,
+        0,
+        p::P_HEAD,
+        upgrade.as_bytes(),
+        &mut |_| {},
+    )
+    .expect("provider accepted the attachment");
+    let mut outputs = Vec::new();
+    port.piece(
+        &mut sideband,
+        p::FROM_CLIENT,
+        0,
+        p::P_TEXT,
+        br#"{"type":"response.create","response":{"max_output_tokens":500}}"#,
+        &mut |out| {
+            if let PlaneOut::UpMsg { bytes, .. } = out {
+                outputs.push(serde_json::from_slice::<serde_json::Value>(bytes).unwrap());
+            }
+        },
+    )
+    .expect("forward a governed response request");
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0]["response"]["max_output_tokens"], 90);
+    port.end(sideband, &mut |_| {}).expect("end the sideband");
+
+    let mut gated = case(Door::Sideband, &known, &[], 101);
+    gated.req.flags = 8;
+    let mut reattached = port
+        .request(&gated.req, b"", &mut |_| {})
+        .expect("reattach with a gate");
+    let unspecified = TargetIn {
+        dialect: "",
+        ..target
+    };
+    let mut intents = 0;
+    assert!(matches!(
+        port.upstream(&mut reattached, &unspecified, &mut |_| intents += 1),
+        Err(PortError::Refused {
+            code: busbar_plugin_abi::fail::refused::R_UNSUPPORTED,
+            ..
+        })
+    ));
+    assert_eq!(intents, 0);
+    port.end(reattached, &mut |_| {})
+        .expect("end gated attachment");
     port.end(call, &mut |_| {}).expect("end the SDP call");
 }
 

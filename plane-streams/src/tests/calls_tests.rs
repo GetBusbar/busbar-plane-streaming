@@ -3,16 +3,33 @@
 
 use super::*;
 
+fn attachment(call_id: &str) -> Attachment {
+    Attachment {
+        call_id: call_id.to_owned(),
+        origin: MintTarget {
+            provider: "{}".into(),
+            upstream: "rt".into(),
+            base_path: "/v1".into(),
+        },
+        member: Some("voice".into()),
+        locked: SessionConfig {
+            model: Some("wire-model".into()),
+            ..Default::default()
+        },
+    }
+}
+
 /// A sideband attaches only to its own subject's call, and only once the provider named it.
 #[test]
 fn a_call_attaches_only_for_its_own_subject_once_named() {
     let mut calls = Calls::default();
     assert!(calls.record("rtc_a", "alice", 0));
     assert_eq!(calls.attach("rtc_a", "alice", 1), None, "not named yet");
-    assert!(calls.named("rtc_a", "rtc_provider", 0));
+    assert!(calls.named("rtc_a", attachment("rtc_provider"), 0));
+    assert!(!calls.named("rtc_a", attachment("another"), 1));
     assert_eq!(
         calls.attach("rtc_a", "alice", 1).as_deref(),
-        Some("rtc_provider")
+        Some(&attachment("rtc_provider"))
     );
     assert_eq!(calls.attach("rtc_a", "bob", 1), None, "another subject's");
     assert_eq!(
@@ -22,7 +39,7 @@ fn a_call_attaches_only_for_its_own_subject_once_named() {
     );
     assert_eq!(
         calls.attach("rtc_a", "alice", 2).as_deref(),
-        Some("rtc_provider"),
+        Some(&attachment("rtc_provider")),
         "a sideband may attach again after its first closes"
     );
 }
@@ -49,7 +66,7 @@ fn an_expired_call_frees_its_subjects_capacity_below_the_instance_limit() {
     for n in 1..MAX_CALLS_PER_SUBJECT {
         assert!(calls.record(&format!("rtc_{n}"), "alice", 1));
     }
-    assert!(calls.named("rtc_1", "rtc_provider", 1));
+    assert!(calls.named("rtc_1", attachment("rtc_provider"), 1));
 
     assert!(calls.record("rtc_new", "alice", REALTIME_CALL_MAX_MS));
     assert!(!calls.holds("rtc_old"));
@@ -57,7 +74,7 @@ fn an_expired_call_frees_its_subjects_capacity_below_the_instance_limit() {
         calls
             .attach("rtc_1", "alice", REALTIME_CALL_MAX_MS)
             .as_deref(),
-        Some("rtc_provider")
+        Some(&attachment("rtc_provider"))
     );
     assert_eq!(calls.len(), MAX_CALLS_PER_SUBJECT);
     assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS));
@@ -97,7 +114,7 @@ fn live_subject_cap_refusals_skip_sweeps_until_the_next_possible_expiry() {
 fn a_call_older_than_the_provider_limit_is_gone() {
     let mut calls = Calls::default();
     assert!(calls.record("rtc_a", "alice", 0));
-    assert!(calls.named("rtc_a", "rtc_provider", 0));
+    assert!(calls.named("rtc_a", attachment("rtc_provider"), 0));
     assert!(calls.holds("rtc_a"));
     assert_eq!(
         calls.attach("rtc_a", "alice", REALTIME_CALL_MAX_MS),
