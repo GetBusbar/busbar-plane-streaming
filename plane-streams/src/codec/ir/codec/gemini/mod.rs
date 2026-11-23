@@ -29,6 +29,38 @@ pub struct GeminiLiveCodec;
 /// the type): a blob of another type is not audio, and is not metered as audio.
 const AUDIO_MIME_PREFIX: &str = "audio/";
 
+/// Validate the caller's selector before any lock splice can overwrite it. Other
+/// message payloads are skipped, including base64 audio.
+pub(crate) fn check_setup_model(frame: &[u8], entry: &str, wire: &str) -> Result<(), &'static str> {
+    use serde::Deserialize;
+    #[derive(Deserialize, Default)]
+    struct Setup {
+        #[serde(default, deserialize_with = "present_name")]
+        model: Option<String>,
+    }
+    fn present_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        String::deserialize(d).map(Some)
+    }
+    #[derive(Deserialize)]
+    struct Message {
+        #[serde(default)]
+        setup: Setup,
+    }
+
+    let message: Message =
+        serde_json::from_slice(frame).map_err(|_| "invalid Live setup or message")?;
+    if let Some(name) = message.setup.model {
+        let name = name.strip_prefix("models/").unwrap_or(&name);
+        if name.is_empty()
+            || (name != entry.strip_prefix("models/").unwrap_or(entry)
+                && name != wire.strip_prefix("models/").unwrap_or(wire))
+        {
+            return Err("setup.model does not select the admitted stream model");
+        }
+    }
+    Ok(())
+}
+
 /// The one audio media type the meter counts: linear PCM16 (`audio/pcm`, its `rate` a parameter).
 const PCM_MIME: &str = "audio/pcm";
 

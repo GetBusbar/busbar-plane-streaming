@@ -410,7 +410,7 @@ fn a_spent_budget_is_answered_with_the_dialects_status() {
         let arg =
             records(|r| r.put_pod_tail(t::REFUSAL, &p::RefusalRec { status, code }, b"spent"));
         let mut out = Reply::new();
-        assert!(refusal_answer(&mut out, arg.as_bytes()).is_ok());
+        assert!(refusal_answer(Some(Door::Realtime), &mut out, arg.as_bytes()).is_ok());
         let (respond, _) = first::<p::Respond>(out.as_bytes(), t::RESPOND).expect("an answer");
         let body = Records::new(out.as_bytes())
             .filter_map(Result::ok)
@@ -489,4 +489,29 @@ fn core_ending_accepts_the_original_prefix_and_the_additive_drain_window() {
     assert_eq!(core_ending(&p::END_DRAINING.to_le_bytes()), None);
     record[..4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(core_ending(&record), None);
+}
+
+#[test]
+fn live_selection_errors_use_google_status_fields() {
+    for (status, code, name) in [
+        (400, refused::R_INVALID, "INVALID_ARGUMENT"),
+        (403, refused::R_POLICY, "PERMISSION_DENIED"),
+    ] {
+        let arg = records(|r| {
+            r.put_pod_tail(
+                t::REFUSAL,
+                &p::RefusalRec { status, code },
+                b"model selection",
+            )
+        });
+        let mut out = Reply::new();
+        refusal_answer(Some(Door::Gemini), &mut out, arg.as_bytes()).unwrap();
+        let body = Records::new(out.as_bytes())
+            .filter_map(Result::ok)
+            .find(|r| r.tag == t::BODY)
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(body.body).unwrap();
+        assert_eq!(value["error"]["status"], name);
+        assert_eq!(value["error"]["code"], status);
+    }
 }
