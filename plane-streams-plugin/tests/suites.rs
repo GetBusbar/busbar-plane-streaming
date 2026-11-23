@@ -574,7 +574,7 @@ fn a_canonical_bag_converts_nothing() {
 }
 
 /// Exercise the real request, attempt and caller-update path through the admitted image.
-fn voice_updates(flags: u32, dialect: &str, updates: &[&[u8]]) -> Vec<serde_json::Value> {
+fn gemini_frames(flags: u32, messages: &[&[u8]]) -> Vec<serde_json::Value> {
     use busbar_plugin_abi::plane as p;
     use busbar_plugin_test::{PlaneOut, TargetIn};
     let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
@@ -587,7 +587,7 @@ fn voice_updates(flags: u32, dialect: &str, updates: &[&[u8]]) -> Vec<serde_json
     let target = TargetIn {
         attempt: 0,
         flags: 0,
-        dialect,
+        dialect: "gemini_live",
         model: "gemini-live",
         base_path: "",
         upstream: "voice",
@@ -602,50 +602,49 @@ fn voice_updates(flags: u32, dialect: &str, updates: &[&[u8]]) -> Vec<serde_json
     let mut head = Reply::new();
     head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
         .expect("status");
+    let mut frames = Vec::new();
+    let mut observe = |out: PlaneOut<'_>| {
+        if let PlaneOut::UpMsg { bytes, .. } = out {
+            frames.push(serde_json::from_slice(bytes).expect("upstream JSON"));
+        }
+    };
     port.piece(
         &mut session,
         p::FROM_UPSTREAM,
         0,
         p::P_HEAD,
         head.as_bytes(),
-        &mut |_| {},
+        &mut observe,
     )
     .expect("accepted socket");
-    let mut frames = Vec::new();
 
-    for update in updates {
+    for message in messages {
         port.piece(
             &mut session,
             p::FROM_CLIENT,
             0,
             p::P_TEXT,
-            update,
-            &mut |out| {
-                if let PlaneOut::UpMsg { bytes, .. } = out {
-                    frames.push(serde_json::from_slice(bytes).expect("JSON setup"));
-                }
-            },
+            message,
+            &mut observe,
         )
         .expect("caller update");
     }
+    port.end(session, &mut |_| {}).expect("release session");
     frames
 }
 
 #[test]
 fn gated_voice_forces_output_transcription_on_every_setup() {
     // RQ_OUTPUT = 8, engine's additive output-gate ABI flag (kinds/plane.rs).
-    let frames = voice_updates(
-        8,
-        "gemini_live",
-        &[
-            br#"{"setup":{"model":"models/gemini-live"}}"#,
-            br#"{"setup":{"outputAudioTranscription":null}}"#,
-            br#"{"setup":{"output_audio_transcription":null}}"#,
-            br#"{"setup":{"outputAudioTranscription":null,"output_audio_transcription":null}}"#,
-        ],
-    );
-    assert_eq!(frames.len(), 4);
-    for frame in frames {
+    for setup in [
+        br#"{"setup":{"model":"models/gemini-live"}}"#.as_slice(),
+        br#"{"setup":{"outputAudioTranscription":null}}"#,
+        br#"{"setup":{"output_audio_transcription":null}}"#,
+        br#"{"setup":{"outputAudioTranscription":null,"output_audio_transcription":null}}"#,
+    ] {
+        let frames = gemini_frames(8, &[setup]);
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
         assert_eq!(
             frame["setup"]["outputAudioTranscription"],
             serde_json::json!({})
@@ -656,25 +655,28 @@ fn gated_voice_forces_output_transcription_on_every_setup() {
 
 #[test]
 fn ungated_voice_keeps_the_callers_transcription_setting() {
-    let frames = voice_updates(
-        0,
-        "gemini_live",
-        &[
-            br#"{"setup":{"model":"models/gemini-live"}}"#,
+    for (setup, expected) in [
+        (
+            br#"{"setup":{"model":"models/gemini-live"}}"#.as_slice(),
+            None,
+        ),
+        (
             br#"{"setup":{"outputAudioTranscription":null}}"#,
-        ],
-    );
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[0]["setup"].get("outputAudioTranscription"), None);
-    assert_eq!(
-        frames[1]["setup"]["outputAudioTranscription"],
-        serde_json::Value::Null
-    );
+            Some(serde_json::Value::Null),
+        ),
+    ] {
+        let frames = gemini_frames(0, &[setup]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0]["setup"].get("outputAudioTranscription"),
+            expected.as_ref()
+        );
+    }
 }
 
 #[test]
 fn gated_voice_authors_transcription_in_the_initial_setup() {
-    let frames = voice_updates(8, "gemini_live", &[
+    let frames = gemini_frames(8, &[
         br#"{"clientContent":{"turns":[{"role":"user","parts":[{"text":"hello"}]}],"turnComplete":true}}"#,
     ]);
     assert_eq!(frames.len(), 2);
@@ -735,6 +737,7 @@ fn core_ending_is_declared_by_the_admitted_streaming_plane() {
 fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_once() {
     use busbar_plugin_abi::plane as p;
     use busbar_plugin_test::PlaneOut;
+    use serde_json::json;
 
     for door in [Door::Realtime, Door::Gemini, Door::Twilio, Door::Sdp] {
         let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
@@ -747,16 +750,22 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         let mut session = plane
             .request(&input.req, b"v=0\r\n", &mut |_| {})
             .expect("session");
-        let audio = br#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#;
+        // 375 ms per frame in each door's wire format. Two open-turn frames bill one
+        // second, then one more frame crosses the next billing boundary.
+        let audio = match door {
+            Door::Gemini => json!({"realtimeInput":{"audio":{
+                "mimeType":"audio/pcm;rate=16000","data":"AAAA".repeat(4000)
+            }}}),
+            Door::Twilio => json!({
+                "event":"media","streamSid":"MZ1","media":{"payload":"////".repeat(1000)}
+            }),
+            _ => json!({"type":"input_audio_buffer.append","audio":"AAAA".repeat(6000)}),
+        };
+        let audio = serde_json::to_vec(&audio).expect("audio frame");
         let frame = if door == Door::Sdp {
-            [1u64.to_le_bytes().as_slice(), audio].concat()
-        } else if door == Door::Gemini {
-            br#"{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"AAAA"}}}"#
-                .to_vec()
-        } else if door == Door::Twilio {
-            br#"{"event":"media","streamSid":"MZ1","media":{"payload":"AAAA"}}"#.to_vec()
+            [1u64.to_le_bytes().as_slice(), audio.as_slice()].concat()
         } else {
-            audio.to_vec()
+            audio
         };
         let exchange = u32::from(door == Door::Sdp);
         if door == Door::Twilio {
@@ -773,16 +782,43 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 .expect("start carrier");
         }
 
-        plane
-            .piece(
-                &mut session,
-                p::FROM_CLIENT,
-                exchange,
-                p::P_TEXT,
-                &frame,
-                &mut |_| {},
-            )
-            .expect("open turn");
+        let mut open_seconds = Vec::new();
+        for _ in 0..2 {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CLIENT,
+                    exchange,
+                    p::P_TEXT,
+                    &frame,
+                    &mut |out| {
+                        if let PlaneOut::Usage {
+                            class: "audio_seconds_in",
+                            amount,
+                            ..
+                        } = out
+                        {
+                            open_seconds.push(amount);
+                        }
+                    },
+                )
+                .expect("open turn");
+        }
+        assert_eq!(open_seconds, [1], "{door:?}: open turn has billable audio");
+
+        if door == Door::Gemini {
+            // Gemini can report usage before turnComplete. This report is still pending.
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_UPSTREAM,
+                    0,
+                    p::P_TEXT,
+                    br#"{"usageMetadata":{"responseTokenCount":7,"totalTokenCount":7}}"#,
+                    &mut |out| assert!(!matches!(out, PlaneOut::Usage { .. })),
+                )
+                .expect("pending Gemini usage");
+        }
         let notice = [
             100u64.to_le_bytes().as_slice(),
             20u64.to_le_bytes().as_slice(),
@@ -808,6 +844,7 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
             );
         }
         let mut relayed = 0;
+        let mut continued_seconds = Vec::new();
         plane
             .piece(
                 &mut session,
@@ -815,16 +852,35 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 exchange,
                 p::P_TEXT,
                 &frame,
-                &mut |out| {
-                    if matches!(out, PlaneOut::UpMsg { .. } | PlaneOut::ExMsg { .. }) {
-                        relayed += 1;
+                &mut |out| match out {
+                    PlaneOut::UpMsg { .. } | PlaneOut::ExMsg { .. } => relayed += 1,
+                    PlaneOut::Usage {
+                        class: "audio_seconds_in",
+                        amount,
+                        ..
+                    } => {
+                        continued_seconds.push(amount);
                     }
+                    PlaneOut::Usage {
+                        class: "text_tokens_out",
+                        ..
+                    } => {
+                        panic!("{door:?}: provider usage must stay pending until settlement");
+                    }
+                    _ => {}
                 },
             )
             .expect("turn continues");
         assert!(relayed > 0, "{door:?}: warning preserves the open turn");
+        assert_eq!(
+            continued_seconds,
+            [2],
+            "{door:?}: usage still includes the audio admitted before the warning"
+        );
         let ending = [p::END_BUDGET_EXHAUSTED.to_le_bytes(), 0u32.to_le_bytes()].concat();
         let mut finishes = 0;
+        let mut settled_seconds = Vec::new();
+        let mut settled_tokens = Vec::new();
         plane
             .piece(
                 &mut session,
@@ -832,14 +888,33 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 0,
                 p::P_ENDING,
                 &ending,
-                &mut |out| {
-                    if matches!(out, PlaneOut::Finish) {
-                        finishes += 1;
+                &mut |out| match out {
+                    PlaneOut::Finish => finishes += 1,
+                    PlaneOut::Usage {
+                        class: "audio_seconds_in",
+                        amount,
+                        ..
+                    } => {
+                        settled_seconds.push(amount);
                     }
+                    PlaneOut::Usage {
+                        class: "text_tokens_out",
+                        amount,
+                        ..
+                    } => {
+                        settled_tokens.push(amount);
+                    }
+                    _ => {}
                 },
             )
             .expect("budget cut");
         assert_eq!(finishes, 1);
+        if door == Door::Gemini {
+            assert_eq!(settled_seconds, [2], "settlement retains cumulative audio");
+            assert_eq!(settled_tokens, [7], "settlement includes pending usage");
+        } else {
+            assert!(settled_seconds.is_empty() && settled_tokens.is_empty());
+        }
         let mut repeated = 0;
         plane
             .piece(
