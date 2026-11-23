@@ -40,7 +40,7 @@ use busbar_plugin_abi::records::{core_cfg, settled, tag as gt, Full, Out, Record
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
 
-use crate::calls::Calls;
+use crate::calls::{Attachment, Calls};
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 use crate::codec::ir::codec::OpenAiRealtimeCodec;
 use crate::codec::ir::config::{MaxOutputTokens, SessionConfig};
@@ -238,7 +238,7 @@ struct Live {
     locked: SessionConfig,
     unit: Option<Unit>,
     /// The provider's call a sideband attaches to.
-    attach: Option<String>,
+    attach: Option<std::sync::Arc<Attachment>>,
     /// The far end accepted the session: its fee unit is incurred, where the session owes one (a
     /// sideband's call already paid it: `SessionUnit::owes_session_fee`).
     accepted: bool,
@@ -263,10 +263,8 @@ struct Call {
     /// The calls this instance holds: the row of this call is freed when the session is dropped,
     /// whether it ended or core cancelled it.
     calls: std::sync::Arc<Mutex<Calls>>,
-    /// The member's base path, as the attempt named it: busbar's own call is placed under it.
-    base_path: String,
-    /// The wire model core selected for this direct attempt, if one was named.
-    wire_model: Option<String>,
+    /// The selected provider leg, retained to bind sidebands to this call.
+    origin: Option<reply::MintTarget>,
     /// Busbar's own call id (named in the `Location` the browser is answered with).
     id: String,
     /// The description busbar answered the browser's offer with, until the call is placed.
@@ -282,6 +280,31 @@ struct Call {
     ended: bool,
     /// The usage core was last told, including whether the browser has its SDP answer.
     told: Told,
+}
+
+impl Call {
+    fn member<'a>(&'a self, cfg: &'a StreamsCfg) -> Option<&'a str> {
+        self.grant
+            .as_ref()
+            .and_then(|grant| grant.member.as_deref())
+            .or(cfg.session.model.as_deref())
+    }
+}
+
+impl reply::MintTarget {
+    fn from_attempt(target: &p::Target<'_>) -> Self {
+        Self {
+            provider: crate::cold::owned(target.provider.get()),
+            upstream: crate::cold::owned(target.upstream.get()),
+            base_path: crate::cold::owned(target.base_path.get()),
+        }
+    }
+
+    fn matches(&self, target: &p::Target<'_>) -> bool {
+        self.provider == target.provider.get()
+            && self.upstream == target.upstream.get()
+            && self.base_path == target.base_path.get()
+    }
 }
 
 impl std::fmt::Debug for Call {
@@ -679,6 +702,14 @@ fn decline_foreign(door: Door, dialect: &str, out: &mut impl Writer) -> Result<b
     if speaks(door, dialect) {
         return Ok(false);
     }
+    decline(
+        out,
+        "the member does not speak this door's provider protocol",
+    )?;
+    Ok(true)
+}
+
+fn decline(out: &mut impl Writer, reason: &str) -> Result<(), Full> {
     out.put_pod_tail(
         t::ATTEMPT,
         &p::AttemptRec {
@@ -686,9 +717,8 @@ fn decline_foreign(door: Door, dialect: &str, out: &mut impl Writer) -> Result<b
             class: p::FC_NONE,
             retry_after_s: 0,
         },
-        b"the member does not speak this door's provider protocol",
-    )?;
-    Ok(true)
+        reason.as_bytes(),
+    )
 }
 
 /// The path a session dials upstream: the member's base path, the door's socket and its query.
@@ -1118,8 +1148,7 @@ impl Streaming {
                 grant,
                 id,
                 calls: std::sync::Arc::clone(calls),
-                base_path: String::new(),
-                wire_model: None,
+                origin: None,
                 answer: None,
                 status: 0,
                 provider_call: None,
@@ -1163,7 +1192,13 @@ impl Streaming {
         } else {
             None
         };
-        let mut locked = admit_lock(door, &self.cfg, self.cfg.session.clone())?;
+        let (mut locked, member) = match &attach {
+            Some(attachment) => (attachment.locked.clone(), attachment.member.as_deref()),
+            None => (
+                admit_lock(door, &self.cfg, self.cfg.session.clone())?,
+                self.cfg.session.model.as_deref(),
+            ),
+        };
         locked.output_transcription = req.flags & RQ_OUTPUT != 0;
         // FORWARD: core picks the member and calls `upstream`. The upgrade route's commit, RESPOND(101),
         // is the answer to the far end's acceptance (the attempt rule): a request answer never carries
@@ -1175,7 +1210,7 @@ impl Streaming {
                 _r: 0,
             },
         )?;
-        if let Some(model) = &self.cfg.session.model {
+        if let Some(model) = member {
             out.put_fact_text(p::W_MODEL, model)?;
         }
         out.put_fact(p::W_STREAM, 1)?;
@@ -1357,12 +1392,7 @@ impl Streaming {
                     return Self::fail_call(call, 0, out);
                 };
                 call.answer = Some(crate::cold::owned(answer));
-                let member = call
-                    .grant
-                    .as_ref()
-                    .and_then(|grant| grant.member.as_deref())
-                    .or(self.cfg.session.model.as_deref());
-                forward_call(out, member)?;
+                forward_call(out, call.member(&self.cfg))?;
             }
             p::FROM_CORE
                 if flags & p::P_RENDEZVOUS != 0
@@ -1373,14 +1403,8 @@ impl Streaming {
                 if description(bytes).is_none() {
                     return Self::fail_call(call, 0, out);
                 }
-                let mut form = if call.grant.is_some() {
-                    reply::call_form(&call.locked)
-                } else {
-                    let locked = self
-                        .cfg
-                        .wire_session(call.locked.clone(), call.wire_model.as_deref());
-                    reply::call_form(&locked)
-                };
+                let origin = call.origin.as_ref().ok_or_else(internal)?;
+                let mut form = reply::call_form(&call.locked);
                 form.extend_from_slice(bytes);
                 form.extend_from_slice(
                     crate::cold::words(format_args!("\r\n--{}--\r\n", reply::FORM_BOUNDARY))
@@ -1402,7 +1426,7 @@ impl Streaming {
                 out.put_text(gt::H_METHOD, "POST")?;
                 let path = crate::cold::words(format_args!(
                     "{}{}",
-                    call.base_path.trim_end_matches('/'),
+                    origin.base_path.trim_end_matches('/'),
                     crate::door::CALLS_PATH
                 ));
                 out.put_text(gt::H_PATH, &path)?;
@@ -1552,10 +1576,18 @@ impl Streaming {
             },
             remote.as_bytes(),
         )?;
-        let sideband = call
-            .provider_call
-            .as_deref()
-            .is_some_and(|provider| lock(&call.calls).named(&call.id, provider, Self::now_ms(h)));
+        let sideband = match (call.provider_call.take(), call.origin.take()) {
+            (Some(call_id), Some(origin)) => {
+                let attachment = Attachment {
+                    call_id,
+                    origin,
+                    member: call.member(&self.cfg).map(crate::cold::owned),
+                    locked: call.locked.clone(),
+                };
+                lock(&call.calls).named(&call.id, attachment, Self::now_ms(h))
+            }
+            _ => false,
+        };
         out.put_pod(
             t::RESPOND,
             &p::Respond {
@@ -1811,6 +1843,16 @@ impl Plane for Streaming {
             State::Call(_) => Door::Sdp,
             State::Mint(_) => Door::Mint,
         };
+        if let State::Live(live) = &s.state {
+            if live
+                .attach
+                .as_ref()
+                .is_some_and(|attachment| !attachment.origin.matches(target))
+            {
+                decline(out, "the member did not place this realtime call")?;
+                return Ok(());
+            }
+        }
         let gated = match &s.state {
             State::Live(live) => live.locked.output_transcription,
             State::Call(call) => call.locked.output_transcription,
@@ -1831,7 +1873,11 @@ impl Plane for Streaming {
         match &mut s.state {
             State::Live(live) => {
                 let wire = Some(target.model.get()).filter(|m| !m.is_empty());
-                let locked = self.cfg.wire_session(live.locked.clone(), wire);
+                let locked = if live.attach.is_some() {
+                    live.locked.clone()
+                } else {
+                    self.cfg.wire_session(live.locked.clone(), wire)
+                };
                 live.unit = Some(Unit::open(live.door, locked));
                 live.accepted = false;
                 live.refused_attempt = false;
@@ -1840,7 +1886,9 @@ impl Plane for Streaming {
                     target.base_path.get(),
                     live.door,
                     model,
-                    live.attach.as_deref(),
+                    live.attach
+                        .as_ref()
+                        .map(|attachment| attachment.call_id.as_str()),
                 );
                 out.put_pod(
                     t::UP_CARRIER,
@@ -1855,11 +1903,7 @@ impl Plane for Streaming {
             }
             State::Call(call) => {
                 if let Some(grant) = &call.grant {
-                    if grant.expires_at <= h.now_s()
-                        || grant.target.provider != target.provider.get()
-                        || grant.target.upstream != target.upstream.get()
-                        || grant.target.base_path != target.base_path.get()
-                    {
+                    if grant.expires_at <= h.now_s() || !grant.target.matches(target) {
                         return Err(Fail::refused_because(
                             refused::R_EXPIRED,
                             reply::TICKET_UNREAD_TEXT,
@@ -1871,10 +1915,12 @@ impl Plane for Streaming {
                 call.status = 0;
                 call.provider_call = None;
                 if call.grant.is_none() {
-                    let wire = target.model.get();
-                    call.wire_model = (!wire.is_empty()).then(|| crate::cold::owned(wire));
+                    call.locked.model.clone_from(&self.cfg.session.model);
+                    call.locked = self
+                        .cfg
+                        .wire_session(std::mem::take(&mut call.locked), Some(target.model.get()));
                 }
-                call.base_path = crate::cold::owned(target.base_path.get());
+                call.origin = Some(reply::MintTarget::from_attempt(target));
                 // Exchange 0 is the RTC leg busbar dials, mirroring the browser's accepted leg.
                 out.put_pod(
                     t::UP_CARRIER,
@@ -1895,11 +1941,7 @@ impl Plane for Streaming {
                 m.locked = self
                     .cfg
                     .wire_session(std::mem::take(&mut m.locked), Some(target.model.get()));
-                m.target = Some(reply::MintTarget {
-                    provider: crate::cold::owned(target.provider.get()),
-                    upstream: crate::cold::owned(target.upstream.get()),
-                    base_path: crate::cold::owned(target.base_path.get()),
-                });
+                m.target = Some(reply::MintTarget::from_attempt(target));
                 m.status = 0;
                 m.remote.clear();
                 out.put_pod(
