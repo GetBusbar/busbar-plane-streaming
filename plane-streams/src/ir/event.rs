@@ -47,9 +47,9 @@ pub struct RawJson<'f>(pub &'f [u8]);
 /// Readers validate the span and allocate only the path in the frame's arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawMember<'f> {
-    /// Path to the enclosing object, relative to the frame root.
+    /// Path to the enclosing object, or to a whole unmodeled array element, relative to the frame root.
     pub path: &'f [PathPart<'f>],
-    /// Decoded member name, borrowed from the frame or arena.
+    /// Decoded member name, borrowed from the frame or arena. Empty for a whole array element.
     pub name: &'f str,
     /// The member's original JSON value, including its quoting/escaping.
     pub value: RawJson<'f>,
