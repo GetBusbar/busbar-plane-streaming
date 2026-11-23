@@ -37,20 +37,26 @@ struct Row {
 pub struct Calls {
     rows: HashMap<String, Row>,
     per_subject: HashMap<String, usize>,
+    /// The oldest possible recording time. Removals may leave it earlier than any live row.
+    oldest_recorded_at: Option<u64>,
 }
 
 impl Calls {
-    /// Every row older than [`REALTIME_CALL_MAX_MS`] at `now_ms` is freed: its call has ended.
+    /// Free rows at least [`REALTIME_CALL_MAX_MS`] old when any row could have expired.
     fn expire(&mut self, now_ms: u64) {
-        let old: Vec<String> = self
-            .rows
-            .iter()
-            .filter(|(_, row)| now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS)
-            .map(|(call, _)| crate::cold::owned(call))
-            .collect();
-        for call in old {
+        let mut expired = Vec::new();
+        let mut oldest_live: Option<u64> = None;
+        for (call, row) in &self.rows {
+            if now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS {
+                expired.push(crate::cold::owned(call));
+            } else {
+                oldest_live = Some(oldest_live.unwrap_or(row.recorded).min(row.recorded));
+            }
+        }
+        for call in expired {
             self.end(&call);
         }
+        self.oldest_recorded_at = oldest_live;
     }
 
     /// Whether a new call may be brokered for `subject` at `now_ms`: the instance holds fewer than
@@ -58,6 +64,12 @@ impl Calls {
     fn admits(&mut self, now_ms: u64, subject: &str) -> bool {
         if self.has_capacity(subject) {
             return true;
+        }
+        if self
+            .oldest_recorded_at
+            .is_none_or(|oldest| now_ms.saturating_sub(oldest) < REALTIME_CALL_MAX_MS)
+        {
+            return false;
         }
         self.expire(now_ms);
         self.has_capacity(subject)
@@ -92,6 +104,7 @@ impl Calls {
                 recorded: now_ms,
             },
         );
+        self.oldest_recorded_at = Some(self.oldest_recorded_at.unwrap_or(now_ms).min(now_ms));
         true
     }
 
@@ -136,6 +149,9 @@ impl Calls {
             if *rows == 0 {
                 self.per_subject.remove(row.owner.as_str());
             }
+        }
+        if self.rows.is_empty() {
+            self.oldest_recorded_at = None;
         }
         true
     }
