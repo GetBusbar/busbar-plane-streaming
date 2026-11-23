@@ -29,6 +29,8 @@
 //! It states intents (`I_ISSUE_FOR_RESOURCE`, `ENTITLE`, `RENDEZVOUS`, `UP_NEW`, `FORWARD`) and
 //! reports usage; core decides and runs them.
 
+use std::time::Duration;
+
 use std::{borrow::Cow, sync::Mutex};
 
 use busbar_plugin_abi::fail::{refused, Fail};
@@ -209,7 +211,7 @@ impl Unit {
 }
 
 /// Decode core's fixed ending record without treating unknown reasons as a normal close.
-fn core_ending(bytes: &[u8]) -> Option<(&'static str, u64)> {
+fn core_ending(bytes: &[u8]) -> Option<(&'static str, Duration)> {
     // The original ABI record includes both reason and reserved word.
     bytes.get(..8)?;
     let reason = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
@@ -221,12 +223,12 @@ fn core_ending(bytes: &[u8]) -> Option<(&'static str, u64)> {
         p::END_POLICY_BLOCKED => "policy_blocked",
         _ => return None,
     };
-    let seconds = if reason == p::END_DRAINING && bytes.len() != 8 {
-        u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?) / 1000
+    let window = if reason == p::END_DRAINING && bytes.len() != 8 {
+        Duration::from_millis(u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?))
     } else {
-        0
+        Duration::ZERO
     };
-    Some((code, seconds))
+    Some((code, window))
 }
 
 /// One live duplex session on a socket door.
@@ -1486,7 +1488,7 @@ impl Streaming {
                         call,
                         Some((
                             crate::session_pump::SESSION_CEILING_REASON,
-                            u64::from(secs.get()),
+                            Duration::from_secs(u64::from(secs.get())),
                         )),
                         out,
                     )?;
@@ -1651,10 +1653,10 @@ impl Streaming {
     fn finish_call(
         h: &Host,
         call: &mut Call,
-        reason: Option<(&str, u64)>,
+        reason: Option<(&str, Duration)>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        if let Some((code, seconds)) = reason {
+        if let Some((code, window)) = reason {
             let near = call.client_stream;
             let mut writer = PieceWriter::new(
                 out,
@@ -1670,7 +1672,7 @@ impl Streaming {
             );
             each!(&mut call.unit, |u| u.close_with_reason_into(
                 code,
-                seconds,
+                window,
                 &mut writer
             ));
             writer.result?;
@@ -1795,13 +1797,13 @@ impl Streaming {
         match from {
             p::FROM_CORE if flags & p::P_ENDING != 0 => {
                 if let Some(unit) = live.unit.as_mut() {
-                    if let Some((code, seconds)) = core_ending(bytes) {
+                    if let Some((code, window)) = core_ending(bytes) {
                         let mut writer = PieceWriter::new(out, to_far, |o, frame| {
                             to_client_rendered(h, o, frame)
                         });
                         each!(unit, |u| u.close_with_reason_into(
                             code,
-                            seconds,
+                            window,
                             &mut writer
                         ));
                         writer.result?;

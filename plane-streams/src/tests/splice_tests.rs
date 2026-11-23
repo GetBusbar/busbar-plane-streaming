@@ -545,3 +545,19 @@ fn core_budget_ending_uses_the_admission_quota_error_type() {
     assert_eq!(value["error"]["code"], "budget_exhausted");
     assert_eq!(value["error"]["type"], crate::reply::QUOTA_EXHAUSTED_TYPE);
 }
+
+#[test]
+fn gemini_drain_notice_preserves_millisecond_precision() {
+    let mut buffer = bytes::BytesMut::new();
+    for (millis, expected) in [(750, "0.750s"), (17_009, "17.009s"), (18_000, "18s")] {
+        let frame = GeminiLiveCodec
+            .ceiling_frame_into(
+                "server_draining",
+                std::time::Duration::from_millis(millis),
+                &mut buffer,
+            )
+            .expect("goAway");
+        let value: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(value["goAway"]["timeLeft"], expected);
+    }
+}
