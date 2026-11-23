@@ -31,6 +31,9 @@ fn audio_value<'f>(
         return Err(Unrepresentable);
     }
     if let Some(source) = source_mime {
+        if !source.has_data && !matches!(chunk.payload, Payload::Base64("")) {
+            return Err(Unrepresentable);
+        }
         return Ok(if source.rate == chunk.format.rate {
             Value::String(source.text)
         } else {
@@ -274,7 +277,7 @@ fn render<'f>(
                 Value::Raw(raw) => output.extend_from_slice(raw),
                 Value::PcmRate { original, rate } => {
                     // Keep unrelated MIME parameters when the session changes the rate.
-                    let mut parts = original.split(';');
+                    let mut parts = crate::codec::ir::media::mime_parts(original);
                     let mut mime = String::from(parts.next().unwrap_or_default());
                     for parameter in parts {
                         if !parameter

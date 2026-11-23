@@ -30,6 +30,7 @@ pub(crate) enum Piece<'f> {
 pub(crate) struct SourceMime<'f> {
     text: &'f str,
     rate: u32,
+    has_data: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
