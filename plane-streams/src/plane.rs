@@ -1414,6 +1414,11 @@ impl Streaming {
                     return Ok(());
                 };
                 let ended = if let Some(output) = &mut live.output {
+                    let frame = match output.caller_message(bytes, flags & p::P_FIN != 0) {
+                        Some(Some(frame)) => frame,
+                        Some(None) => return Ok(()),
+                        None => return Self::end_live(h, live, Some(("policy_blocked", 0)), out),
+                    };
                     let mut sent = false;
                     let mut writer = PieceWriter::new(
                         out,
@@ -1423,10 +1428,10 @@ impl Streaming {
                         },
                         to_client,
                     );
-                    let ended = each!(unit, |u| u.caller_piece_into(bytes, &mut writer));
+                    let ended = each!(unit, |u| u.caller_piece_into(&frame, &mut writer));
                     writer.result?;
                     if sent {
-                        output.gate.caller(bytes);
+                        output.gate.caller(&frame);
                     }
                     ended
                 } else {
@@ -1874,9 +1879,12 @@ impl Plane for Streaming {
             State::Live(mut live) => {
                 if let Some(unit) = live.unit.as_mut() {
                     each!(unit, |u| u.end_session());
+                    live.told = Told::default();
+                    Self::live_usage(&mut live, out).map_err(Fail::from)
+                } else {
+                    // P_ENDING released the unit after settling its final counters.
+                    usage(out, &mut Told::default(), live.told).map_err(Fail::from)
                 }
-                live.told = Told::default();
-                Self::live_usage(&mut live, out).map_err(Fail::from)
             }
             State::Call(mut call) => {
                 each!(&mut call.unit, |u| u.end_session());

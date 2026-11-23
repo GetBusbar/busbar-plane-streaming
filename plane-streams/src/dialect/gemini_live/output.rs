@@ -11,10 +11,17 @@ pub(crate) struct Turn {
     requested: bool,
     audio: bool,
     transcript: String,
+    input_transcript: String,
     text: String,
     thought: String,
-    held: Vec<Vec<u8>>,
+    held: Vec<HeldFrame>,
     bytes: usize,
+}
+
+#[derive(Debug)]
+struct HeldFrame {
+    bytes: Vec<u8>,
+    output_transcript: bool,
 }
 
 // Re-envelope a borrowed member only where a coalesced message needs different
@@ -24,12 +31,19 @@ fn envelope(prefix: &[u8], raw: &[u8], suffix: &[u8]) -> Vec<u8> {
 }
 
 fn object(node: Node<'_>) -> Option<()> {
-    matches!(node.value, Lite::Obj(_)).then_some(())
+    (node.raw.first() == Some(&b'{') && matches!(node.value, Lite::Obj(_))).then_some(())
+}
+
+fn call_fields(node: Node<'_>) -> Option<()> {
+    fields(node.value, &["id", "name", "args"])?;
+    if let Some(id) = node.get("id") {
+        id.string()?;
+    }
+    object(node.get("args")?)
 }
 
 fn structured_call(node: Node<'_>, facts: &mut Document, arena: &Bump) -> Option<()> {
-    fields(node.value, &["id", "name", "args"])?;
-    object(node.get("args")?)?;
+    call_fields(node)?;
     facts.call(&function(node, arena)?)
 }
 
@@ -40,9 +54,13 @@ impl Turn {
             .as_ref()
             .and_then(|top| top.get("setup"))
         {
-            self.requested = ["outputAudioTranscription", "output_audio_transcription"]
-                .iter()
-                .any(|k| matches!(setup.get(k), Some(Lite::Obj(_))));
+            self.requested = unique(setup)
+                && ["outputAudioTranscription", "output_audio_transcription"]
+                    .iter()
+                    .any(|k| matches!(setup.get(k), Some(Lite::Obj(_))));
+            if !self.requested {
+                self.held.retain(|frame| !frame.output_transcript);
+            }
         }
     }
 
@@ -99,7 +117,10 @@ impl Turn {
                     } else {
                         self.text.push_str(text);
                     }
-                    self.held.push(frame);
+                    self.held.push(HeldFrame {
+                        bytes: frame,
+                        output_transcript: false,
+                    });
                 }
                 Part::Audio { chunk, .. } if !thought => {
                     fields(field.value, &["mimeType", "data"])?;
@@ -112,8 +133,7 @@ impl Turn {
                     out.frames.push(frame);
                 }
                 Part::ToolCall(call) if !thought => {
-                    fields(field.value, &["id", "name", "args"])?;
-                    object(field.get("args")?)?;
+                    call_fields(field)?;
                     out.facts.call(call)?;
                     out.frames.push(frame);
                 }
@@ -136,7 +156,10 @@ impl Turn {
         if !self.transcript.is_empty() {
             out.facts.text("transcript", &self.transcript)?;
         }
-        out.frames.append(&mut self.held);
+        if !self.input_transcript.is_empty() {
+            out.facts.text("input_transcript", &self.input_transcript)?;
+        }
+        out.frames.extend(self.held.drain(..).map(|f| f.bytes));
         *self = Self {
             requested: self.requested,
             ..Self::default()
@@ -151,7 +174,7 @@ impl Turn {
             return None;
         }
         let mut out = Delivery::default();
-        let mut boundary = None;
+        let mut boundaries = Vec::new();
         for (key, node) in top.children() {
             match *key {
                 "serverContent" => {
@@ -189,41 +212,62 @@ impl Turn {
                                         b"}}",
                                     );
                                     self.account(frame.len())?;
-                                    self.held.push(frame);
+                                    self.held.push(HeldFrame {
+                                        bytes: frame,
+                                        output_transcript: true,
+                                    });
                                 }
                             }
                             "turnComplete" | "interrupted"
                                 if matches!(field.value, Lite::Bool(true)) =>
                             {
                                 // A boundary can precede the transcript in the same object.
-                                boundary = Some(if *key == "turnComplete" {
-                                    br#"{"serverContent":{"turnComplete":true}}"#.as_slice()
-                                } else {
-                                    br#"{"serverContent":{"interrupted":true}}"#
-                                });
+                                boundaries.push(member("serverContent", key, field.raw));
                             }
                             "inputTranscription" | "interimInputTranscription" => {
                                 fields(field.value, &["text", "finished"])?;
-                                let Down::TranscriptDelta {
-                                    text: Some(text), ..
-                                } = transcription(*field, &arena, true)?
+                                let Down::TranscriptDelta { text, .. } =
+                                    transcription(*field, &arena, true)?
                                 else {
                                     return None;
                                 };
+                                if text.is_none()
+                                    && !matches!(
+                                        field.get("finished").map(|n| n.value),
+                                        Some(Lite::Bool(true))
+                                    )
+                                {
+                                    return None;
+                                }
                                 if field
                                     .get("finished")
                                     .is_some_and(|n| !matches!(n.value, Lite::Bool(_)))
                                 {
                                     return None;
                                 }
-                                out.facts.text("input_transcript", text)?;
-                                out.frames.push(member("serverContent", key, field.raw));
+                                let frame = member("serverContent", key, field.raw);
+                                self.account(frame.len())?;
+                                self.input_transcript.push_str(text.unwrap_or_default());
+                                self.held.push(HeldFrame {
+                                    bytes: frame,
+                                    output_transcript: false,
+                                });
                             }
-                            "generationComplete" | "waitingForInput"
+                            "generationComplete" | "waitingForInput" | "turnComplete"
+                            | "interrupted"
                                 if matches!(field.value, Lite::Bool(_)) =>
                             {
                                 out.facts.text("control", key)?;
-                                out.frames.push(member("serverContent", key, field.raw));
+                                let frame = member("serverContent", key, field.raw);
+                                if self.held.is_empty() {
+                                    out.frames.push(frame);
+                                } else {
+                                    self.account(frame.len())?;
+                                    self.held.push(HeldFrame {
+                                        bytes: frame,
+                                        output_transcript: false,
+                                    });
+                                }
                             }
                             _ => return None,
                         }
@@ -255,6 +299,26 @@ impl Turn {
                 | "sessionResumptionUpdate"
                 | "toolCallCancellation" => {
                     object(*node)?;
+                    let allowed: &[&str] = match *key {
+                        "usageMetadata" => &[
+                            "promptTokenCount",
+                            "cachedContentTokenCount",
+                            "responseTokenCount",
+                            "toolUsePromptTokenCount",
+                            "thoughtsTokenCount",
+                            "totalTokenCount",
+                            "promptTokensDetails",
+                            "cacheTokensDetails",
+                            "responseTokensDetails",
+                            "toolUsePromptTokensDetails",
+                        ],
+                        "voiceActivity" => &["type", "audioOffset"],
+                        "sessionResumptionUpdate" => {
+                            &["newHandle", "resumable", "lastConsumedClientMessageIndex"]
+                        }
+                        _ => &["ids"],
+                    };
+                    fields(node.value, allowed)?;
                     super::output::control_text(node.value, &mut out.facts)?;
                     out.facts.text("control", key)?;
                     out.frames.push(member("", key, node.raw));
@@ -262,9 +326,9 @@ impl Turn {
                 _ => return None,
             }
         }
-        if let Some(frame) = boundary {
+        if !boundaries.is_empty() {
             self.finish(&mut out)?;
-            out.frames.push(frame.to_vec());
+            out.frames.append(&mut boundaries);
             out.facts.text("control", "turn_end")?;
         }
         Some(out)

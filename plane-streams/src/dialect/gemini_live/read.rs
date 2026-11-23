@@ -67,7 +67,10 @@ impl<'f> Node<'f> {
         let mut out = ArenaVec::new_in(arena);
         let mut at = 1;
         match self.value {
-            Lite::Obj(values) if self.value.as_number().is_none() => {
+            // Arbitrary-precision numbers use an object inside Lite. Only the
+            // wire delimiter distinguishes that representation from a real object
+            // with a similarly named member.
+            Lite::Obj(values) if self.raw.first() == Some(&b'{') => {
                 for (key, value) in *values {
                     while self.raw[at].is_ascii_whitespace() || self.raw[at] == b',' {
                         at += 1;

@@ -134,6 +134,7 @@ impl Document {
                     }
                 }
                 Part::ToolCall(call) => self.call(call)?,
+                Part::ToolResult(result) => self.text("tool_result", result.output?)?,
                 _ => return None,
             }
         }
@@ -207,12 +208,14 @@ pub(super) fn control_text(node: &Lite<'_>, facts: &mut Document) -> Option<()> 
 pub(crate) struct SocketOutput {
     pub(crate) gate: Gate,
     fragment: Option<Vec<u8>>,
+    caller_fragment: Option<Vec<u8>>,
 }
 impl SocketOutput {
     pub(crate) fn new(door: Door) -> Self {
         Self {
             gate: Gate::new(door),
             fragment: None,
+            caller_fragment: None,
         }
     }
 
@@ -225,16 +228,32 @@ impl SocketOutput {
         bytes: &'a [u8],
         last: bool,
     ) -> Option<Option<std::borrow::Cow<'a, [u8]>>> {
-        if self.fragment.is_none() && last {
+        Self::assemble(&mut self.fragment, bytes, last)
+    }
+
+    pub(crate) fn caller_message<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        last: bool,
+    ) -> Option<Option<std::borrow::Cow<'a, [u8]>>> {
+        Self::assemble(&mut self.caller_fragment, bytes, last)
+    }
+
+    fn assemble<'a>(
+        fragment: &mut Option<Vec<u8>>,
+        bytes: &'a [u8],
+        last: bool,
+    ) -> Option<Option<std::borrow::Cow<'a, [u8]>>> {
+        if fragment.is_none() && last {
             return (bytes.len() <= LIMIT).then_some(Some(std::borrow::Cow::Borrowed(bytes)));
         }
-        let held = self.fragment.get_or_insert_with(Vec::new);
+        let held = fragment.get_or_insert_with(Vec::new);
         if bytes.len() > LIMIT.saturating_sub(held.len()) {
             return None;
         }
         held.extend_from_slice(bytes);
         Some(if last {
-            self.fragment.take().map(std::borrow::Cow::Owned)
+            fragment.take().map(std::borrow::Cow::Owned)
         } else {
             None
         })

@@ -20,15 +20,15 @@
 //! Dialect writers accept only their own format. Chunk identifies the payload form;
 //! AudioFormat is open to another encoding (including future 48 kHz Opus) without
 //! changing Up or Down. There is no Track reader/writer in 1.6.0.
-//!
-//! This file is stacked with STREAMS-P3-S0-PUMP, its first production caller; the
-//! dialect slices add readers/writers without moving the current codec tree.
 
 use crate::codec::ir::usage::IrDuplexUsage;
 
 /// Dialect identity is supplied by the registry, without a dependency on a dialect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Dialect<'f>(pub &'f str);
+pub struct Dialect<'f>(
+    /// Registry name of the wire dialect.
+    pub &'f str,
+);
 
 /// The original frame, used only by the same-dialect relay optimization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +41,10 @@ pub struct Origin<'f> {
 
 /// A validated JSON value borrowed directly from the source frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RawJson<'f>(pub &'f [u8]);
+pub struct RawJson<'f>(
+    /// Exact bytes of the source value.
+    pub &'f [u8],
+);
 
 /// An unmodeled member and its enclosing object path, including array indices.
 /// Readers validate the span and allocate only the path in the frame's arena.
