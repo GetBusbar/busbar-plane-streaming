@@ -1400,8 +1400,9 @@ impl Streaming {
         let message = flags & (p::P_TEXT | p::P_BINARY) != 0;
         match from {
             p::FROM_CORE if flags & p::P_ENDING != 0 => {
+                let ending = core_ending(bytes);
                 if let Some(unit) = live.unit.as_mut() {
-                    if let Some((code, seconds)) = core_ending(bytes) {
+                    if let Some((code, seconds)) = ending {
                         let mut writer = PieceWriter::new(out, to_far, |o, frame| {
                             to_client(o, frame)?;
                             rendered_cut(h);
@@ -1419,7 +1420,13 @@ impl Streaming {
                 }
                 Self::live_usage(live, out)?;
                 live.ended = true;
-                // Core owns transport close after the final messages and settlement.
+                // For a core-requested close the registered response needs a real
+                // producer END. Core retains the socket through delivery and settlement.
+                if live.committed
+                    && matches!(ending, Some(("server_draining" | "credential_revoked", _)))
+                {
+                    out.put(t::END, &[])?;
+                }
                 out.put(t::FINISH, &[])?;
             }
             // Request/token rate limits cannot represent money. Do not settle the turn or

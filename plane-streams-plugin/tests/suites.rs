@@ -460,6 +460,73 @@ fn core_ending_is_declared_by_the_admitted_streaming_plane() {
     assert!(plane.ending());
 }
 
+#[test]
+fn a_committed_session_ends_its_output_before_finishing_a_requested_close() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let port = harness
+        .open_plane("ending", SETTINGS)
+        .expect("open streaming");
+    for (reason, code) in [
+        (p::END_DRAINING, "server_draining"),
+        (p::END_REVOKED, "credential_revoked"),
+    ] {
+        let input = case(Door::Realtime, "/v1/realtime", &[], 101);
+        let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            dialect: "openai_realtime",
+            model: "voice",
+            base_path: "",
+            upstream: "voice",
+            provider: "{}",
+            params: &[],
+            admission: &[],
+        };
+        port.upstream(&mut session, &target, &mut |_| {})
+            .expect("attempt");
+        let mut head = Reply::new();
+        head.put_pod(tag::H_STATUS, &U32Rec { value: 101, _r: 0 })
+            .expect("status");
+        port.piece(
+            &mut session,
+            p::FROM_UPSTREAM,
+            0,
+            p::P_HEAD,
+            head.as_bytes(),
+            &mut |_| {},
+        )
+        .expect("committed upgrade");
+
+        let mut order = Vec::new();
+        let record = [reason.to_le_bytes(), 0u32.to_le_bytes()].concat();
+        port.piece(
+            &mut session,
+            p::FROM_CORE,
+            0,
+            p::P_ENDING,
+            &record,
+            &mut |item| match item {
+                PlaneOut::Msg { bytes, .. } => {
+                    let event: serde_json::Value =
+                        serde_json::from_slice(bytes).expect("Realtime event");
+                    assert_eq!(event["error"]["code"], code);
+                    order.push("error");
+                }
+                PlaneOut::End => order.push("end"),
+                PlaneOut::Finish => order.push("finish"),
+                _ => {}
+            },
+        )
+        .expect("session ending");
+        assert_eq!(order, ["error", "end", "finish"]);
+    }
+}
+
 /// Monetary notices are core observations, never synthetic vendor rate limits or turn ends.
 #[test]
 fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_once() {
