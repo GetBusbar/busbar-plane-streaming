@@ -80,6 +80,10 @@ pub(crate) use duplex::Duplex;
 mod caller;
 #[path = "gemini_live/render.rs"]
 mod far;
+// The translated pair's two readers, chosen here (the one entry to dialect policy) so the duplex
+// connects its caller and far ends only through the event IR.
+use gemini_live::read::down as far_reader;
+use openai_realtime::read::up as caller_reader;
 
 pub(crate) fn translated(door: Door, dialect: &str) -> bool {
     door == Door::Realtime && dialect == crate::provider::GEMINI_LIVE

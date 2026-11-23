@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Connect a caller reader and renderer to a far reader and renderer across the event IR.
-use super::{caller::Caller, far, gemini_live, negotiated::Negotiated, openai_realtime};
+use super::{caller::Caller, caller_reader, far, far_reader, negotiated::Negotiated};
 use crate::{
     codec::ir::{
         codec::{peek::base64_len, usage_floor, OpenAiRealtimeCodec},
@@ -264,7 +264,7 @@ impl Duplex {
             return true;
         }
         let arena = bumpalo::Bump::new();
-        let Some(e) = openai_realtime::read::up(bytes, &arena, self.input_format()) else {
+        let Some(e) = caller_reader(bytes, &arena, self.input_format()) else {
             return false;
         };
         if self.needs_configure() {
@@ -511,7 +511,7 @@ impl Duplex {
             return;
         }
         let arena = bumpalo::Bump::new();
-        let Some(frame) = gemini_live::read::down(bytes, &arena) else {
+        let Some(frame) = far_reader(bytes, &arena) else {
             let u = usage_floor(bytes.len(), "unreadable provider frame");
             self.usage(u);
             if self.phase != Phase::Ready {
