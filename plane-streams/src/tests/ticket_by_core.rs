@@ -77,7 +77,7 @@ fn the_mint_asks_core_to_issue_a_single_use_credential_for_the_sessions_member()
     );
     assert_eq!(
         nested[1].body,
-        reply::ticket_record(&locked, &provider_mint(&locked), &mint_target())
+        reply::ticket_record("voice-eu", &locked, &provider_mint(&locked), &mint_target())
             .expect("serializes")
             .as_slice(),
         "the record is the locked session, as the SDP door reads it back"
@@ -171,8 +171,8 @@ fn the_sdp_door_reads_the_issued_record_whatever_the_caller_presented() {
     let cfg = section();
     let mut locked = cfg.session.clone();
     locked.instructions = Some("issued for this call".to_owned());
-    let record =
-        reply::ticket_record(&locked, &provider_mint(&locked), &mint_target()).expect("serializes");
+    let record = reply::ticket_record("voice-eu", &locked, &provider_mint(&locked), &mint_target())
+        .expect("serializes");
     assert_eq!(session_base(&record, &cfg.session).expect("read").0, locked);
     assert_eq!(
         session_base(&[], &cfg.session).expect("read").0,
