@@ -204,6 +204,27 @@ fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
     assert!(speaks(Door::Mint, crate::provider::OPENAI_REALTIME));
 }
 
+#[test]
+fn native_formats_are_validated_for_the_selected_door() {
+    for format in [
+        AudioFormat::Pcm16,
+        AudioFormat::G711Ulaw,
+        AudioFormat::G711Alaw,
+    ] {
+        for (input, output) in [(Some(format), None), (None, Some(format))] {
+            let mut cfg = StreamsCfg::default();
+            cfg.session.input_audio_format = input;
+            cfg.session.output_audio_format = output;
+            assert!(admit_lock(Door::Realtime, &cfg, cfg.session.clone()).is_ok());
+            assert_eq!(
+                admit_lock(Door::Gemini, &cfg, cfg.session.clone()).is_ok(),
+                format == AudioFormat::Pcm16,
+                "input={input:?}, output={output:?}"
+            );
+        }
+    }
+}
+
 /// The telephony door's carrier is physically 8 kHz µ-law both ways: the lock asserts it whatever the
 /// section's session or a ticket's record says, and every door's session sits under the section's two
 /// ceilings with the attempt's wire model named.

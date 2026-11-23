@@ -100,7 +100,7 @@ fn started_bridge() -> TwilioBridge {
         "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1}},
         "streamSid": "MZ1"});
     assert!(matches!(
-        bridge.from_caller(start.to_string().as_bytes()),
+        bridge.read_caller(start.to_string().as_bytes()),
         CallerStep::Nothing
     ));
     assert!(bridge.started());
@@ -153,7 +153,7 @@ fn the_uplink_append_is_a_documented_client_event() {
     let openai = OpenAi::new();
     let mut bridge = started_bridge();
     let media = json!({"event": "media", "streamSid": "MZ1", "media": {"payload": "AQID"}});
-    let CallerStep::Append { frame, .. } = bridge.from_caller(media.to_string().as_bytes()) else {
+    let CallerStep::Append { frame, .. } = bridge.read_caller(media.to_string().as_bytes()) else {
         panic!("the started call's media is appended");
     };
     let frame = parsed(&frame.0);

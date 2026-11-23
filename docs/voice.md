@@ -95,7 +95,10 @@ server-side voice-activity detection, threshold `0.5`, 300 ms prefix padding, **
 `create_response: true`, `interrupt_response: true`. An explicit `turn_detection: null` disables VAD.
 `modalities` is `[audio]` or `[text]` (a realtime session answers in one). Gemini Live has no
 tool-choice policy field: omit `tool_choice` for a Gemini model (an explicit policy is refused rather
-than silently ignored).
+than silently ignored). Gemini accepts `pcm16` (24 kHz) as an explicit input or output
+format. With an input lock, each consumed audio blob must declare 24 kHz PCM. Without one,
+the plane admits 16 kHz and 24 kHz PCM. The output setting matches the native 24 kHz PCM
+stream, which the plane forwards without conversion. Gemini admission refuses G.711 formats.
 
 ```yaml
 public_url: https://gateway.example.com
