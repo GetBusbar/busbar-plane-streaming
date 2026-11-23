@@ -93,15 +93,17 @@ pub struct CapMember {
     pub key: &'static str,
     /// The key as written, then its colon.
     pub head: Vec<u8>,
+    /// The minimum numeric value.
+    pub floor: u64,
     /// The ceiling.
     pub ceiling: u64,
     /// The member is written at `ceiling` where the caller wrote none.
     pub when_absent: bool,
 }
 
-/// A numeric member a rule caps: written once, as the lower of the caller's own value and
-/// `ceiling`, and as `ceiling` where the caller wrote one that is not a whole number (`"inf"`) or
-/// one above it.
+/// A numeric member a rule clamps to `floor..=ceiling`. When the caller gives several
+/// values, the lowest whole number is used. A value that is not a whole number, such as
+/// `"inf"`, is treated as `ceiling`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cap {
     /// The objects, from the governed one down, the member sits in (`[]`: the governed object's
@@ -109,6 +111,8 @@ pub struct Cap {
     pub path: &'static [&'static str],
     /// The member's key.
     pub key: &'static str,
+    /// The minimum numeric value (at most `ceiling`).
+    pub floor: u64,
     /// The ceiling.
     pub ceiling: u64,
     /// Whether the member is written at `ceiling` where the caller wrote none; otherwise a frame
@@ -736,7 +740,7 @@ fn object(b: &[u8], open: usize, node: &Node, proto: bool, out: &mut Vec<u8>) ->
         if c.when_absent || written {
             sep(out, &mut first);
             out.extend_from_slice(&c.head);
-            write!(out, "{asked}").ok()?;
+            write!(out, "{}", asked.max(c.floor)).ok()?;
         }
     }
     out.push(b'}');

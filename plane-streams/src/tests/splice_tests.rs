@@ -185,6 +185,20 @@ fn a_callers_response_cap_below_the_ceiling_stands() {
     );
 }
 
+#[test]
+fn openai_caller_output_caps_are_raised_to_the_provider_minimum() {
+    let zero_response = br#"{"type":"response.create","response":{"max_output_tokens":0}}"#;
+    assert_eq!(asked(zero_response, 1000), 1);
+
+    let rule = OpenAiRealtimeCodec.configure_rule(&capped_session(1000));
+    let frame =
+        br#"{"type":"session.update","session":{"max_output_tokens":0,"max_response_output_tokens":0}}"#;
+    let out = splice(frame, &rule).expect("spliced");
+    let value: Value = serde_json::from_slice(&out).expect("json");
+    assert_eq!(value["session"]["max_output_tokens"], 1);
+    assert_eq!(value["session"]["max_response_output_tokens"], 1);
+}
+
 /// A response without an explicit cap uses the configured ceiling.
 #[test]
 fn a_response_naming_no_cap_asks_for_the_ceiling() {
@@ -264,6 +278,8 @@ fn a_gemini_callers_output_cap_is_the_lower_of_its_own_and_the_ceiling() {
         config(br#"{"setup":{"generationConfig":{"maxOutputTokens":200,"temperature":0.3}}}"#);
     assert_eq!(lower["maxOutputTokens"], 200, "{lower}");
     assert_eq!(lower["temperature"], 0.3, "{lower}");
+    let zero = config(br#"{"setup":{"generationConfig":{"maxOutputTokens":0}}}"#);
+    assert_eq!(zero["maxOutputTokens"], 0, "{zero}");
     let snake = config(br#"{"setup":{"generation_config":{"max_output_tokens":200}}}"#);
     assert_eq!(snake["maxOutputTokens"], 200, "{snake}");
     assert!(

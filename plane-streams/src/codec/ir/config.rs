@@ -24,6 +24,9 @@ pub enum MaxOutputTokens {
     Inf,
 }
 
+/// The smallest explicit output-token limit OpenAI Realtime accepts.
+const REALTIME_MIN_OUTPUT_TOKENS: u32 = 1;
+
 /// The most output tokens OpenAI Realtime's GA socket takes for one response (`1` to `4096`, or
 /// `"inf"`): a higher figure is refused there, with every other key of the update it rides in.
 pub(crate) const REALTIME_MAX_OUTPUT_TOKENS: u32 = 4096;
@@ -34,9 +37,9 @@ impl MaxOutputTokens {
     #[must_use]
     pub fn realtime(self) -> Self {
         match self {
-            MaxOutputTokens::Limit(n) => {
-                MaxOutputTokens::Limit(n.clamp(1, REALTIME_MAX_OUTPUT_TOKENS))
-            }
+            MaxOutputTokens::Limit(n) => MaxOutputTokens::Limit(
+                n.clamp(REALTIME_MIN_OUTPUT_TOKENS, REALTIME_MAX_OUTPUT_TOKENS),
+            ),
             MaxOutputTokens::Inf => MaxOutputTokens::Inf,
         }
     }
@@ -732,6 +735,7 @@ fn level(
         node.caps.push(CapMember {
             key: c.key,
             head: head(c.key),
+            floor: c.floor,
             ceiling: c.ceiling,
             when_absent: c.when_absent,
         });
@@ -789,12 +793,14 @@ pub(crate) fn realtime_configure_rule(locked: &SessionConfig) -> Rule {
                 Cap {
                     path: &[],
                     key: MAX_OUTPUT_TOKENS,
+                    floor: u64::from(REALTIME_MIN_OUTPUT_TOKENS),
                     ceiling,
                     when_absent: true,
                 },
                 Cap {
                     path: &[],
                     key: MAX_RESPONSE_OUTPUT_TOKENS,
+                    floor: u64::from(REALTIME_MIN_OUTPUT_TOKENS),
                     ceiling,
                     when_absent: false,
                 },
@@ -852,6 +858,7 @@ pub(crate) fn realtime_response_rule(locked: &SessionConfig) -> Rule {
             .map(|ceiling| Cap {
                 path: &[],
                 key: MAX_OUTPUT_TOKENS,
+                floor: u64::from(REALTIME_MIN_OUTPUT_TOKENS),
                 ceiling,
                 when_absent: true,
             })
@@ -901,6 +908,7 @@ pub(crate) fn gemini_configure_rule(locked: &SessionConfig) -> Rule {
             .map(|ceiling| Cap {
                 path: GENERATION_CONFIG_PATH,
                 key: MAX_OUTPUT_TOKENS_LIVE,
+                floor: 0,
                 ceiling,
                 when_absent: true,
             })
