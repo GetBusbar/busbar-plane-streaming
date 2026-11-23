@@ -133,6 +133,28 @@ fn the_locked_openai_session_update_is_a_documented_client_event() {
 }
 
 #[test]
+fn openai_server_vad_boundaries_survive_the_session_lock() {
+    let openai = OpenAi::new();
+    for (threshold, timeout) in [(0.0, 5_000), (1.0, 30_000)] {
+        let locked: SessionConfig = serde_json::from_value(json!({
+            "turn_detection": {"type": "server_vad", "threshold": threshold, "idle_timeout_ms": timeout}
+        })).expect("server VAD settings");
+        locked.validate_openai().expect("admissible server VAD");
+        let frame = parsed(
+            &OpenAiRealtimeCodec
+                .locked_frame(&locked)
+                .expect("locked session"),
+        );
+        let vad = &frame["session"]["audio"]["input"]["turn_detection"];
+        assert_eq!(vad["threshold"], threshold);
+        assert_eq!(vad["idle_timeout_ms"], timeout);
+        openai
+            .check(check::Side::Client, &frame)
+            .expect("GA session update");
+    }
+}
+
+#[test]
 fn the_session_ceiling_error_is_a_documented_server_event() {
     let openai = OpenAi::new();
     let frame = parsed(

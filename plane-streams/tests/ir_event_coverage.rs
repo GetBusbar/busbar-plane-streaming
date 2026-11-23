@@ -3,7 +3,7 @@
 
 //! Event inventory must track the pinned protocols, including explicitly native events.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 fn vendor(name: &str) -> String {
@@ -15,13 +15,13 @@ fn vendor(name: &str) -> String {
     .expect("the pinned vendor document exists")
 }
 
-fn inventory() -> BTreeSet<(String, String, String)> {
+fn inventory() -> BTreeMap<(String, String, String), String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ir/events.tsv");
     let source = std::fs::read_to_string(path).expect("the IR event inventory exists");
     let model =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ir/event.rs"))
             .expect("the shared IR event model exists");
-    let mut entries = BTreeSet::new();
+    let mut entries = BTreeMap::new();
 
     for line in source.lines().filter(|line| !line.starts_with('#')) {
         let fields: Vec<_> = line.split('\t').collect();
@@ -55,11 +55,53 @@ fn inventory() -> BTreeSet<(String, String, String)> {
             );
         }
         assert!(
-            entries.insert((fields[0].into(), fields[1].into(), fields[2].into())),
+            entries
+                .insert(
+                    (fields[0].into(), fields[1].into(), fields[2].into()),
+                    fields[3].into()
+                )
+                .is_none(),
             "duplicate event: {line}"
         );
     }
     entries
+}
+
+#[test]
+fn openai_inventory_names_the_fixture_and_response_boundary_variants() {
+    let entries = inventory();
+    let check = |direction: &str, wire: &str, variant: &str| {
+        let key = (
+            "openai_realtime".to_owned(),
+            direction.to_owned(),
+            wire.to_owned(),
+        );
+        assert_eq!(
+            entries.get(&key).map(String::as_str),
+            Some(variant),
+            "{direction} {wire}"
+        );
+    };
+    let flat: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/openai_ir_flat.json"))
+            .expect("flat event fixtures");
+    for case in flat.as_array().expect("fixture cases") {
+        check(
+            case["side"].as_str().expect("direction"),
+            case["event"]["type"].as_str().expect("wire event"),
+            case["variant"].as_str().expect("decoded variant"),
+        );
+    }
+    for (wire, variant) in [
+        ("error", "Error"),
+        ("response.created", "RespStart"),
+        ("response.output_item.added", "ItemAdded"),
+        ("response.output_item.done", "ItemDone"),
+        // The inventory describes response completion even while the typed reader is staged.
+        ("response.done", "RespDone"),
+    ] {
+        check("Down", wire, variant);
+    }
 }
 
 #[test]
@@ -95,7 +137,7 @@ fn openai_event_inventory_covers_every_vendored_client_and_server_event() {
         "vendor event discovery must find event types"
     );
     let actual = inventory()
-        .into_iter()
+        .into_keys()
         .filter(|(dialect, _, _)| dialect == "openai_realtime")
         .collect::<BTreeSet<_>>();
     assert_eq!(actual, expected, "each schema event needs an explicit modeled or Native entry; stale entries must be removed");
@@ -162,7 +204,7 @@ fn gemini_event_inventory_covers_the_vendored_live_message_fields() {
         }
     }
     let actual = inventory()
-        .into_iter()
+        .into_keys()
         .filter(|(dialect, _, _)| dialect == "gemini_live")
         .collect::<BTreeSet<_>>();
     assert_eq!(

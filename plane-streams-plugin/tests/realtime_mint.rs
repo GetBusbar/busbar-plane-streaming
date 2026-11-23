@@ -58,6 +58,7 @@ fn entitled(granted: u32) -> Reply {
 struct Output {
     forward: bool,
     issues: usize,
+    audits: Vec<(u32, String, String)>,
     record: Vec<u8>,
     ttl: u64,
     body: Vec<u8>,
@@ -72,6 +73,14 @@ impl Output {
     fn take(&mut self, out: PlaneOut<'_>) {
         match out {
             PlaneOut::Forward { .. } => self.forward = true,
+            PlaneOut::Audit {
+                verdict,
+                action,
+                resource,
+            } => {
+                self.audits
+                    .push((verdict, action.to_owned(), resource.to_owned()));
+            }
             PlaneOut::IssueForResource {
                 flags,
                 resource,
@@ -475,6 +484,14 @@ fn denied_grants_and_failed_provider_mints_issue_no_ticket() {
             assert_eq!(output.status, Some(502));
         } else {
             assert_eq!(output.status, Some(403));
+            assert_eq!(
+                output.audits,
+                [(
+                    p::AUDIT_REJECTED,
+                    "realtime_ticket.mint".to_owned(),
+                    "streams:voice".to_owned()
+                )]
+            );
         }
         assert_eq!(output.issues, 0);
         assert!(!String::from_utf8_lossy(&output.body).contains(PROVIDER_SECRET));
