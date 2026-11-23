@@ -378,6 +378,9 @@ fn audit_tagged_vad_union_does_not_keep_the_callers_other_variant_fields() {
     let locked = SessionConfig {
         turn_detection: Some(Some(crate::codec::ir::config::IrVad::SemanticVad {
             eagerness: crate::codec::ir::config::Eagerness::Auto,
+            create_response: true,
+            interrupt_response: true,
+            idle_timeout_ms: None,
         })),
         ..SessionConfig::default()
     };
@@ -388,4 +391,20 @@ fn audit_tagged_vad_union_does_not_keep_the_callers_other_variant_fields() {
     let vad = &value["session"]["audio"]["input"]["turn_detection"];
     assert_eq!(vad["type"], "semantic_vad");
     assert!(vad.get("threshold").is_none());
+}
+
+#[test]
+fn a_locked_a_law_output_format_is_told_as_audio_pcma() {
+    let locked = SessionConfig {
+        output_audio_format: Some(AudioFormat::G711Alaw),
+        ..SessionConfig::default()
+    };
+    let rule = OpenAiRealtimeCodec.response_rule(&locked).unwrap();
+    let frame = br#"{"type":"response.create","response":{}}"#;
+    let out = splice(frame, &rule).unwrap();
+    let value: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        value["response"]["audio"]["output"]["format"]["type"],
+        "audio/pcma"
+    );
 }

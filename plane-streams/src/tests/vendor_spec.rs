@@ -58,6 +58,7 @@ fn locked_sessions() -> Vec<SessionConfig> {
                 silence_duration_ms: 500,
                 create_response: true,
                 interrupt_response: true,
+                idle_timeout_ms: None,
             })),
             tools: vec![tool.clone()],
             tool_choice: Some(json!("auto")),
@@ -71,6 +72,9 @@ fn locked_sessions() -> Vec<SessionConfig> {
             output_audio_format: Some(AudioFormat::Pcm16),
             turn_detection: Some(Some(IrVad::SemanticVad {
                 eagerness: Eagerness::Auto,
+                create_response: true,
+                interrupt_response: true,
+                idle_timeout_ms: None,
             })),
             tools: vec![tool],
             max_output_tokens: Some(MaxOutputTokens::Inf),

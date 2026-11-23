@@ -14,6 +14,8 @@ pub enum AudioFormat {
     Pcm16,
     /// G.711 µ-law, 8 kHz, mono — the telephony format (`g711_ulaw`).
     G711Ulaw,
+    /// G.711 A-law, 8 kHz, mono — the other telephony format (`g711_alaw`, GA `audio/pcma`).
+    G711Alaw,
     /// Signed 16-bit little-endian PCM, 16 kHz, mono — the rate Gemini Live requires on its uplink
     /// (`audio/pcm;rate=16000`). No Realtime dialect names it, so no session config negotiates it:
     /// it is the format a frame's own wire states, and uplink audio is metered at it.
@@ -21,34 +23,39 @@ pub enum AudioFormat {
 }
 
 impl AudioFormat {
-    /// The dialect wire token for this format (`pcm16` / `g711_ulaw`).
+    /// The dialect wire token for this format (`pcm16` / `g711_ulaw` / `g711_alaw`).
     #[must_use]
     pub fn wire_name(self) -> &'static str {
         match self {
             AudioFormat::Pcm16 => "pcm16",
             AudioFormat::G711Ulaw => "g711_ulaw",
+            AudioFormat::G711Alaw => "g711_alaw",
 
             AudioFormat::Pcm16At16k => "pcm16_16khz",
         }
     }
 
-    /// Parse a dialect wire token into a format, or `None` for an unrecognized one. `g711_alaw` is not supported.
+    /// Parse a dialect wire token into a format, or `None` for an unrecognized one.
     #[must_use]
     pub fn from_wire(s: &str) -> Option<Self> {
         match s {
             "pcm16" => Some(AudioFormat::Pcm16),
             "g711_ulaw" => Some(AudioFormat::G711Ulaw),
+            "g711_alaw" => Some(AudioFormat::G711Alaw),
             "pcm16_16khz" => Some(AudioFormat::Pcm16At16k),
             _ => None,
         }
     }
 
-    /// Whether this format can be negotiated in a session config: `pcm16` and `g711_ulaw` are
+    /// Whether this format can be negotiated in a session config: `pcm16`, `g711_ulaw` and `g711_alaw` are
     /// the formats a session may name; `Pcm16At16k` is a frame-level format only (the Gemini Live
     /// uplink), never a session-config value.
     #[must_use]
     pub const fn session_negotiable(self) -> bool {
-        matches!(self, AudioFormat::Pcm16 | AudioFormat::G711Ulaw)
+        matches!(
+            self,
+            AudioFormat::Pcm16 | AudioFormat::G711Ulaw | AudioFormat::G711Alaw
+        )
     }
 
     /// Bytes of audio per millisecond of playback. pcm16 = 24 samples/ms × 2 bytes = 48; g711 µ-law = 8 bytes/ms; Gemini 16 kHz PCM = 32 bytes/ms.
@@ -57,7 +64,7 @@ impl AudioFormat {
         match self {
             AudioFormat::Pcm16 => 48,
 
-            AudioFormat::G711Ulaw => 8,
+            AudioFormat::G711Ulaw | AudioFormat::G711Alaw => 8,
 
             AudioFormat::Pcm16At16k => 32,
         }
