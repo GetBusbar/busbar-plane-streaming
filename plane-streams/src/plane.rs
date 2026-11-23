@@ -1024,7 +1024,7 @@ impl Streaming {
         req: &p::PlaneReq<'_>,
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
-        let mut locked = admit_lock(door, &self.cfg, self.cfg.session.clone())?;
+        // Resolve ownership before reading the sideband's session settings.
         let attach = if door == Door::Sideband {
             let call = sideband_call_id(req.path.get())
                 .ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
@@ -1039,6 +1039,7 @@ impl Streaming {
         } else {
             None
         };
+        let mut locked = admit_lock(door, &self.cfg, self.cfg.session.clone())?;
         locked.output_transcription = req.flags & RQ_OUTPUT != 0;
         // FORWARD: core picks the member and calls `upstream`. The upgrade route's commit, RESPOND(101),
         // is the answer to the far end's acceptance (the attempt rule): a request answer never carries

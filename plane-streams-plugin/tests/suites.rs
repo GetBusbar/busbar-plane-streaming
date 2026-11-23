@@ -126,21 +126,21 @@ fn sdp_without_an_output_gate_still_opens_media() {
     }
 }
 
+const INVALID_OPENAI_VAD_SETTINGS: &[u8] = br#"{"models":{"realtime":{"provider":"rt"}},"session":{
+    "model":"realtime","turn_detection":{"type":"semantic_vad","idle_timeout_ms":5000}}}"#;
+
 #[test]
-fn invalid_openai_vad_is_refused_at_admission_on_all_openai_doors() {
+fn invalid_openai_vad_is_refused_at_admission() {
     use busbar_plugin_abi::fail::refused::R_CONFIG;
     use busbar_plugin_test::PortError;
 
     let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit the streaming plane");
-    let settings = br#"{"models":{"realtime":{"provider":"rt"}},"session":{
-        "model":"realtime","turn_detection":{"type":"semantic_vad","idle_timeout_ms":5000}}}"#;
     let port = harness
-        .open_plane("vad", settings)
+        .open_plane("vad", INVALID_OPENAI_VAD_SETTINGS)
         .expect("read neutral settings");
     for (door, path) in [
         (Door::Mint, "/v1/realtime/client_secrets"),
         (Door::Sdp, "/v1/realtime/calls"),
-        (Door::Sideband, "/v1/realtime/sideband/rtc_unknown"),
         (Door::Twilio, "/twilio/rtc_a"),
         (Door::Realtime, "/v1/realtime"),
     ] {
@@ -161,6 +161,116 @@ fn invalid_openai_vad_is_refused_at_admission_on_all_openai_doors() {
         .request(&input.req, b"", &mut |_| {})
         .expect("Gemini admission still accepts the neutral settings");
     port.end(session, &mut |_| {}).expect("end Gemini session");
+}
+
+#[test]
+fn sideband_checks_call_ownership_before_openai_vad_settings() {
+    use busbar_plugin_abi::fail::refused::{R_CONFIG, R_NOT_FOUND};
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, PortError, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit the streaming plane");
+    let port = harness
+        .open_plane("sideband-vad", INVALID_OPENAI_VAD_SETTINGS)
+        .expect("read neutral settings");
+
+    // Place an owned call with valid settings recovered from a ticket.
+    let record = serde_json::to_vec(&serde_json::json!({
+        "version": 2,
+        "locked": {"turn_detection": {"type": "server_vad"}},
+        "provider_secret": "ek_fixture",
+        "expires_at": u64::MAX,
+        "target": {"provider": "rt", "upstream": "rt-upstream", "base_path": ""}
+    }))
+    .unwrap();
+    let mut input = case(Door::Sdp, "/v1/realtime/calls", &[], 201);
+    input.req.ticket_record = &record;
+    let mut call = port
+        .request(&input.req, b"v=0\r\n", &mut |_| {})
+        .expect("place the call using the ticket lock");
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        1,
+        p::P_RENDEZVOUS,
+        b"v=0\r\n",
+        &mut |_| {},
+    )
+    .expect("client leg");
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        dialect: "openai_realtime",
+        model: "gpt-realtime",
+        base_path: "",
+        upstream: "rt-upstream",
+        provider: "rt",
+        params: &[],
+        admission: &[],
+    };
+    port.upstream(&mut call, &target, &mut |_| {})
+        .expect("provider leg");
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        0,
+        p::P_RENDEZVOUS,
+        b"v=0\r\n",
+        &mut |_| {},
+    )
+    .expect("provider offer");
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
+        .unwrap();
+    head.put_pair(gt::PAIR, "location", b"/v1/realtime/calls/rtc_provider")
+        .unwrap();
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        1,
+        p::P_HEAD,
+        head.as_bytes(),
+        &mut |_| {},
+    )
+    .expect("provider answer head");
+    let mut location = String::new();
+    port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, &[], &mut |out| {
+        if let PlaneOut::Header("location", value) = out {
+            location = std::str::from_utf8(value).unwrap().to_owned();
+        }
+    })
+    .expect("provider call accepted");
+    let call_id = location
+        .strip_prefix("/v1/realtime/calls/")
+        .expect("local call id");
+    let known = format!("/v1/realtime/sideband/{call_id}");
+    let mut other = Reply::new();
+    other.put_text(gt::ID_SUBJECT, "bob").unwrap();
+
+    for (path, identity, expected) in [
+        ("/v1/realtime/sideband/rtc_unknown", SUBJECT, R_NOT_FOUND),
+        (known.as_str(), other.as_bytes(), R_NOT_FOUND),
+        (known.as_str(), SUBJECT, R_CONFIG),
+    ] {
+        let mut input = case(Door::Sideband, path, &[], 404);
+        input.req.identity = identity;
+        let mut intents = 0;
+        match port.request(&input.req, b"", &mut |_| intents += 1) {
+            Err(PortError::Refused { code, text, .. }) => {
+                assert_eq!(code, expected);
+                if expected == R_NOT_FOUND {
+                    assert_eq!(text.as_ref(), "no such realtime call for this caller");
+                } else {
+                    assert!(text.contains("streams.session.turn_detection.idle_timeout_ms"));
+                }
+            }
+            _ => panic!("sideband request must be refused"),
+        }
+        assert_eq!(intents, 0);
+    }
+
+    port.end(call, &mut |_| {}).expect("end the SDP call");
 }
 
 /// The doors the plane declares answer as they did: the three socket doors that need no brokered call
