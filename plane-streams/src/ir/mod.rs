@@ -4,6 +4,7 @@
 //! The plane's IR layer (STREAMS-P3-DESIGN.md s2): what every dialect reads into and writes from,
 //! and its translation rules. Dialect readers and writers import it; core never does.
 
+pub(crate) mod bridge;
 pub mod event;
 pub use crate::dialect::{gemini_live, openai_realtime};
 
@@ -25,3 +26,6 @@ pub use crate::dialect::{gemini_live, openai_realtime};
 )]
 pub(crate) mod pcm;
 pub mod seam;
+
+pub(crate) use crate::codec::ir::codec::peek::{base64_len, Lite};
+pub(crate) use crate::spans::scan;

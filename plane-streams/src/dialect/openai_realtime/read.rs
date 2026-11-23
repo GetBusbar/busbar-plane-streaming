@@ -16,6 +16,112 @@ pub fn up<'f>(
     let value = arena.alloc(Lite::read_in(frame, arena)?);
     let kind = string(value, "type")?;
     let (event, modeled): (Up<'f>, &[&str]) = match kind {
+        "response.create" => {
+            let mut response = ResponseCreate {
+                out_of_band: false,
+                overrides: None,
+                input: None,
+                metadata: Field::Absent,
+            };
+            if let Some(body) = value.only("response").ok()? {
+                let mut span = None;
+                members(frame, value, |name, _, raw| {
+                    if name == "response" {
+                        span = Some(raw)
+                    }
+                    Some(())
+                })?;
+                members(span?, body, |name, field, raw| {
+                    match name {
+                        "conversation" => response.out_of_band |= text(field) == Some("none"),
+                        "input" => response.out_of_band = true,
+                        "metadata" => response.metadata = supplied(field, || Some(RawJson(raw)))?,
+                        _ => response.overrides = Some(SessionPatch::default()),
+                    }
+                    Some(())
+                })?;
+            }
+            (Up::Respond(response), &["response"])
+        }
+        "conversation.item.create" => {
+            let item = value.only("item").ok()??;
+            let previous_id = match value.only("previous_item_id").ok()? {
+                None => Field::Absent,
+                Some(field) => supplied(field, || text(field))?,
+            };
+            let mut parts = ArenaVec::new_in(arena);
+            match string(item, "type")? {
+                "function_call_output" => {
+                    let result = ToolResult {
+                        call_id: string(item, "call_id")?,
+                        name: None,
+                        output: Some(string(item, "output")?),
+                        structured_output: None,
+                    };
+                    if matches!(previous_id, Field::Absent) {
+                        return envelope(
+                            frame,
+                            arena,
+                            value,
+                            Up::ToolResult(result),
+                            &["item"],
+                            false,
+                        );
+                    }
+                    parts.push(Part::ToolResult(result));
+                }
+                "function_call" => parts.push(Part::ToolCall(ToolCall {
+                    call_id: string(item, "call_id"),
+                    name: Some(string(item, "name")?),
+                    arguments: Some(string(item, "arguments")?),
+                    structured_arguments: None,
+                    done: true,
+                })),
+                "message" => {
+                    let Lite::Arr(content) = item.only("content").ok()?? else {
+                        return None;
+                    };
+                    for part in *content {
+                        let kind = string(part, "type")?;
+                        parts.push(match kind {
+                            "input_text" | "output_text" | "text" => Part::Text {
+                                text: string(part, "text")?,
+                                kind,
+                            },
+                            "input_audio" => Part::Audio {
+                                chunk: Chunk {
+                                    format,
+                                    payload: Payload::Base64(string(part, "audio")?),
+                                },
+                                transcript: string(part, "transcript"),
+                            },
+                            "input_image" => {
+                                let uri = string(part, "image_url")?;
+                                let inline = uri
+                                    .strip_prefix("data:")
+                                    .and_then(|v| v.split_once(";base64,"));
+                                Part::Media(Blob {
+                                    mime_type: inline.map_or("", |m| m.0),
+                                    payload: inline.map(|m| Payload::Base64(m.1)),
+                                    uri: Some(uri),
+                                })
+                            }
+                            _ => return None,
+                        });
+                    }
+                }
+                _ => return None,
+            }
+            (
+                Up::Item(Item {
+                    id: optional_string(item, "id")?,
+                    role: optional_string(item, "role")?,
+                    parts: parts.into_bump_slice(),
+                    previous_id,
+                }),
+                &["item", "previous_item_id"],
+            )
+        }
         "session.update" => return session_event(frame, arena, value, Up::Configure),
         "input_audio_buffer.append" => (
             Up::Audio(Chunk {
@@ -97,7 +203,7 @@ pub fn down<'f>(
             &["item"],
         ),
         "response.output_text.delta" | "response.output_text.done" => text_or_call(value, kind)?,
-        "response.output_audio.delta" => (
+        "response.output_audio.delta" | "response.audio.delta" => (
             Down::AudioDelta {
                 position,
                 chunk: Chunk {

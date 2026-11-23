@@ -27,7 +27,7 @@ struct Row {
     /// The verified subject whose offer created the call.
     owner: String,
     /// The provider's call id, once the provider's answer to busbar's call named it.
-    upstream: Option<String>,
+    upstream: Option<(String, String)>,
     /// The monotonic reading (milliseconds) when the call was recorded.
     recorded: u64,
 }
@@ -91,15 +91,15 @@ impl Calls {
     }
 
     /// The provider named busbar's call `call` `upstream`.
-    pub fn named(&mut self, call: &str, upstream: &str) {
+    pub fn named(&mut self, call: &str, upstream: &str, entry: &str) {
         if let Some(row) = self.rows.get_mut(call) {
-            row.upstream = Some(crate::cold::owned(upstream));
+            row.upstream = Some((crate::cold::owned(upstream), crate::cold::owned(entry)));
         }
     }
 
     /// The provider's call busbar's call `call` resolves to, when `call` is live at `now_ms` and
     /// `subject`'s.
-    pub fn attach(&mut self, call: &str, subject: &str, now_ms: u64) -> Option<String> {
+    pub fn attach(&mut self, call: &str, subject: &str, now_ms: u64) -> Option<(String, String)> {
         let live = self
             .rows
             .get(call)

@@ -10,7 +10,7 @@
 //! ([`reply`]), the calls busbar brokered ([`calls`]), and one live session as the driver serves it
 //! (`session_unit` over the frame pump `session_pump`). The meter's reads of each dialect (OpenAI
 //! Realtime, Gemini Live) and the session config they lock are this crate's own `codec` module; the
-//! Twilio Media Streams envelope is [`codec::topology::twilio`]. No wire format is written twice.
+//! Twilio Media Streams envelope is [`dialect::twilio_media_streams`].
 //!
 //! ## What this crate is not
 //!
@@ -39,7 +39,7 @@ pub mod calls;
 #[allow(missing_docs)]
 mod codec;
 mod config;
-mod dialect;
+pub mod dialect;
 mod log_bridge;
 // Once-per-failure, -refusal or -open allocations: the sanctioned cold module, unmarked.
 mod cold;
@@ -87,6 +87,7 @@ mod playback;
 mod provider;
 pub mod reply;
 mod route_record;
+mod selection;
 // busbar:request-path
 #[cfg_attr(
     not(test),
