@@ -7,6 +7,7 @@ use super::*;
 use crate::codec::ir::codec::{OpenAiRealtimeCodec, WireEvent};
 use crate::codec::ir::media::AudioFormat;
 use crate::session::class_counts;
+use bytes::Bytes;
 
 impl<C> SessionUnit<C> {
     /// `true` once the session has ended.
