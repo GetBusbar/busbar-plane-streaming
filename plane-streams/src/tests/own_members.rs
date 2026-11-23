@@ -56,7 +56,7 @@ fn a_model_present_only_under_pools_models_is_refused_naming_streams_models() {
     }
 }
 
-/// The describe lists exactly two dialect words (D_DIALECT: the upstream dialects, each a word a
+/// The describe lists exactly two protocol words (D_PROVIDER_PROTOCOL: the upstream dialects, each a word a
 /// provider entry states as its `protocol`): the two realtime far-end words. The telephony caller
 /// word is an ingress dialect, never dialled, so it is no provider word and core refuses an entry
 /// stating it. The model plane's `openai` and `gemini` are not claimed, and every outbound
