@@ -182,6 +182,13 @@ fn run(args: &[String]) -> Result<(), String> {
         .ok_or("scenario has no dialect")?
         .to_owned();
 
+    let steps = scenario["steps"]
+        .as_array()
+        .ok_or("scenario has no steps")?;
+    if dialect == "openai" && steps.iter().any(|step| step.get("silence_ms").is_some()) {
+        return Err("silence_ms requires the Gemini audio input envelope".to_owned());
+    }
+
     let (url, header, value, setup) = match dialect.as_str() {
         "gemini" => {
             let model_env = match arg(args, "--family").as_deref() {
@@ -242,10 +249,7 @@ fn run(args: &[String]) -> Result<(), String> {
         cap.send(json!({ "setup": setup }))?;
     }
 
-    for step in scenario["steps"]
-        .as_array()
-        .ok_or("scenario has no steps")?
-    {
+    for step in steps {
         if let Some(frame) = step.get("send") {
             cap.send(frame.clone())?;
         } else if let Some(ms) = step.get("silence_ms").and_then(Value::as_u64) {

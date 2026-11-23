@@ -11,7 +11,7 @@ fails without them (nothing skips and reports success). No key is ever printed o
 
 ## Scenarios (`scenarios/<dialect>/<name>.json`)
 `{scenario, dialect, about, setup (gemini only; the capture adds model), steps[]}`; a step is exactly one of `send`
-(frame; the string `"$tool_call_id"` becomes the last call id seen), `silence_ms`, `wait_ms`,
+(frame; the string `"$tool_call_id"` becomes the last call id seen), `silence_ms` (Gemini 16 kHz PCM), `wait_ms`,
 `wait_for` + `timeout_ms` (an OpenAI `type`, or a dotted path in a Gemini frame).
 Gemini: `tools`, `cancel`, `greet-first`, `barge-in`, run once per family (2.5 and 3).
 OpenAI GA through busbar: `tools`, `barge-in`. For `tools`, configure the target streaming
