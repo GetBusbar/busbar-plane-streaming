@@ -1178,32 +1178,20 @@ impl Streaming {
         }
         match from {
             p::FROM_CORE if flags & p::P_ENDING != 0 => {
-                if let Some((code, seconds)) = core_ending(bytes) {
-                    let near = call.client_stream;
-                    let mut writer = PieceWriter::new(
+                Self::finish_call(h, call, core_ending(bytes), out)?;
+            }
+            p::FROM_CORE if flags & p::P_TIMER != 0 && call.accepted => {
+                if let Some(secs) = self.cfg.session_max_secs {
+                    Self::finish_call(
+                        h,
+                        call,
+                        Some((
+                            crate::session_pump::SESSION_CEILING_REASON,
+                            u64::from(secs.get()),
+                        )),
                         out,
-                        |_, _| Ok(()),
-                        |o, frame| match near {
-                            Some(stream) => {
-                                on_exchange(o, CLIENT_EXCHANGE, stream, frame)?;
-                                rendered_cut(h);
-                                Ok(())
-                            }
-                            None => Ok(()),
-                        },
-                    );
-                    each!(&mut call.unit, |u| u.close_with_reason_into(
-                        code,
-                        seconds,
-                        &mut writer
-                    ));
-                    writer.result?;
-                } else {
-                    each!(&mut call.unit, |u| u.end_session());
+                    )?;
                 }
-                Self::call_usage(call, out)?;
-                call.ended = true;
-                out.put(t::FINISH, &[])?;
             }
             // No vendor dialect defines a monetary warning event. Core already owns the
             // once-crossing observations; leave the unsettled turn and its usage untouched.
@@ -1271,7 +1259,7 @@ impl Streaming {
                     call.status = 0;
                 }
                 if flags & (p::P_END | p::P_ERROR) != 0 {
-                    Self::call_placed(call, out)?;
+                    self.call_placed(h, call, out)?;
                 }
             }
             p::FROM_CLIENT if exchange == CLIENT_EXCHANGE => {
@@ -1326,8 +1314,44 @@ impl Streaming {
         Ok(())
     }
 
+    /// Settle the call and let core close the transports after any final browser frame.
+    fn finish_call(
+        h: &Host,
+        call: &mut Call,
+        reason: Option<(&str, u64)>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if let Some((code, seconds)) = reason {
+            let near = call.client_stream;
+            let mut writer = PieceWriter::new(
+                out,
+                |_, _| Ok(()),
+                |o, frame| match near {
+                    Some(stream) => {
+                        on_exchange(o, CLIENT_EXCHANGE, stream, frame)?;
+                        rendered_cut(h);
+                        Ok(())
+                    }
+                    None => Ok(()),
+                },
+            );
+            each!(&mut call.unit, |u| u.close_with_reason_into(
+                code,
+                seconds,
+                &mut writer
+            ));
+            writer.result?;
+        } else {
+            each!(&mut call.unit, |u| u.end_session());
+        }
+        Self::call_usage(call, out)?;
+        call.ended = true;
+        out.put(t::FINISH, &[])?;
+        Ok(())
+    }
+
     /// The provider's answer to busbar's call is whole: the browser is answered, or told why not.
-    fn call_placed(call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn call_placed(&self, h: &Host, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         if call.answered {
             return Ok(());
         }
@@ -1371,6 +1395,7 @@ impl Streaming {
         )?;
         out.put(t::BODY, answer.as_bytes())?;
         out.put(t::END, &[])?;
+        self.schedule_session_ceiling(h, out)?;
         Self::call_usage(call, out)?;
         Ok(())
     }
@@ -1382,6 +1407,20 @@ impl Streaming {
             accepted: call.accepted,
         };
         usage(out, &mut call.told, now)
+    }
+
+    /// Ask core to wake an accepted session at its configured monotonic deadline.
+    fn schedule_session_ceiling(&self, h: &Host, out: &mut Out<'_>) -> Result<(), Full> {
+        if let Some(secs) = self.cfg.session_max_secs {
+            let duration_ns = u64::from(secs.get()).saturating_mul(1_000_000_000);
+            out.put_pod(
+                t::WAKE_AT,
+                &p::WakeAt {
+                    mono_ns: h.mono_ns().saturating_add(duration_ns),
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// A socket door's piece.
@@ -1500,16 +1539,7 @@ impl Streaming {
                         each!(unit, |u| u.owe_lock());
                     }
                 }
-                if let Some(secs) = self.cfg.session_max_secs {
-                    out.put_pod(
-                        t::WAKE_AT,
-                        &p::WakeAt {
-                            mono_ns: h.mono_ns().saturating_add(
-                                u64::from(secs.get()).saturating_mul(1_000_000_000),
-                            ),
-                        },
-                    )?;
-                }
+                self.schedule_session_ceiling(h, out)?;
                 Self::live_usage(live, out)?;
             }
             p::FROM_UPSTREAM if message => {
