@@ -39,8 +39,10 @@ struct MintAsk {
 /// # Errors
 /// The reason the mint refuses the body.
 pub fn mint_ttl(body: &[u8], locked: &SessionConfig) -> Result<u64, &'static str> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(TTL_SECS);
+    match body.trim_ascii_start().first().copied() {
+        None => return Ok(TTL_SECS),
+        Some(b'{') => {}
+        Some(_) => return Err(MINT_BODY_UNREAD_TEXT),
     }
     let ask: MintAsk = serde_json::from_slice(body).map_err(|_| MINT_BODY_UNREAD_TEXT)?;
     if let Some(session) = &ask.session {

@@ -304,6 +304,7 @@ fn the_mint_honours_its_bodys_lifetime_under_the_ceiling() {
     );
     for body in [
         " \r\n",
+        " \r\n{}",
         r#"{"expires_after":{}}"#,
         r#"{"expires_after":{"anchor":"created_at"}}"#,
         r#"{"expires_after":{"extra":42}}"#,
@@ -312,6 +313,8 @@ fn the_mint_honours_its_bodys_lifetime_under_the_ceiling() {
     }
     assert_eq!(ttl(r#"{"expires_after":{"seconds":10}}"#), Ok(10));
     for body in [
+        "[]",
+        r#"[{"seconds":10},null]"#,
         r#"{"expires_after":null}"#,
         r#"{"expires_after":[]}"#,
         r#"{"expires_after":{"seconds":null}}"#,
