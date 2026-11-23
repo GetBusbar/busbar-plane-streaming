@@ -150,3 +150,259 @@ fn setup_refusal_limit_and_overflow_end_in_caller_dialect_once() {
         "bridge_queue_overflow"
     );
 }
+
+fn rows(p: &Plan) -> usize {
+    busbar_plugin_abi::records::Records::new(&p.audit).count()
+}
+fn kinds(p: &Plan) -> Vec<String> {
+    frames(p, true)
+        .iter()
+        .filter_map(|e| e["type"].as_str().map(String::from))
+        .collect()
+}
+
+// s4.3 drop rows: each caller event the Live API has no peer for is dropped with 7110 and exactly
+// one degraded row per session and path, nothing reaches the member, and no error is invented.
+#[test]
+fn each_unrepresentable_caller_event_is_dropped_once_without_an_error() {
+    for event in [
+        json!({"type":"input_audio_buffer.clear"}),
+        json!({"type":"conversation.item.truncate","item_id":"i","content_index":0,"audio_end_ms":10}),
+        json!({"type":"output_audio_buffer.clear"}),
+        json!({"type":"session.close"}),
+        json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"never_asked","output":"{}"}}),
+        json!({"type":"session.update","session":{"type":"realtime","instructions":"later"}}),
+    ] {
+        let mut u = bridge();
+        ready(&mut u);
+        for i in 0..2 {
+            let p = send(&mut u, true, event.clone());
+            assert!(
+                p.to_far_end.is_empty(),
+                "{event}: nothing reaches the member"
+            );
+            assert!(!kinds(&p).iter().any(|k| k == "error"), "{event}: no error");
+            assert_eq!(
+                rows(&p),
+                usize::from(i == 0),
+                "{event}: one row per session"
+            );
+            assert!(!p.end, "{event}: the session continues");
+        }
+    }
+}
+
+// s4.3 map rows: the caller's input, items, tool results and turn ends become Live messages.
+#[test]
+fn caller_events_map_to_live_messages() {
+    let mut u = bridge();
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}),
+    );
+    assert_eq!(
+        frames(&p, false),
+        [
+            json!({"clientContent":{"turns":[{"role":"user","parts":[{"text":"hi"}]}],"turnComplete":true}})
+        ]
+    );
+    assert_eq!(
+        kinds(&p),
+        ["conversation.item.added", "conversation.item.done"]
+    );
+    assert_eq!(rows(&p), 0);
+
+    let p = send(&mut u, true, json!({"type":"input_audio_buffer.commit"}));
+    assert_eq!(
+        frames(&p, false),
+        [json!({"realtimeInput":{"audioStreamEnd":true}})]
+    );
+
+    let p = send(
+        &mut u,
+        false,
+        json!({"toolCall":{"functionCalls":[{"id":"c1","name":"weather","args":{"city":"Paris"}}]}}),
+    );
+    let out = frames(&p, true);
+    let done = out
+        .iter()
+        .find(|e| e["type"] == "response.function_call_arguments.done")
+        .expect("the call is synthesized");
+    assert_eq!(done["call_id"], "c1");
+    assert_eq!(done["name"], "weather");
+    assert_eq!(
+        kinds(&p).iter().filter(|k| *k == "response.done").count(),
+        1,
+        "a toolCall ends the synthesized response"
+    );
+
+    let output = json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"c1","output":"{\"temp_c\":18}"}});
+    let p = send(&mut u, true, output.clone());
+    assert_eq!(
+        frames(&p, false),
+        [
+            json!({"toolResponse":{"functionResponses":[{"id":"c1","name":"weather","response":{"temp_c":18}}]}})
+        ]
+    );
+    let p = send(&mut u, true, output);
+    assert!(p.to_far_end.is_empty(), "a call is answered once");
+    assert_eq!(rows(&p), 1);
+}
+
+// s4.3 synth rows: Live output becomes one well-formed OpenAI response, a barge-in cancels it and
+// opens the caller's speech, and Live-only output is a response-direction drop.
+#[test]
+fn far_events_synthesize_openai_events_and_drop_what_has_no_peer() {
+    let mut u = bridge();
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        false,
+        json!({"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAAAAAA"}}]}}}),
+    );
+    assert_eq!(
+        kinds(&p),
+        [
+            "response.created",
+            "conversation.item.added",
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_audio.delta",
+        ]
+    );
+    let p = send(
+        &mut u,
+        false,
+        json!({"serverContent":{"outputTranscription":{"text":"hello"}}}),
+    );
+    assert_eq!(kinds(&p), ["response.output_audio_transcript.delta"]);
+    let p = send(&mut u, false, json!({"serverContent":{"interrupted":true}}));
+    let k = kinds(&p);
+    assert_eq!(k.iter().filter(|k| *k == "response.done").count(), 1);
+    assert_eq!(
+        k.last().map(String::as_str),
+        Some("input_audio_buffer.speech_started")
+    );
+    let cancelled = frames(&p, true)
+        .into_iter()
+        .find(|e| e["type"] == "response.done")
+        .unwrap();
+    assert_eq!(cancelled["response"]["status"], "cancelled");
+    assert_eq!(
+        cancelled["response"]["status_details"]["reason"],
+        "turn_detected"
+    );
+    // Every synthesized event carries an event_id, and each output item opened is closed.
+    let all = frames(&p, true);
+    assert!(all.iter().all(|e| e["event_id"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("evt_bb"))));
+
+    for (event, label) in [
+        (
+            json!({"serverContent":{"outputTranscription":{"text":"stray"}}}),
+            "a transcript with no response",
+        ),
+        (
+            json!({"serverContent":{"groundingMetadata":{"webSearchQueries":["q"]}}}),
+            "grounding metadata",
+        ),
+        (
+            json!({"sessionResumptionUpdate":{"newHandle":"h","resumable":true}}),
+            "a resumption handle",
+        ),
+    ] {
+        let p = send(&mut u, false, event.clone());
+        assert_eq!(rows(&p), 1, "{label}: one response row");
+        assert!(
+            kinds(&p).is_empty(),
+            "{label}: nothing invented for the caller"
+        );
+        assert_eq!(
+            rows(&send(&mut u, false, event)),
+            0,
+            "{label}: once per session"
+        );
+    }
+}
+
+// Invariant: exactly one response.done per response.created, whatever ends the response.
+#[test]
+fn every_response_created_is_closed_by_exactly_one_response_done() {
+    let model = json!({"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"hi"}]}}});
+    for end in [
+        json!({"serverContent":{"turnComplete":true}}),
+        json!({"serverContent":{"interrupted":true}}),
+        json!({"toolCall":{"functionCalls":[{"id":"c","name":"f","args":{}}]}}),
+    ] {
+        let mut u = bridge();
+        ready(&mut u);
+        let mut all = Vec::new();
+        for event in [model.clone(), end.clone(), model.clone(), end.clone()] {
+            all.extend(kinds(&send(&mut u, false, event)));
+        }
+        let created = all.iter().filter(|k| *k == "response.created").count();
+        let done = all.iter().filter(|k| *k == "response.done").count();
+        assert_eq!(created, 2, "{end}");
+        assert_eq!(done, created, "{end}");
+        let opened = all
+            .iter()
+            .filter(|k| *k == "response.output_item.added")
+            .count();
+        let closed = all
+            .iter()
+            .filter(|k| *k == "response.output_item.done")
+            .count();
+        assert_eq!(opened, closed, "{end}");
+    }
+}
+
+// The configure trigger: a bare response.create configures once and is held; a caller
+// session.update before configure is merged into the setup rather than dropped.
+#[test]
+fn the_first_update_configures_with_the_callers_settings() {
+    let mut u = bridge();
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"session.update","session":{"type":"realtime","instructions":"be brief"}}),
+    );
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 1);
+    assert_eq!(
+        far[0]["setup"]["systemInstruction"]["parts"][0]["text"],
+        "be brief"
+    );
+    assert_eq!(rows(&p), 0, "a setting taken at setup is not a loss");
+    assert!(!u.needs_configure());
+    let mut again = Plan::default();
+    u.configure(&mut again);
+    assert!(again.to_far_end.is_empty(), "setup is sent once");
+}
+
+// Bounds: open tool calls beyond the operator's bound end the session with 7117.
+#[test]
+fn open_tool_calls_beyond_the_bound_overflow() {
+    let mut u = Duplex::new(
+        SessionConfig {
+            model: Some("test".into()),
+            ..Default::default()
+        },
+        Limits {
+            calls: 1,
+            ..Default::default()
+        },
+    );
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        false,
+        json!({"toolCall":{"functionCalls":[{"id":"a","name":"f","args":{}},{"id":"b","name":"f","args":{}}]}}),
+    );
+    assert!(p.end);
+    assert!(frames(&p, true)
+        .iter()
+        .any(|e| e["error"]["code"] == "bridge_queue_overflow"));
+}
