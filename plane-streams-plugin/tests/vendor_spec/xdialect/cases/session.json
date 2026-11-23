@@ -130,5 +130,5 @@
     {"fact": "tool_result", "caller": "gemini_live", "upstream": "openai_realtime", "doc": "docs/voice.md",
      "says": "- `toolResponse.functionResponses.id`: a response for a call the member never made, or already answered; dropped.", "audit": "streams.request_unrepresentable"}
   ],
-  "units": {"audio_tokens_in": 100, "audio_tokens_out": 80, "text_tokens_in": 40, "audio_seconds_in": 1, "tool_calls": 1}
+  "units": {"audio_tokens_in": 100, "audio_tokens_out": 80, "text_tokens_in": 40, "audio_seconds_in": 1, "tool_calls": 1, "per_session": 1}
 }

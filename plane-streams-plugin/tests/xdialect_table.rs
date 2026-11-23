@@ -324,9 +324,10 @@ fn the_dropped_facts_of_the_translated_pair_name_a_documentation_line_and_an_aud
             "audio_seconds_in",
             "audio_tokens_in",
             "audio_tokens_out",
+            "per_session",
             "text_tokens_in",
             "tool_calls",
         ]),
-        "the one bill every served pair must settle"
+        "the one bill every served pair must settle, the session fee (`per_session`) included"
     );
 }
