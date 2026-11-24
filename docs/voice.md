@@ -14,8 +14,8 @@ Busbar's core authenticates, admits, meters, prices, audits and runs every socke
 operator's reference: what `streams:` gets you, its grammar, the doors it mounts, how a session is
 metered, and what the deployment must compose around it.
 
-Cross-references: [Circuit breaker](/docs/circuit-breaker/) · [Configuration](/docs/configuration/) ·
-[Observability](/docs/observability/) · [Hooks](/docs/hooks/) · [Operations](/docs/operations/).
+Cross-references: [Circuit breaker](https://github.com/GetBusbar/busbar/blob/main/docs/circuit-breaker.md) · [Configuration](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md) ·
+[Observability](https://github.com/GetBusbar/busbar/blob/main/docs/observability.md) · [Hooks](https://github.com/GetBusbar/busbar/blob/main/docs/hooks.md) · [Operations](https://github.com/GetBusbar/busbar/blob/main/docs/operations.md).
 
 ---
 
@@ -77,7 +77,7 @@ invalid one) the plane is not given a base to claim and mounts nothing. `streams
 |---|---|---|---|
 | `models` | map | none | The plane's own members: each entry is one model (`provider`, optional `model` wire name, or an inline connection, in core's member grammar), served on this plane only. `session.model` must name one of them: a model declared only in another plane's block is refused at load, naming `streams.models`. |
 | `session` | object | the locked session defaults below | The session every live session opens with. It is the plane's flat session configuration with these keys only: `model`, `modalities`, `instructions`, `voice`, `input_audio_format`, `output_audio_format`, `turn_detection`, `tools`, `tool_choice`, `max_output_tokens`. The plane translates them into each provider's wire format. |
-| `session_max_secs` | integer (seconds) | 3600 (the plane ceiling) | Hard wall-clock ceiling of one session. Absent means the plane's own ceiling of 3600 s (`D_SESSION_CEILING_S`, the longest session OpenAI Realtime allows), which the engine enforces. A larger value, a negative one and `0` are refused. |
+| `session_max_secs` | integer (seconds) | 3600 (the plane ceiling) | Accepted range 1–3600 s. The listener enforces the plane's advertised 3600 s WebSocket limit (`D_SESSION_CEILING_S`). A shorter configured duration requests a host timer after provider acceptance. Pending socket I/O can delay that timer. |
 | `context_window_tokens` | integer | `32768` | Basis for the provider's history management threshold after reserving output tokens. |
 | `max_output_tokens` | integer | `4096` | Per-response output ceiling. Must be **below** `context_window_tokens`; `0` is refused. |
 
@@ -272,7 +272,8 @@ What crosses, in each direction:
   `mark`; its echo confirms playback through that chunk. Busbar tracks each item separately,
   including when their chunks interleave.
 - The provider's `input_audio_buffer.speech_started` event clears the carrier's queue and
-  suppresses further audio for each interrupted item. For every item with unacknowledged audio
+  suppresses further audio for each interrupted item. This carrier behavior also applies when
+  `interrupt_response: false` lets the provider keep generating its response. For every item with unacknowledged audio
   in content part zero, Busbar requests `conversation.item.truncate` at the last acknowledged
   offset in that part, rounded down to milliseconds. Marks returned after the clear can report
   discarded audio and leave this offset frozen. If all known audio in part zero was acknowledged
@@ -321,13 +322,11 @@ to the previous turn and its final report charged to the new one.
 
 Core checks the presenting key's budget and each ancestor group's budget. An exhausted applicable
 budget prevents admission. A caller with no applicable cap opens an uncapped session. During a
-live session, core evaluates the priced cumulative usage the plane has exposed. Admitted uplink
-audio seconds and opened tool calls contribute while the turn is open. Provider tokens contribute when their report settles. Work since the last checkpoint
-can take spend over the remaining budget before core sees it. Core cuts the session when a
-checkpoint exhausts a budget configured to cut. A budget with `on_exhaustion: finish` lets its
-sessions continue after exhaustion (see [groups](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#groups)).
-`session_max_secs` also closes a session at its wall-clock ceiling, including sessions on a
-`finish` budget.
+live session, core records the priced cumulative usage the plane exposes. Admitted uplink
+audio seconds and opened tool calls contribute while the turn is open. Provider tokens contribute
+when their report settles. The pinned host lets an admitted session finish even if this usage
+exhausts its budget, so its final cost can exceed the remaining balance. `session_max_secs`
+requests a separate deadline as described above. See [group configuration](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#groups).
 
 Session-end control frames use the caller's dialect, including when the far end speaks another
 dialect. OpenAI Realtime receives an `error` event, Gemini Live receives `goAway`, and Twilio
@@ -352,7 +351,7 @@ The plane's front door counts on the shared per-plane request family
 (`busbar_plane_requests_total` / `busbar_plane_request_duration_seconds`) with `plane="streams"`.
 The outbound provider dial counts on the shared `busbar_upstream_attempts_total` /
 `busbar_upstream_failures_total` families and runs under the same circuit breaker as every other
-plane's egress. See [Observability](/docs/observability/) for the shared metric families.
+plane's egress. See [Observability](https://github.com/GetBusbar/busbar/blob/main/docs/observability.md) for the shared metric families.
 
 The plane declares plugin diagnostic 7113 and emits it through `Host::log_error` at info
 level after writing a session-end control frame into the host output. It is emitted once
