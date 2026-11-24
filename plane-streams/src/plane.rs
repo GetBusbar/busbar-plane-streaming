@@ -1497,7 +1497,11 @@ impl Streaming {
             // No vendor dialect defines a monetary warning event. Core already owns the
             // once-crossing observations; leave the unsettled turn and its usage untouched.
             p::FROM_CORE if flags & p::P_LOW_BALANCE != 0 => {}
-            p::FROM_CORE if flags & p::P_RV_FAILED != 0 || flags & p::P_EXHAUSTED != 0 => {
+            p::FROM_CORE
+                if flags & (p::P_RV_FAILED | p::P_EXHAUSTED) != 0
+                    || (flags & p::P_ERROR != 0
+                        && matches!(exchange, CLIENT_EXCHANGE | RTC_EXCHANGE)) =>
+            {
                 if call.told.accepted {
                     Self::finish_call(h, call, None, out)?;
                 } else if flags & p::P_EXHAUSTED != 0 {
@@ -1706,6 +1710,10 @@ impl Streaming {
         let (Some(answer), Some(remote)) = (call.answer.as_deref(), description(&remote)) else {
             return Self::fail_call(call, 0, out);
         };
+        let now_ms = Self::now_ms(h);
+        if !lock(&call.calls).activate(&call.id, now_ms) {
+            return Self::fail_call(call, 0, out);
+        }
         out.put_pod_tail(
             t::RENDEZVOUS,
             &p::RendezvousRec {
@@ -1723,7 +1731,7 @@ impl Streaming {
                     locked: call.locked.clone(),
                     negotiated_input: each!(&call.unit, |u| u.negotiated_input()),
                 };
-                lock(&call.calls).named(&call.id, attachment, Self::now_ms(h))
+                lock(&call.calls).named(&call.id, attachment, now_ms)
             }
             _ => false,
         };

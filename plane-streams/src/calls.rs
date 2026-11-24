@@ -72,7 +72,7 @@ struct Row {
     owner: String,
     /// Published once the provider accepts the call and names it.
     attachment: Option<Arc<Attachment>>,
-    /// The monotonic reading (milliseconds) when the call was recorded.
+    /// Monotonic milliseconds at reservation, then at acceptance for the live call.
     recorded: u64,
 }
 
@@ -149,6 +149,19 @@ impl Calls {
             },
         );
         self.oldest_recorded_at = Some(self.oldest_recorded_at.unwrap_or(now_ms).min(now_ms));
+        true
+    }
+
+    /// Start the live row's lifetime on acceptance. A reservation lost during setup cannot
+    /// become an unaccounted live call. The cached oldest time remains a safe lower bound.
+    pub(crate) fn activate(&mut self, call: &str, now_ms: u64) -> bool {
+        let Some(row) = self.rows.get_mut(call) else {
+            return false;
+        };
+        if now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS {
+            return false;
+        }
+        row.recorded = now_ms;
         true
     }
 

@@ -111,6 +111,22 @@ fn live_subject_cap_refusals_skip_sweeps_until_the_next_possible_expiry() {
     assert_eq!(calls.oldest_recorded_at, None);
 }
 
+#[test]
+fn an_accepted_call_retains_its_full_live_window_after_setup() {
+    let mut calls = Calls::default();
+    assert!(calls.record("rtc_a", "alice", 0));
+    assert!(calls.activate("rtc_a", 500));
+    assert!(calls.named("rtc_a", attachment("provider"), 500));
+    assert!(calls
+        .attach("rtc_a", "alice", REALTIME_CALL_MAX_MS)
+        .is_some());
+    assert!(calls
+        .attach("rtc_a", "alice", REALTIME_CALL_MAX_MS + 500)
+        .is_none());
+    assert!(calls.record("rtc_pending", "alice", 0));
+    assert!(!calls.activate("rtc_pending", REALTIME_CALL_MAX_MS));
+}
+
 /// A call older than the provider's published limit has certainly ended: it no longer attaches, and
 /// at the instance bound its place is reclaimed rather than refusing a new offer.
 #[test]
