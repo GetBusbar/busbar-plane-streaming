@@ -475,6 +475,35 @@ fn playback_limits_end_once_before_relay_and_empty_chunks_take_no_slots() {
     }
 }
 
+#[test]
+fn an_assistant_item_announced_before_barge_in_cannot_resume_on_its_first_audio() {
+    let mut session = telephony();
+    session.from_caller(&start("audio/x-mulaw"));
+    let item = br#"{"type":"response.output_item.added","item":{"type":"message","role":"assistant","id":"it1","content":[]}}"#;
+    assert_eq!(session.from_far_end(item), Plan::default());
+    assert_eq!(session.from_far_end(&speech_started()).to_caller.len(), 1);
+    // A repeated announcement cannot reopen an interrupted item.
+    assert_eq!(session.from_far_end(item), Plan::default());
+    assert_eq!(
+        session.from_far_end(&model_audio("it1", 80)),
+        Plan::default()
+    );
+    let done = model_audio_done("response.output_audio.done", "it1", 0);
+    assert_eq!(
+        values(&session.from_far_end(&done).to_far_end),
+        [serde_json::json!({
+            "type":"conversation.item.truncate","item_id":"it1","content_index":0,"audio_end_ms":0
+        })]
+    );
+    assert_eq!(
+        session
+            .from_far_end(&model_audio("it2", 80))
+            .to_caller
+            .len(),
+        2
+    );
+}
+
 /// O12/T3: each chunk of model audio relayed to the carrier is followed by a mark; the marks the
 /// carrier echoes say how much of the item the caller heard; a barge-in clears the carrier and
 /// truncates the item at that point, so the model does not believe the caller heard what was cut.
