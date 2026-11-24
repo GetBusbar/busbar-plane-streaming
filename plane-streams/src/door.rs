@@ -4,9 +4,7 @@
 //! The six doors of the plane: each is one `D_ROUTE` the plane declares, in the order its id counts
 //! (`route` = position + 1), with the method, caller class and dialect it speaks.
 
-use busbar_plugin_abi::plane::{
-    AUTH_PRINCIPAL, AUTH_TICKET, CALLER_HOLDER, CALLER_SIGNED, ROUTE_UPGRADE,
-};
+use busbar_plugin_abi::plane::{CALLER_HOLDER, CALLER_SIGNED, ROUTE_UPGRADE};
 
 use crate::route_record::Admission;
 
@@ -100,11 +98,18 @@ impl Door {
         }
     }
 
+    /// Whether the door's units ask core to issue a credential (`I_ISSUE_FOR_RESOURCE`, stated as
+    /// `D_ROUTE_ISSUES`): the mint door alone. Core refuses an issue on any other door.
+    #[must_use]
+    pub const fn issues(self) -> bool {
+        matches!(self, Door::Mint)
+    }
+
     /// The door's caller class (`D_ROUTE_CALLER`): who the route admits, never how core verifies
     /// them. The telephony door's caller is a signed sender: the carrier signs each request, and the
     /// route is not served until core config binds it to the auth instances that verify it
-    /// (`streams.routes.<id>.auth_instances`). Every other door admits a credential holder, the
-    /// ticket core issued for the mint door included.
+    /// (`streams.routes.<id>.auth_instances`). Every other door admits a credential holder, and the
+    /// SDP door also accepts the ticket core issued at the mint door.
     #[must_use]
     pub const fn caller(self) -> u32 {
         match self {
@@ -113,31 +118,20 @@ impl Door {
         }
     }
 
-    /// The door's `RouteRec.auth` word. While core still reads the mask (the 1.6 growth, phase 1)
-    /// a holder class stands for a principal alone, so the SDP door, entered with the ticket the
-    /// mint door sold, states principal-or-ticket beside its class (the loader admits a mask
-    /// inside the class's bits); every other door states 0 and is admitted by its class alone.
-    #[must_use]
-    pub const fn ticket_mask(self) -> u32 {
-        match self {
-            Door::Sdp => AUTH_PRINCIPAL | AUTH_TICKET,
-            _ => 0,
-        }
-    }
-
     /// The door's record (`route_record`): what the key is judged against, and whether money moves.
     ///
-    /// The mint door answers one request from core's ticket book and dials nothing: scope none,
-    /// money none. The SDP door is entered with a key or with the ticket the mint door sold: scope
-    /// none (a ticket names its own session) and a unit. Each socket door opens a live session on
+    /// The mint door checks its grant explicitly, then mints at the provider over core's walk and
+    /// asks core to seal the result: scope none and a unit, since a provider is dialled and only a
+    /// unit forwards (its limits run; a gate hook refuses before the walk). The SDP door is entered
+    /// with a key or with the ticket the mint door sold: scope none (a ticket names its own
+    /// session) and a unit. Each socket door opens a live session on
     /// a member core's walk picks: the member's name is judged against the key under the plane's
     /// one grant kind, its root term ([`crate::settings::ROOT_TERM`]: a key granted
     /// `voice-eu` of it opens sessions on that member and no other), and the session is a unit.
     #[must_use]
     pub(crate) const fn admission(self) -> Admission {
         match self {
-            Door::Mint => Admission::free(),
-            Door::Sdp => Admission::principal(),
+            Door::Mint | Door::Sdp => Admission::principal(),
             Door::Sideband | Door::Gemini | Door::Twilio | Door::Realtime => {
                 Admission::walk(crate::settings::ROOT_TERM)
             }
@@ -165,7 +159,6 @@ impl Door {
     #[must_use]
     pub const fn provider(self) -> Option<&'static str> {
         match self {
-            Door::Mint => None,
             Door::Gemini => Some(crate::provider::GEMINI_LIVE),
             _ => Some(crate::provider::OPENAI_REALTIME),
         }
@@ -190,8 +183,8 @@ mod record_tests {
     use super::*;
     use crate::route_record::{Money, Scope};
 
-    /// Every door states a record that fits it: the mint door moves no money and judges nothing;
-    /// the SDP door (a credential holder) judges nothing and opens a unit; every socket door is a
+    /// Every door states a record that fits it: the mint door (it dials the provider) judges
+    /// nothing and opens a unit; the SDP door (a credential holder) judges nothing and opens a unit; every socket door is a
     /// GET upgrade route that walks the root term with a unit.
     #[test]
     fn every_door_states_a_record_that_fits_it() {
@@ -209,7 +202,7 @@ mod record_tests {
                 assert_eq!(admission.scope, Scope::None, "{door:?}");
             }
         }
-        assert_eq!(Door::Mint.admission().money, Money::None);
+        assert_eq!(Door::Mint.admission().money, Money::Unit);
         assert_eq!(Door::Sdp.admission().money, Money::Unit);
         // The SDP door admits a credential holder, core's issued ticket included, and states scope
         // none: a ticket names its own session.

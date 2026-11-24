@@ -11,10 +11,11 @@ use crate::codec::ir::usage::IrDuplexUsage;
 pub mod peek;
 use peek::{base64_len, Head, Lite, Spelled};
 
-/// The dialect wire `type` tokens the meter reads — named once here.
-pub(crate) mod wire {
+/// OpenAI Realtime wire tokens shared by its meter and the bridges that emit its events.
+pub(crate) mod openai_wire {
     pub const INPUT_AUDIO_APPEND: &str = "input_audio_buffer.append";
     pub(crate) const ITEM_CREATE: &str = "conversation.item.create";
+    pub(crate) const ITEM_TRUNCATE: &str = "conversation.item.truncate";
     pub(crate) const RESPONSE_CREATE: &str = "response.create";
     pub(crate) const INPUT_AUDIO_PART: &str = "input_audio";
     pub const OUTPUT_ITEM_ADDED: &str = "response.output_item.added";
@@ -28,13 +29,20 @@ pub(crate) mod wire {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireEvent(pub bytes::Bytes);
 
-/// WHAT A FAR-END FRAME SAYS THAT A SESSION METERS, in the order the frame says it.
+/// One metering fact reported by a provider frame.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Metered {
-    /// A usage report: the turn closes with it.
+    /// A usage report. Where the dialect's report closes its turn
+    /// ([`DuplexReader::REPORT_ENDS_TURN`]) the turn closes with it; else it is the open turn's
+    /// usage as reported so far, a later report of the same turn replaces it, and the turn's end
+    /// ([`Metered::TurnEnd`]) settles the last one.
     Usage(IrDuplexUsage),
-    /// The number of tool calls the far end opened together.
-    ToolCalls(u64),
+    /// A fallback for malformed tool activity without a provider usage report.
+    ToolEstimate(IrDuplexUsage),
+    /// The far end ended its turn: the turn closes with its last usage report.
+    TurnEnd,
+    /// The number of tool calls opened by this frame.
+    ToolOpens(u64),
 }
 
 /// The most characters of an unreadable value a log line repeats.
@@ -78,9 +86,19 @@ fn billed_count<'l, 'a>(
     o: Option<&'l Lite<'a>>,
     key: &'static str,
 ) -> Result<u64, Unreadable<'l, 'a>> {
+    Ok(reported_count(o, key)?.unwrap_or_default())
+}
+
+/// Keep a reported zero distinct from a missing count when attributing aggregate usage.
+fn reported_count<'l, 'a>(
+    o: Option<&'l Lite<'a>>,
+    key: &'static str,
+) -> Result<Option<u64>, Unreadable<'l, 'a>> {
     match o.and_then(|x| x.get(key)) {
-        None | Some(Lite::Null) => Ok(0),
-        Some(v) => crate::codec::ir::usage::read_count_u64(v).ok_or(Unreadable::NotCount(key, v)),
+        None | Some(Lite::Null) => Ok(None),
+        Some(v) => crate::codec::ir::usage::read_count_u64(v)
+            .map(Some)
+            .ok_or(Unreadable::NotCount(key, v)),
     }
 }
 
@@ -95,11 +113,11 @@ pub(crate) fn usage_object<'l, 'a>(
     Err(Unreadable::NotObject(member, u))
 }
 
-/// What an unreadable usage report bills (spend is always attributed and nothing is silent): the byte-derived floor is attributed to output text.
+/// Estimate output text for an unreadable report. The turn bills this floor if the report settles.
 pub(crate) fn usage_floor(report_len: usize, message: impl fmt::Display) -> IrDuplexUsage {
     tracing::warn!(
         delivered = report_len,
-        "{message}: usage is unreadable; billing the floor estimate, never 0"
+        "{message}: usage is unreadable, using an output-text floor estimate for this report"
     );
     IrDuplexUsage {
         text_out: (report_len as u64 / FLOOR_BYTES_PER_TOKEN).max(1),
@@ -110,21 +128,41 @@ pub(crate) fn usage_floor(report_len: usize, message: impl fmt::Display) -> IrDu
 
 /// THE METER'S READS of one dialect, both directions. Stateless: nothing a frame says changes how another frame is interpreted.
 pub trait DuplexReader {
-    /// Whether the caller-side append this plane writes for a carrier's audio
-    /// (`{"type":"input_audio_buffer.append","audio":"…"}`, no governed member) is this dialect's
-    /// uplink append, so the carrier's own count of its audio is the count a re-read would make.
-    const KNOWN_APPEND: bool = false;
+    /// The provider protocol represented by this codec.
+    const DIALECT: &'static str;
 
     /// The top-level member names a far-end frame's head is read for ([`Head::read_naming`]):
     /// a frame that names one is one [`Self::meter_head`] may meter.
     const METERED_MEMBERS: &'static [&'static str] = &[];
 
-    /// What a far-end frame whose head the caller already read as `head` (`None`: it is not a
-    /// JSON object) says that a session meters, sent to `emit` in wire order. A frame with no billable
-    /// event emits nothing.
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], emit: &mut impl FnMut(Metered));
+    /// Read the provider frame's header, including any dialect-specific control classification.
+    fn provider_head<'a>(frame: &'a [u8], arena: &'a bumpalo::Bump) -> Option<Head<'a>> {
+        Head::read_naming_in(frame, Self::METERED_MEMBERS, arena)
+    }
 
-    /// The uplink audio of a caller frame read whole as `top`: each blob's stated format (`None`:
+    /// Whether a usage report closes its turn (OpenAI's `response.done` reports one response,
+    /// once). `false`: a report states the open turn's usage so far, and the turn closes on the
+    /// far end's [`Metered::TurnEnd`], billing the turn's last report.
+    const REPORT_ENDS_TURN: bool = true;
+
+    /// What a far-end frame whose head the caller already read as `head` (`None`: it is not a
+    /// JSON object) reports. Push usage before its turn boundary so the pump
+    /// settles the report on the correct turn. A frame can report no facts.
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>);
+
+    /// Meter a frame using session-owned parser storage when the dialect needs it.
+    fn meter_head_in(
+        &self,
+        head: Option<&Head<'_>>,
+        frame: &[u8],
+        out: &mut Vec<Metered>,
+        _arena: &bumpalo::Bump,
+    ) {
+        self.meter_head(head, frame, out);
+    }
+
+    /// For each uplink audio blob in the caller frame, pass its stated format and decoded byte
+    /// count to `admit`. A missing format uses the session's current ingress format.
     fn uplink_audio(
         &self,
         top: &Lite<'_>,
@@ -143,11 +181,8 @@ pub(crate) trait MeterDown {
 impl<R: DuplexReader + ?Sized> MeterDown for R {
     fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
         let mut out = Vec::new();
-        self.meter_head(
-            Head::read_naming(frame, Self::METERED_MEMBERS).as_ref(),
-            frame,
-            &mut |event| out.push(event),
-        );
+        let arena = bumpalo::Bump::new();
+        self.meter_head(Self::provider_head(frame, &arena).as_ref(), frame, &mut out);
         out
     }
 }
@@ -156,45 +191,114 @@ impl<R: DuplexReader + ?Sized> MeterDown for R {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OpenAiRealtimeCodec;
 
+fn projected_openai_head(frame: &[u8]) -> Option<Head<'static>> {
+    // Only these provider event kinds can change state or emit carrier output.
+    // Bound escape decoding by the longest recognized spelling.
+    const KINDS: &[&str] = &[
+        openai_wire::RATE_LIMITS_UPDATED,
+        openai_wire::RESPONSE_DONE,
+        openai_wire::OUTPUT_ITEM_ADDED,
+        "input_audio_buffer.speech_started",
+        "response.output_audio.delta",
+        "response.audio.delta",
+        "response.output_audio.done",
+        "response.audio.done",
+        "response.output_item.done",
+        "session.created",
+        "session.updated",
+        "error",
+    ];
+    let raw = crate::spans::last_member(frame, "type")??;
+    let longest = KINDS.iter().map(|kind| kind.len()).max()?;
+    if raw.len() > longest * 6 + 2 {
+        return None;
+    }
+    let decoded = crate::spans::text_of(raw)?;
+    let ty = KINDS
+        .iter()
+        .copied()
+        .find(|kind| *kind == decoded.as_ref())?;
+    if ty == openai_wire::RATE_LIMITS_UPDATED {
+        // Drop protected organization data even when its contents exceed normal limits.
+        let (_, close) = crate::spans::scan(frame, 0, |_| {})?;
+        if crate::spans::past_ws(frame, close + 1) != frame.len() {
+            return None;
+        }
+    } else if !valid_provider_document(frame) {
+        return None;
+    }
+    Some(Head {
+        ty: Some(ty),
+        named: false,
+    })
+}
+
+fn valid_provider_document(frame: &[u8]) -> bool {
+    if busbar_contract::json::exceeds_max_depth(frame, busbar_contract::json::MAX_JSON_DEPTH) {
+        crate::spans::valid_deep_document(frame)
+    } else {
+        crate::spans::valid_document(frame)
+    }
+}
+
+fn projected_usage(frame: &[u8]) -> Option<IrDuplexUsage> {
+    if !valid_provider_document(frame) {
+        return None;
+    }
+    let response = crate::spans::last_member(frame, "response")??;
+    match crate::spans::last_member(response, "usage")? {
+        None | Some(b"null") => Some(IrDuplexUsage::default()),
+        Some(raw) => {
+            let arena = bumpalo::Bump::new();
+            extract_usage(&Lite::read_in(raw, &arena)?).ok()
+        }
+    }
+}
+
 impl DuplexReader for OpenAiRealtimeCodec {
-    const KNOWN_APPEND: bool = true;
+    const DIALECT: &'static str = crate::provider::OPENAI_REALTIME;
+
+    fn provider_head<'a>(frame: &'a [u8], arena: &'a bumpalo::Bump) -> Option<Head<'a>> {
+        Head::read_naming_in(frame, Self::METERED_MEMBERS, arena)
+            .or_else(|| projected_openai_head(frame))
+    }
 
     /// A `response.done` (its usage) and a `response.output_item.added` that adds a function call are the billable events.
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], emit: &mut impl FnMut(Metered)) {
-        let metered = head
-            .is_none_or(|h| matches!(h.ty, Some(wire::RESPONSE_DONE | wire::OUTPUT_ITEM_ADDED)));
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
+        let metered = head.is_none_or(|h| {
+            matches!(
+                h.ty,
+                Some(openai_wire::RESPONSE_DONE | openai_wire::OUTPUT_ITEM_ADDED)
+            )
+        });
         if !metered {
             return;
         }
         let arena = bumpalo::Bump::new();
         let Some(v) = Lite::read_in(frame, &arena) else {
-            if head.is_some_and(|h| h.ty == Some(wire::RESPONSE_DONE)) {
-                emit(Metered::Usage(usage_floor(
-                    frame.len(),
-                    "the response exceeds the bounded JSON reader",
-                )));
+            if head.is_some_and(|h| h.ty == Some(openai_wire::RESPONSE_DONE)) {
+                let usage =
+                    projected_usage(frame).unwrap_or_else(|| {
+                        usage_floor(frame.len(),
+                    "the completion usage exceeds the bounded JSON reader or cannot be read")
+                    });
+                out.push(Metered::Usage(usage));
             }
             return;
         };
         match v.str_at("type") {
-            wire::OUTPUT_ITEM_ADDED
-                if v.get("item").map_or("", |item| item.str_at("type")) == wire::ITEM_FN_CALL =>
+            openai_wire::OUTPUT_ITEM_ADDED
+                if v.get("item").map_or("", |item| item.str_at("type"))
+                    == openai_wire::ITEM_FN_CALL =>
             {
-                emit(Metered::ToolCalls(1));
+                out.push(Metered::ToolOpens(1));
             }
 
-            wire::RESPONSE_DONE => emit(Metered::Usage(
-                match v
-                    .get("response")
-                    .and_then(|r| r.get("usage"))
-                    .filter(|u| !matches!(u, Lite::Null))
-                    .map(extract_usage)
-                    .transpose()
-                {
-                    Ok(usage) => usage.unwrap_or_default(),
-                    Err(message) => usage_floor(frame.len(), message),
-                },
-            )),
+            openai_wire::RESPONSE_DONE => {
+                let usage =
+                    response_usage(&v).unwrap_or_else(|error| usage_floor(frame.len(), error));
+                out.push(Metered::Usage(usage));
+            }
             _ => {}
         }
     }
@@ -209,9 +313,11 @@ impl DuplexReader for OpenAiRealtimeCodec {
         admit: &mut dyn FnMut(Option<AudioFormat>, usize),
     ) -> Result<(), crate::splice::Unmeterable> {
         match frame_type(top)? {
-            wire::INPUT_AUDIO_APPEND => admit(None, audio_len(top)?),
-            wire::ITEM_CREATE => item_audio(only(top, "item")?, admit)?,
-            wire::RESPONSE_CREATE => {
+            openai_wire::INPUT_AUDIO_APPEND => {
+                admit(None, audio_len(top)?.ok_or(crate::splice::Unmeterable)?)
+            }
+            openai_wire::ITEM_CREATE => item_audio(only(top, "item")?, admit)?,
+            openai_wire::RESPONSE_CREATE => {
                 let input = only(top, "response")?
                     .map(|response| only(response, "input"))
                     .transpose()?
@@ -242,36 +348,21 @@ fn frame_type<'l>(top: &'l Lite<'_>) -> Result<&'l str, crate::splice::Unmeterab
     let Lite::Obj(members) = top else {
         return Ok("");
     };
-    let mut types = members
-        .iter()
-        .rev()
-        .filter(|(k, _)| *k == "type")
-        .map(|(_, v)| match v {
-            Lite::Str(kind) => *kind,
-            _ => "",
-        });
-    let last = types.next().unwrap_or_default();
-    let carries_audio = |kind: &str| {
-        matches!(
-            kind,
-            wire::INPUT_AUDIO_APPEND
-                | wire::ITEM_CREATE
-                | wire::RESPONSE_CREATE
-                | wire::INPUT_AUDIO_PART
-        )
-    };
-    if types.any(|earlier| carries_audio(last) || carries_audio(earlier)) {
+    let mut types = members.iter().filter(|(k, _)| k == "type").map(|(_, v)| v);
+    let audio_bearing = |v: &Lite<'_>| matches!(v, Lite::Str(t) if matches!(t.as_ref(), openai_wire::INPUT_AUDIO_APPEND | openai_wire::ITEM_CREATE | openai_wire::RESPONSE_CREATE | openai_wire::INPUT_AUDIO_PART));
+    if types.clone().nth(1).is_some() && types.any(audio_bearing) {
         return Err(crate::splice::Unmeterable);
     }
-    Ok(last)
+    Ok(top.str_at("type"))
 }
 
-/// The decoded length of `holder`'s `audio`: `0` where it names none, `Err` where it is not one
-/// base64 string.
-fn audio_len(holder: &Lite<'_>) -> Result<usize, crate::splice::Unmeterable> {
+/// The length of one base64 audio string. Omitted or null audio is allowed on item parts.
+fn audio_len(holder: &Lite<'_>) -> Result<Option<usize>, crate::splice::Unmeterable> {
     match only(holder, "audio")? {
-        None | Some(Lite::Null) => Ok(0),
-        Some(Lite::Str(audio)) => base64_len(audio).ok_or(crate::splice::Unmeterable),
+        None | Some(Lite::Null) => Ok(None),
+        Some(Lite::Str(audio)) => base64_len(audio)
+            .map(Some)
+            .ok_or(crate::splice::Unmeterable),
         Some(_) => Err(crate::splice::Unmeterable),
     }
 }
@@ -286,12 +377,24 @@ fn item_audio(
     };
     if let Some(Lite::Arr(parts)) = only(item, "content")? {
         for part in parts.iter() {
-            if frame_type(part)? == wire::INPUT_AUDIO_PART {
-                admit(None, audio_len(part)?);
+            if frame_type(part)? == openai_wire::INPUT_AUDIO_PART {
+                admit(None, audio_len(part)?.unwrap_or_default());
             }
         }
     }
     Ok(())
+}
+
+/// A completed response always carries its response object. Its usage report is optional.
+fn response_usage<'l, 'a>(event: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l, 'a>> {
+    let response = event.get("response").ok_or(Unreadable::Said(
+        "response.done is missing its response object",
+    ))?;
+    usage_object(response, "response")?;
+    match response.get("usage") {
+        None | Some(Lite::Null) => Ok(IrDuplexUsage::default()),
+        Some(usage) => extract_usage(usage),
+    }
 }
 
 /// Extract the split token classes from a `response.done.usage` object (audio vs text are attributed separately).
@@ -299,26 +402,44 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
     usage_object(u, "usage")?;
     let ind = u.get("input_token_details");
     let outd = u.get("output_token_details");
-    for (name, details) in [("input_token_details", ind), ("output_token_details", outd)] {
-        if let Some(value) = details.filter(|value| !matches!(value, Lite::Null)) {
-            usage_object(value, name)?;
+    for (member, details) in [("input_token_details", ind), ("output_token_details", outd)] {
+        if let Some(details) = details.filter(|v| !matches!(v, Lite::Null)) {
+            usage_object(details, member)?;
         }
     }
-    let audio_in = billed_count(ind, "audio_tokens")?;
-    let image_in = billed_count(ind, "image_tokens")?;
-    let input = billed_count(Some(u), "input_tokens")?.max(
-        audio_in
-            .saturating_add(billed_count(ind, "text_tokens")?)
-            .saturating_add(image_in),
-    );
+    // Cached input is a subset of input, so a valid breakdown establishes a lower bound
+    // for each modality when the outer report omits or understates it.
+    let cached_details = ind.and_then(|details| details.get("cached_tokens_details"));
+    let input_class = |name| -> Result<u64, Unreadable<'l, 'a>> {
+        Ok(billed_count(ind, name)?.max(billed_count(cached_details, name)?))
+    };
+    let audio_in = input_class("audio_tokens")?;
+    let image_in = input_class("image_tokens")?;
+    let text_in = input_class("text_tokens")?;
+    let reported_input = reported_count(Some(u), "input_tokens")?;
+    let reported_output = reported_count(Some(u), "output_tokens")?;
+    let mut input = reported_input
+        .unwrap_or_default()
+        .max(audio_in.saturating_add(text_in).saturating_add(image_in));
     let audio_out = billed_count(outd, "audio_tokens")?;
-    let output = billed_count(Some(u), "output_tokens")?
-        .max(audio_out.saturating_add(billed_count(outd, "text_tokens")?));
+    let text_out = billed_count(outd, "text_tokens")?;
+    let mut output = reported_output
+        .unwrap_or_default()
+        .max(audio_out.saturating_add(text_out));
+    let remainder =
+        billed_count(Some(u), "total_tokens")?.saturating_sub(input.saturating_add(output));
+    // Attribute an unexplained remainder to the missing direction if only input was reported.
+    // Otherwise use input text, as the Gemini meter does for aggregate remainders.
+    if reported_input.is_some() && reported_output.is_none() {
+        output = output.saturating_add(remainder);
+    } else {
+        input = input.saturating_add(remainder);
+    }
     Ok(IrDuplexUsage {
         audio_in,
         audio_out,
-        text_in: input.saturating_sub(audio_in).saturating_sub(image_in),
-        text_out: output.saturating_sub(audio_out),
+        text_in: text_in.max(input.saturating_sub(audio_in).saturating_sub(image_in)),
+        text_out: text_out.max(output.saturating_sub(audio_out)),
         image_in,
         video_in: 0,
         cached: billed_count(ind, "cached_tokens")?,

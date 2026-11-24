@@ -139,6 +139,10 @@ The excluded voice runner was subsequently transferred to ordinary Rust cases an
 retired. `VOICE-ORDINARY-MIGRATION.json` records the exact original hashes,
 fixture hashes, case/predicate crosswalk and bounded native evidence scope.
 The fixtures remain unchanged; observations retain their non-gating status.
+Paths in the three migration records use the crate names at the time of transfer. The
+early `VOICE-COMPOSITION-MIGRATION.json` gives planned test names. Use the final
+`composition` rows in `VOICE-ORDINARY-MIGRATION.json` to locate the transferred assertions
+under `plane-streaming-plugin/tests` at the recorded retirement revision.
 
 
 ## Streaming credential envelope restoration

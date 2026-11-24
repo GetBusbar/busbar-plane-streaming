@@ -1,0 +1,66 @@
+{
+  "id": "bridge_realtime",
+  "op": "session",
+  "caller": {
+    "openai_realtime": {
+      "transport": "ws",
+      "error": {"kind": "/error/type", "words": "/error/message"},
+      "whole": {
+        "path": "/v1/realtime?model={upstream}",
+        "session": [
+          {"send":{"type":"session.update","session":{"type":"realtime"}}},
+          {"await":{"pointer":"/type","value":"session.updated"}},
+          {"send":{"type":"input_audio_buffer.append","audio":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}},
+          {"await":{"pointer":"/type","value":"response.function_call_arguments.done"}},
+          {"send":{"type":"conversation.item.create","item":{"id":"item_fnout_001","type":"function_call_output","call_id":"call_weather_abc","output":"{\"temp_c\":18,\"condition\":\"partly cloudy\"}"}}},
+          {"await":{"pointer":"/type","value":"input_audio_buffer.speech_started"}}
+        ]
+      }
+    }
+  },
+  "upstream": {
+    "gemini_live": {
+      "transport": "ws",
+      "whole": {
+        "route": "GET /ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        "session": [
+          {"await":{"pointer":"/setup/model","value":"models/gemini-live-test"}},
+          {"send":{"setupComplete":{}}},
+          {"await":{"pointer":"/realtimeInput/audio/mimeType","value":"audio/pcm;rate=16000"}},
+          {"send":{"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"UklGRhwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="}}]}}}},
+          {"send":{"toolCall":{"functionCalls":[{"id":"function-call-14582213604383","name":"get_weather","args":{"city":"Paris"}}]}}},
+          {"send":{"usageMetadata":{"promptTokenCount":140,"responseTokenCount":80,"totalTokenCount":220,"promptTokensDetails":[{"modality":"TEXT","tokenCount":40},{"modality":"AUDIO","tokenCount":100}],"responseTokensDetails":[{"modality":"AUDIO","tokenCount":80}]}}},
+          {"send":{"serverContent":{"interrupted":true}}}
+        ]
+      }
+    }
+  },
+  "facts": [
+    {"id": "model", "on": "request", "at": {"openai_realtime": "/query/model", "gemini_live": "/frames/0/setup/model"}, "value": {"gemini_live": "models/gemini-live-test"}},
+    {"id": "open", "on": "request", "at": {"openai_realtime": "/frames/0", "gemini_live": "@route"}, "value": {"gemini_live": "setup"}},
+    {"id": "audio_in_event", "on": "request",
+     "at": {"openai_realtime": "/frames/1/type", "gemini_live": "/frames/1/realtimeInput/audio/mimeType"},
+     "value": {"openai_realtime": "input_audio_buffer.append", "gemini_live": "audio/pcm;rate=16000"}},
+    {"id": "audio_in", "on": "request",
+     "at": {"openai_realtime": "/frames/1/audio", "gemini_live": "/frames/1/realtimeInput/audio/data"},
+     "value": {"gemini_live": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}},
+    {"id": "tool_result", "on": "request", "at": {"openai_realtime": "/frames/2"}},
+    {"id": "audio_out", "on": "answer",
+     "at": {"gemini_live": "/frames/1/serverContent/modelTurn/parts/0/inlineData/data", "openai_realtime": "/frames/9/delta"}},
+    {"id": "function_call", "on": "answer",
+     "at": {"gemini_live": "/frames/2/toolCall/functionCalls/0/name", "openai_realtime": "/frames/17/name"}},
+    {"id": "barge_in", "on": "answer",
+     "at": {"gemini_live": "/frames/4/serverContent/interrupted", "openai_realtime": "/frames/21/type"},
+     "value": {"gemini_live": true, "openai_realtime": "input_audio_buffer.speech_started"}}
+  ],
+  "set": {
+    "gemini_live": [
+      {"at": "/frames/0", "why": "the bridge's first frame to the provider is the setup it writes from the session locked by streams.session, the caller's session.update merged under the lock (docs/voice.md, Configuration)"}
+    ]
+  },
+  "dropped": [
+    {"fact": "tool_result", "caller": "openai_realtime", "upstream": "gemini_live", "doc": "docs/voice.md",
+     "says": "- `function_call_output.unknown_call` (a call id the member never asked for, or already answered): dropped.", "audit": "streams.request_unrepresentable"}
+  ],
+  "units": {"audio_tokens_in": 100, "audio_tokens_out": 80, "text_tokens_in": 40, "audio_seconds_in": 1, "tool_calls": 1, "per_session": 1}
+}

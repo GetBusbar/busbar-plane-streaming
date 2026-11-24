@@ -1,34 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plane's settings, and the one place an older shape is converted: `open` is the migration
-//! (MIN-3 round 31), keyed on the bag's own shape, on every load path.
+//! The plane's settings.
 //!
-//! The canonical bag is the `streams:` section itself (the locked `session`, its ceilings), with core's
+//! The bag is the `streams:` section itself (the locked `session`, its ceilings), with core's
 //! `public_url` written at `/public_url` by core, and the section's `models`: the plane's members at
 //! its declared member path ([`MEMBER_PATH`]), which core reads with its own member grammar and the
-//! plane passes over (they stay in the bag as written). Two older shapes are read and handed back through
-//! `Open::settled`:
-//!
-//! - the 1.5 wrapper `{"streams": {..}, "models": .., "providers": ..}`: the section is lifted out; the
-//!   `models` and `providers` sections are not the plane's and are dropped here, so a wrapped
-//!   `session.model` that named one of those outer models (not a member of the section's own
-//!   `models`) is refused naming `streams.models` (streaming is new in 1.6.0: nothing migrates);
-//! - a `media` key in the section (`{"listen": "ip:port"}`): the browser media listener is core route
-//!   config now (`routes.<id>.media`), handed over once as `CORE_CFG(ROUTE_MEDIA)` for the SDP door's
-//!   route and removed from the bag.
+//! plane passes over (they stay in the bag as written). Streaming is new in 1.6.0: no older shape is
+//! read or converted, and a key the section does not own is refused.
 
-use crate::config::{MediaCfg, StreamsCfg};
+use crate::config::StreamsCfg;
 
 /// The key core writes its top-level `public_url` under (D_PUBLIC_URL_PATH is `/public_url`).
 const PUBLIC_URL_KEY: &str = "public_url";
 
-/// The key a 1.5 section held the browser media listener under.
-const MEDIA_KEY: &str = "media";
-
 /// The one root config key this plane owns (`D_ROOT_TERM`): core hands the plane the whole
-/// `streams:` block, opaque. It is also the key a 1.5 section wrapper held the section under.
-pub const ROOT_TERM: &str = "streams";
+/// `streams:` block, opaque.
+pub const ROOT_TERM: &str = crate::plane::ROOT_TERM;
 
 /// The key of the section's member map: core's, read at [`MEMBER_PATH`].
 const MEMBERS_KEY: &str = "models";
@@ -38,24 +26,25 @@ const MEMBERS_KEY: &str = "models";
 /// plane alone (ROOT-TERM-CUT G4).
 pub const MEMBER_PATH: &str = "/models/*";
 
-/// The section a 1.5 settings blob carried beside the plane's own that a section never holds (its
-/// `models` beside it was core's catalogue; a section's own `models` is its member map).
-const HOST_PROVIDERS: &str = "providers";
+/// `D_METRIC_LABEL` (plane kind, 1.6 growth): the `(slot, word)` pairs this plane states, the label keys core
+/// publishes a member set and a member under and the nouns it speaks its members in. The plane has no
+/// member sets of its own (its settings refuse a `pools` key), so it states no member-set noun.
+pub const METRIC_WORDS: &[(&str, &str)] = &[
+    ("member_set_label", "pool"),
+    ("member_label", "model"),
+    ("noun.member", "model"),
+    ("noun.members", "models"),
+];
 
 /// The plane's settings, read.
 #[derive(Debug)]
 pub struct Read {
     /// The section the plane runs on.
     pub cfg: StreamsCfg,
-    /// The canonical bag, when the bag was an older shape (so `settled` can hand it back).
-    pub canonical: Option<String>,
-    /// The browser media listener an older bag named: core route config now.
-    pub media: Option<MediaCfg>,
+    pub(crate) selection: crate::selection::Selection,
 }
 
-/// Judge `settings` (any supported shape) with the plane's grammar; an empty bag is the default
-/// section. The canonical bag handed back for an older shape is the operator's own section as they
-/// wrote it (minus `media`), never the plane's defaults filled in.
+/// Judge `settings` with the plane's grammar; an empty bag is the default section.
 ///
 /// # Errors
 /// The words the operator is refused in, naming the setting.
@@ -63,8 +52,7 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
     if settings.is_empty() {
         return Ok(Read {
             cfg: StreamsCfg::default(),
-            canonical: None,
-            media: None,
+            selection: crate::selection::Selection::default(),
         });
     }
     let serde_json::Value::Object(mut bag) =
@@ -74,53 +62,10 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
     };
     // Core's value: the plane never reads it from the operator's bag, but the bag still holds to the
     // grammar the schema states for it (a string or null).
-    if let Some(url) = bag.remove(PUBLIC_URL_KEY) {
-        if !(url.is_string() || url.is_null()) {
-            return Err(format!(
-                "streams settings: `{PUBLIC_URL_KEY}` must be a string or null"
-            ));
-        }
-    }
-    let mut converted = false;
-    let mut section = match bag.remove(ROOT_TERM) {
-        Some(section) => {
-            converted = true;
-            if section.is_null() {
-                serde_json::Value::Object(serde_json::Map::new())
-            } else {
-                section
-            }
-        }
-        None => {
-            if bag.contains_key(HOST_PROVIDERS) {
-                return Err(format!(
-                    "the settings name the `{HOST_PROVIDERS}` section the plane does not own, but \
-                     no `{ROOT_TERM}` section"
-                ));
-            }
-            serde_json::Value::Object(bag)
-        }
-    };
-    // The media listener is core route config now: lifted out of the section, judged by its own grammar.
-    let mut media = None;
-    if let serde_json::Value::Object(members) = &mut section {
-        if let Some(listener) = members.remove(MEDIA_KEY) {
-            converted = true;
-            if !listener.is_null() {
-                media = Some(
-                    serde_json::from_value::<MediaCfg>(listener)
-                        .map_err(|e| format!("streams.media: {e}"))?,
-                );
-            }
-        }
-    }
-    let canonical = if converted {
-        Some(serde_json::to_string(&section).map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
+    check_public_url(bag.remove(PUBLIC_URL_KEY).as_ref(), PUBLIC_URL_KEY)?;
+    let mut section = serde_json::Value::Object(bag);
     // The section's members are core's: it reads each with its member grammar (MEMBER_PATH), so the
-    // plane holds the map only to its shape and reads only which names it holds.
+    // plane reads the provider, entry name and upstream name for selection.
     let mut members = None;
     if let serde_json::Value::Object(keys) = &mut section {
         if let Some(map) = keys.remove(MEMBERS_KEY) {
@@ -135,31 +80,65 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
             }
         }
     }
+    let doors = section
+        .as_object_mut()
+        .and_then(|keys| keys.remove("doors"));
+    let mut session = section
+        .get_mut("session")
+        .and_then(serde_json::Value::as_object_mut);
+    // Only the legacy reader accepts session.model. The request-time session lock
+    // receives its model from selection or a redeemed ticket.
+    let legacy_model = session.as_deref_mut().and_then(|s| s.remove("model"));
+    if doors.is_some() && legacy_model.is_some() {
+        return Err("streams.session.model has been replaced by streams.doors".into());
+    }
+    let legacy_model: Option<String> = legacy_model
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| format!("streams.session.model: {e}"))?
+        .flatten();
+    let voices = match session.and_then(|s| s.remove("voice")) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) if value.as_object().is_some_and(|m| !m.contains_key("id")) => Some(value),
+        Some(value) if doors.is_none() => {
+            let voice = value
+                .as_str()
+                .or_else(|| {
+                    value
+                        .as_object()
+                        .filter(|m| m.len() == 1)?
+                        .get("id")?
+                        .as_str()
+                })
+                .ok_or("streams.session.voice: expected a voice name")?;
+            Some(crate::selection::legacy_voices(voice))
+        }
+        Some(_) => {
+            return Err(
+                "streams.session.voice: expected a map of provider protocols to voices".into(),
+            )
+        }
+    };
     let cfg = serde_json::from_value::<StreamsCfg>(section).map_err(|e| e.to_string())?;
     if let Some(reason) = cfg.ceilings_conflict() {
         return Err(reason);
     }
-    if let Some(model) = &cfg.session.model {
-        if !members.as_ref().is_some_and(|map| map.contains_key(model)) {
-            return Err(foreign_session_model(model));
-        }
+    let selection =
+        crate::selection::Selection::read(members, doors, voices, legacy_model.as_deref())?;
+    if selection.can_reach_live() {
+        crate::dialect::validate_lock(&cfg.session).map_err(String::from)?;
     }
-    Ok(Read {
-        cfg,
-        canonical,
-        media,
-    })
+    Ok(Read { selection, cfg })
 }
 
-/// The refusal of a `session.model` that names no member of the section's own `models`: the plane's
-/// members are its own (a model of another plane's block is not one of them), and streaming is new in
-/// 1.6.0, so there is no older lane to carry over.
-fn foreign_session_model(model: &str) -> String {
-    format!(
-        "streams.session.model: `{model}` is not a member of `{ROOT_TERM}.{MEMBERS_KEY}`: the \
-         session's model must be one of the plane's own members, declared under \
-         `{ROOT_TERM}.{MEMBERS_KEY}` (a model declared in another plane's block is not this plane's)"
-    )
+/// Check the schema's grammar for a core-owned public URL.
+fn check_public_url(value: Option<&serde_json::Value>, path: &str) -> Result<(), String> {
+    if value.is_some_and(|url| !(url.is_string() || url.is_null())) {
+        return Err(format!(
+            "streams settings: `{path}` must be a string or null"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

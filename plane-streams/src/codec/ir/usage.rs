@@ -3,13 +3,8 @@
 
 //! Usage extraction.
 
-/// The neutral usage carrier: token classes the plane extracts from a duplex turn. Folded into a
-/// `CostBreakdown` whose top-level components sum to `total` (the one invariant core enforces), with
-/// audio/text as labeled opaque components core never interprets.
-///
-/// A plain token-class tally. The plane meters it through its own declared classes
-/// (`crate::session::class_counts`); `cached` is attribution only, a subset of the input it is part
-/// of, and never billed on its own.
+/// Provider token counts for one duplex turn. [`crate::session::class_amounts`] maps these
+/// counts to the plane's declared billing classes. Cached tokens are part of the input count.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IrDuplexUsage {
     /// Audio input tokens consumed this turn.
@@ -33,21 +28,37 @@ pub struct IrDuplexUsage {
     pub floor: bool,
 }
 
-/// The one seam every billed count read in this crate goes through: a count is the number a
-/// whole-frame `serde_json::Value` read reads it as (a whole number, or a float with no fraction
-/// below 2^53), read off the borrowed frame.
+/// Read an exact nonnegative count. Integer tokens span all of u64. Counts in decimal
+/// or exponent notation must be integral and below 2^53.
 #[must_use]
 pub fn read_count_u64(v: &crate::codec::ir::codec::peek::Lite<'_>) -> Option<u64> {
-    let (as_u64, as_f64) = v.as_number()?;
-    if let Some(u) = as_u64 {
-        return Some(u);
-    }
-    let f = as_f64?;
+    use crate::codec::ir::codec::peek::{decimal::Decimal, Lite, Num};
 
-    const EXACT_INTEGER_LIMIT: f64 = 9_007_199_254_740_992.0;
-    if (0.0..EXACT_INTEGER_LIMIT).contains(&f) && f.fract() == 0.0 {
-        Some(f as u64)
-    } else {
-        None
+    const FLOAT_LIMIT: u64 = 1 << 53;
+    match v {
+        Lite::Num(Num::Unsigned(n)) => Some(*n),
+        Lite::Num(Num::Signed(n)) => u64::try_from(*n).ok(),
+        Lite::Num(Num::Float(n)) => {
+            ((0.0..FLOAT_LIMIT as f64).contains(n) && n.fract() == 0.0).then_some(*n as u64)
+        }
+        Lite::Num(Num::Decimal(raw)) => {
+            let value = Decimal::parse(raw)?.as_u64()?;
+            (value < FLOAT_LIMIT || !raw.contains(['.', 'e', 'E'])).then_some(value)
+        }
+        _ => None,
     }
+}
+
+/// Nonnegative ProtoJSON int32 count, widened only after checking the wire field.
+#[must_use]
+pub fn read_gemini_count(v: &crate::codec::ir::codec::peek::Lite<'_>) -> Option<u64> {
+    use crate::codec::ir::codec::peek::{decimal::Decimal, Lite};
+    let n = match v {
+        Lite::Str(text) => text
+            .parse()
+            .ok()
+            .or_else(|| Decimal::parse(text)?.as_u64())?,
+        _ => read_count_u64(v)?,
+    };
+    i32::try_from(n).is_ok().then_some(n)
 }

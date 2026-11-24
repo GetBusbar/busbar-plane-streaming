@@ -32,6 +32,10 @@ fn an_unknown_key_inside_the_locked_session_is_refused_with_its_path() {
             "streams.session.instruction",
         ),
         (
+            r#"{"session":{"voice":{"id":"verse","speed":2}}}"#,
+            "streams.session.voice.speed",
+        ),
+        (
             r#"{"session":{"turn_detection":{"type":"server_vad","silence_ms":300}}}"#,
             "streams.session.turn_detection.silence_ms",
         ),
@@ -43,6 +47,15 @@ fn an_unknown_key_inside_the_locked_session_is_refused_with_its_path() {
         serde_json::from_str(r#"{"session":{"instructions":"be terse","voice":"verse"}}"#)
             .expect("every modelled key reads");
     assert_eq!(ok.session.instructions.as_deref(), Some("be terse"));
+    let object: StreamsCfg = serde_json::from_str(r#"{"session":{"voice":{"id":"verse"}}}"#)
+        .expect("a voice object can name its id");
+    assert_eq!(
+        object.session.voice.as_ref().map(|voice| voice.as_str()),
+        Some("verse")
+    );
+    let disabled: StreamsCfg =
+        serde_json::from_str(r#"{"session":{"voice":null}}"#).expect("voice may be null");
+    assert!(disabled.session.voice.is_none());
 }
 
 /// The strict key lists name exactly the members the session object serializes: a field added
@@ -64,7 +77,9 @@ fn the_strict_key_lists_are_the_session_objects_own_members() {
         k
     };
     let full = SessionConfig {
-        model: Some("m".into()),
+        authored_vad: None,
+        written: Vec::new(),
+        model: None,
         modalities: vec!["audio".into()],
         instructions: Some("i".into()),
         voice: Some("v".into()),
@@ -75,20 +90,25 @@ fn the_strict_key_lists_are_the_session_objects_own_members() {
         tool_choice: Some(serde_json::json!("auto")),
         max_output_tokens: Some(MaxOutputTokens::Inf),
         context_window_tokens: Some(1),
+        output_transcription: false,
     };
     assert_eq!(
         keys(serde_json::to_value(&full).expect("json")),
         sorted(SESSION_KEYS)
     );
     let server = IrVad::ServerVad {
-        threshold: 0.5,
+        threshold: crate::codec::ir::config::default_threshold(),
         prefix_padding_ms: 1,
         silence_duration_ms: 1,
         create_response: true,
         interrupt_response: true,
+        idle_timeout_ms: Some(30_000),
     };
     let semantic = IrVad::SemanticVad {
         eagerness: Eagerness::Auto,
+        create_response: true,
+        interrupt_response: true,
+        idle_timeout_ms: Some(30_000),
     };
     for (vad, ty) in [(server, "server_vad"), (semantic, "semantic_vad")] {
         let (_, list) = VAD_KEYS.iter().find(|(t, _)| *t == ty).expect("listed");
@@ -137,7 +157,8 @@ fn the_locked_sessions_modalities_name_one_of_audio_or_text() {
 
 #[test]
 fn audit_partial_session_keeps_default_vad_but_explicit_null_disables_it() {
-    let cfg: StreamsCfg = serde_json::from_str(r#"{"session":{"model":"realtime"}}"#).unwrap();
+    let cfg: StreamsCfg =
+        serde_json::from_str(r#"{"session":{"instructions":"be brief"}}"#).unwrap();
     assert_eq!(
         cfg.session.turn_detection,
         StreamsCfg::default().session.turn_detection

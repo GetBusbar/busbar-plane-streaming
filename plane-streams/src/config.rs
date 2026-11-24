@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// relays can live. The plane states it to the engine (`D_SESSION_CEILING_S`), which enforces it.
 pub const SESSION_CEILING_SECS: u32 = 3600;
 
-/// Context-window ceiling default — 32768 tokens.
+/// Default basis for the provider's history management threshold (32768 tokens).
 fn default_context_window_tokens() -> u32 {
     32_768
 }
@@ -27,20 +27,13 @@ fn default_max_output_tokens() -> u32 {
 /// The locked session defaults an absent `streams.session:` opens with.
 fn default_session() -> SessionConfig {
     SessionConfig {
-        turn_detection: Some(Some(IrVad::ServerVad {
-            threshold: 0.5,
-            prefix_padding_ms: 300,
-            silence_duration_ms: 500,
-            create_response: true,
-            interrupt_response: true,
-        })),
+        turn_detection: Some(Some(IrVad::default())),
         ..SessionConfig::default()
     }
 }
 
 /// The flat session keys the plane models and translates into provider wire settings.
 pub(crate) const SESSION_KEYS: &[&str] = &[
-    "model",
     "modalities",
     "instructions",
     "voice",
@@ -63,9 +56,19 @@ pub(crate) const VAD_KEYS: &[(&str, &[&str])] = &[
             "silence_duration_ms",
             "create_response",
             "interrupt_response",
+            "idle_timeout_ms",
         ],
     ),
-    ("semantic_vad", &["type", "eagerness"]),
+    (
+        "semantic_vad",
+        &[
+            "type",
+            "eagerness",
+            "create_response",
+            "interrupt_response",
+            "idle_timeout_ms",
+        ],
+    ),
 ];
 
 /// The first key under `streams.session` the plane does not model, as its path; `None` when
@@ -74,6 +77,13 @@ fn unknown_session_key(session: &serde_json::Value) -> Option<String> {
     let session = session.as_object()?;
     if let Some(key) = session.keys().find(|k| !SESSION_KEYS.contains(&k.as_str())) {
         return Some(format!("session.{key}"));
+    }
+    if let Some(key) = session
+        .get("voice")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|voice| voice.keys().find(|key| key.as_str() != "id"))
+    {
+        return Some(format!("session.voice.{key}"));
     }
     let vad = session.get("turn_detection")?.as_object()?;
     let ty = vad.get("type")?.as_str()?;
@@ -88,15 +98,37 @@ fn unknown_session_key(session: &serde_json::Value) -> Option<String> {
 fn strict_session<'de, D: Deserializer<'de>>(d: D) -> Result<SessionConfig, D::Error> {
     use serde::de::Error as _;
     let value = serde_json::Value::deserialize(d)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| D::Error::custom("streams.session: expected an object"))?;
     if let Some(path) = unknown_session_key(&value) {
         return Err(D::Error::custom(format!(
             "streams.{path}: not a key of the locked session"
         )));
     }
-    let default_vad = value
-        .as_object()
-        .is_some_and(|v| !v.contains_key("turn_detection"));
+    let default_vad = !object.contains_key("turn_detection");
+    let authored_vad = value
+        .get("turn_detection")
+        .and_then(serde_json::Value::as_object)
+        .map(|vad| {
+            [
+                "threshold",
+                "create_response",
+                "eagerness",
+                "idle_timeout_ms",
+            ]
+            .into_iter()
+            .filter(|key| vad.contains_key(*key) && !vad[*key].is_null())
+            .collect()
+        });
+    let written = SESSION_KEYS
+        .iter()
+        .copied()
+        .filter(|k| value.get(*k).is_some())
+        .collect();
     let mut session = SessionConfig::deserialize(value).map_err(D::Error::custom)?;
+    session.written = written;
+    session.authored_vad = Some(authored_vad.unwrap_or_default());
     if default_vad {
         session.turn_detection = default_session().turn_detection;
     }
@@ -145,7 +177,12 @@ pub struct StreamsCfg {
     /// never lift it past what the provider allows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_max_secs: Option<std::num::NonZeroU32>,
-    /// Context-window ceiling. Default 32768.
+    /// Per-session bridge bounds and configure timer.
+    #[serde(default)]
+    pub bridge: crate::ir::bridge::Limits,
+    /// Basis for provider history management after reserving tokens for output. Default 32768.
+    /// OpenAI Realtime limits the conversation after instructions and tool definitions. Gemini Live
+    /// uses a compression trigger checked before a turn.
     #[serde(default = "default_context_window_tokens")]
     pub context_window_tokens: u32,
     /// Output-token ceiling per response. Default 4096.
@@ -153,20 +190,9 @@ pub struct StreamsCfg {
     pub max_output_tokens: u32,
 }
 
-/// `streams.media` of a 1.5 settings bag: the one datagram port busbar terminated the browser's media on. It is core route config now (`routes.<id>.media`): `settings` hands it over once as `CORE_CFG(ROUTE_MEDIA)` and the section no longer holds it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MediaCfg {
-    /// The `ip:port` the port binds; the one candidate every association advertises, so never a
-    /// wildcard.
-    pub listen: String,
-}
-
 impl StreamsCfg {
-    /// Why the section's two token ceilings cannot both hold, if they cannot: a per-response output
-    /// cap at or above the context window leaves no room for the conversation (the locked session's
-    /// context limit after its output, `context_window_tokens - max_output_tokens`, would be 0), so
-    /// such a section is refused at load, naming both settings and their values.
+    /// Why the configured limits are invalid, if any. Require a positive output cap and a
+    /// positive history management threshold after reserving that cap.
     #[must_use]
     pub fn ceilings_conflict(&self) -> Option<String> {
         if let Some(secs) = self
@@ -176,6 +202,12 @@ impl StreamsCfg {
             return Some(format!(
                 "streams.session_max_secs: {secs} is above the plane's session ceiling of \
                  {SESSION_CEILING_SECS} s (the longest session OpenAI Realtime allows)"
+            ));
+        }
+        if let Some(key) = self.bridge.zero_bound() {
+            return Some(format!(
+                "streams.bridge.{key}: 0 is refused (a translated session could hold or wait for \
+                 nothing)"
             ));
         }
         if self.max_output_tokens == 0 {
@@ -200,6 +232,7 @@ impl Default for StreamsCfg {
         StreamsCfg {
             session: default_session(),
             session_max_secs: None,
+            bridge: Default::default(),
             context_window_tokens: default_context_window_tokens(),
             max_output_tokens: default_max_output_tokens(),
         }
@@ -207,15 +240,11 @@ impl Default for StreamsCfg {
 }
 
 impl StreamsCfg {
-    /// `session` as a provider is told it: a `model` that is the session model this section names
-    /// carries the wire model core chose for the attempt (`Target.model`; a catalog alias never
-    /// reaches a provider). Any other session is unchanged.
+    /// Apply the wire model supplied by core for this provider attempt.
     #[must_use]
     pub fn wire_session(&self, mut session: SessionConfig, wire: Option<&str>) -> SessionConfig {
-        if let (Some(wire), Some(model)) = (wire.filter(|w| !w.is_empty()), &self.session.model) {
-            if session.model.as_ref() == Some(model) {
-                session.model = Some(wire.to_owned());
-            }
+        if let Some(wire) = wire.filter(|wire| !wire.is_empty()) {
+            session.model = Some(wire.to_owned());
         }
         session
     }

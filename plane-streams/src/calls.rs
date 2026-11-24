@@ -10,28 +10,51 @@
 //! record and attach: no tick runs for it. Calls beyond [`MAX_CALLS_PER_SUBJECT`] are refused without
 //! evicting live work, and at [`MAX_BROKERED_CALLS`] unexpired rows a new offer is refused instead.
 
-use crate::codec::ir::media::AudioFormat;
-use foldhash::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
-/// Input format last accepted on the primary call; sidebands sample it per audio frame.
-#[derive(Debug, Default)]
-pub(crate) struct CallInputFormat(AtomicBool);
+use foldhash::HashMap;
+
+use crate::codec::ir::config::SessionConfig;
+use crate::codec::ir::media::AudioFormat;
+use crate::reply::MintTarget;
+
+/// Last negotiable format reported on a primary call's provider data channel. This byte is
+/// independent of all other state. Concurrent sideband frames sample it without blocking.
+#[derive(Debug)]
+pub(crate) struct CallInputFormat(AtomicU8);
+
+impl Default for CallInputFormat {
+    fn default() -> Self {
+        Self(AtomicU8::new(AudioFormat::Pcm16 as u8))
+    }
+}
 
 impl CallInputFormat {
     pub(crate) fn observe(&self, format: AudioFormat) {
         if format.session_negotiable() {
-            self.0
-                .store(format == AudioFormat::G711Ulaw, Ordering::Relaxed);
+            self.0.store(format as u8, Ordering::Relaxed);
         }
     }
+
     pub(crate) fn current(&self) -> AudioFormat {
-        if self.0.load(Ordering::Relaxed) {
-            AudioFormat::G711Ulaw
-        } else {
-            AudioFormat::Pcm16
+        match self.0.load(Ordering::Relaxed) {
+            n if n == AudioFormat::G711Ulaw as u8 => AudioFormat::G711Ulaw,
+            n if n == AudioFormat::G711Alaw as u8 => AudioFormat::G711Alaw,
+            _ => AudioFormat::Pcm16,
         }
     }
+}
+
+/// The accepted provider call and policy a sideband inherits after its owner is verified.
+#[derive(Debug)]
+pub(crate) struct Attachment {
+    pub call_id: String,
+    pub origin: MintTarget,
+    pub member: Option<String>,
+    pub locked: SessionConfig,
+    pub negotiated_input: Option<Arc<CallInputFormat>>,
 }
 
 /// The most live calls busbar has placed for its SDP door that an instance keeps the owner of.
@@ -42,45 +65,36 @@ pub const MAX_CALLS_PER_SUBJECT: usize = MAX_BROKERED_CALLS / 64;
 
 /// The longest an OpenAI Realtime call lives, in milliseconds: OpenAI's published limit, "The
 /// maximum duration of a Realtime session is 60 minutes."
-pub const REALTIME_CALL_MAX_MS: u64 = crate::config::SESSION_CEILING_SECS as u64 * 1000;
-
-/// Immutable route and accepted policy of a brokered call.
-#[derive(Clone, Debug)]
-pub(crate) struct Binding {
-    pub negotiated_input: Option<std::sync::Arc<CallInputFormat>>,
-    pub locked: crate::codec::ir::config::SessionConfig,
-    pub member: Option<String>,
-    pub provider: String,
-    pub upstream: String,
-    pub base_path: String,
-}
+pub const REALTIME_CALL_MAX_MS: u64 = 60 * 60 * 1000;
 
 /// One brokered call's row.
 struct Row {
     /// The verified subject whose offer created the call.
     owner: String,
-    /// The provider's call id, once the provider's answer to busbar's call named it.
-    upstream: Option<String>,
-    /// The monotonic reading (milliseconds) when the call was recorded.
+    /// Published once the provider accepts the call and names it.
+    attachment: Option<Arc<Attachment>>,
+    /// Monotonic milliseconds at reservation, then at acceptance for the live call.
     recorded: u64,
-    binding: Option<std::sync::Arc<Binding>>,
 }
 
-/// The calls an instance holds.
+/// Live calls held for a configured instance, shared across overlapping opens when possible.
 #[derive(Default)]
 pub struct Calls {
-    rows: HashMap<String, Row>,
+    rows: HashMap<Arc<str>, Row>,
     per_subject: HashMap<String, usize>,
+    /// One entry per live row, ordered by the timestamp governing expiry.
+    recorded: BTreeSet<(u64, Arc<str>)>,
 }
 
 impl Calls {
-    /// Every row older than [`REALTIME_CALL_MAX_MS`] at `now_ms` is freed: its call has ended.
+    /// Free rows at least [`REALTIME_CALL_MAX_MS`] old when any row could have expired.
     fn expire(&mut self, now_ms: u64) {
-        for (_, row) in self
-            .rows
-            .extract_if(|_, row| now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS)
-        {
-            Self::release_subject(&mut self.per_subject, &row.owner);
+        while let Some((recorded, call)) = self.recorded.first() {
+            if now_ms.saturating_sub(*recorded) < REALTIME_CALL_MAX_MS {
+                break;
+            }
+            let call = Arc::clone(call);
+            self.end(&call);
         }
     }
 
@@ -115,65 +129,75 @@ impl Calls {
                 .entry(crate::cold::owned(subject))
                 .or_insert(0) += 1;
         }
+        let call: Arc<str> = Arc::from(call);
+        self.recorded.insert((now_ms, Arc::clone(&call)));
         self.rows.insert(
-            crate::cold::owned(call),
+            call,
             Row {
                 owner: crate::cold::owned(subject),
-                upstream: None,
+                attachment: None,
                 recorded: now_ms,
-                binding: None,
             },
         );
         true
     }
 
-    /// The provider named busbar's call `call` `upstream`.
-    pub fn named(&mut self, call: &str, upstream: &str) {
-        if let Some(row) = self.rows.get_mut(call) {
-            if row.binding.is_none() {
-                row.upstream = Some(crate::cold::owned(upstream));
-            }
+    /// Start the live row's lifetime on acceptance. A reservation lost during setup cannot
+    /// become an unaccounted live call.
+    pub(crate) fn activate(&mut self, call: &str, now_ms: u64) -> bool {
+        let key = self
+            .rows
+            .get_key_value(call)
+            .map(|(key, _)| Arc::clone(key));
+        let (Some(key), Some(row)) = (key, self.rows.get_mut(call)) else {
+            return false;
+        };
+        if now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS {
+            return false;
         }
+        if row.recorded != now_ms {
+            self.recorded.remove(&(row.recorded, Arc::clone(&key)));
+            self.recorded.insert((now_ms, key));
+            row.recorded = now_ms;
+        }
+        true
     }
 
-    /// Publish the provider id and accepted policy together, once.
-    pub(crate) fn accepted(
-        &mut self,
-        call: &str,
-        upstream: &str,
-        binding: std::sync::Arc<Binding>,
-    ) {
-        if let Some(row) = self.rows.get_mut(call) {
-            if row.binding.is_none() {
-                row.upstream = Some(crate::cold::owned(upstream));
-                row.binding = Some(binding);
-            }
+    /// Publish the attachment once, while the reservation is live and owned.
+    pub(crate) fn named(&mut self, call: &str, attachment: Attachment, now_ms: u64) -> bool {
+        let Some(row) = self.rows.get_mut(call) else {
+            return false;
+        };
+        if row.attachment.is_some()
+            || row.owner.is_empty()
+            || now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS
+        {
+            return false;
         }
-    }
-
-    /// Resolve an owned, accepted call together with its immutable binding.
-    pub(crate) fn attached(
-        &mut self,
-        call: &str,
-        subject: &str,
-        now_ms: u64,
-    ) -> Option<(String, std::sync::Arc<Binding>)> {
-        let upstream = self.attach(call, subject, now_ms)?;
-        Some((upstream, self.rows.get(call)?.binding.clone()?))
+        row.attachment = Some(Arc::new(attachment));
+        true
     }
 
     /// The provider's call busbar's call `call` resolves to, when `call` is live at `now_ms` and
     /// `subject`'s.
-    pub fn attach(&mut self, call: &str, subject: &str, now_ms: u64) -> Option<String> {
-        let row = self.rows.get(call)?;
-        if now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS {
+    pub(crate) fn attach(
+        &mut self,
+        call: &str,
+        subject: &str,
+        now_ms: u64,
+    ) -> Option<Arc<Attachment>> {
+        let live = self
+            .rows
+            .get(call)
+            .is_some_and(|row| now_ms.saturating_sub(row.recorded) < REALTIME_CALL_MAX_MS);
+        if !live {
             self.end(call);
             return None;
         }
-        if subject.is_empty() || row.owner != subject {
-            return None;
-        }
-        row.upstream.clone()
+        self.rows
+            .get(call)
+            .filter(|row| !subject.is_empty() && row.owner == subject)
+            .and_then(|row| row.attachment.clone())
     }
 
     /// Whether busbar's call `call` is held at all (any subject's): the tests' reading.
@@ -185,20 +209,17 @@ impl Calls {
 
     /// `call` ended: its row is freed. Answers whether it was held.
     pub fn end(&mut self, call: &str) -> bool {
-        let Some(row) = self.rows.remove(call) else {
+        let Some((call, row)) = self.rows.remove_entry(call) else {
             return false;
         };
-        Self::release_subject(&mut self.per_subject, &row.owner);
-        true
-    }
-
-    fn release_subject(per_subject: &mut HashMap<String, usize>, owner: &str) {
-        if let Some(rows) = per_subject.get_mut(owner) {
+        if let Some(rows) = self.per_subject.get_mut(row.owner.as_str()) {
             *rows = rows.saturating_sub(1);
             if *rows == 0 {
-                per_subject.remove(owner);
+                self.per_subject.remove(row.owner.as_str());
             }
         }
+        self.recorded.remove(&(row.recorded, call));
+        true
     }
 
     /// How many calls are held: the tests' reading.

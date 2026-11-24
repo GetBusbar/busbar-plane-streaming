@@ -1,0 +1,245 @@
+[
+  {
+    "side": "Up",
+    "variant": "Audio",
+    "event": {
+      "type": "input_audio_buffer.append",
+      "event_id": "evt_1",
+      "audio": "AQID"
+    }
+  },
+  {
+    "side": "Up",
+    "variant": "Commit",
+    "event": {
+      "type": "input_audio_buffer.commit",
+      "event_id": "evt_1"
+    }
+  },
+  {
+    "side": "Up",
+    "variant": "Clear",
+    "event": {
+      "type": "input_audio_buffer.clear",
+      "event_id": "evt_1"
+    }
+  },
+  {
+    "side": "Up",
+    "variant": "Retrieve",
+    "event": {
+      "type": "conversation.item.retrieve",
+      "event_id": "evt_1",
+      "item_id": "item_1"
+    }
+  },
+  {
+    "side": "Up",
+    "variant": "Delete",
+    "event": {
+      "type": "conversation.item.delete",
+      "event_id": "evt_1",
+      "item_id": "item_1"
+    }
+  },
+  {
+    "side": "Up",
+    "variant": "Truncate",
+    "event": {
+      "type": "conversation.item.truncate",
+      "event_id": "evt_1",
+      "item_id": "item_1",
+      "content_index": 0,
+      "audio_end_ms": 120
+    }
+  },
+  {
+    "side": "Up",
+    "variant": "Cancel",
+    "event": {
+      "type": "response.cancel",
+      "event_id": "evt_1",
+      "response_id": "resp_1"
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "AudioDelta",
+    "event": {
+      "type": "response.output_audio.delta",
+      "event_id": "evt_1",
+      "response_id": "resp_1",
+      "item_id": "item_1",
+      "output_index": 0,
+      "content_index": 0,
+      "delta": "AQID"
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "AudioDone",
+    "event": {
+      "type": "response.output_audio.done",
+      "event_id": "evt_1",
+      "response_id": "resp_1",
+      "item_id": "item_1",
+      "output_index": 0,
+      "content_index": 0
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "TextDelta",
+    "event": {
+      "type": "response.output_text.delta",
+      "event_id": "evt_1",
+      "response_id": "resp_1",
+      "item_id": "item_1",
+      "output_index": 0,
+      "content_index": 0,
+      "delta": "hello"
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "TextDone",
+    "event": {
+      "type": "response.output_text.done",
+      "event_id": "evt_1",
+      "response_id": "resp_1",
+      "item_id": "item_1",
+      "output_index": 0,
+      "content_index": 0,
+      "text": "hello"
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "TranscriptDelta",
+    "event": {
+      "type": "response.output_audio_transcript.delta",
+      "event_id": "evt_1",
+      "response_id": "resp_1",
+      "item_id": "item_1",
+      "output_index": 0,
+      "content_index": 0,
+      "delta": "hello"
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "TranscriptDone",
+    "event": {
+      "type": "response.output_audio_transcript.done",
+      "event_id": "evt_1",
+      "response_id": "resp_1",
+      "item_id": "item_1",
+      "output_index": 0,
+      "content_index": 0,
+      "transcript": "hello"
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "TranscriptDelta",
+    "event": {
+      "type": "conversation.item.input_audio_transcription.delta",
+      "event_id": "evt_1",
+      "item_id": "item_1",
+      "content_index": 0,
+      "delta": "hello"
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "TranscriptDone",
+    "event": {
+      "type": "conversation.item.input_audio_transcription.completed",
+      "event_id": "evt_1",
+      "item_id": "item_1",
+      "content_index": 0,
+      "transcript": "hello",
+      "usage": {
+        "type": "duration",
+        "seconds": 1
+      }
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "ToolCall",
+    "event": {
+      "type": "response.function_call_arguments.delta",
+      "event_id": "evt_1",
+      "response_id": "resp_1",
+      "item_id": "item_1",
+      "output_index": 0,
+      "call_id": "call_1",
+      "delta": "{\"x\":"
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "ToolCall",
+    "event": {
+      "type": "response.function_call_arguments.done",
+      "event_id": "evt_1",
+      "response_id": "resp_1",
+      "item_id": "item_1",
+      "output_index": 0,
+      "call_id": "call_1",
+      "name": "weather",
+      "arguments": "{\"x\":1}"
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "SpeechStarted",
+    "event": {
+      "type": "input_audio_buffer.speech_started",
+      "event_id": "evt_1",
+      "audio_start_ms": 0,
+      "item_id": "item_1"
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "SpeechStopped",
+    "event": {
+      "type": "input_audio_buffer.speech_stopped",
+      "event_id": "evt_1",
+      "audio_end_ms": 120,
+      "item_id": "item_1"
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "Committed",
+    "event": {
+      "type": "input_audio_buffer.committed",
+      "event_id": "evt_1",
+      "item_id": "item_1",
+      "previous_item_id": null
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "Committed",
+    "event": {
+      "type": "input_audio_buffer.committed",
+      "event_id": "evt_1",
+      "item_id": "item_2",
+      "previous_item_id": "item_1"
+    }
+  },
+  {
+    "side": "Down",
+    "variant": "TranscriptDelta",
+    "event": {
+      "type": "conversation.item.input_audio_transcription.delta",
+      "event_id": "evt_1",
+      "item_id": "item_1",
+      "content_index": 0
+    }
+  }
+]

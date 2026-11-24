@@ -7,6 +7,43 @@
 use super::*;
 
 #[test]
+fn discarded_session_fields_do_not_reserve_input_sized_scratch() {
+    let dropped = "x".repeat(8192);
+    let frame = serde_json::to_vec(&serde_json::json!({
+        "type":"session.update", "session":{"instructions":dropped}
+    }))
+    .unwrap();
+    let rule = OpenAiRealtimeCodec.configure_rule(&SessionConfig::default());
+    let mut output = Vec::new();
+    assert_eq!(splice_into(&frame, &rule, &mut output), Some(true));
+    let rewritten: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert!(rewritten["session"].get("instructions").is_none());
+    assert!(output.capacity() < frame.len());
+}
+
+#[test]
+fn the_last_nested_member_selects_the_object_to_merge() {
+    let rule = GeminiLiveCodec.configure_rule(&crate::config::StreamsCfg::default().session);
+    for (settings, expected) in [
+        (
+            r#""realtimeInputConfig":{"future":1},"realtime_input_config":null"#,
+            None,
+        ),
+        (
+            r#""realtimeInputConfig":null,"realtime_input_config":{"future":2}"#,
+            Some(2),
+        ),
+    ] {
+        let frame = format!(r#"{{"setup":{{{settings}}}}}"#);
+        let output = splice(frame.as_bytes(), &rule).unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        let config = &value["setup"]["realtimeInputConfig"];
+        assert_eq!(config.get("future").and_then(Value::as_u64), expected);
+        assert_eq!(config["activityHandling"], "START_OF_ACTIVITY_INTERRUPTS");
+    }
+}
+
+#[test]
 fn gemini_caller_setup_cannot_disable_locked_vad_or_barge_in() {
     let locked = crate::config::StreamsCfg::default().session;
     let rule = GeminiLiveCodec.configure_rule(&locked);
@@ -22,6 +59,26 @@ fn gemini_caller_setup_cannot_disable_locked_vad_or_barge_in() {
         assert_eq!(realtime["automaticActivityDetection"]["silenceDurationMs"], 500);
         assert!(value["setup"].get("realtime_input_config").is_none());
         assert!(realtime.get("activity_handling").is_none());
+    }
+}
+
+#[test]
+fn gemini_caller_setup_removes_input_transcription_in_both_spellings() {
+    let mut locked = crate::config::StreamsCfg::default().session;
+    locked.output_transcription = true;
+    let rule = GeminiLiveCodec.configure_rule(&locked);
+    for spelling in ["inputAudioTranscription", "input_audio_transcription"] {
+        let frame = serde_json::to_vec(&serde_json::json!({
+            "setup": {(spelling): {}, "futureField": true}
+        }))
+        .unwrap();
+        let wire = splice(&frame, &rule).expect("spliced setup");
+        let value: Value = serde_json::from_slice(&wire).unwrap();
+        let setup = &value["setup"];
+        assert!(setup.get("inputAudioTranscription").is_none());
+        assert!(setup.get("input_audio_transcription").is_none());
+        assert_eq!(setup["outputAudioTranscription"], serde_json::json!({}));
+        assert_eq!(setup["futureField"], true);
     }
 }
 
@@ -102,9 +159,9 @@ fn a_frame_without_the_governed_object_is_unchanged() {
 
 #[test]
 fn an_escaped_or_repeated_key_is_cut_as_the_far_end_reads_it() {
-    let frame = br#"{"session":{"instructions":"a","instructions":"b","tools":[1],"x":{"y":[2,{"z":"}"}]}}}"#;
+    let frame = br#"{"s\u0065ssion":{"instructions":"a","instru\u0063tions":"b","t\u006fols":[1],"x":{"y":[2,{"z":"}"}]}}}"#;
     let out = splice(frame, &rule(serde_json::json!({}))).expect("spliced");
-    assert_eq!(text(&out), r#"{"session":{"x":{"y":[2,{"z":"}"}]}}}"#);
+    assert_eq!(text(&out), r#"{"s\u0065ssion":{"x":{"y":[2,{"z":"}"}]}}}"#);
 }
 
 #[test]
@@ -183,6 +240,20 @@ fn a_callers_response_cap_below_the_ceiling_stands() {
         text(&out),
         r#"{"type":"response.create","response":{"modalities":["text"],"max_output_tokens":200}}"#
     );
+}
+
+#[test]
+fn openai_caller_output_caps_are_raised_to_the_provider_minimum() {
+    let zero_response = br#"{"type":"response.create","response":{"max_output_tokens":0}}"#;
+    assert_eq!(asked(zero_response, 1000), 1);
+
+    let rule = OpenAiRealtimeCodec.configure_rule(&capped_session(1000));
+    let frame =
+        br#"{"type":"session.update","session":{"max_output_tokens":0,"max_response_output_tokens":0}}"#;
+    let out = splice(frame, &rule).expect("spliced");
+    let value: Value = serde_json::from_slice(&out).expect("json");
+    assert_eq!(value["session"]["max_output_tokens"], 1);
+    assert_eq!(value["session"]["max_response_output_tokens"], 1);
 }
 
 /// A response without an explicit cap uses the configured ceiling.
@@ -264,6 +335,8 @@ fn a_gemini_callers_output_cap_is_the_lower_of_its_own_and_the_ceiling() {
         config(br#"{"setup":{"generationConfig":{"maxOutputTokens":200,"temperature":0.3}}}"#);
     assert_eq!(lower["maxOutputTokens"], 200, "{lower}");
     assert_eq!(lower["temperature"], 0.3, "{lower}");
+    let zero = config(br#"{"setup":{"generationConfig":{"maxOutputTokens":0}}}"#);
+    assert_eq!(zero["maxOutputTokens"], 0, "{zero}");
     let snake = config(br#"{"setup":{"generation_config":{"max_output_tokens":200}}}"#);
     assert_eq!(snake["maxOutputTokens"], 200, "{snake}");
     assert!(
@@ -358,6 +431,30 @@ fn audit_response_cannot_override_locked_voice_modality_or_tool_choice() {
 }
 
 #[test]
+fn openai_session_and_response_replace_custom_voices_whole() {
+    let locked: SessionConfig =
+        serde_json::from_str(r#"{"voice":{"id":"voice_operator"}}"#).unwrap();
+    let configure = OpenAiRealtimeCodec.configure_rule(&locked);
+    let response = OpenAiRealtimeCodec.response_rule(&locked).unwrap();
+    for (key, rule) in [("session", configure), ("response", response)] {
+        let src = serde_json::to_vec(&serde_json::json!({
+            (key): {
+                "voice": "caller",
+                "audio": {"output": {"voice": {"id": "voice_caller", "extra": true}}}
+            }
+        }))
+        .unwrap();
+        let out = splice(&src, &rule).unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert!(value[key].get("voice").is_none());
+        assert_eq!(
+            value[key]["audio"]["output"]["voice"],
+            serde_json::json!({"id": "voice_operator"}),
+        );
+    }
+}
+
+#[test]
 fn audit_transcription_is_removed_even_without_an_explicit_audio_lock() {
     let rule = OpenAiRealtimeCodec.configure_rule(&SessionConfig::default());
     let frame = br#"{"session":{"input_audio_transcription":{"model":"transcribe"},"audio":{"input":{"transcription":{"model":"transcribe"},"noise_reduction":{"type":"near_field"}}}}}"#;
@@ -378,6 +475,9 @@ fn audit_tagged_vad_union_does_not_keep_the_callers_other_variant_fields() {
     let locked = SessionConfig {
         turn_detection: Some(Some(crate::codec::ir::config::IrVad::SemanticVad {
             eagerness: crate::codec::ir::config::Eagerness::Auto,
+            create_response: true,
+            interrupt_response: true,
+            idle_timeout_ms: None,
         })),
         ..SessionConfig::default()
     };
@@ -388,4 +488,171 @@ fn audit_tagged_vad_union_does_not_keep_the_callers_other_variant_fields() {
     let vad = &value["session"]["audio"]["input"]["turn_detection"];
     assert_eq!(vad["type"], "semantic_vad");
     assert!(vad.get("threshold").is_none());
+}
+
+#[test]
+fn a_locked_a_law_output_format_is_told_as_audio_pcma() {
+    let locked = SessionConfig {
+        output_audio_format: Some(AudioFormat::G711Alaw),
+        ..SessionConfig::default()
+    };
+    let rule = OpenAiRealtimeCodec.response_rule(&locked).unwrap();
+    let frame = br#"{"type":"response.create","response":{}}"#;
+    let out = splice(frame, &rule).unwrap();
+    let value: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        value["response"]["audio"]["output"]["format"]["type"],
+        "audio/pcma"
+    );
+}
+
+#[test]
+fn core_session_end_frames_state_the_reason_and_drain_window() {
+    for code in [
+        "budget_exhausted",
+        "server_draining",
+        "credential_revoked",
+        "session_deadline",
+        "policy_blocked",
+    ] {
+        let openai = OpenAiRealtimeCodec.ceiling_frame(code, 17).expect("error");
+        let value: Value = serde_json::from_slice(&openai).expect("json");
+        assert_eq!(value["type"], "error");
+        assert_eq!(value["error"]["code"], code);
+        assert!(!value["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("configured ceiling"));
+        let gemini = GeminiLiveCodec.ceiling_frame(code, 17).expect("goAway");
+        let value: Value = serde_json::from_slice(&gemini).expect("json");
+        assert_eq!(
+            value["goAway"]["timeLeft"],
+            if code == "server_draining" {
+                "17s"
+            } else {
+                "0s"
+            }
+        );
+    }
+}
+
+#[test]
+fn core_budget_ending_uses_the_admission_quota_error_type() {
+    let frame = OpenAiRealtimeCodec
+        .ceiling_frame("budget_exhausted", 0)
+        .expect("budget error");
+    let value: Value = serde_json::from_slice(&frame).expect("json");
+    assert_eq!(value["type"], "error");
+    assert_eq!(value["error"]["code"], "budget_exhausted");
+    assert_eq!(value["error"]["type"], crate::reply::QUOTA_EXHAUSTED_TYPE);
+}
+
+#[test]
+fn gemini_drain_notice_preserves_millisecond_precision() {
+    let mut buffer = bytes::BytesMut::new();
+    for (millis, expected) in [(750, "0.750s"), (17_009, "17.009s"), (18_000, "18s")] {
+        let frame = GeminiLiveCodec
+            .ceiling_frame_into(
+                "server_draining",
+                std::time::Duration::from_millis(millis),
+                &mut buffer,
+            )
+            .expect("goAway");
+        let value: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(value["goAway"]["timeLeft"], expected);
+    }
+}
+
+#[test]
+fn whole_decimal_response_caps_keep_the_callers_lower_ceiling() {
+    for (raw, expected) in [
+        ("64.0", 64),
+        ("64e0", 64),
+        ("640e-1", 64),
+        ("64.00000000000000000001", 512),
+        ("0e8", 1),
+        ("1e999999999999999999999", 512),
+    ] {
+        let frame =
+            format!(r#"{{"type":"response.create","response":{{"max_output_tokens":{raw}}}}}"#);
+        assert_eq!(asked(frame.as_bytes(), 512), expected, "{raw}");
+    }
+}
+
+#[test]
+fn configured_tool_choice_replaces_the_whole_caller_object() {
+    let choice = serde_json::json!({"type":"function", "name":"operator"});
+    let locked = SessionConfig {
+        tool_choice: Some(choice.clone()),
+        ..SessionConfig::default()
+    };
+    for (key, rule) in [
+        ("session", OpenAiRealtimeCodec.configure_rule(&locked)),
+        (
+            "response",
+            OpenAiRealtimeCodec.response_rule(&locked).unwrap(),
+        ),
+    ] {
+        let bytes = serde_json::to_vec(&serde_json::json!({(key): {
+            "tool_choice": {"type":"mcp", "server_label":"old", "name":"caller"}
+        }}))
+        .unwrap();
+        let output = splice(&bytes, &rule).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output).unwrap()[key]["tool_choice"],
+            choice
+        );
+    }
+}
+
+#[test]
+fn parsed_frame_checks_preserve_the_raw_readers_object_and_array_semantics() {
+    let codec = OpenAiRealtimeCodec;
+    for frame in [
+        "[]",
+        r#"{"item":null,"response":{"input":{"role":"system"}}}"#,
+        r#"{"response":{"input":[null,{"role":"system"}],"input":[]}}"#,
+        r#"{"item":{"role":"user"},"item":{"role":"user"}}"#,
+        r#"{"session":{"input_audio_format":"pcm16"},"session":null}"#,
+        r#"{"session":{"audio":{"input":{"format":null},"input":{"format":{"type":"audio/pcm","rate":2.4e4}}}}}"#,
+    ] {
+        let arena = bumpalo::Bump::new();
+        let bytes = frame.as_bytes();
+        let read = Lite::read_in(bytes, &arena).expect("valid JSON");
+        assert_eq!(
+            codec.authors_instructions_in(bytes, &read),
+            codec.authors_instructions(bytes),
+            "{frame}"
+        );
+        assert_eq!(
+            codec.uplink_format_in(bytes, &read),
+            codec.uplink_format(bytes),
+            "{frame}"
+        );
+    }
+}
+
+#[test]
+fn exact_integral_sample_rate_spellings_select_the_same_native_format() {
+    for rate in ["24000", "24000.00", "2.4e4"] {
+        let frame = format!(
+            r#"{{"session":{{"audio":{{"input":{{"format":{{"type":"audio/pcm","rate":{rate}}}}}}}}}}}"#
+        );
+        assert_eq!(
+            OpenAiRealtimeCodec.uplink_format(frame.as_bytes()),
+            Ok(Some(AudioFormat::Pcm16))
+        );
+    }
+}
+
+#[test]
+fn gemini_splice_preserves_unknown_names_that_resemble_a_governed_field() {
+    let locked = crate::codec::ir::config::SessionConfig::default();
+    let rule = crate::codec::ir::codec::gemini::GeminiLiveCodec.configure_rule(&locked);
+    let frame =
+        br#"{"setup":{"input_audio_transcription":{},"input__audio_transcription":{"future":1}}}"#;
+    let bytes = splice(frame, &rule).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(value["setup"].get("input_audio_transcription").is_none());
+    assert_eq!(value["setup"]["input__audio_transcription"]["future"], 1);
 }

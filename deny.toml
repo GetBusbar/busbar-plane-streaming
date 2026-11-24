@@ -47,13 +47,13 @@ allow-wildcard-paths = true
 # version outside the line(s) busbar's own Cargo.lock resolves it to, at the pin. A range a
 # [bans].deny row already bans is listed once, as that row.
 deny = [
-    # ONE Ed25519 = ed25519-dalek 2 (ARCHITECT ruling 2026-10-02; mirrors busbar deny.toml): no older
-    # dalek and no other Ed25519 implementation may enter a plugin's closure.
-    { crate = "ed25519-dalek@1", reason = "ONE Ed25519: ed25519-dalek 2" },
-    { crate = "ed25519-dalek@0", reason = "ONE Ed25519: ed25519-dalek 2" },
-    { crate = "ed25519-compact", reason = "ONE Ed25519: ed25519-dalek 2" },
-    { crate = "ed25519-zebra", reason = "ONE Ed25519: ed25519-dalek 2" },
-    { crate = "ed25519-consensus", reason = "ONE Ed25519: ed25519-dalek 2" },
+    # Core owns signing and verification through its crypto facade. These rows exclude
+    # obsolete dalek releases and alternative Ed25519 crates from plugin dependencies.
+    { crate = "ed25519-dalek@1", reason = "obsolete dalek versions and additional Ed25519 crates are excluded from plugin dependencies" },
+    { crate = "ed25519-dalek@0", reason = "obsolete dalek versions and additional Ed25519 crates are excluded from plugin dependencies" },
+    { crate = "ed25519-compact", reason = "obsolete dalek versions and additional Ed25519 crates are excluded from plugin dependencies" },
+    { crate = "ed25519-zebra", reason = "obsolete dalek versions and additional Ed25519 crates are excluded from plugin dependencies" },
+    { crate = "ed25519-consensus", reason = "obsolete dalek versions and additional Ed25519 crates are excluded from plugin dependencies" },
     # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar cd197d58219f573fa55505d22ccc37a435809ea0 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
     { crate = "libloading", wrappers = ["busbar-ffi", "busbar-plugin-loader"], reason = "dynamic libraries load only through busbar-plugin-loader's stage and the busbar-ffi host boundary" },
     { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
@@ -100,8 +100,8 @@ deny = [
     { crate = "getrandom:>=0.5.0", reason = "busbar resolves getrandom to 0.2.17, 0.3.4, 0.4.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "hex:<0.4.0", reason = "busbar resolves hex to 0.4.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "hex:>=0.5.0", reason = "busbar resolves hex to 0.4.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
-    { crate = "http:<1.0.0", reason = "busbar resolves http to 1.4.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
-    { crate = "http:>=2.0.0", reason = "busbar resolves http to 1.4.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "http:<1.0.0", reason = "match the http 1.x version in the pinned busbar Cargo.lock; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "http:>=2.0.0", reason = "match the http 1.x version in the pinned busbar Cargo.lock; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "http-body:<1.0.0", reason = "busbar resolves http-body to 1.1.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "http-body:>=2.0.0", reason = "busbar resolves http-body to 1.1.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "http-body-util:<0.1.0", reason = "busbar resolves http-body-util to 0.1.5; a plugin may not pull a second version (OWNER 2026-10-02)" },
@@ -169,8 +169,8 @@ deny = [
     { crate = "smallvec:>=2.0.0", reason = "busbar resolves smallvec to 1.16.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "socket2:<0.6.0", reason = "busbar resolves socket2 to 0.6.4; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "socket2:>=0.7.0", reason = "busbar resolves socket2 to 0.6.4; a plugin may not pull a second version (OWNER 2026-10-02)" },
-    { crate = "sonic-rs:<0.5.0", reason = "busbar resolves sonic-rs to 0.5.10; a plugin may not pull a second version (OWNER 2026-10-02)" },
-    { crate = "sonic-rs:>=0.6.0", reason = "busbar resolves sonic-rs to 0.5.10; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "sonic-rs:<0.5.0", reason = "busbar resolves sonic-rs to 0.5.11; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "sonic-rs:>=0.6.0", reason = "busbar resolves sonic-rs to 0.5.11; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "syn:<2.0.0", reason = "busbar resolves syn to 2.0.117, 3.0.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "syn:>=4.0.0", reason = "busbar resolves syn to 2.0.117, 3.0.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
     { crate = "tar:<0.4.0", reason = "busbar resolves tar to 0.4.46; a plugin may not pull a second version (OWNER 2026-10-02)" },
@@ -215,8 +215,6 @@ skip = [
     { crate = "getrandom@0.2.17", reason = "busbar's own lock holds this duplicate" },
     { crate = "getrandom@0.3.4", reason = "busbar's own lock holds this duplicate" },
     { crate = "getrandom@0.4.3", reason = "busbar's own lock holds this duplicate" },
-    { crate = "hashbrown@0.16.1", reason = "busbar's own lock holds this duplicate" },
-    { crate = "hashbrown@0.17.1", reason = "busbar's own lock holds this duplicate" },
     { crate = "r-efi@5.3.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "r-efi@6.0.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "syn@2.0.117", reason = "busbar's own lock holds this duplicate" },
@@ -247,6 +245,5 @@ allow-git = [
     # canonical-JSON formatter with serde_json optional; offered upstream. Exact revisions in the
     # root/dist [patch.crates-io] rows and locks.
     "https://github.com/MattJackson/sonic-rs",
-    "https://github.com/MattJackson/olpc-cjson",
     # END RENDERED by `busbar-release plugin heal`
 ]

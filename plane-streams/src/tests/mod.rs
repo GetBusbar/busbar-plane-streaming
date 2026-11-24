@@ -71,3 +71,5 @@ mod vendor_spec;
 
 /// The website's promises of the plane (C41 the session lock, C55 the meter), each proven.
 mod promised;
+
+pub(crate) mod session_recording;

@@ -40,11 +40,12 @@ fn the_locked_setup_is_told_in_gemini_shape() {
         instructions: Some("You are a helpful voice agent.".into()),
         voice: Some("Puck".into()),
         turn_detection: Some(Some(IrVad::ServerVad {
-            threshold: 0.5,
+            threshold: crate::codec::ir::config::default_threshold(),
             prefix_padding_ms: 300,
             silence_duration_ms: 200,
             create_response: true,
             interrupt_response: true,
+            idle_timeout_ms: None,
         })),
         tools: vec![json!({ "functionDeclarations": [ { "name": "lookup" } ] })],
         max_output_tokens: Some(MaxOutputTokens::Limit(2048)),
@@ -89,21 +90,23 @@ fn a_gemini_session_cut_at_its_ceiling_is_told_go_away_now() {
 }
 
 #[test]
-fn realtime_input_audio_counts_each_blob_at_its_stated_rate() {
+fn realtime_input_audio_counts_the_dedicated_blob_or_first_legacy_chunk() {
     let payload = b"pretend-uplink-audio-bytes";
 
     assert_eq!(
         up(&json!({ "realtimeInput": { "mediaChunks": [
             { "mimeType": "audio/pcm;rate=16000", "data": b64(payload) },
-            { "mimeType": "audio/pcm;rate=24000", "data": b64(b"b") },
+            { "mimeType": "audio/pcm;rate=48000", "data": b64(b"b") },
             { "mimeType": "image/png", "data": b64(b"c") }
         ] } })),
-        vec![
-            (Some(AudioFormat::Pcm16At16k), payload.len()),
-            (Some(AudioFormat::Pcm16), 1)
-        ],
-        "each audio chunk at its own rate; a non-audio chunk is not audio"
+        vec![(Some(AudioFormat::Pcm16At16k), payload.len())]
     );
+
+    assert!(up(&json!({ "realtimeInput": { "mediaChunks": [
+        { "mimeType": "image/png", "data": b64(b"frame") },
+        { "mimeType": "audio/pcm;rate=24000", "data": b64(payload) }
+    ] } }))
+    .is_empty());
 
     assert_eq!(
         up(
@@ -152,7 +155,7 @@ fn each_call_a_tool_call_delivers_is_one_opened_call() {
             { "id": "fc_2", "name": "get_time", "args": {} }
         ] }
     });
-    assert_eq!(down(&src), vec![Metered::ToolCalls(2)]);
+    assert_eq!(down(&src), vec![Metered::ToolOpens(2)]);
 }
 
 #[test]
@@ -164,13 +167,33 @@ fn transcription_audio_and_unknown_frames_meter_nothing() {
         json!({ "serverContent": { "inputTranscription": { "text": "hi" } } }),
         json!({ "serverContent": { "interrupted": true } }),
         json!({ "setupComplete": {} }),
-        json!({ "setupComplete": {}, "usageMetadata": { "promptTokenCount": 5 } }),
         json!({ "toolCallCancellation": { "ids": ["fc_1"] } }),
         json!({ "goAway": { "timeLeft": "10s" } }),
     ] {
         assert!(down(&src).is_empty(), "{src}");
     }
     assert!(GeminiLiveCodec.meter_down(b"not json").is_empty());
+}
+
+/// Only a `serverContent` that states `turnComplete: true` (in either spelling) ends the turn:
+/// `generationComplete` and `interrupted` are followed by it, so neither ends the turn itself.
+#[test]
+fn only_turn_complete_ends_the_turn() {
+    for src in [
+        json!({ "serverContent": { "turnComplete": true } }),
+        json!({ "server_content": { "turn_complete": true } }),
+        json!({ "serverContent": { "turnComplete": true, "generationComplete": true } }),
+    ] {
+        assert_eq!(down(&src), vec![Metered::TurnEnd], "{src}");
+    }
+    for src in [
+        json!({ "serverContent": { "turnComplete": false } }),
+        json!({ "serverContent": { "generationComplete": true } }),
+        json!({ "serverContent": { "interrupted": true } }),
+        json!({ "toolCallCancellation": { "ids": ["fc_1"], "turnComplete": true } }),
+    ] {
+        assert!(down(&src).is_empty(), "{src}");
+    }
 }
 
 #[test]
@@ -199,9 +222,79 @@ fn usage_metadata_extracts_split_token_classes() {
     assert_eq!(u.cached, 5);
 }
 
-/// Top-level `usageMetadata` riding on a content frame is billed.
 #[test]
-fn usage_metadata_riding_on_a_content_frame_is_billed() {
+fn partial_reports_attribute_the_missing_direction_and_cache_subset() {
+    for (metadata, expected) in [
+        (
+            json!({"promptTokenCount":80, "totalTokenCount":100}),
+            (80, 0, 0, 0, 20, 0, 0),
+        ),
+        (
+            json!({"promptTokenCount":0, "totalTokenCount":10}),
+            (0, 0, 0, 0, 10, 0, 0),
+        ),
+        (
+            json!({"responseTokenCount":0, "totalTokenCount":10}),
+            (10, 0, 0, 0, 0, 0, 0),
+        ),
+        (
+            json!({"promptTokenCount":5,"responseTokenCount":2,"cacheTokensDetails":[{"modality":"TEXT","tokenCount":"future"}]}),
+            (5, 0, 0, 0, 2, 0, 0),
+        ),
+        (
+            json!({"cached_content_token_count":7}),
+            (7, 0, 0, 0, 0, 0, 7),
+        ),
+        (
+            json!({
+                "prompt_token_count":100, "total_token_count":130,
+                "cache_tokens_details":[{"modality":"AUDIO","token_count":80}],
+                "response_tokens_details":[{"modality":"AUDIO","token_count":6}]
+            }),
+            (20, 80, 0, 0, 24, 6, 80),
+        ),
+        (
+            json!({
+                "promptTokensDetails":[{"modality":"TEXT","tokenCount":9},{"modality":"AUDIO","tokenCount":4}],
+                "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":6},{"modality":"IMAGE","tokenCount":5},{"modality":"VIDEO","tokenCount":3}],
+                "toolUsePromptTokensDetails":[{"modality":"AUDIO","tokenCount":2}]
+            }),
+            (9, 8, 5, 3, 0, 0, 14),
+        ),
+        (
+            json!({"promptTokensDetails":[{"tokenCount":12}],
+                "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}),
+            (5, 7, 0, 0, 0, 0, 7),
+        ),
+    ] {
+        let frame = json!({"usageMetadata":metadata}).to_string();
+        let metered = GeminiLiveCodec.meter_down(frame.as_bytes());
+        let [Metered::Usage(u)] = metered.as_slice() else {
+            panic!("expected usage for {frame}")
+        };
+        assert!(!u.floor);
+        assert_eq!(
+            (
+                u.text_in,
+                u.audio_in,
+                u.image_in,
+                u.video_in,
+                u.text_out,
+                u.audio_out,
+                u.cached
+            ),
+            expected,
+            "{frame}"
+        );
+        let mut projected = Vec::new();
+        projection::meter(frame.as_bytes(), &mut projected);
+        assert_eq!(projected, metered);
+    }
+}
+
+/// Top-level `usageMetadata` can accompany a message type, including setup completion.
+#[test]
+fn usage_metadata_alongside_a_message_type_is_metered() {
     let usage = json!({
         "promptTokenCount": 95,
         "responseTokenCount": 50,
@@ -221,8 +314,11 @@ fn usage_metadata_riding_on_a_content_frame_is_billed() {
             "toolCall": { "functionCalls": [ { "id": "fc_1", "name": "f", "args": {} } ] },
             "usageMetadata": usage
         }),
+        json!({ "setupComplete": {}, "usageMetadata": usage }),
+        json!({ "setup_complete": {}, "usage_metadata": usage }),
     ];
-    for (src, opened) in frames.into_iter().zip([0, 1]) {
+    // The frame that ends the turn says so after its report: the report is that turn's last.
+    for (src, (opened, ended)) in frames.into_iter().zip([(0, 1), (1, 0), (0, 0), (0, 0)]) {
         let ir = down(&src);
         let usages: Vec<&IrDuplexUsage> = ir
             .iter()
@@ -238,8 +334,13 @@ fn usage_metadata_riding_on_a_content_frame_is_billed() {
             (80, 15, 40, 10)
         );
 
-        assert_eq!(ir.len(), opened + 1, "{ir:?}");
-        assert!(matches!(ir.last(), Some(Metered::Usage(_))), "{ir:?}");
+        assert_eq!(ir.len(), opened + 1 + ended, "{ir:?}");
+        assert!(matches!(ir[opened], Metered::Usage(_)), "{ir:?}");
+        assert_eq!(
+            ir[opened + 1..],
+            vec![Metered::TurnEnd; ended][..],
+            "{ir:?}"
+        );
     }
 }
 
@@ -444,11 +545,12 @@ fn a_stated_but_unrecognized_rate_is_refused_not_substring_matched() {
 fn a_lock_that_turns_barge_in_off_is_told_to_gemini() {
     let vad = |interrupt_response| SessionConfig {
         turn_detection: Some(Some(IrVad::ServerVad {
-            threshold: 0.5,
+            threshold: crate::codec::ir::config::default_threshold(),
             prefix_padding_ms: 300,
             silence_duration_ms: 500,
             create_response: true,
             interrupt_response,
+            idle_timeout_ms: None,
         })),
         ..SessionConfig::default()
     };
@@ -576,7 +678,7 @@ fn proto_usage_and_tool_aliases_keep_all_billable_classes() {
     }});
     let got = down(&src);
     assert_eq!(got.len(), 2);
-    assert!(matches!(got[0], Metered::ToolCalls(2)));
+    assert!(matches!(got[0], Metered::ToolOpens(2)));
     let Metered::Usage(u) = got[1] else {
         panic!("usage: {got:?}");
     };
@@ -619,6 +721,10 @@ fn proto_usage_duplicate_aliases_are_ordered_and_invalid_selected_counts_floor()
     for frame in [
         r#"{"usage_metadata":{"prompt_token_count":false}}"#,
         r#"{"usage_metadata":{"prompt_tokens_details":{}}}"#,
+        r#"{"usage_metadata":{"thoughtsTokenCount":null,"thoughts_token_count":1}}"#,
+        r#"{"usage_metadata":{"tool_use_prompt_tokens_details":[3]}}"#,
+        r#"{"usage_metadata":{"responseTokensDetails":[{"tokenCount":null,"token_count":2}]}}"#,
+        r#"{"usage_metadata":{"responseTokensDetails":[{"modality":null,"modality":"AUDIO"}]}}"#,
         r#"{"usage_metadata":{"prompt_tokens_details":[{"token_count":false}]}}"#,
         r#"{"usageMetadata":null,"usage_metadata":{"prompt_token_count":2}}"#,
     ] {
@@ -644,7 +750,7 @@ fn downlink_distinct_oneof_members_floor_but_aliases_keep_wire_order() {
         GeminiLiveCodec.meter_down(
             br#"{"tool_call":{"function_calls":[{},{}]},"toolCall":{"functionCalls":[{}]}}"#
         ),
-        vec![Metered::ToolCalls(1)]
+        vec![Metered::ToolOpens(1)]
     );
 }
 
@@ -697,7 +803,7 @@ fn audit_billing_parse_skips_payloads_and_bounds_nodes() {
         vec!["0"; super::super::peek::MAX_LITE_NODES].join(",")
     );
     assert!(
-        matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if u.floor)
+        matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::ToolEstimate(u)] if u.floor)
     );
 }
 
@@ -711,93 +817,199 @@ fn a_frame_with_invalid_utf8_inside_a_string_is_not_json_and_is_not_billed_a_flo
     assert!(GeminiLiveCodec.meter_down(&frame).is_empty());
 }
 
-/// Unrepresentable VAD knobs retain admission and OpenAI policy; Gemini keeps its supported fields.
 #[test]
-fn gemini_vad_fallback_preserves_admission_and_supported_settings() {
-    for vad in [
-        json!({"type":"server_vad"}),
-        json!({"type":"server_vad","threshold":0.8,"create_response":false,
-            "prefix_padding_ms":120,"silence_duration_ms":700,"interrupt_response":false}),
-        json!({"type":"semantic_vad","eagerness":"high"}),
-        Value::Null,
-    ] {
-        let cfg: SessionConfig = serde_json::from_value(json!({"turn_detection":vad})).unwrap();
-        assert!(cfg.validate_gemini().is_ok());
-        let setup = setup_from_session_config(&cfg);
-        let detection = &setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
-        assert_eq!(detection["disabled"], vad.is_null());
-        let ga = cfg.ga_session();
-        let openai = &ga["audio"]["input"]["turn_detection"];
-        if vad["create_response"] == false {
-            assert_eq!(openai["create_response"], false);
-            assert_eq!(openai["threshold"], json!(0.8_f32));
-            assert_eq!(detection["prefixPaddingMs"], 120);
-            assert_eq!(detection["silenceDurationMs"], 700);
-            assert_eq!(
-                setup["setup"]["realtimeInputConfig"]["activityHandling"],
-                "NO_INTERRUPTION"
+fn invalid_turn_boundary_warns_and_retains_the_measured_report() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let writer = Arc::clone(&warnings);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || {
+            writer.fetch_add(1, Ordering::Relaxed);
+            std::io::sink()
+        })
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        for fields in [
+            r#""turnComplete":"true""#,
+            r#""turnComplete":true,"turn_complete":null"#,
+        ] {
+            let frame = format!(
+                r#"{{"serverContent":{{{fields}}},"usageMetadata":{{"responseTokenCount":7}}}}"#
+            );
+            assert!(
+                matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if u.text_out == 7 && !u.floor)
             );
         }
-        if vad["type"] == "semantic_vad" {
-            assert_eq!(openai["eagerness"], "high");
-        }
-    }
-    let absent = SessionConfig::default();
-    assert!(setup_from_session_config(&absent)["setup"]
-        .get("realtimeInputConfig")
-        .is_none());
+        let aliases = br#"{"server_content":{"turn_complete":false,"turnComplete":true}}"#;
+        assert_eq!(GeminiLiveCodec.meter_down(aliases), vec![Metered::TurnEnd]);
+    });
+    assert_eq!(warnings.load(Ordering::Relaxed), 2);
 }
 
 #[test]
-fn gemini_admission_warns_once_for_unsupported_vad_knobs() {
-    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let writer = std::sync::Arc::clone(&output);
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(move || Log(std::sync::Arc::clone(&writer)))
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
-        for vad in [Value::Null, json!({"type":"server_vad"})] {
-            let cfg: SessionConfig = serde_json::from_value(json!({"turn_detection":vad})).unwrap();
-            assert!(cfg.validate_gemini().is_ok());
-        }
-        assert!(SessionConfig::default().validate_gemini().is_ok());
-        assert!(
-            output.lock().unwrap().is_empty(),
-            "default and disabled policies are quiet"
-        );
-        for vad in [
-            json!({"type":"server_vad","threshold":0.8,"create_response":false}),
-            json!({"type":"semantic_vad","eagerness":"high"}),
-            json!({"type":"semantic_vad"}),
-        ] {
-            let cfg: SessionConfig = serde_json::from_value(json!({"turn_detection":vad,
-                "instructions":"private-instructions"}))
-            .unwrap();
-            assert!(cfg.validate_gemini().is_ok());
-        }
-    });
-    let lines = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-    assert_eq!(
-        lines.lines().count(),
-        3,
-        "one warning per affected admission: {lines}"
+fn usage_and_tool_counts_survive_each_others_errors() {
+    let usage = json!({"responseTokenCount":9,"responseTokensDetails":[{"modality":"AUDIO","tokenCount":4}]});
+    let good_tools = json!({"functionCalls":[{},{}]});
+    let bad_tools = json!({"functionCalls":"unavailable"});
+    let bad_usage = json!({"responseTokenCount":false});
+    assert!(
+        matches!(down(&json!({"usageMetadata":usage,"toolCall":bad_tools})).as_slice(),
+        [Metered::Usage(u)] if !u.floor && u.audio_out == 4 && u.text_out == 5)
     );
-    for knob in ["threshold", "create_response", "semantic_vad", "eagerness"] {
-        assert!(lines.contains(knob), "{lines}");
+    assert!(
+        matches!(down(&json!({"usageMetadata":bad_usage,"toolCall":good_tools})).as_slice(),
+        [Metered::ToolOpens(2), Metered::Usage(u)] if u.floor)
+    );
+    assert!(
+        matches!(down(&json!({"toolCall":bad_tools})).as_slice(), [Metered::ToolEstimate(u)] if u.floor)
+    );
+    assert!(
+        matches!(down(&json!({"toolCall":bad_tools,"usageMetadata":bad_usage})).as_slice(), [Metered::Usage(u)] if u.floor)
+    );
+}
+
+fn large_parts() -> String {
+    // Each text part contributes three Lite nodes (object, key, string).
+    vec![r#"{"text":"hello"}"#; super::super::peek::MAX_LITE_NODES / 3 + 1].join(",")
+}
+
+#[test]
+fn opaque_model_content_preserves_reports_boundaries_and_alias_order() {
+    let parts = large_parts();
+    let content = r#""modelTurn":{"parts":[PARTS]}"#;
+    let middle = format!(r#"{{"serverContent":{{{content}}}}}"#);
+    let end = format!(r#"{{"serverContent":{{{content},"turnComplete":true}}}}"#);
+    let report = r#"{"usageMetadata":{"responseTokenCount":9}}"#;
+    let mut out = Vec::new();
+    for frame in [middle.as_str(), report, middle.as_str(), end.as_str()] {
+        out.extend(GeminiLiveCodec.meter_down(frame.replace("PARTS", &parts).as_bytes()));
     }
-    assert!(!lines.contains("private-instructions"), "{lines}");
-    assert!(lines.len() < 1024, "{lines}");
+    assert!(
+        matches!(out.as_slice(), [Metered::Usage(u), Metered::TurnEnd] if !u.floor && u.text_out == 9)
+    );
+
+    // Compare the same fields on both paths, including overwritten aliases, a null conflict,
+    // an escaped name, independent failed fields and conflicting oneof members.
+    for frame in [
+        r#"{"serverContent":{"modelTurn":{"parts":[PARTS]},"turn_complete":true,"turnComplete":false},"usageMetadata":{"promptTokenCount":1},"usage_metadata":{"prompt_token_count":3}}"#,
+        r#"{"serverContent":{"modelTurn":{"parts":[PARTS]},"turn\u0043omplete":true},"usageMetadata":{"responseTokenCount":2}}"#,
+        r#"{"serverContent":{"modelTurn":{"parts":[PARTS]},"turnComplete":true,"turn_complete":null},"usageMetadata":{"responseTokenCount":2}}"#,
+        r#"{"toolCall":{"functionCalls":[{"name":"describe","args":{"items":[PARTS]}}]},"usageMetadata":{"responseTokenCount":2}}"#,
+    ] {
+        let small = GeminiLiveCodec.meter_down(frame.replace("PARTS", "").as_bytes());
+        let large = GeminiLiveCodec.meter_down(frame.replace("PARTS", &parts).as_bytes());
+        assert_eq!(large, small);
+    }
+    for frame in [
+        r#"{"serverContent":{"modelTurn":{"parts":[PARTS]}},"toolCall":{},"usageMetadata":{"responseTokenCount":2}}"#,
+        r#"{"serverContent":{"modelTurn":{"parts":[PARTS]}},"usageMetadata":null,"usage_metadata":{}}"#,
+    ] {
+        let large = frame.replace("PARTS", &parts);
+        assert!(
+            matches!(GeminiLiveCodec.meter_down(large.as_bytes()).as_slice(), [Metered::Usage(u)] if u.floor)
+        );
+    }
+}
+
+#[test]
+fn oversized_metered_members_preserve_independent_facts() {
+    let calls = vec!["{}"; super::super::peek::MAX_LITE_NODES].join(",");
+    let frame = format!(
+        r#"{{"toolCall":{{"functionCalls":[{calls}]}},"usageMetadata":{{"responseTokenCount":2}}}}"#
+    );
+    assert!(
+        matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if !u.floor && u.text_out == 2)
+    );
+
+    let frame = format!(
+        r#"{{"usageMetadata":{{"promptTokensDetails":[{calls}]}},"serverContent":{{"turnComplete":true}}}}"#
+    );
+    assert!(
+        matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u), Metered::TurnEnd] if u.floor)
+    );
+}
+
+#[test]
+fn projection_validates_the_entire_frame_before_emitting_usage() {
+    let prefix = format!(
+        r#"{{"usageMetadata":{{"promptTokenCount":3}},"serverContent":{{"modelTurn":{{"parts":[{}]}}}},"extra":"#,
+        large_parts()
+    );
+    let paired = [prefix.as_bytes(), br#""\ud83d\ude00"}"#].concat();
+    assert!(matches!(GeminiLiveCodec.meter_down(&paired).as_slice(),
+        [Metered::Usage(u)] if !u.floor && u.text_in == 3));
+    let depth = busbar_contract::json::MAX_JSON_DEPTH + 1;
+    let too_deep = format!("{}0{}}}", "[".repeat(depth), "]".repeat(depth));
+    for suffix in [
+        &b"[}"[..],
+        b"true} {}",
+        b"\"\xff\"}",
+        br#""\ud800"}"#,
+        too_deep.as_bytes(),
+    ] {
+        let frame = [prefix.as_bytes(), suffix].concat();
+        assert!(GeminiLiveCodec.meter_down(&frame).is_empty());
+    }
+}
+
+#[test]
+fn gemini_requires_each_wire_count_to_fit_signed_int32_before_summing() {
+    let accepted = usage_of(json!({
+        "promptTokenCount": i32::MAX, "toolUsePromptTokenCount": i32::MAX,
+        "responseTokensDetails":[{"modality":"AUDIO", "tokenCount":i32::MAX}]
+    }));
+    assert!(!accepted.floor);
+    assert_eq!(accepted.text_in, 2 * i32::MAX as u64);
+    assert_eq!(accepted.audio_out, i32::MAX as u64);
+    let overflow = u64::from(i32::MAX as u32) + 1;
+    for metadata in [
+        json!({"promptTokenCount":overflow}),
+        json!({"response_token_count":overflow}),
+        json!({"totalTokenCount":overflow}),
+        json!({"cachedContentTokenCount":overflow}),
+        json!({"toolUsePromptTokenCount":overflow}),
+        json!({"thoughtsTokenCount":overflow}),
+        json!({"promptTokensDetails":[{"token_count":overflow}]}),
+    ] {
+        let frame = json!({"usageMetadata":metadata}).to_string();
+        let full = GeminiLiveCodec.meter_down(frame.as_bytes());
+        let mut projected = Vec::new();
+        projection::meter(frame.as_bytes(), &mut projected);
+        assert!(
+            matches!(full.as_slice(), [Metered::Usage(u)] if u.floor),
+            "{frame}"
+        );
+        assert_eq!(full, projected, "{frame}");
+    }
+}
+
+#[test]
+fn malformed_tool_entries_never_add_a_tool_call_fee() {
+    for filler in [String::new(), large_parts()] {
+        for invalid in ["null", "19", "[]"] {
+            let frame = format!(
+                r#"{{"unused":[{filler}],"toolCall":{{"functionCalls":[{{}},{invalid}]}},"usageMetadata":{{"responseTokenCount":9}}}}"#
+            );
+            let units = GeminiLiveCodec.meter_down(frame.as_bytes());
+            assert!(matches!(units.as_slice(), [Metered::Usage(u)] if !u.floor && u.text_out==9));
+        }
+    }
+}
+
+#[test]
+fn quoted_gemini_counts_keep_provider_attribution() {
+    for text in ["12", "1.2e1"] {
+        let frame = json!({"usageMetadata":{"responseTokensDetails":[{"modality":"AUDIO","tokenCount":text}]}}).to_string();
+        let facts = GeminiLiveCodec.meter_down(frame.as_bytes());
+        let mut projected = Vec::new();
+        projection::meter(frame.as_bytes(), &mut projected);
+        assert!(matches!(facts.as_slice(), [Metered::Usage(u)] if u.audio_out == 12 && !u.floor));
+        assert_eq!(facts, projected);
+    }
+    for text in ["2147483648", "-2", "1.1", "twelve"] {
+        assert!(usage_of(json!({"responseTokenCount":text})).floor);
+    }
 }

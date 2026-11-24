@@ -1,0 +1,57 @@
+[
+  {
+    "code": "BUSBAR-busbar-plane-streams-7110",
+    "number": 7110,
+    "plugin": "busbar-plane-streams",
+    "slug": "field-dropped",
+    "title": "A field or event was dropped at the session translation seam",
+    "summary": "A source event or operator-written session setting has no peer in the destination dialect. Unrecognized Twilio marks, DTMF, locked tools/tool_choice, carrier envelope fields omitted upstream and provider content the carrier cannot render, unsupported Gemini Live VAD settings, and the events and settings an OpenAI Realtime or Gemini Live caller sends that a member of the other dialect cannot carry (docs/voice.md, Translation losses), are served without that member or approximated. The first loss of each type per session raises this coded warning and one streams.request_unrepresentable audit row. Response losses use streams.response_unrepresentable. Omitted settings never raise it.",
+    "action": "Remove the setting from the session configuration, or serve the session on a backend that carries it. The session itself is unaffected otherwise.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-streams-7113",
+    "number": 7113,
+    "plugin": "busbar-plane-streams",
+    "slug": "session-end-rendered",
+    "title": "A session-end control frame was rendered to the caller",
+    "summary": "The plane rendered a session-end frame into its response to core. The OpenAI Realtime frame is an error event with the reason. The Gemini Live frame is goAway with the remaining drain time, or zero seconds for an immediate close.",
+    "action": "Informational. Consult the core session record for the ending reason.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-streaming-7111",
+    "number": 7111,
+    "plugin": "busbar-plane-streaming",
+    "slug": "bridge-unavailable",
+    "title": "The far end of a translated session refused or closed it before it was ready",
+    "summary": "A caller was bridged to a member of another dialect (an OpenAI Realtime caller to a Gemini Live member, or a Gemini Live caller to an OpenAI Realtime member), and the member answered the plane's setup with an error, an unreadable frame, or a close before it was ready. An OpenAI Realtime caller receives an error with code bridge_unavailable; a Gemini Live caller receives goAway with timeLeft 0s. The session ends.",
+    "action": "Check the member's model name, credential and Live API availability; the warning names the provider's own message.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-streaming-7112",
+    "number": 7112,
+    "plugin": "busbar-plane-streaming",
+    "slug": "backend-session-limit",
+    "title": "The far end of a translated session reached its own session limit",
+    "summary": "The member of a bridged session announced its own session limit (a Gemini Live goAway, or an OpenAI Realtime session_expired error) and closed. An OpenAI Realtime caller receives an error with code session_expired, a Gemini Live caller a goAway with timeLeft 0s, before the close.",
+    "action": "None for the gateway: the caller may open a new session. Shorten streams.session_max_secs below the provider's limit to end sessions on the gateway's terms instead.",
+    "since": "1.6.0",
+    "retired": false
+  },
+  {
+    "code": "BUSBAR-busbar-plane-streaming-7117",
+    "number": 7117,
+    "plugin": "busbar-plane-streaming",
+    "slug": "bridge-queue-overflow",
+    "title": "A translated session exceeded one of its bridge bounds",
+    "summary": "A bridged session held more caller input before readiness, queued more text items during a response, or kept more open tool calls than streams.bridge allows, or a telephony carrier sent more audio than the bridge can hold while the provider completes setup. The session ends (an OpenAI Realtime caller first receives an error with code bridge_queue_overflow, a Gemini Live caller a goAway); queued audio incurs no input seconds.",
+    "action": "Raise the named streams.bridge bound, have the client wait for readiness before sending input, or check the provider setup latency and the pacing of carrier media frames.",
+    "since": "1.6.0",
+    "retired": false
+  }
+]

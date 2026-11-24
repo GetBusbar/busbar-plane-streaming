@@ -1,0 +1,15 @@
+{"scenario":"barge-in","dialect":"gemini","about":"Settles design s3 item 4 (usageMetadata per turn, running within a turn, or cumulative over the session): three turns, the second barged in on mid-response.",
+"setup":{"generationConfig":{"responseModalities":["AUDIO"]},"systemInstruction":{"parts":[{"text":"You are a concise voice assistant."}]},"inputAudioTranscription":{},"outputAudioTranscription":{}},
+"steps":[
+{"wait_for":"setupComplete","timeout_ms":10000},
+{"send":{"realtimeInput":{"text":"Say hello in one short sentence."}}},
+{"wait_for":"serverContent.turnComplete","timeout_ms":20000},
+{"send":{"realtimeInput":{"text":"Tell me a long story about a lighthouse keeper."}}},
+{"wait_for":"serverContent.modelTurn","timeout_ms":20000},
+{"wait_ms":1500},
+{"send":{"realtimeInput":{"text":"Stop. Just say the word done."}}},
+{"wait_for":"serverContent.interrupted","timeout_ms":8000},
+{"wait_for":"serverContent.turnComplete","timeout_ms":20000},
+{"send":{"realtimeInput":{"text":"Now say goodbye in one short sentence."}}},
+{"observe":["serverContent.turnComplete","usageMetadata"],"window_ms":20000}
+]}
