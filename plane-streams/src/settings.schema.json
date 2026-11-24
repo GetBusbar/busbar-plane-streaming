@@ -369,25 +369,6 @@
             }
           ]
         },
-        "media": {
-          "anyOf": [
-            {
-              "type": "object",
-              "properties": {
-                "listen": {
-                  "type": "string"
-                }
-              },
-              "additionalProperties": false,
-              "required": [
-                "listen"
-              ]
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "public_url": {
           "anyOf": [
             {
