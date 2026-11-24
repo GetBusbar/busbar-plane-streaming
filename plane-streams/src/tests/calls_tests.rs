@@ -94,22 +94,22 @@ fn live_subject_cap_refusals_skip_sweeps_until_the_next_possible_expiry() {
     }
 
     assert!(calls.end("rtc_first"));
-    assert_eq!(calls.oldest_recorded_at, Some(0));
+    assert_eq!(calls.recorded.first().map(|entry| entry.0), Some(10));
     assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS));
-    assert_eq!(calls.oldest_recorded_at, Some(10));
+    assert_eq!(calls.recorded.first().map(|entry| entry.0), Some(10));
 
     assert!(calls.end("rtc_second"));
     for advance in 1..10 {
         assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS + advance));
-        assert_eq!(calls.oldest_recorded_at, Some(10));
+        assert_eq!(calls.recorded.first().map(|entry| entry.0), Some(20));
     }
     assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS + 10));
-    assert_eq!(calls.oldest_recorded_at, Some(20));
+    assert_eq!(calls.recorded.first().map(|entry| entry.0), Some(20));
 
     for n in 0..MAX_CALLS_PER_SUBJECT {
         assert!(calls.end(&format!("rtc_{n}")));
     }
-    assert_eq!(calls.oldest_recorded_at, None);
+    assert_eq!(calls.recorded.first().map(|entry| entry.0), None);
 }
 
 #[test]
