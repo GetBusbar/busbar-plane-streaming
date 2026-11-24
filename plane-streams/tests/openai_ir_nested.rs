@@ -3,8 +3,33 @@
 
 //! Reconstruction of nested events from the production borrowed reader.
 
+#[path = "../src/counts.rs"]
+pub mod counts;
+#[path = "../src/codec/ir/codec/peek.rs"]
+pub mod peek;
+#[path = "../src/codec/ir/usage.rs"]
+pub mod usage;
+/// The existing codec paths used by the shared IR and Lite reader.
+pub mod codec {
+    /// Existing borrowed codec model.
+    pub mod ir {
+        pub use crate::usage;
+        /// Existing Lite arena reader.
+        pub mod codec {
+            pub use crate::peek;
+        }
+    }
+}
+#[path = "../src/ir/event.rs"]
+pub mod event;
+/// The shared event model at its production path.
+pub mod ir {
+    pub use crate::event;
+}
+#[path = "../src/dialect/openai_realtime/mod.rs"]
+pub mod openai;
+
 use bumpalo::Bump;
-use busbar_plane_streams::ir::{event, openai_realtime as openai};
 use bytes::BytesMut;
 use event::{AudioFormat, Down, PathPart};
 use serde_json::{json, Value};
