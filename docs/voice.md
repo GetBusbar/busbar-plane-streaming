@@ -267,6 +267,7 @@ only a member whose provider speaks OpenAI Realtime serves it (a Gemini Live mem
 What crosses, in each direction:
 
 - The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.
+- The bridge accepts a nonempty `streamSid` of up to 8 KiB of UTF-8 when the call starts.
 - A `media` frame's `streamSid` names the call and is read by the plane; only its `media.payload` is sent to the provider.
 - Model audio reaches the carrier as `media`. Each nonempty chunk of a named item gets a
   `mark`; its echo confirms playback through that chunk. Busbar tracks each item separately,
