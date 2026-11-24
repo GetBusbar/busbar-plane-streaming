@@ -1868,8 +1868,8 @@ fn socket_pieces_to(
     let target = TargetIn {
         attempt: 0,
         flags: 0,
-        dialect: far,
-        model: if live { "gemini-live" } else { "realtime" },
+        protocol: far,
+        member: if live { "gemini-live" } else { "realtime" },
         base_path: "",
         upstream: "voice",
         provider: "{}",
@@ -2549,8 +2549,8 @@ fn published_models_and_doors_open_together() {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect: door.provider().unwrap(),
-            model: if door == Door::Gemini {
+            protocol: door.provider().unwrap(),
+            member: if door == Door::Gemini {
                 "gemini-live-2.5-flash"
             } else {
                 "gpt-realtime-2"
@@ -2761,8 +2761,8 @@ fn a_gated_realtime_session_is_not_bridged() {
     let target = TargetIn {
         attempt: 0,
         flags: 0,
-        dialect: "gemini_live",
-        model: "gemini-live",
+        protocol: "gemini_live",
+        member: "gemini-live",
         base_path: "",
         upstream: "live",
         provider: "g",
@@ -2804,8 +2804,8 @@ fn twilio_dials_the_live_endpoint_and_drops_configured_tools_once_per_session() 
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect: "gemini_live",
-            model: "gemini-live",
+            protocol: "gemini_live",
+            member: "gemini-live",
             base_path: "/proxy",
             upstream: "live",
             provider: "{}",
@@ -2881,8 +2881,8 @@ macro_rules! live_on_realtime {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect: "openai_realtime",
-            model: "realtime",
+            protocol: "openai_realtime",
+            member: "realtime",
             base_path: "",
             upstream: "voice",
             provider: "rt",
@@ -3060,8 +3060,8 @@ fn a_linked_image_logs_its_own_bridge_diagnostics_to_core() {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect: "gemini_live",
-            model: "gemini-live",
+            protocol: "gemini_live",
+            member: "gemini-live",
             base_path: "",
             upstream: "live",
             provider: "g",
