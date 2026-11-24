@@ -500,3 +500,15 @@ fn the_mint_refuses_a_body_session_that_conflicts_with_the_lock() {
     assert!(ttl(r#"{"session":{"type":"realtime","instructions":"be someone else"}}"#).is_err());
     assert!(ttl(r#"{"session":{"audio":{"output":{"voice":"marin"}}}}"#).is_err());
 }
+
+#[test]
+fn ticket_serialization_enforces_the_record_limit_on_encoded_bytes() {
+    let limit = p::MAX_ISSUED_RECORD as usize;
+    let value = "a".repeat(limit - 2);
+    assert_eq!(crate::cold::locked_record(&value).unwrap().len(), limit);
+    let escaped = "\"".repeat(limit / 2);
+    assert_eq!(
+        crate::cold::locked_record(&escaped).unwrap_err(),
+        reply::RECORD_TOO_LARGE_TEXT
+    );
+}
