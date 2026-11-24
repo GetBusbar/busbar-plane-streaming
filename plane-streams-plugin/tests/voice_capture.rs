@@ -39,9 +39,10 @@ const REQUIRED: [(&str, &[&str]); 2] = [
 const OPS: [&str; 4] = ["send", "silence_ms", "wait_ms", "wait_for"];
 
 /// What a transcript line must never contain: the spellings a provider key travels in.
-const CREDENTIAL_MARKS: [&str; 5] = [
+const CREDENTIAL_MARKS: [&str; 6] = [
     "key=",
     "x-goog-api-key",
+    "access_token=",
     "authorization",
     "bearer ",
     "api_key",
@@ -219,6 +220,10 @@ fn the_checker_rejects_each_kind_of_bad_line() {
             "{\"dir\":\"meta\",\"t_ms\":5,\"note\":\"a\"}\n{\"dir\":\"meta\",\"t_ms\":4,\"note\":\"b\"}",
         ),
         ("a key in a note", r#"{"dir":"meta","t_ms":0,"note":"connect ?key=abc"}"#),
+        (
+            "an ephemeral credential parameter in a connection note",
+            r#"{"dir":"meta","t_ms":0,"note":"connect ?access_token="}"#,
+        ),
         ("empty", ""),
     ];
     for (what, text) in bad {

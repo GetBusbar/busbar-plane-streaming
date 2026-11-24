@@ -554,7 +554,7 @@ mod vendor_spec {
                 "the reference says: {sentence}"
             );
             let found = path.split('.').try_fold(frame, |v, key| v.get(key));
-            if found.and_then(Value::as_str).is_some_and(|v| v != *value) {
+            if found.is_some_and(|v| v.as_str() != Some(*value)) {
                 return Err(format!(
                     "{path} is {found:?}; the reference says {sentence}"
                 ));
@@ -570,17 +570,17 @@ mod vendor_spec {
                     document.contains(&format!("Value is always `{number}`")),
                     "the reference says: Value is always `{number}`"
                 );
-                if found.and_then(Value::as_u64).is_some_and(|v| v != number) {
+                if found.is_some_and(|v| v.as_u64() != Some(number)) {
                     return Err(format!("{path} is {found:?}; the reference says {number}"));
                 }
             }
         }
-        if let Some(track) = frame["media"]["track"].as_str() {
+        if let Some(track) = frame["media"].get("track") {
             assert!(
                 document.contains("One of `inbound` or `outbound`"),
                 "the reference says: One of `inbound` or `outbound`"
             );
-            if !matches!(track, "inbound" | "outbound") {
+            if !matches!(track.as_str(), Some("inbound" | "outbound")) {
                 return Err(format!(
                     "media.track is {track}; the reference says inbound or outbound"
                 ));
@@ -661,6 +661,15 @@ mod vendor_spec {
                 doc.check(from_twilio, &frame, exact).is_err(),
                 "{why}: {frame}"
             );
+        }
+        for frame in [
+            json!({"event": "dtmf", "dtmf": {"track": 1}}),
+            json!({"event": "start", "start": {"mediaFormat": {"encoding": null}}}),
+            json!({"event": "start", "start": {"mediaFormat": {"channels": "1"}}}),
+            json!({"event": "start", "start": {"mediaFormat": {"sampleRate": "8000"}}}),
+            json!({"event": "media", "media": {"track": 1}}),
+        ] {
+            assert!(twilio_values(&frame).is_err(), "wrong wire type: {frame}");
         }
         assert!(
             twilio_values(
