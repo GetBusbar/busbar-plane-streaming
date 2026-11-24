@@ -28,7 +28,8 @@
           {"send": {"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}}},
           {"await": {"pointer": "/toolCall/functionCalls/0/name", "value": "get_weather"}},
           {"send": {"toolResponse": {"functionResponses": [{"id": "function-call-14582213604383", "name": "get_weather", "response": {"temp_c": 18, "condition": "partly cloudy"}}]}}},
-          {"await": {"pointer": "/serverContent/interrupted", "value": true}}
+          {"await": {"pointer": "/serverContent/interrupted", "value": true}},
+          {"await": {"pointer": "/serverContent/turnComplete", "value": true}}
         ]
       }
     },
@@ -62,7 +63,7 @@
           {"send": {"event_id": "evt_server_0010", "type": "response.output_audio.delta", "response_id": "resp_001", "item_id": "item_asst_002", "output_index": 0, "content_index": 0, "delta": "UklGRhwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="}},
           {"send": {"event_id": "evt_server_item", "type": "response.output_item.added", "response_id": "resp_001", "output_index": 1, "item": {"id": "item_fncall_001", "type": "function_call", "call_id": "call_weather_abc", "name": "get_weather", "arguments": ""}}},
           {"send": {"event_id": "evt_server_0009", "type": "response.function_call_arguments.done", "response_id": "resp_001", "item_id": "item_fncall_001", "output_index": 1, "call_id": "call_weather_abc", "name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}},
-          {"send": {"event_id": "evt_server_0016", "type": "response.done", "response": {"id": "resp_001", "object": "realtime.response", "status": "completed", "output": [{"id": "item_fncall_001", "object": "realtime.item", "type": "function_call", "name": "get_weather", "call_id": "call_weather_abc", "arguments": "{\"city\":\"Paris\"}"}], "usage": {"total_tokens": 220, "input_tokens": 140, "output_tokens": 80, "input_token_details": {"text_tokens": 40, "audio_tokens": 100}, "output_token_details": {"text_tokens": 0, "audio_tokens": 80}}}}},
+          {"send": {"event_id": "evt_server_0016", "type": "response.done", "response": {"id": "resp_001", "object": "realtime.response", "status": "completed", "output": [{"id": "item_asst_002", "object": "realtime.item", "type": "message", "role": "assistant", "content": [{"type": "output_audio", "transcript": ""}]}, {"id": "item_fncall_001", "object": "realtime.item", "type": "function_call", "name": "get_weather", "call_id": "call_weather_abc", "arguments": "{\"city\":\"Paris\"}"}], "usage": {"total_tokens": 220, "input_tokens": 140, "output_tokens": 80, "input_token_details": {"text_tokens": 40, "audio_tokens": 100}, "output_token_details": {"text_tokens": 0, "audio_tokens": 80}}}}},
           {"send": {"event_id": "evt_server_0004", "type": "input_audio_buffer.speech_started", "audio_start_ms": 210, "item_id": "item_user_002"}}
         ]
       }
@@ -75,10 +76,11 @@
           {"await": {"pointer": "/setup/model", "value": "models/gemini-live-test"}},
           {"send": {"setupComplete": {}}},
           {"await": {"pointer": "/realtimeInput/audio/mimeType", "value": "audio/pcm;rate=16000"}},
-          {"send": {"serverContent": {"modelTurn": {"role": "model", "parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "UklGRhwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQAAAAA="}}]}}}},
+          {"send": {"serverContent": {"modelTurn": {"role": "model", "parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAABAP//AAA="}}]}}}},
           {"send": {"toolCall": {"functionCalls": [{"id": "function-call-14582213604383", "name": "get_weather", "args": {"city": "Paris"}}]}}},
           {"send": {"usageMetadata": {"promptTokenCount": 140, "responseTokenCount": 80, "totalTokenCount": 220, "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 40}, {"modality": "AUDIO", "tokenCount": 100}], "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 80}]}}},
-          {"send": {"serverContent": {"interrupted": true}}}
+          {"send": {"serverContent": {"interrupted": true}}},
+          {"send": {"serverContent": {"turnComplete": true}}}
         ]
       }
     }

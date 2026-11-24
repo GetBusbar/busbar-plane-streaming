@@ -16,6 +16,149 @@ fn records(build: impl FnOnce(&mut Reply) -> Result<(), Full>) -> Reply {
     r
 }
 
+#[test]
+fn control_response_pieces_share_one_bound() {
+    let mut body = Vec::new();
+    assert!(append_bounded(&mut body, b"ab", 4));
+    assert!(append_bounded(&mut body, b"cd", 4));
+    assert!(append_bounded(&mut body, b"", 4));
+    assert!(!append_bounded(&mut body, b"e", 4));
+    assert_eq!(body, b"abcd");
+}
+
+#[test]
+fn unfinished_data_channels_are_independent_and_released_at_fin() {
+    let mut parts = MessageParts::default();
+    for (stream, start) in [(2, b"a"), (5, b"b")] {
+        assert!(parts.receive(stream, p::P_TEXT, start).unwrap().is_none());
+    }
+    let complete = p::P_TEXT | p::P_FIN;
+    assert!(matches!(
+        parts.receive(7, complete, b"whole").unwrap(),
+        Some(Cow::Borrowed(_))
+    ));
+    assert_eq!(
+        parts.receive(5, complete, b"2").unwrap().as_deref(),
+        Some(b"b2".as_slice())
+    );
+    assert_eq!(
+        parts.receive(2, complete, b"1").unwrap().as_deref(),
+        Some(b"a1".as_slice())
+    );
+    assert!(parts.streams.is_empty());
+}
+
+#[test]
+fn ordinary_fragment_buffers_are_reused_without_retaining_oversized_frames() {
+    let mut parts = MessageParts::default();
+    let fin = p::P_TEXT | p::P_FIN;
+    assert!(parts.receive(0, p::P_TEXT, b"prefix").unwrap().is_none());
+    let frame = parts.receive(0, fin, b"end").unwrap().unwrap();
+    let address = frame.as_ptr();
+    parts.recycle(frame);
+    assert!(parts.receive(1, p::P_TEXT, b"next").unwrap().is_none());
+    let next = parts.receive(1, fin, b"end").unwrap().unwrap();
+    assert_eq!(next.as_ref(), b"nextend");
+    assert_eq!(next.as_ptr(), address);
+    parts.recycle(next);
+    let large = vec![0; RETAINED_FRAGMENT_BYTES + 1];
+    assert!(parts.receive(0, p::P_TEXT, &large).unwrap().is_none());
+    let frame = parts.receive(0, fin, b"").unwrap().unwrap();
+    parts.recycle(frame);
+    assert_eq!(parts.spare.capacity(), 0);
+}
+
+#[test]
+fn a_replacement_provider_cannot_complete_the_previous_providers_message() {
+    let mut messages = DuplexMessages::default();
+    assert!(messages
+        .caller
+        .receive(0, p::P_TEXT, b"left")
+        .unwrap()
+        .is_none());
+    assert!(messages
+        .provider
+        .receive(0, p::P_BINARY, b"old")
+        .unwrap()
+        .is_none());
+    messages.replace_provider();
+    let next = messages
+        .provider
+        .receive(0, p::P_TEXT | p::P_FIN, b"new")
+        .unwrap();
+    assert!(matches!(next, Some(Cow::Borrowed(bytes)) if bytes == b"new"));
+    let pending = messages
+        .caller
+        .receive(0, p::P_TEXT | p::P_FIN, b"right")
+        .unwrap();
+    assert_eq!(pending.as_deref(), Some(b"leftright".as_slice()));
+}
+
+#[test]
+fn unfinished_empty_rtc_messages_have_a_stream_limit() {
+    let mut parts = MessageParts::default();
+    for stream in 0..PARTIAL_STREAMS as u64 {
+        assert!(parts.receive(stream, p::P_TEXT, b"").unwrap().is_none());
+    }
+    let error = parts
+        .receive(PARTIAL_STREAMS as u64, p::P_TEXT, b"")
+        .unwrap_err();
+    assert_eq!(error.code(), busbar_plugin_abi::fail::failed::F_LIMIT);
+}
+
+#[test]
+fn a_failed_rendezvous_write_releases_the_call_reservation() {
+    use busbar_plugin_abi::{fail::failed, records::Fixed};
+
+    let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
+    let mut out = Fixed::new(&mut []);
+    let result = Streaming::accept_call(
+        &calls,
+        "rtc_test".into(),
+        "alice",
+        0,
+        ("realtime".to_owned(), StreamsCfg::default().session, None),
+        b"",
+        &mut out,
+    );
+    assert_eq!(result.expect_err("output is full").code(), failed::F_LIMIT);
+    assert!(lock(&calls).is_empty());
+}
+
+#[test]
+fn a_rejected_duplicate_keeps_the_existing_call_reservation() {
+    let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
+    let mut accepted = Reply::new();
+    let owner = Streaming::accept_call(
+        &calls,
+        "rtc_test".into(),
+        "alice",
+        0,
+        ("realtime".to_owned(), StreamsCfg::default().session, None),
+        b"",
+        &mut accepted,
+    )
+    .expect("first call is accepted");
+    let mut duplicate = Reply::new();
+    let result = Streaming::accept_call(
+        &calls,
+        "rtc_test".into(),
+        "alice",
+        1,
+        ("realtime".to_owned(), StreamsCfg::default().session, None),
+        b"",
+        &mut duplicate,
+    );
+    assert_eq!(
+        result.expect_err("duplicate ID").code(),
+        refused::R_RATE_LIMITED
+    );
+    assert!(duplicate.as_bytes().is_empty());
+    assert!(lock(&calls).holds("rtc_test"));
+    drop(owner);
+    assert!(lock(&calls).is_empty());
+}
+
 /// A pod of words followed by its tail is the record body core reads: little-endian words, then bytes.
 #[test]
 fn a_pod_is_its_words_in_field_order_then_its_tail() {
@@ -41,26 +184,69 @@ fn the_plane_states_the_providers_session_ceiling() {
 #[test]
 fn a_door_dials_its_own_socket_under_the_members_base_path() {
     assert_eq!(
-        dial_target("", Door::Realtime, Some("gpt realtime"), None),
+        dial_target("", None, Door::Realtime, Some("gpt realtime"), None),
         "/v1/realtime?model=gpt+realtime"
     );
     assert_eq!(
-        dial_target("/proxy/", Door::Twilio, Some("m"), None),
+        dial_target("/proxy/", None, Door::Twilio, Some("m"), None),
         "/proxy/v1/realtime?model=m"
     );
     assert_eq!(
-        dial_target("", Door::Sideband, Some("m"), Some("rtc_abc")),
+        dial_target("", None, Door::Sideband, Some("m"), Some("rtc_abc")),
         "/v1/realtime?call_id=rtc_abc",
         "a sideband attaches to the call, never names a model"
     );
     assert_eq!(
-        dial_target("/g", Door::Gemini, Some("m"), None),
+        dial_target("/g", None, Door::Gemini, Some("m"), None),
         "/g/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     );
-    assert_eq!(dial_target("", Door::Realtime, None, None), "/v1/realtime");
     assert_eq!(
-        dial_target("", Door::Realtime, Some(""), None),
+        dial_target("", None, Door::Realtime, None, None),
         "/v1/realtime"
+    );
+    assert_eq!(
+        dial_target("", None, Door::Realtime, Some(""), None),
+        "/v1/realtime"
+    );
+}
+
+#[test]
+fn fixed_paths_preserve_provider_query_and_use_the_approved_socket_binding() {
+    assert_eq!(
+        provider_path("", Some("/custom path/ä:%2f?key=a b&f=#&bare=%"), "unused"),
+        "/custom%20path/%C3%A4:%2f?key=a%20b&f=%23&bare=%25"
+    );
+    for raw in ["/native?", "/native?a&&b%2Fc&", "/native?&"] {
+        assert_eq!(dial_target("", Some(raw), Door::Realtime, None, None), raw);
+    }
+    assert_eq!(
+        dial_target("", Some("/native?"), Door::Sideband, None, Some("id")),
+        "/native?call_id=id"
+    );
+    assert_eq!(
+        dial_target("", Some("/native?a&&"), Door::Sideband, None, Some("id")),
+        "/native?a&&&call_id=id"
+    );
+    let fixed = Some("/native?version=vendor%2Fv1&model=static&call_id=static&tag=a+b");
+    assert_eq!(
+        dial_target("/unused", fixed, Door::Sideband, None, Some("current call")),
+        "/native?version=vendor%2Fv1&tag=a+b&call_id=current+call"
+    );
+    assert_eq!(
+        dial_target("/unused", fixed, Door::Realtime, Some("selected"), None),
+        "/native?version=vendor%2Fv1&tag=a+b&model=selected"
+    );
+    assert_eq!(
+        provider_path("/unused", fixed, Door::Mint.pattern()),
+        fixed.unwrap()
+    );
+    assert_eq!(
+        provider_path("/unused", fixed, crate::door::CALLS_PATH),
+        fixed.unwrap()
+    );
+    assert_eq!(
+        dial_target("/unused", fixed, Door::Gemini, None, None),
+        fixed.unwrap()
     );
 }
 
@@ -79,6 +265,29 @@ fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
     }
     assert!(require_protocol(Door::Mint, "anything").is_err());
     assert!(require_protocol(Door::Mint, crate::provider::OPENAI_REALTIME).is_ok());
+}
+
+#[test]
+fn native_formats_are_validated_for_the_selected_door() {
+    let defaults = StreamsCfg::default();
+    assert!(admit_lock(Door::Gemini, &defaults, defaults.session.clone()).is_ok());
+    for format in [
+        AudioFormat::Pcm16,
+        AudioFormat::G711Ulaw,
+        AudioFormat::G711Alaw,
+    ] {
+        for (input, output) in [(Some(format), None), (None, Some(format))] {
+            let mut cfg = StreamsCfg::default();
+            cfg.session.input_audio_format = input;
+            cfg.session.output_audio_format = output;
+            assert!(admit_lock(Door::Realtime, &cfg, cfg.session.clone()).is_ok());
+            assert_eq!(
+                admit_lock(Door::Gemini, &cfg, cfg.session.clone()).is_ok(),
+                output.is_none() && format == AudioFormat::Pcm16,
+                "input={input:?}, output={output:?}"
+            );
+        }
+    }
 }
 
 /// The telephony door's carrier is physically 8 kHz µ-law both ways: the lock asserts it whatever the
@@ -169,8 +378,24 @@ fn an_upstream_head_names_its_status_and_location() {
         (201, Some("/v1/realtime/calls/rtc_abc"))
     );
     assert_eq!(read_head(&[]), (0, None));
-    assert!(accepted_status(101) && accepted_status(201));
-    assert!(!accepted_status(0) && !accepted_status(404) && !accepted_status(502));
+    assert!(upgrade_accepted(101));
+    assert!(!upgrade_accepted(200));
+    assert!(sdp_accepted(200) && sdp_accepted(201));
+    for status in [0, 100, 102, 199, 300, 404, 502] {
+        assert!(
+            !upgrade_accepted(status) && !sdp_accepted(status),
+            "{status}"
+        );
+    }
+    assert!(!sdp_accepted(101));
+}
+
+#[test]
+fn sdp_descriptions_require_nonempty_utf8_without_rewriting() {
+    assert_eq!(description(b"v=0\r\n"), Some("v=0\r\n"));
+    for invalid in [b"".as_slice(), b" \r\n", b"v=\xff"] {
+        assert_eq!(description(invalid), None);
+    }
 }
 
 /// The verified subject is the identity's `ID_SUBJECT`, and a request with no identity has none.
@@ -209,7 +434,7 @@ fn a_record_is_found_by_tag_with_its_tail() {
 }
 
 /// The running totals are stated when they moved from what core was last told, whole (core keeps
-/// the last amount per class), and not again until they move: an answer whose usage is unchanged
+/// the last amount per class and source), and not again until they move: an answer whose usage is unchanged
 /// carries no USAGE record.
 #[test]
 fn usage_is_stated_only_when_it_moved() {
@@ -225,10 +450,9 @@ fn usage_is_stated_only_when_it_moved() {
     assert_eq!(stated(&out), 0, "nothing counted, nothing stated");
 
     let mut units = CumulativeUnits::default();
-    units.0[0] = 7;
+    units.totals[0] = 7;
     let first = Told {
         units,
-        floored: false,
         accepted: true,
     };
     assert!(usage(&mut out, &mut told, first).is_ok());
@@ -237,26 +461,17 @@ fn usage_is_stated_only_when_it_moved() {
     assert!(usage(&mut out, &mut told, first).is_ok());
     assert_eq!(stated(&out), 2, "the same totals are not stated again");
 
-    units.0[TEXT_TOKENS_OUT as usize] = 3;
+    units.totals[TEXT_TOKENS_OUT as usize] = 3;
     let moved = Told { units, ..first };
     assert!(usage(&mut out, &mut told, moved).is_ok());
     assert_eq!(stated(&out), 5, "one class moved: every total is restated");
-    let floored = Told {
-        floored: true,
-        ..moved
-    };
-    assert!(usage(&mut out, &mut told, floored).is_ok());
-    assert_eq!(stated(&out), 8, "the floor's source is a move of its own");
-    let (last_text_out, _) = Records::new(out.as_bytes())
-        .filter_map(Result::ok)
-        .filter(|rec| rec.tag == t::USAGE)
-        .filter_map(|rec| rec.pod_tail::<p::UsageRec>().ok())
-        .filter(|(_, class)| *class == meta::CLASS_TEXT_TOKENS_OUT.as_bytes())
-        .last()
-        .expect("the output text class is stated");
+    units.totals[TEXT_TOKENS_OUT as usize] += 2;
+    units.floor_text_out = 2;
+    assert!(usage(&mut out, &mut told, Told { units, ..first }).is_ok());
     assert_eq!(
-        (last_text_out.amount, last_text_out.source),
-        (3, p::SRC_FLOOR)
+        stated(&out),
+        9,
+        "both output text sources and the other units"
     );
 }
 
@@ -272,10 +487,11 @@ fn accepted_live(door: Door) -> Live {
         entry: "realtime".to_owned(),
         drops: crate::ir::seam::Drops::default(),
         far: door,
+        messages: DuplexMessages::default(),
         door,
         unit: Some(Unit::open(door, locked.clone())),
         locked,
-        attach: (door == Door::Sideband).then(|| "rtc_abc".to_owned()),
+        attach: None,
         accepted: true,
         committed: true,
         refused_attempt: false,
@@ -516,7 +732,16 @@ fn a_call_id_round_trips_through_its_location() {
 /// The upstream call's form carries the locked session, and ends where busbar's description begins.
 #[test]
 fn the_call_form_carries_the_locked_session_up_to_the_description() {
-    let form = String::from_utf8(reply::call_form(&StreamsCfg::default().session)).unwrap();
+    let mut locked = StreamsCfg::default().session;
+    locked.instructions = Some("Use the admitted call settings.".into());
+    let form = String::from_utf8(reply::call_form(&locked)).unwrap();
+    let session: serde_json::Value = serde_json::from_str(
+        form.lines()
+            .find(|line| line.starts_with('{'))
+            .expect("JSON session part"),
+    )
+    .unwrap();
+    assert_eq!(session, serde_json::Value::Object(locked.ga_session()));
     assert!(form.starts_with("--busbar-call-form\r\n"));
     assert!(form.contains("name=\"session\""));
     assert!(
@@ -529,9 +754,15 @@ fn the_call_form_carries_the_locked_session_up_to_the_description() {
 fn core_ending_accepts_the_original_prefix_and_the_additive_drain_window() {
     let mut record = p::END_DRAINING.to_le_bytes().to_vec();
     record.extend_from_slice(&0u32.to_le_bytes());
-    assert_eq!(core_ending(&record), Some(("server_draining", 0)));
+    assert_eq!(
+        core_ending(&record),
+        Some(("server_draining", std::time::Duration::ZERO))
+    );
     record.extend_from_slice(&17_999u64.to_le_bytes());
-    assert_eq!(core_ending(&record), Some(("server_draining", 17)));
+    assert_eq!(
+        core_ending(&record),
+        Some(("server_draining", std::time::Duration::from_millis(17_999)))
+    );
     for (reason, code) in [
         (p::END_BUDGET_EXHAUSTED, "budget_exhausted"),
         (p::END_REVOKED, "credential_revoked"),
@@ -539,7 +770,10 @@ fn core_ending_accepts_the_original_prefix_and_the_additive_drain_window() {
         (p::END_POLICY_BLOCKED, "policy_blocked"),
     ] {
         record[..4].copy_from_slice(&reason.to_le_bytes());
-        assert_eq!(core_ending(&record), Some((code, 0)));
+        assert_eq!(
+            core_ending(&record),
+            Some((code, std::time::Duration::ZERO))
+        );
     }
     assert_eq!(core_ending(&[]), None);
     assert_eq!(core_ending(&p::END_DRAINING.to_le_bytes()), None);

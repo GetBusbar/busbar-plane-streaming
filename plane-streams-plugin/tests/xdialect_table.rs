@@ -87,6 +87,20 @@ fn the_table_loads_every_document_verified_and_the_case_read() {
         "shapes.tsv reads the three pinned documents: the Realtime schema closure, the Live API reference, the Media \
          Streams messages"
     );
+    // The pinned Gemini reference has no request-wrapper shape. The table's
+    // individual vendor documents still need to cover every shape they declare.
+    for (dialect, kind) in [
+        ("openai_realtime", spec::MessageKind::Request),
+        ("openai_realtime", spec::MessageKind::Event),
+        ("gemini_live", spec::MessageKind::Event),
+        ("twilio_media_streams", spec::MessageKind::Request),
+        ("twilio_media_streams", spec::MessageKind::Event),
+    ] {
+        assert!(
+            table.shapes.has(dialect, "session", kind),
+            "missing {dialect} {kind:?}"
+        );
+    }
     let cases: BTreeSet<&str> = table.cases.keys().map(String::as_str).collect();
     assert_eq!(
         cases,
@@ -238,13 +252,16 @@ fn each_caller_spelling_opens_its_own_door() {
         let path = spelling["whole"]["path"]
             .as_str()
             .unwrap_or_else(|| panic!("{caller}: no path"));
-        let prefix = door
-            .pattern()
-            .split('{')
-            .next()
-            .expect("a pattern has a first part");
+        let path = path.split_once('?').map_or(path, |(path, _)| path);
+        let pattern = door.pattern();
+        let matches = match pattern.strip_suffix("{call_id}") {
+            Some(prefix) => path
+                .strip_prefix(prefix)
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')),
+            None => path == pattern,
+        };
         assert!(
-            path.starts_with(prefix),
+            matches,
             "{caller}: its path {path} is not on the door {}",
             door.pattern()
         );
@@ -338,5 +355,26 @@ fn the_dropped_facts_of_the_translated_pair_name_a_documentation_line_and_an_aud
             ]),
             "{id}: the one bill every served pair must settle"
         );
+    }
+}
+
+#[test]
+fn every_served_pair_seals_the_same_class_counts() {
+    let table = Table::load(&xdialect()).expect("the table loads");
+    let case = &table.cases["session"];
+    // Core settles the reserved per_session fee separately from usage.classes.
+    for (upstream, _) in UPSTREAMS {
+        let units = case.units_for(upstream);
+        assert_eq!(units.len(), 6);
+        for (class, expected) in [
+            ("audio_seconds_in", 1),
+            ("audio_tokens_in", 100),
+            ("audio_tokens_out", 80),
+            ("per_session", 1),
+            ("text_tokens_in", 40),
+            ("tool_calls", 1),
+        ] {
+            assert_eq!(units.get(class), Some(&expected), "{upstream} {class}");
+        }
     }
 }

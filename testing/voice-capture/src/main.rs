@@ -19,6 +19,9 @@
 //! - openai (through busbar): `BUSBAR_CAPTURE_URL` (the `ws://` or `wss://` realtime URL of the busbar door) and
 //!   `BUSBAR_CAPTURE_TOKEN` (the bearer token busbar accepts).
 
+mod scenario;
+
+use scenario::Step;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
@@ -28,6 +31,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::http::HeaderValue;
+use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
@@ -37,6 +41,12 @@ const GEMINI_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.g
 const SILENCE_96_MS: &str = include_str!("silence_96ms.b64");
 
 type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
+
+enum Incoming {
+    Event(Value),
+    Idle,
+    Closed,
+}
 
 struct Capture {
     ws: Ws,
@@ -67,22 +77,27 @@ impl Capture {
             .map_err(|_| "WebSocket send failed".to_owned())
     }
 
-    /// Read one frame within `wait`; `None` on timeout. Binary frames are JSON too (Gemini sends them so).
-    fn read(&mut self, wait: Duration) -> Result<Option<Value>, String> {
+    /// Read one frame within `wait`, distinguishing timeout from a normal close. Binary frames are JSON too (Gemini sends them so).
+    fn read(&mut self, wait: Duration) -> Result<Incoming, String> {
         set_read_timeout(&mut self.ws, wait.max(Duration::from_millis(1)))?;
         match self.ws.read() {
             Ok(Message::Text(t)) => serde_json::from_str(t.as_str())
-                .map(Some)
+                .map(Incoming::Event)
                 .map_err(|_| "server sent invalid JSON".to_owned()),
             Ok(Message::Binary(b)) => serde_json::from_slice(&b)
-                .map(Some)
+                .map(Incoming::Event)
                 .map_err(|_| "server sent invalid JSON".to_owned()),
-            Ok(Message::Close(_)) => Err("server closed before the scenario finished".to_owned()),
-            Ok(_) => Ok(None),
+            Ok(Message::Close(frame)) => {
+                if frame.as_ref().is_some_and(|f| f.code != CloseCode::Normal) {
+                    return Err("server closed with an unsuccessful WebSocket status".to_owned());
+                }
+                Ok(Incoming::Closed)
+            }
+            Ok(_) => Ok(Incoming::Idle),
             Err(tungstenite::Error::Io(e))
                 if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
             {
-                Ok(None)
+                Ok(Incoming::Idle)
             }
             Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
                 Err("server connection closed before the scenario finished".to_owned())
@@ -91,18 +106,32 @@ impl Capture {
         }
     }
 
-    /// Record every frame until `deadline`, or until one matches `spec` when given. Returns whether one matched.
-    fn pump(&mut self, deadline: Instant, spec: Option<&str>) -> Result<bool, String> {
+    /// Record frames for the given interval or until the requested observations are complete.
+    fn pump(
+        &mut self,
+        ms: u64,
+        mut complete: impl FnMut(Option<&Value>) -> bool,
+    ) -> Result<bool, String> {
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(ms))
+            .ok_or("wait exceeds the clock range")?;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(false);
             }
-            let Some(ev) = self.read(left)? else { continue };
+            let ev = match self.read(left)? {
+                Incoming::Idle => continue,
+                Incoming::Closed if complete(None) => return Ok(true),
+                Incoming::Closed => {
+                    return Err("server closed before the scenario finished".to_owned())
+                }
+                Incoming::Event(ev) => ev,
+            };
             if let Some(id) = call_id(&ev) {
                 self.last_call_id = Some(id);
             }
-            let hit = spec.is_some_and(|s| matches(&ev, s));
+            let hit = complete(Some(&ev));
             self.line("server", "event", ev)?;
             if hit {
                 return Ok(true);
@@ -118,21 +147,6 @@ fn set_read_timeout(ws: &mut Ws, d: Duration) -> Result<(), String> {
         _ => return Err("unsupported WebSocket stream".to_owned()),
     }
     .map_err(|_| "could not set WebSocket read timeout".to_owned())
-}
-
-/// A frame matches `spec` when its `type` is `spec` (OpenAI) or the dotted path `spec` exists in it (Gemini).
-fn matches(ev: &Value, spec: &str) -> bool {
-    if ev.get("type").and_then(Value::as_str) == Some(spec) {
-        return true;
-    }
-    let mut at = ev;
-    for part in spec.split('.') {
-        match at.get(part) {
-            Some(next) => at = next,
-            None => return false,
-        }
-    }
-    true
 }
 
 /// The call id a tool-call frame carries: Gemini `toolCall.functionCalls[0].id`, OpenAI `call_id` or `item.call_id`.
@@ -179,6 +193,8 @@ fn run(args: &[String]) -> Result<(), String> {
         .ok_or("scenario has no dialect")?
         .to_owned();
 
+    let steps = scenario::steps(&scenario, &dialect)?;
+
     let (url, header, value, setup) = match dialect.as_str() {
         "gemini" => {
             let model_env = match arg(args, "--family").as_deref() {
@@ -190,13 +206,17 @@ fn run(args: &[String]) -> Result<(), String> {
                     )
                 }
             };
-            let mut setup = scenario["setup"].clone();
-            setup["model"] = Value::String(env(model_env)?);
+            let mut setup = scenario
+                .get("setup")
+                .and_then(Value::as_object)
+                .ok_or("a gemini scenario needs a setup object")?
+                .clone();
+            setup.insert("model".to_owned(), Value::String(env(model_env)?));
             (
                 GEMINI_URL.to_owned(),
                 "x-goog-api-key",
                 env("GEMINI_API_KEY")?,
-                Some(setup),
+                Some(Value::Object(setup)),
             )
         }
         "openai" => (
@@ -235,32 +255,52 @@ fn run(args: &[String]) -> Result<(), String> {
         cap.send(json!({ "setup": setup }))?;
     }
 
-    for step in scenario["steps"]
-        .as_array()
-        .ok_or("scenario has no steps")?
-    {
-        if let Some(frame) = step.get("send") {
-            cap.send(frame.clone())?;
-        } else if let Some(ms) = step.get("silence_ms").and_then(Value::as_u64) {
-            for _ in 0..ms.div_ceil(96) {
-                let frame = json!({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": SILENCE_96_MS.trim()}}});
-                cap.send(frame)?;
-                cap.pump(Instant::now() + Duration::from_millis(96), None)?;
+    for step in steps {
+        match step {
+            Step::Send(frame) => cap.send(frame.clone())?,
+            Step::Silence(ms) => {
+                for _ in 0..ms.div_ceil(96) {
+                    let frame = json!({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": SILENCE_96_MS.trim()}}});
+                    cap.send(frame)?;
+                    cap.pump(96, |_| false)?;
+                }
             }
-        } else if let Some(ms) = step.get("wait_ms").and_then(Value::as_u64) {
-            cap.pump(Instant::now() + Duration::from_millis(ms), None)?;
-        } else if let Some(spec) = step.get("wait_for").and_then(Value::as_str) {
-            let ms = step
-                .get("timeout_ms")
-                .and_then(Value::as_u64)
-                .ok_or("wait_for needs timeout_ms")?;
-            if !cap.pump(Instant::now() + Duration::from_millis(ms), Some(spec))? {
-                cap.line(
-                    "meta",
-                    "note",
-                    json!(format!("TIMEOUT waiting for {spec} ({ms} ms)")),
-                )?;
-                return Err(format!("scenario timed out waiting for {spec}"));
+            Step::Wait(ms) => {
+                cap.pump(ms, |_| false)?;
+            }
+            Step::WaitFor { spec, timeout } => {
+                if !cap.pump(timeout, |event| {
+                    event.is_some_and(|e| scenario::matches(e, spec))
+                })? {
+                    cap.line(
+                        "meta",
+                        "note",
+                        json!(format!("TIMEOUT waiting for {spec} ({timeout} ms)")),
+                    )?;
+                    return Err(format!("scenario timed out waiting for {spec}"));
+                }
+            }
+            Step::Observe {
+                mut required,
+                window,
+            } => {
+                // Continue recording later usage updates even after seeing the first report.
+                cap.pump(window, |event| match event {
+                    Some(event) => {
+                        scenario::observed(&mut required, event);
+                        false
+                    }
+                    None => required.is_empty(),
+                })?;
+                if !required.is_empty() {
+                    let missing = required.join(", ");
+                    cap.line(
+                        "meta",
+                        "note",
+                        json!(format!("Missing {missing} after {window} ms")),
+                    )?;
+                    return Err(format!("scenario did not observe {missing}"));
+                }
             }
         }
     }

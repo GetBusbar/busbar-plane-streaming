@@ -14,17 +14,16 @@
 //!
 //! ## What this crate is not
 //!
-//! It holds no governance, no breaker, no hook seat, no price and no credential. The plane reports
+//! Core owns governance, breaker state, hook execution and pricing. The plane transiently holds
+//! provider credentials during mint and redeemed-call placement. It reports
 //! facts, usage and intents; core decides. It opens no socket, reads no file, and reads no clock
 //! other than the one the host hands it.
 //!
-//! ## The dependency seam, stated honestly
+//! ## Dependencies
 //!
-//! This crate names two busbar crates: `busbar-plugin-abi`, the SDK (IF 15 rule 1a), and
-//! `busbar-contract`, for one call of its JSON facade (DEP-3: the Gemini frame's whole-value
-//! validity read). The facade is reachable only through `busbar-contract`, so that one call puts
-//! the whole contract crate and what it depends on (`futures` among them) in this crate's graph;
-//! nothing here calls any of it. The codecs are this crate's own `codec` module.
+//! `busbar-plugin-abi` provides the plugin interface. `busbar-contract` supplies JSON
+//! depth and validity checks and the reserved session fee class. The codecs live in
+//! this crate's `codec` module.
 //!
 //! ## What it holds across calls
 //!
@@ -35,6 +34,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod call_registry;
 pub mod calls;
 #[allow(missing_docs)]
 mod codec;
@@ -140,6 +140,22 @@ mod session_pump;
 )]
 mod session_unit;
 pub mod settings;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 mod spans;
 // busbar:request-path
 #[cfg_attr(

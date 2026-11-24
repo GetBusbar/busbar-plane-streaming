@@ -126,6 +126,19 @@ fn openai_flat_events_reconstruct_from_typed_facts_without_origin_bytes() {
                 variant_down(&event.kind),
                 case["variant"].as_str().expect("variant")
             );
+            if let Down::Committed { previous_id, .. } = &event.kind {
+                assert_eq!(*previous_id, case["event"]["previous_item_id"].as_str());
+            }
+            if let Down::TranscriptDelta { input, .. } | Down::TranscriptDone { input, .. } =
+                &event.kind
+            {
+                let ty = case["event"]["type"].as_str().expect("wire event type");
+                assert_eq!(
+                    *input,
+                    ty.starts_with("conversation.item.input_audio_transcription."),
+                    "{ty}"
+                );
+            }
             event.origin.bytes = &[];
             openai::write::down(&event, &mut out).expect("reconstruct provider event");
         }
@@ -141,9 +154,18 @@ fn openai_writer_uses_changed_hook_facts_and_borrowed_unknown_spans() {
     let frame = br#"  {"type":"response.output_text.delta","event_id":"e","response_id":"r","item_id":"i","output_index":0,"content_index":1,"delta":"a\nb","future":{"huge":18446744073709551616,"escaped":"\u0061"}} "#;
     let arena = Bump::new();
     let mut event = openai::read::down(frame, &arena, format()).expect("read text delta");
-    let Down::TextDelta { text, .. } = &mut event.kind else {
+    let Down::TextDelta { text, position } = &mut event.kind else {
         panic!("text fact");
     };
+    assert_eq!(
+        *position,
+        event::Position {
+            response_id: Some("r"),
+            item_id: Some("i"),
+            output_index: Some(0),
+            content_index: Some(1),
+        }
+    );
     assert_eq!(*text, "a\nb");
     *text = "changed";
     let raw = event
@@ -191,6 +213,25 @@ fn openai_audio_and_tool_hooks_expose_negotiated_format_and_arguments() {
     assert_eq!(call.name, Some("weather"));
     assert_eq!(call.arguments, Some("{\"city\":\"Paris\"}"));
     assert!(call.done);
+}
+
+#[test]
+fn a_present_cancel_target_must_be_a_string() {
+    let arena = Bump::new();
+    for target in [Value::Null, json!(1), json!({})] {
+        let frame =
+            serde_json::to_vec(&json!({"type":"response.cancel","response_id":target})).unwrap();
+        assert!(openai::read::up(&frame, &arena, format()).is_none());
+    }
+    let default = openai::read::up(br#"{"type":"response.cancel"}"#, &arena, format()).unwrap();
+    assert!(matches!(default.kind, Up::Cancel(None)));
+    let targeted = openai::read::up(
+        br#"{"type":"response.cancel","response_id":"r1"}"#,
+        &arena,
+        format(),
+    )
+    .unwrap();
+    assert!(matches!(targeted.kind, Up::Cancel(Some("r1"))));
 }
 
 #[test]
@@ -353,4 +394,40 @@ fn output_gate_item_facts_reconstruct_with_nested_extensions() {
         openai::write::down(&event, &mut out).expect("reconstruct from facts");
         assert_eq!(serde_json::from_slice::<Value>(&out).expect("JSON"), value);
     }
+}
+
+#[test]
+fn exact_decimal_positions_survive_reconstruction() {
+    let frame = br#"{"type":"response.output_text.delta","response_id":"r","item_id":"i","output_index":1.0,"content_index":90071992547409930e-1,"delta":"a"}"#;
+    let arena = Bump::new();
+    let mut event = openai::read::down(frame, &arena, format()).unwrap();
+    event.origin.bytes = &[];
+    let mut out = BytesMut::new();
+    openai::write::down(&event, &mut out).unwrap();
+    let value = serde_json::from_slice::<Value>(&out).unwrap();
+    assert_eq!(value["output_index"], 1);
+    assert_eq!(value["content_index"], 9_007_199_254_740_993u64);
+}
+
+#[test]
+fn replacing_a_null_predecessor_emits_only_the_typed_field() {
+    let frame =
+        br#"{"type":"input_audio_buffer.committed","item_id":"item","previous_item_id":null}"#;
+    let arena = Bump::new();
+    let mut event = openai::read::down(frame, &arena, format()).unwrap();
+    event.origin.bytes = &[];
+    let Down::Committed { previous_id, .. } = &mut event.kind else {
+        panic!("committed")
+    };
+    *previous_id = Some("old");
+    let mut out = BytesMut::new();
+    openai::write::down(&event, &mut out).unwrap();
+    let reconstructed = openai::read::down(&out, &arena, format()).expect("unique root names");
+    assert!(matches!(
+        reconstructed.kind,
+        Down::Committed {
+            previous_id: Some("old"),
+            ..
+        }
+    ));
 }

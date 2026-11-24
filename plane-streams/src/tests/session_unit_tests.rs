@@ -41,6 +41,92 @@ fn media(sid: &str, bytes: &[u8]) -> Vec<u8> {
         "media":{"payload": crate::media::base64_encode(bytes)}}))
 }
 
+fn append_audio(bytes: usize) -> Vec<u8> {
+    json(serde_json::json!({
+        "type": "input_audio_buffer.append",
+        "audio": crate::media::base64_encode(&vec![0; bytes])
+    }))
+}
+
+#[test]
+fn sideband_controls_do_not_choose_the_input_meter_format() {
+    let mut sideband = SessionUnit::open_for(
+        OpenAiRealtimeCodec,
+        SessionConfig::default(),
+        Door::Sideband,
+    );
+    let control = br#"{"type":"response.cancel","session":{"input_audio_format":"g711_ulaw"}}"#;
+    assert_eq!(sideband.from_caller(control).to_far_end.len(), 1);
+    assert_eq!(sideband.from_caller(&append_audio(480)).to_far_end.len(), 1);
+    assert_eq!(sideband.pump.open_turn().audio_ms_in, 10);
+}
+
+#[test]
+fn sidebands_meter_using_formats_observed_on_the_primary_data_channel() {
+    let mut primary =
+        SessionUnit::open_for(OpenAiRealtimeCodec, SessionConfig::default(), Door::Sdp);
+    let input = primary.negotiated_input().expect("negotiable input");
+    let attach = || {
+        let mut sideband = SessionUnit::open_for(
+            OpenAiRealtimeCodec,
+            SessionConfig::default(),
+            Door::Sideband,
+        );
+        sideband.follow_call_input(&input);
+        sideband
+    };
+    let created = br#"{"type":"session.created","session":{"audio":{"input":{"format":{"type":"audio/pcmu"}}}}}"#;
+    assert_eq!(
+        primary.from_far_end(created).to_caller[0].as_ref(),
+        created.as_slice()
+    );
+    let mut early = attach();
+    let append = append_audio(480);
+    assert_eq!(early.from_caller(&append).to_far_end.len(), 1);
+    assert_eq!(early.pump.open_turn().audio_ms_in, 60);
+
+    let request = br#"{"type":"session.update","session":{"input_audio_format":"pcm16"}}"#;
+    assert_eq!(primary.from_caller(request).to_far_end.len(), 1);
+    let updated = br#"{"type":"session.updated","session":{"input_audio_format":"pcm16"}}"#;
+    assert_eq!(early.from_far_end(updated).to_caller.len(), 1);
+    assert_eq!(early.from_caller(&append).to_far_end.len(), 1);
+    assert_eq!(
+        early.pump.open_turn().audio_ms_in,
+        120,
+        "only the primary's provider confirmation changes this rate"
+    );
+
+    assert_eq!(primary.from_far_end(updated).to_caller.len(), 1);
+    let mut late = attach();
+    for frame in [
+        br#"{"type":"session.updated","session":{"input_audio_format":"pcm16_16khz"}}"#.as_slice(),
+        br#"{"type":"session.updated","session":{"input_audio_format":"unknown"}}"#,
+        br#"{"type":"session.updated","session":{"input_audio_format":"g711_ulaw"}"#,
+        br#"{"type":"response.created","session":{"input_audio_format":"g711_ulaw"}}"#,
+    ] {
+        assert_eq!(primary.from_far_end(frame).to_caller.len(), 1);
+    }
+    assert_eq!(early.from_caller(&append).to_far_end.len(), 1);
+    assert_eq!(late.from_caller(&append).to_far_end.len(), 1);
+    assert_eq!(early.pump.open_turn().audio_ms_in, 130);
+    assert_eq!(late.pump.open_turn().audio_ms_in, 10);
+}
+
+#[test]
+fn explicitly_locked_call_formats_do_not_follow_provider_negotiation() {
+    let locked = SessionConfig {
+        input_audio_format: Some(AudioFormat::G711Alaw),
+        ..Default::default()
+    };
+    let mut primary = SessionUnit::open_for(OpenAiRealtimeCodec, locked.clone(), Door::Sdp);
+    let mut sideband = SessionUnit::open_for(OpenAiRealtimeCodec, locked, Door::Sideband);
+    let updated = br#"{"type":"session.updated","session":{"input_audio_format":"pcm16"}}"#;
+    assert_eq!(primary.from_far_end(updated).to_caller.len(), 1);
+    assert!(primary.negotiated_input().is_none());
+    assert_eq!(sideband.from_caller(&append_audio(480)).to_far_end.len(), 1);
+    assert_eq!(sideband.pump.open_turn().audio_ms_in, 60);
+}
+
 fn telephony() -> SessionUnit<OpenAiRealtimeCodec> {
     let g711 = SessionConfig {
         input_audio_format: Some(AudioFormat::G711Ulaw),
@@ -77,6 +163,23 @@ fn media_for_another_stream_and_unmodelled_events_reach_no_one() {
     assert!(!unknown.audit.is_empty());
     assert!(unknown.to_caller.is_empty() && unknown.to_far_end.is_empty());
     assert!(!s.ended());
+}
+
+#[test]
+fn a_stop_only_ends_the_bound_stream_when_its_sid_matches_or_is_missing() {
+    let stop = |sid: &str| json(serde_json::json!({"event":"stop","streamSid":sid}));
+    for matching_stop in [stop("MZ1"), json(serde_json::json!({"event":"stop"}))] {
+        let mut s = telephony();
+        let _ = s.from_caller(&start("audio/x-mulaw"));
+        assert_eq!(s.from_caller(&stop("MZ-other")), Plan::default());
+        assert!(!s.ended());
+        assert!(s.from_caller(&matching_stop).end);
+        assert!(s.ended());
+    }
+
+    let mut s = telephony();
+    assert!(s.from_caller(&stop("MZ1")).end);
+    assert!(s.ended());
 }
 
 #[test]
@@ -127,6 +230,14 @@ fn model_audio(item: &str, bytes: usize) -> Vec<u8> {
         "item_id":item,"output_index":0,"content_index":0}))
 }
 
+/// The provider finished generating a model item's audio content.
+fn model_audio_done(kind: &str, item: &str, content_index: u64) -> Vec<u8> {
+    json(
+        serde_json::json!({"type":kind,"response_id":"r1","item_id":item,
+        "output_index":0,"content_index":content_index}),
+    )
+}
+
 /// The far end heard the caller start to speak.
 fn speech_started() -> Vec<u8> {
     json(
@@ -154,6 +265,267 @@ fn values(frames: &[Bytes]) -> Vec<serde_json::Value> {
         .iter()
         .map(|f| serde_json::from_slice(f).expect("json"))
         .collect()
+}
+
+#[test]
+fn a_repeated_older_mark_preserves_the_latest_heard_offset() {
+    let mut session = telephony();
+    session.from_caller(&start("audio/x-mulaw"));
+    let first = session.from_far_end(&model_audio("it1", 160));
+    let second = session.from_far_end(&model_audio("it1", 160));
+    session.from_far_end(&model_audio("it1", 160));
+    for mark in [
+        &first.to_caller[1],
+        &second.to_caller[1],
+        &first.to_caller[1],
+    ] {
+        session.from_caller(&echo_of(mark));
+    }
+    let interrupted = session.from_far_end(&speech_started());
+    assert_eq!(
+        values(&interrupted.to_far_end),
+        [serde_json::json!({
+            "type":"conversation.item.truncate","item_id":"it1","content_index":0,"audio_end_ms":40
+        })]
+    );
+}
+
+fn truncate_at(item: &str, ms: u64) -> serde_json::Value {
+    serde_json::json!({"type":"conversation.item.truncate","item_id":item,
+        "content_index":0,"audio_end_ms":ms})
+}
+
+fn item_done(item: &str) -> Vec<u8> {
+    json(
+        serde_json::json!({"type":"response.output_item.done","response_id":"r1","output_index":0,
+        "item":{"type":"message","role":"assistant","id":item,"status":"completed","content":[]}}),
+    )
+}
+
+#[test]
+fn interleaved_items_keep_their_own_marks_and_frozen_offsets() {
+    let mut s = telephony();
+    s.from_caller(&start("audio/x-mulaw"));
+    let first_a = s.from_far_end(&model_audio("a", 160));
+    let first_b = s.from_far_end(&model_audio("b", 80));
+    let second_a = s.from_far_end(&model_audio("a", 80));
+    let second_b = s.from_far_end(&model_audio("b", 80));
+    let last_a = s.from_far_end(&model_audio("a", 80));
+    s.from_caller(&echo_of(&first_b.to_caller[1]));
+    s.from_caller(&echo_of(&second_a.to_caller[1]));
+    s.from_caller(&echo_of(&first_a.to_caller[1]));
+
+    let barge = s.from_far_end(&speech_started());
+    assert_eq!(
+        values(&barge.to_caller),
+        [serde_json::json!({"event":"clear","streamSid":"MZ1"})]
+    );
+    assert_eq!(
+        values(&barge.to_far_end),
+        [truncate_at("a", 30), truncate_at("b", 10)]
+    );
+
+    s.from_caller(&echo_of(&last_a.to_caller[1]));
+    s.from_caller(&echo_of(&second_b.to_caller[1]));
+    let next = s.from_far_end(&model_audio("c", 80));
+    assert_eq!(next.to_caller.len(), 2);
+    for id in ["a", "b"] {
+        assert_eq!(s.from_far_end(&model_audio(id, 80)), Plan::default());
+        assert_eq!(
+            s.from_far_end(&model_audio_done("response.output_audio.done", id, 0)),
+            Plan::default()
+        );
+    }
+    assert_eq!(
+        values(&s.from_far_end(&speech_started()).to_far_end),
+        [truncate_at("c", 0)]
+    );
+}
+
+#[test]
+fn a_deferred_cut_survives_another_item_and_counts_only_the_first_content_part() {
+    let mut s = telephony();
+    s.from_caller(&start("audio/x-mulaw"));
+    let part = |id: &str, index: u64| {
+        json(serde_json::json!({"type":"response.audio.delta",
+        "item_id":id,"content_index":index,"delta":crate::media::base64_encode(&[1;80])}))
+    };
+    s.from_far_end(&part("a", 0));
+    let heard = s.from_far_end(&part("a", 1));
+    s.from_caller(&echo_of(&heard.to_caller[1]));
+    s.from_far_end(&part("a", 1));
+    s.from_far_end(&part("b", 1));
+    s.from_far_end(&part("c", 1));
+    let pre_cut = s.from_far_end(&part("c", 0));
+    s.from_caller(&echo_of(&pre_cut.to_caller[1]));
+    s.from_far_end(&part("c", 0));
+    assert_eq!(
+        values(&s.from_far_end(&speech_started()).to_far_end),
+        [truncate_at("c", 10)]
+    );
+
+    assert_eq!(s.from_far_end(&part("b", 1)), Plan::default());
+    assert_eq!(s.from_far_end(&part("a", 0)), Plan::default());
+    assert_eq!(s.from_far_end(&part("d", 0)).to_caller.len(), 2);
+    let done = model_audio_done("response.audio.done", "a", 0);
+    assert_eq!(
+        s.from_far_end(&model_audio_done("response.audio.done", "b", 0)),
+        Plan::default()
+    );
+    assert_eq!(
+        s.from_far_end(&model_audio_done("response.audio.done", "a", 1)),
+        Plan::default()
+    );
+    assert_eq!(
+        values(&s.from_far_end(&done).to_far_end),
+        [truncate_at("a", 10)]
+    );
+    assert_eq!(s.from_far_end(&done), Plan::default());
+}
+
+#[test]
+fn twilio_item_completion_uses_the_named_id_past_the_node_budget() {
+    use crate::codec::ir::codec::peek::MAX_LITE_NODES;
+    let mut session = telephony();
+    session.from_caller(&start("audio/x-mulaw"));
+    for (id, width) in [("ordinary", 0), ("wide", MAX_LITE_NODES)] {
+        let audio = model_audio(id, 16);
+        assert_eq!(session.from_far_end(&audio).to_caller.len(), 2);
+        let mut done: serde_json::Value = serde_json::from_slice(&item_done(id)).unwrap();
+        done["padding"] = serde_json::json!(vec![0; width]);
+        session.from_far_end(&json(done));
+        assert!(session.from_far_end(&audio).to_caller.is_empty());
+    }
+    assert!(!session.ended());
+}
+
+#[test]
+fn item_completion_holds_queued_audio_and_releases_settled_slots() {
+    let mut s = telephony();
+    s.from_caller(&start("audio/x-mulaw"));
+    let pending = s.from_far_end(&model_audio("pending", 16));
+    s.from_far_end(&item_done("pending"));
+    // Every item after the pending one finishes and plays, in either event order.
+    for n in 0..crate::playback::MAX_ITEMS + 1 {
+        let id = format!("played-{n}");
+        let played = s.from_far_end(&model_audio(&id, 8));
+        assert_eq!(played.to_caller.len(), 2);
+        if n % 2 == 0 {
+            s.from_far_end(&item_done(&id));
+            s.from_caller(&echo_of(&played.to_caller[1]));
+        } else {
+            s.from_caller(&echo_of(&played.to_caller[1]));
+            s.from_far_end(&item_done(&id));
+        }
+    }
+    assert_eq!(
+        values(&s.from_far_end(&speech_started()).to_far_end),
+        [truncate_at("pending", 0)]
+    );
+    assert_eq!(s.from_far_end(&model_audio("new", 16)).to_caller.len(), 2);
+    s.from_caller(&echo_of(&pending.to_caller[1]));
+    assert_eq!(
+        values(&s.from_far_end(&speech_started()).to_far_end),
+        [truncate_at("new", 0)]
+    );
+}
+
+#[test]
+fn outstanding_ids_share_the_byte_budget_and_completed_ids_release_their_bytes() {
+    let mut s = telephony();
+    s.from_caller(&start("audio/x-mulaw"));
+    let long_id = "x".repeat(crate::playback::MAX_ID_BYTES - 1);
+    let long = s.from_far_end(&model_audio(&long_id, 16));
+    s.from_far_end(&item_done(&long_id));
+    assert_eq!(s.from_far_end(&model_audio("a", 8)).to_caller.len(), 2);
+    s.from_caller(&echo_of(&long.to_caller[1]));
+    let replacement = "y".repeat(crate::playback::MAX_ID_BYTES - 1);
+    assert_eq!(
+        s.from_far_end(&model_audio(&replacement, 16))
+            .to_caller
+            .len(),
+        2
+    );
+    assert_eq!(
+        s.from_far_end(&model_audio("b", 8)),
+        Plan {
+            end: true,
+            ..Plan::default()
+        }
+    );
+}
+
+#[test]
+fn playback_limits_end_once_before_relay_and_empty_chunks_take_no_slots() {
+    for oversized_id in [false, true] {
+        let mut s = telephony();
+        s.from_caller(&start("audio/x-mulaw"));
+        s.from_caller(&media("MZ1", &[0x7f; 8000]));
+        let running = s.units();
+        assert_ne!(running, CumulativeUnits::default());
+        for n in 0..=crate::playback::MAX_ITEMS {
+            assert_eq!(
+                s.from_far_end(&model_audio(&format!("empty-{n}"), 0)),
+                Plan::default()
+            );
+        }
+        let id = if oversized_id {
+            "x".repeat(crate::playback::MAX_ID_BYTES + 1)
+        } else {
+            for n in 0..crate::playback::MAX_ITEMS {
+                let pending = s.from_far_end(&model_audio(&format!("active-{n}"), 16));
+                assert_eq!(pending.to_caller.len(), 2);
+            }
+            String::from("overflow")
+        };
+        assert_eq!(
+            s.from_far_end(&model_audio(&id, 16)),
+            Plan {
+                end: true,
+                ..Plan::default()
+            }
+        );
+        assert!(s.ended());
+        assert_eq!(s.units, running);
+        assert!(s.pump.open_turn().is_empty());
+        assert_eq!(s.from_far_end(&speech_started()), Plan::default());
+        s.end_session();
+        assert_eq!(s.units(), running);
+    }
+}
+
+#[test]
+fn an_assistant_item_announced_before_barge_in_cannot_resume_on_its_first_audio() {
+    let mut session = telephony();
+    session.from_caller(&start("audio/x-mulaw"));
+    let item = br#"{"event_id":"evt1","type":"response.output_item.added","response_id":"resp1","output_index":0,"item":{"type":"message","role":"assistant","id":"it1","content":[]}}"#;
+    let mut wide: serde_json::Value = serde_json::from_slice(item).unwrap();
+    wide["item"]["content"] = serde_json::json!(vec![
+        serde_json::json!({"type":"output_text","text":"x"});
+        crate::codec::ir::codec::peek::MAX_LITE_NODES
+    ]);
+    assert_eq!(session.from_far_end(&json(wide)), Plan::default());
+    assert_eq!(session.from_far_end(&speech_started()).to_caller.len(), 1);
+    // A repeated announcement cannot reopen an interrupted item.
+    assert_eq!(session.from_far_end(item), Plan::default());
+    assert_eq!(
+        session.from_far_end(&model_audio("it1", 80)),
+        Plan::default()
+    );
+    let done = model_audio_done("response.output_audio.done", "it1", 0);
+    assert_eq!(
+        values(&session.from_far_end(&done).to_far_end),
+        [serde_json::json!({
+            "type":"conversation.item.truncate","item_id":"it1","content_index":0,"audio_end_ms":0
+        })]
+    );
+    assert_eq!(
+        session
+            .from_far_end(&model_audio("it2", 80))
+            .to_caller
+            .len(),
+        2
+    );
 }
 
 /// O12/T3: each chunk of model audio relayed to the carrier is followed by a mark; the marks the
@@ -255,6 +627,64 @@ fn a_barge_in_after_the_whole_item_played_truncates_nothing() {
         barge.to_far_end.is_empty(),
         "the caller heard all of the item: nothing is truncated"
     );
+    let completed = model_audio_done("response.output_audio.done", "it3", 0);
+    assert_eq!(s.from_far_end(&completed), Plan::default());
+}
+
+#[test]
+fn a_fully_played_item_is_truncated_on_audio_done_if_later_audio_was_suppressed() {
+    for kind in ["response.output_audio.done", "response.audio.done"] {
+        let mut s = telephony();
+        let _ = s.from_caller(&start("audio/x-mulaw"));
+        let first = s.from_far_end(&model_audio("it1", 160));
+        let heard = s.from_far_end(&model_audio("it1", 80));
+        assert_eq!(
+            s.from_caller(&echo_of(&heard.to_caller[1])),
+            Plan::default()
+        );
+
+        for _ in 0..2 {
+            let barge = s.from_far_end(&speech_started());
+            assert_eq!(
+                values(&barge.to_caller),
+                [serde_json::json!({"event":"clear","streamSid":"MZ1"})]
+            );
+            assert!(barge.to_far_end.is_empty());
+        }
+
+        assert_eq!(
+            s.from_caller(&echo_of(&first.to_caller[1])),
+            Plan::default()
+        );
+        for bytes in [0, 160, 80] {
+            assert_eq!(s.from_far_end(&model_audio("it1", bytes)), Plan::default());
+        }
+        assert_eq!(
+            s.from_far_end(&model_audio_done(kind, "other", 0)),
+            Plan::default()
+        );
+        assert_eq!(
+            s.from_far_end(&model_audio_done(kind, "it1", 1)),
+            Plan::default()
+        );
+
+        let completed = model_audio_done(kind, "it1", 0);
+        let plan = s.from_far_end(&completed);
+        assert!(plan.to_caller.is_empty());
+        assert_eq!(
+            values(&plan.to_far_end),
+            [serde_json::json!({
+                "type":"conversation.item.truncate","item_id":"it1",
+                "content_index":0,"audio_end_ms":30
+            })]
+        );
+        assert_eq!(s.from_far_end(&completed), Plan::default());
+
+        let next = s.from_far_end(&model_audio("it2", 80));
+        assert_eq!(next.to_caller.len(), 2);
+        assert!(next.to_far_end.is_empty());
+        assert_eq!(s.from_far_end(&completed), Plan::default());
+    }
 }
 
 /// The truncate is written in the far end's dialect: a far end whose dialect has no way to cut an
@@ -375,14 +805,14 @@ fn a_stop_settles_the_open_turns_counters_once() {
         .iter()
         .position(|c| *c == meta::CLASS_AUDIO_SECONDS_IN)
         .expect("declared");
-    assert_eq!(s.units().0[seconds], 2, "the open turn, running");
+    assert_eq!(s.units().totals[seconds], 2, "the open turn, running");
     assert!(
         s.from_caller(&json(serde_json::json!({"event":"stop"})))
             .end
     );
-    assert_eq!(s.units().0[seconds], 2, "settled once, not twice");
+    assert_eq!(s.units().totals[seconds], 2, "settled once, not twice");
     let _ = s.end();
-    assert_eq!(s.units().0[seconds], 2, "a second end settles nothing");
+    assert_eq!(s.units().totals[seconds], 2, "a second end settles nothing");
 }
 
 #[test]
@@ -397,7 +827,7 @@ fn usage_reports_accumulate_across_turns() {
     let _ = s.from_far_end(&done);
     let _ = s.from_far_end(&done);
     assert_eq!(
-        s.units().0,
+        s.units().totals,
         [20, 40, 6, 8, 0, 0, 0, 0],
         "cached tokens are attribution, never billed"
     );
@@ -439,7 +869,7 @@ fn a_stop_settles_the_open_turns_tool_calls_too() {
         s.from_caller(&json(serde_json::json!({"event":"stop"})))
             .end
     );
-    assert_eq!(s.units().0, [0, 0, 0, 0, 1, 1, 0, 0]);
+    assert_eq!(s.units().totals, [0, 0, 0, 0, 1, 1, 0, 0]);
 }
 
 #[test]
@@ -459,7 +889,7 @@ fn one_full_turn_reports_the_six_classes_the_served_plane_metered() {
         "output_token_details":{"audio_tokens":20,"text_tokens":4}}}}),
     );
     let _ = s.from_far_end(&done);
-    assert_eq!(s.units().0, [10, 20, 3, 4, 1, 1, 0, 0]);
+    assert_eq!(s.units().totals, [10, 20, 3, 4, 1, 1, 0, 0]);
 }
 
 #[test]
@@ -526,7 +956,7 @@ fn the_class_indices_name_the_classes_a_turn_counts() {
     );
     let mut counters = crate::session::TurnCounters::default();
     counters.admit_audio(AudioFormat::Pcm16, 48_000);
-    counters.open_tool_call();
+    counters.open_tool_calls(1);
     let usage = IrDuplexUsage {
         audio_in: 1,
         audio_out: 1,
@@ -771,6 +1201,47 @@ fn a_caller_that_never_configures_the_session_is_preceded_by_the_lock() {
     );
 }
 
+#[test]
+fn session_member_on_a_different_event_does_not_satisfy_the_realtime_lock() {
+    let mut session = accepted_realtime();
+    let frame = br#"{"type":"response.create","session":{}}"#;
+    assert_eq!(
+        kinds(&session.from_caller(frame).to_far_end),
+        ["session.update", "response.create"]
+    );
+}
+
+#[test]
+fn a_dropped_first_frame_preserves_gemini_setup_for_the_callers_first_relay() {
+    use crate::codec::ir::codec::gemini::GeminiLiveCodec;
+    let mut session = SessionUnit::open(GeminiLiveCodec, SessionConfig::default(), false);
+    session.owe_lock();
+    assert!(session.from_caller(b"unreadable").to_far_end.is_empty());
+    let frames = session
+        .from_caller(br#"{"setup":{"model":"models/voice"}}"#)
+        .to_far_end;
+    assert_eq!(frames.len(), 1);
+    let setup: serde_json::Value = serde_json::from_slice(&frames[0]).unwrap();
+    assert_eq!(setup["setup"]["model"], "models/voice");
+    assert!(session
+        .from_caller(br#"{"setup":{}}"#)
+        .to_far_end
+        .is_empty());
+
+    let mut session = SessionUnit::open(GeminiLiveCodec, SessionConfig::default(), false);
+    session.owe_lock();
+    assert!(session.from_caller(b"unreadable").to_far_end.is_empty());
+    let content = br#"{"clientContent":{"turnComplete":true}}"#;
+    let frames = session.from_caller(content).to_far_end;
+    assert_eq!(frames.len(), 2);
+    let setup: serde_json::Value = serde_json::from_slice(&frames[0]).unwrap();
+    assert!(setup["setup"].is_object());
+    assert_eq!(frames[1].as_ref(), content.as_slice());
+    let next = session.from_caller(content).to_far_end;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].as_ref(), content.as_slice());
+}
+
 /// The lock owed to the far end goes nowhere until the caller speaks: the far end's own frames
 /// (its `session.created`) reach the caller and send nothing upstream.
 #[test]
@@ -938,7 +1409,7 @@ fn carrier_audio_crosses_live_in_both_directions_and_only_playout_reaches_the_ph
         let held = session.from_caller(&media("MZ1", &vec![0x80; size]));
         assert!(held.to_far_end.is_empty());
     }
-    assert_eq!(session.units().0[4], 0);
+    assert_eq!(session.units().totals[4], 0);
     let flushed = session.from_far_end(br#"{"setupComplete":{}}"#);
     assert_eq!(flushed.to_far_end.len(), 2);
     assert!(flushed.to_caller.is_empty());
@@ -949,7 +1420,7 @@ fn carrier_audio_crosses_live_in_both_directions_and_only_playout_reaches_the_ph
         base64_decode(audio["data"].as_str().unwrap()).unwrap(),
         32124i16.to_le_bytes().repeat(160)
     );
-    assert_eq!(session.units().0[4], 1);
+    assert_eq!(session.units().totals[4], 1);
 
     let part = json!({"inlineData":{"mimeType":"audio/pcm;rate=24000",
         "data":base64_encode(&32124i16.to_le_bytes().repeat(480))}});
@@ -1000,7 +1471,7 @@ fn carrier_audio_crosses_live_in_both_directions_and_only_playout_reaches_the_ph
     );
     let ended = session.close_at_ceiling(60);
     assert!(ended.end && ended.to_caller.is_empty() && ended.to_far_end.is_empty());
-    assert_eq!(&session.units().0[2..4], &[11, 7]);
+    assert_eq!(&session.units().totals[2..4], &[11, 7]);
     assert!(session.from_far_end(&burst).to_caller.is_empty());
 }
 
@@ -1017,11 +1488,92 @@ fn an_open_gemini_turns_report_is_stated_as_it_arrives_and_settles_once() {
     let _ = s.from_far_end(
         br#"{"usageMetadata":{"promptTokenCount":9,"responseTokenCount":5,"totalTokenCount":14}}"#,
     );
-    assert_eq!(&s.units().0[2..4], &[9, 5], "the open turn's report");
+    assert_eq!(&s.units().totals[2..4], &[9, 5], "the open turn's report");
     let _ = s.from_far_end(
         br#"{"usageMetadata":{"promptTokenCount":11,"responseTokenCount":7,"totalTokenCount":18}}"#,
     );
-    assert_eq!(&s.units().0[2..4], &[11, 7], "a later report replaces it");
+    assert_eq!(
+        &s.units().totals[2..4],
+        &[11, 7],
+        "a later report replaces it"
+    );
     let _ = s.end();
-    assert_eq!(&s.units().0[2..4], &[11, 7], "settled once, not twice");
+    assert_eq!(&s.units().totals[2..4], &[11, 7], "settled once, not twice");
+}
+
+#[test]
+fn output_text_sources_each_fit_the_ledger() {
+    for first_is_floor in [false, true] {
+        let mut units = CumulativeUnits::default();
+        for (text_out, floor) in [
+            (MAX_WHOLE_UNITS - 2, first_is_floor),
+            (5, !first_is_floor),
+            (3, first_is_floor),
+        ] {
+            units.turn_closed(
+                Some(&IrDuplexUsage {
+                    text_out,
+                    floor,
+                    ..Default::default()
+                }),
+                TurnCounters::default(),
+            );
+        }
+        assert!(units.overflowed);
+        assert_eq!(units.totals[TEXT_TOKENS_OUT as usize], MAX_WHOLE_UNITS + 5);
+        assert_eq!(
+            units.floor_text_out,
+            if first_is_floor { MAX_WHOLE_UNITS } else { 5 }
+        );
+    }
+}
+
+#[test]
+fn crossing_the_host_subtotal_limit_ends_once() {
+    let report = |n: u64| {
+        serde_json::to_vec(&serde_json::json!({
+            "type":"response.done","response":{"usage":{"output_tokens":n}}
+        }))
+        .unwrap()
+    };
+    for already_reported in [0, MAX_WHOLE_UNITS] {
+        let mut session = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
+        assert!(!session.from_far_end(&report(already_reported)).end);
+        assert!(
+            session
+                .from_far_end(&report(MAX_WHOLE_UNITS - already_reported + 1))
+                .end
+        );
+        let units = session.units();
+        assert_eq!(units.totals[TEXT_TOKENS_OUT as usize], MAX_WHOLE_UNITS);
+        assert_eq!(units.floor_text_out, 0);
+        assert!(!session.from_far_end(&report(1)).end);
+    }
+}
+
+#[test]
+fn a_wide_provider_control_still_interrupts_carrier_playback() {
+    let mut session = telephony();
+    session.from_caller(&start("audio/x-mulaw"));
+    session.from_far_end(&model_audio("it1", 160));
+    let nesting = 160;
+    let extension = format!(
+        "{}\"{}\"{}",
+        "[".repeat(nesting),
+        "x".repeat(65536),
+        "]".repeat(nesting)
+    );
+    let event =
+        format!(r#"{{"extension":{extension},"type":"input_audio_buffer.speech_started"}}"#);
+    let plan = session.from_far_end(event.as_bytes());
+    assert_eq!(
+        values(&plan.to_caller),
+        [serde_json::json!({"event":"clear","streamSid":"MZ1"})]
+    );
+    assert_eq!(
+        values(&plan.to_far_end),
+        [
+            serde_json::json!({"type":"conversation.item.truncate","item_id":"it1","content_index":0,"audio_end_ms":0})
+        ]
+    );
 }

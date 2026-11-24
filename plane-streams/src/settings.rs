@@ -13,7 +13,8 @@
 //! - the 1.5 wrapper `{"streams": {..}, "models": .., "providers": ..}`: the section is lifted out; the
 //!   `models` and `providers` sections are not the plane's and are dropped here, so a wrapped
 //!   `session.model` that named one of those outer models (not a member of the section's own
-//!   `models`) is refused naming `streams.models` (streaming is new in 1.6.0: nothing migrates);
+//!   `models`) is refused naming `streams.models` (streaming is new in 1.6.0: nothing migrates).
+//!   A `public_url` at either level is retained at the canonical path. If both levels specify it, the values must agree.
 //! - a `media` key in the section (`{"listen": "ip:port"}`): the browser media listener is core route
 //!   config now (`routes.<id>.media`), handed over once as `CORE_CFG(ROUTE_MEDIA)` for the SDP door's
 //!   route and removed from the bag.
@@ -74,15 +75,8 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
     else {
         return Err("streams settings: must be an object".to_owned());
     };
-    // Core's value: the plane never reads it from the operator's bag, but the bag still holds to the
-    // grammar the schema states for it (a string or null).
-    if let Some(url) = bag.remove(PUBLIC_URL_KEY) {
-        if !(url.is_string() || url.is_null()) {
-            return Err(format!(
-                "streams settings: `{PUBLIC_URL_KEY}` must be a string or null"
-            ));
-        }
-    }
+    let outer_url = bag.remove(PUBLIC_URL_KEY);
+    check_public_url(outer_url.as_ref(), PUBLIC_URL_KEY)?;
     let mut converted = false;
     let mut section = match bag.remove(ROOT_TERM) {
         Some(section) => {
@@ -103,12 +97,32 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
             serde_json::Value::Object(bag)
         }
     };
-    // The media listener is core route config now: lifted out of the section, judged by its own grammar.
     let mut media = None;
-    if let serde_json::Value::Object(members) = &mut section {
-        if let Some(listener) = members.remove(MEDIA_KEY) {
+    if let serde_json::Value::Object(keys) = &mut section {
+        let nested_url = keys.get(PUBLIC_URL_KEY);
+        check_public_url(nested_url, "streams.public_url")?;
+        if let Some(outer_url) = outer_url {
+            match nested_url {
+                Some(url) if *url != outer_url => {
+                    return Err(
+                        "streams settings: `streams.public_url` conflicts with `public_url`"
+                            .to_owned(),
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    keys.insert(PUBLIC_URL_KEY.to_owned(), outer_url);
+                }
+            }
+        }
+
+        // Lift the media listener into core route config, under its own grammar.
+        if let Some(listener) = keys.remove(MEDIA_KEY) {
             converted = true;
             if !listener.is_null() {
+                if !listener.is_object() {
+                    return Err("streams.media must be an object or null".to_owned());
+                }
                 media = Some(
                     serde_json::from_value::<MediaCfg>(listener)
                         .map_err(|e| format!("streams.media: {e}"))?,
@@ -125,6 +139,7 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
     // plane reads the provider, entry name and upstream name for selection.
     let mut members = None;
     if let serde_json::Value::Object(keys) = &mut section {
+        keys.remove(PUBLIC_URL_KEY);
         if let Some(map) = keys.remove(MEMBERS_KEY) {
             match map {
                 serde_json::Value::Object(map) => members = Some(map),
@@ -191,6 +206,16 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
         canonical,
         media,
     })
+}
+
+/// Check the schema's grammar for a core-owned public URL.
+fn check_public_url(value: Option<&serde_json::Value>, path: &str) -> Result<(), String> {
+    if value.is_some_and(|url| !(url.is_string() || url.is_null())) {
+        return Err(format!(
+            "streams settings: `{path}` must be a string or null"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

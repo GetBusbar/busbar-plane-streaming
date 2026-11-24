@@ -3,7 +3,7 @@
 
 //! Borrowed OpenAI event facts; protocol members outside the model retain raw spans.
 
-use crate::codec::ir::codec::peek::Lite;
+use crate::codec::ir::codec::peek::{decimal::Decimal, Lite, Num};
 use crate::ir::event::*;
 use bumpalo::{collections::Vec as ArenaVec, Bump};
 
@@ -25,13 +25,13 @@ pub fn up<'f>(
             };
             if let Some(body) = value.only("response").ok()? {
                 let mut span = None;
-                members(frame, value, |name, _, raw| {
+                members(frame, arena, value, |name, _, raw| {
                     if name == "response" {
                         span = Some(raw)
                     }
                     Some(())
                 })?;
-                members(span?, body, |name, field, raw| {
+                members(span?, arena, body, |name, field, raw| {
                     match name {
                         "conversation" => response.out_of_band |= text(field) == Some("none"),
                         "input" => response.out_of_band = true,
@@ -140,7 +140,10 @@ pub fn up<'f>(
             },
             &["item_id", "content_index", "audio_end_ms"],
         ),
-        "response.cancel" => (Up::Cancel(string(value, "response_id")), &["response_id"]),
+        "response.cancel" => (
+            Up::Cancel(optional_string(value, "response_id")?),
+            &["response_id"],
+        ),
         "input_audio_buffer.commit" => (Up::Commit, &[]),
         "input_audio_buffer.clear" => (Up::Clear, &[]),
         _ if native("Up", kind) => (Up::Native(kind), &[]),
@@ -213,7 +216,7 @@ pub fn down<'f>(
             },
             &["delta"],
         ),
-        "response.output_audio.done" => (Down::AudioDone(position), &[]),
+        "response.output_audio.done" | "response.audio.done" => (Down::AudioDone(position), &[]),
         "response.output_audio_transcript.delta"
         | "response.output_audio_transcript.done"
         | "conversation.item.input_audio_transcription.completed"
@@ -351,8 +354,9 @@ pub(crate) fn output_item<'f>(
     let Lite::Obj(members) = value else {
         return None;
     };
-    for (name, _) in *members {
-        value.only(name).ok()?;
+    // Callers outside the envelope read (selective socket delivery) reach this item directly.
+    if !unique_members(members, arena) {
+        return None;
     }
     let mut parts = ArenaVec::new_in(arena);
     match string(value, "type")? {
@@ -372,12 +376,6 @@ pub(crate) fn output_item<'f>(
                 return None;
             };
             for part in *content {
-                let Lite::Obj(members) = part else {
-                    return None;
-                };
-                for (name, _) in *members {
-                    part.only(name).ok()?;
-                }
                 let kind = string(part, "type")?;
                 let text = match kind {
                     "text" | "output_text" => string(part, "text")?,
@@ -457,7 +455,11 @@ fn string<'f>(value: &'f Lite<'f>, name: &str) -> Option<&'f str> {
 }
 
 fn number(value: &Lite<'_>, name: &str) -> Option<u64> {
-    value.only(name).ok()??.as_number()?.0
+    let value = value.only(name).ok()??;
+    match value {
+        Lite::Num(Num::Decimal(raw)) => Decimal::parse(raw)?.as_u64(),
+        _ => value.as_number()?.0,
+    }
 }
 
 fn position<'f>(value: &'f Lite<'f>) -> Position<'f> {
@@ -519,6 +521,20 @@ fn build_envelope<'f, T>(
     })
 }
 
+/// Reject ambiguous keys once per modeled object, including extension names.
+fn unique_members(members: &[(std::borrow::Cow<'_, str>, Lite<'_>)], arena: &Bump) -> bool {
+    if members.len() <= 8 {
+        return members
+            .iter()
+            .enumerate()
+            .all(|(index, (key, _))| members[..index].iter().all(|(other, _)| other != key));
+    }
+    let mut names = ArenaVec::with_capacity_in(members.len(), arena);
+    names.extend(members.iter().map(|(name, _)| name.as_ref()));
+    names.sort_unstable();
+    names.windows(2).all(|pair| pair[0] != pair[1])
+}
+
 // Locate each original value once. Only the modeled object's children need a
 // deeper pass; unknown subtrees remain one borrowed raw span.
 fn collect_raw<'f>(
@@ -529,7 +545,7 @@ fn collect_raw<'f>(
     path: &'f [PathPart<'f>],
     projection: Projection<'_>,
 ) -> Option<()> {
-    members(frame, value, |name, field, span| {
+    members(frame, arena, value, |name, field, span| {
         if path.is_empty() && name == "item" && projection.modeled.contains(&"item") {
             item_extensions(field, span, arena, &[PathPart::Member("item")], raw)?;
         }
@@ -583,9 +599,12 @@ fn item_extensions<'f>(
     let Lite::Obj(members) = value else {
         return None;
     };
+    if !unique_members(members, arena) {
+        return None;
+    }
     let mut cursor = frame.iter().position(|b| !b.is_ascii_whitespace())? + 1;
+    let ty = string(value, "type")?;
     for (name, member) in *members {
-        value.only(name).ok()?;
         while frame
             .get(cursor)
             .is_some_and(|b| b.is_ascii_whitespace() || *b == b',')
@@ -601,7 +620,6 @@ fn item_extensions<'f>(
         }
         let start = cursor;
         cursor = span_end(frame, start)?;
-        let ty = string(value, "type")?;
         let known = if path.len() == 1 {
             matches!(name.as_ref(), "type" | "id" | "role")
                 || (ty == "message" && name == "content")
@@ -709,15 +727,19 @@ impl<'f> Spans<'f> {
 
 fn members<'f>(
     frame: &'f [u8],
+    arena: &Bump,
     value: &'f Lite<'f>,
     mut visit: impl FnMut(&'f str, &'f Lite<'f>, &'f [u8]) -> Option<()>,
 ) -> Option<()> {
     let Lite::Obj(fields) = value else {
         return None;
     };
+    // Reject duplicates even for unknown members: no first/last ambiguity.
+    if !unique_members(fields, arena) {
+        return None;
+    }
     let mut spans = Spans::inside(frame)?;
     for (name, field) in *fields {
-        value.only(name).ok()?;
         spans.next()?; // member name
         visit(name, field, spans.next()?)?;
     }
@@ -757,7 +779,7 @@ impl<'f> SessionReader<'f> {
     }
 
     fn session(&mut self, frame: &'f [u8], value: &'f Lite<'f>) -> Option<()> {
-        members(frame, value, |name, field, span| {
+        members(frame, self.arena, value, |name, field, span| {
             match name {
                 "model" => self.patch.model = supplied(field, || text(field))?,
                 "instructions" => self.patch.instructions = supplied(field, || text(field))?,
@@ -787,7 +809,7 @@ impl<'f> SessionReader<'f> {
 
     fn audio(&mut self, frame: &'f [u8], value: &'f Lite<'f>) -> Option<()> {
         self.paths.push(super::AUDIO);
-        members(frame, value, |name, field, span| {
+        members(frame, self.arena, value, |name, field, span| {
             match name {
                 "input" => self.audio_side(span, field, true)?,
                 "output" => self.audio_side(span, field, false)?,
@@ -800,7 +822,7 @@ impl<'f> SessionReader<'f> {
     fn audio_side(&mut self, frame: &'f [u8], value: &'f Lite<'f>, input: bool) -> Option<()> {
         let path = if input { super::INPUT } else { super::OUTPUT };
         self.paths.push(path);
-        members(frame, value, |name, field, span| {
+        members(frame, self.arena, value, |name, field, span| {
             match (input, name) {
                 (_, "format") => {
                     let format_path = if input {
@@ -822,7 +844,7 @@ impl<'f> SessionReader<'f> {
                     self.patch.voice = supplied(field, || {
                         if matches!(field, Lite::Obj(_)) {
                             self.paths.push(super::VOICE);
-                            members(span, field, |key, _, raw| {
+                            members(span, self.arena, field, |key, _, raw| {
                                 if key != "id" {
                                     self.extension(super::VOICE, key, raw);
                                 }
@@ -857,7 +879,7 @@ impl<'f> SessionReader<'f> {
         if format == super::PCM {
             self.paths.push(path);
         }
-        members(frame, value, |name, field, span| {
+        members(frame, self.arena, value, |name, field, span| {
             match name {
                 "type" => {}
                 "rate" if format == super::PCM => {
@@ -908,7 +930,7 @@ impl<'f> SessionReader<'f> {
                         parameters: None,
                         source_path: path,
                     };
-                    members(span, entry, |key, field, raw| {
+                    members(span, self.arena, entry, |key, field, raw| {
                         match key {
                             "name" => {}
                             "type" => self.paths.push(child_path(
@@ -963,7 +985,7 @@ fn session_event<'f, T>(
         paths: ArenaVec::new_in(arena),
     };
     value.only("session").ok()??;
-    members(frame, value, |name, field, span| {
+    members(frame, arena, value, |name, field, span| {
         match name {
             "type" | "event_id" => {}
             "session" => reader.session(span, field)?,

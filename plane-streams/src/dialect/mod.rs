@@ -96,16 +96,16 @@ pub(crate) fn is_carrier(door: Door) -> bool {
 pub(crate) fn ending_frame(
     door: Door,
     code: &str,
-    seconds: u64,
+    window: std::time::Duration,
     output: &mut BytesMut,
 ) -> Option<bytes::Bytes> {
     use crate::codec::ir::codec::{gemini::GeminiLiveCodec, OpenAiRealtimeCodec};
     use crate::splice::LockedKeys;
     match door {
         Door::Twilio | Door::Mint => None,
-        Door::Gemini => GeminiLiveCodec.ceiling_frame_into(code, seconds, output),
+        Door::Gemini => GeminiLiveCodec.ceiling_frame_into(code, window, output),
         Door::Realtime | Door::Sideband | Door::Sdp => {
-            OpenAiRealtimeCodec.ceiling_frame_into(code, seconds, output)
+            OpenAiRealtimeCodec.ceiling_frame_into(code, window, output)
         }
     }
 }
@@ -291,18 +291,30 @@ impl crate::plane::Unit {
     }
 
     /// Meter a gated far-end frame on arrival. A translated unit meters what it translates.
-    pub(crate) fn meter_output(&mut self, frame: &[u8]) {
+    /// `true` when metering ends the session.
+    pub(crate) fn meter_output(&mut self, frame: &[u8]) -> bool {
         match self {
-            Self::Translated(b) => b.meter_output(frame),
+            Self::Translated(b) => {
+                b.meter_output(frame);
+                b.closed()
+            }
             Self::Realtime(u) => u.meter_output(frame),
             Self::Gemini(u) => u.meter_output(frame),
         }
     }
 
-    /// Deliver a screened far-end frame of a unit relaying its far end's own dialect.
-    pub(crate) fn deliver_output(&mut self, frame: &[u8], to: &mut dyn crate::session_unit::Carry) {
+    /// Deliver a screened far-end frame of a unit relaying its far end's own dialect. `true` when
+    /// delivery ends the session.
+    pub(crate) fn deliver_output(
+        &mut self,
+        frame: &[u8],
+        to: &mut dyn crate::session_unit::Carry,
+    ) -> bool {
         match self {
-            Self::Translated(b) => b.deliver_output(frame, to),
+            Self::Translated(b) => {
+                b.deliver_output(frame, to);
+                b.closed()
+            }
             Self::Realtime(u) => u.deliver_output(frame, to),
             Self::Gemini(u) => u.deliver_output(frame, to),
         }

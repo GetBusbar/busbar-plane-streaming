@@ -417,6 +417,35 @@ fn a_second_of_gemini_16k_uplink_counts_one_second_not_two_thirds() {
     assert_eq!(sink.closed[0].1.audio_ms_in, 1000);
 }
 
+#[test]
+fn gemini_pcm16_input_lock_applies_to_every_consumed_blob_before_relay() {
+    use crate::codec::ir::codec::gemini::GeminiLiveCodec;
+    let cfg = SessionConfig {
+        input_audio_format: Some(AudioFormat::Pcm16),
+        ..SessionConfig::default()
+    };
+    let mut pump = SessionPump::new(GeminiLiveCodec, Some(cfg));
+    assert_eq!(
+        pump.on_client_frame(gemini_uplink(24_000, 48))
+            .upstream
+            .len(),
+        1
+    );
+    assert!(pump
+        .on_client_frame(gemini_uplink(16_000, 32))
+        .upstream
+        .is_empty());
+    let data = crate::media::base64_encode(&[0; 48]);
+    let mixed = wire(
+        serde_json::json!({"clientContent":{"turns":[{"role":"user","parts":[
+            {"inlineData":{"mimeType":"audio/pcm;rate=24000","data":data}},
+            {"inlineData":{"mimeType":"audio/pcm;rate=16000","data":data}}
+        ]}]}}),
+    );
+    assert!(pump.on_client_frame(mixed).upstream.is_empty());
+    assert_eq!(pump.open_turn().audio_ms_in, 1);
+}
+
 /// A Gemini blob's data is walked once: it is measured while it is judged, in each place the far
 /// end reads audio from (the GA `audio` blob, a legacy `mediaChunks` blob, a turn's `inlineData`).
 #[test]
@@ -576,6 +605,23 @@ fn a_callers_response_create_cannot_override_the_locked_instructions_or_tools() 
     assert_eq!(v["response"]["metadata"]["k"], "v");
 }
 
+/// The pinned RealtimeResponseCreateParams prose documents both choices. Its
+/// conversation.oneOf overlaps for these two strings, so check the relayed value here.
+#[test]
+fn openai_keeps_the_callers_response_conversation() {
+    for conversation in ["auto", "none"] {
+        let mut pump = locked_pump();
+        let request =
+            serde_json::json!({"type":"response.create","response":{"conversation": conversation}});
+        let out = pump.on_client_frame(wire(request));
+        let [frame] = out.upstream.as_slice() else {
+            panic!("one response.create")
+        };
+        let event: serde_json::Value = serde_json::from_slice(&frame.0).expect("response.create");
+        assert_eq!(event["response"]["conversation"], conversation);
+    }
+}
+
 /// An unmodeled caller frame reaches the far end unchanged.
 #[test]
 fn an_unmodelled_caller_frame_reaches_the_far_end_unchanged() {
@@ -640,6 +686,25 @@ fn a_gemini_callers_setup_keeps_its_fields_and_takes_the_locked_instruction() {
     assert!(v["setup"].get("tools").is_none(), "{v}");
 }
 
+#[test]
+fn gemini_preserves_caller_output_preferences_without_an_output_lock() {
+    let mut pump = gemini_locked_pump();
+    let response_format = serde_json::json!({
+        "audio": {"mimeType":"AUDIO_OGG_OPUS","sampleRate":48000},
+        "text": {"mimeType":"TEXT_PLAIN"}
+    });
+    let setup = wire(serde_json::json!({
+        "setup": {"generationConfig":{"responseFormat":response_format}}
+    }));
+    let out = pump.on_client_frame(setup);
+    assert_eq!(out.upstream.len(), 1);
+    let frame: serde_json::Value = serde_json::from_slice(&out.upstream[0].0).unwrap();
+    assert_eq!(
+        frame["setup"]["generationConfig"]["responseFormat"],
+        response_format
+    );
+}
+
 /// A snake-case Gemini instruction is governed like its camel-case equivalent.
 #[test]
 fn a_gemini_callers_snake_case_instruction_is_governed_as_the_camel_case_one() {
@@ -662,6 +727,25 @@ fn a_gemini_callers_snake_case_instruction_is_governed_as_the_camel_case_one() {
             "an ungoverned key passes: {v}"
         );
     }
+}
+
+/// An inline audio item is admitted and metered directly from the parsed frame.
+#[test]
+fn a_caller_audio_item_needs_no_raw_governance_scan() {
+    use crate::counts::{get, BASE64_LENS, GOVERNED_OBJECT_SCANS};
+
+    let mut pump = locked_pump();
+    let frame = wire(serde_json::json!({
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [
+            {"type": "input_audio", "audio": "AAAA".repeat(128)}
+        ]}
+    }));
+    let scans = get(&GOVERNED_OBJECT_SCANS);
+    let counts = get(&BASE64_LENS);
+    assert!(matches!(pump.client_frame(&frame.0), Some(None)));
+    assert_eq!(get(&BASE64_LENS) - counts, 1);
+    assert_eq!(get(&GOVERNED_OBJECT_SCANS), scans);
 }
 
 /// A caller's instructing item is refused.
@@ -723,6 +807,31 @@ fn uplink_bytes(bytes: usize) -> WireEvent {
         "audio": crate::media::base64_encode(&vec![0u8; bytes])}))
 }
 
+#[test]
+fn non_configuration_events_keep_the_current_meter_format() {
+    for (frame, ambiguous) in [
+        (
+            r#"{"type":"response.create","session":{"input_audio_format":"g711_ulaw"}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"session.update","type":"session.update","session":{"input_audio_format":"g711_ulaw"}}"#,
+            true,
+        ),
+    ] {
+        let mut p = locked_pump();
+        assert!(!p.configures(frame.as_bytes()));
+        let relayed = p.on_client_frame(raw(frame));
+        if ambiguous {
+            assert!(relayed.upstream.is_empty());
+        }
+        let _ = p.on_client_frame(uplink_bytes(48_000));
+        let mut sink = Turns::default();
+        p.settle_open_turn(&mut sink);
+        assert_eq!(billed_audio_seconds(&sink), 1);
+    }
+}
+
 /// A GA update to mu-law changes uplink metering to mu-law.
 #[test]
 fn a_ga_session_update_to_mulaw_meters_the_uplink_at_mulaw() {
@@ -781,6 +890,9 @@ fn an_update_naming_an_unmeterable_or_split_format_goes_nowhere() {
     let mut p = locked_pump();
     for frame in [
         r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":16000}}}}}"#,
+        r#"{"type":"session.update","session":{"input_audio_format":"pcm16_16khz"}}"#,
+        r#"{"type":"session.update","session":{"audio":{"input":{"format":"pcm16_16khz"}}}}"#,
+        r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":24000.0000000000001}}}}}"#,
         r#"{"type":"session.update","session":{"audio":{"input":{"format":{}}}}}"#,
         r#"{"type":"session.update","session":{"input_audio_format":"pcm16","audio":{"input":{"format":{"type":"audio/pcmu"}}}}}"#,
         r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcmu"},"format":{"type":"audio/pcm"}}}}}"#,
@@ -843,6 +955,24 @@ fn a_dropped_frame_naming_a_format_leaves_the_meter_on_the_format_the_far_end_re
         6,
         "48 000 bytes of µ-law are 6 s"
     );
+}
+
+#[test]
+fn an_append_requires_audio_while_an_item_part_can_carry_only_a_transcript() {
+    let mut p = pump();
+    for frame in [
+        serde_json::json!({"type":"input_audio_buffer.append"}),
+        serde_json::json!({"type":"input_audio_buffer.append","audio":null}),
+    ] {
+        assert!(p.on_client_frame(wire(frame)).upstream.is_empty());
+    }
+    let item = wire(
+        serde_json::json!({"type":"conversation.item.create","item":{
+            "type":"message","role":"user","content":[{"type":"input_audio","transcript":"hello"}]
+        }}),
+    );
+    assert_eq!(p.on_client_frame(item).upstream.len(), 1);
+    assert_eq!(p.open_turn().audio_ms_in, 0);
 }
 
 /// Input audio in a user item counts as uplink audio.
@@ -1061,4 +1191,161 @@ fn gemini_session_ending_mid_turn_bills_the_last_report_once() {
     p.settle_open_turn(&mut sink);
     assert_eq!(sink.closed.len(), 1, "one turn: {:?}", sink.closed);
     assert_eq!(billed_tokens(&sink), (40, 25));
+}
+
+#[test]
+fn gemini_report_on_completion_belongs_to_the_ending_turn_after_a_reportless_turn() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let tool = raw(r#"{"toolCall":{"functionCalls":[{"id":"f"}]}}"#);
+    let audio =
+        raw(r#"{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"AA=="}}}"#);
+
+    p.on_client_frame(audio.clone());
+    p.on_server_frame(tool.clone(), &mut sink);
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    assert!(p.open_turn().is_empty());
+
+    p.on_client_frame(audio.clone());
+    p.on_server_frame(tool.clone(), &mut sink);
+    p.on_server_frame(gemini_report(gemini_turn_complete(), 0, 20), &mut sink);
+    assert_eq!(billed_tokens(&sink), (0, 20));
+    assert!(p.open_turn().is_empty());
+
+    p.on_client_frame(audio);
+    p.on_server_frame(tool, &mut sink);
+    for revision in [5, 9] {
+        p.on_server_frame(gemini_report(serde_json::json!({}), 0, revision), &mut sink);
+        assert_eq!(billed_tokens(&sink), (0, 20));
+        assert_eq!(p.open_turn().tool_calls, 1);
+    }
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    assert!(p.open_turn().is_empty());
+    p.settle_open_turn(&mut sink);
+    assert_eq!(billed_tokens(&sink), (0, 29));
+    assert_eq!(sink.closed.len(), 3);
+    for (index, (_, counters)) in sink.closed.iter().enumerate() {
+        assert_eq!(counters.tool_calls, 1);
+        assert_eq!(counters.audio_seconds_in(), u64::from(index == 0));
+    }
+}
+
+#[test]
+fn delayed_gemini_report_leaves_the_next_turns_counters_open() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let tool = raw(r#"{"toolCall":{"functionCalls":[{"id":"f"}]}}"#);
+    p.on_server_frame(tool.clone(), &mut sink);
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    p.on_server_frame(tool, &mut sink);
+    let current = p.open_turn();
+    p.on_server_frame(gemini_report(serde_json::json!({}), 0, 8), &mut sink);
+    assert_eq!(p.open_turn(), current);
+    assert_eq!(sink.closed[0].1.tool_calls, 1);
+    assert_eq!(sink.closed[1].1, TurnCounters::default());
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed[2].1.tool_calls, 1);
+    assert_eq!(billed_tokens(&sink), (0, 8));
+}
+
+#[test]
+fn ordinary_caller_appends_reuse_reset_scratch() {
+    fn assert_send<T: Send>(_: &T) {}
+
+    let mut p = pump();
+    assert_send(&p);
+    let append = uplink_bytes(48);
+    assert_eq!(p.caller_arena.allocated_bytes(), 0);
+    assert_eq!(p.client_frame(&append.0), Some(None));
+    let capacity = p.caller_arena.chunk_capacity();
+    assert!(capacity > 0);
+    // A distinct allocation limit identifies the warmed arena across moves. The
+    // extra room avoids turning a capacity regression into an allocation failure.
+    let limit = Some(2 * crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES);
+    p.caller_arena.set_allocation_limit(limit);
+    for _ in 0..16 {
+        assert_eq!(p.client_frame(&append.0), Some(None));
+        assert_eq!(p.caller_arena.allocation_limit(), limit);
+        assert_eq!(p.caller_arena.chunk_capacity(), capacity);
+    }
+    assert_eq!(p.open_turn().audio_ms_in, 17);
+}
+
+#[test]
+fn large_caller_parse_chunks_are_released_on_acceptance_and_refusal() {
+    let mut p = pump();
+    // An escaped value needs arena storage even when its name is unmodeled.
+    let escaped = r"\u0061".repeat(crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES + 1);
+    let append = uplink_bytes(48);
+    for (audio, suffix, accepted) in [("AAAA", "", true), ("!", "", false), ("AAAA", "!", false)] {
+        assert_eq!(p.client_frame(&append.0), Some(None));
+        assert!(p.caller_arena.allocated_bytes() > 0);
+        let frame = format!(
+            r#"{{"type":"input_audio_buffer.append","audio":"{audio}","other":"{escaped}"}}{suffix}"#
+        );
+        assert_eq!(p.client_frame(frame.as_bytes()), accepted.then_some(None));
+        assert_eq!(p.caller_arena.allocated_bytes_including_metadata(), 0);
+    }
+}
+
+#[test]
+fn an_oversized_governed_rewrite_is_released_after_delivery() {
+    let mut pump = locked_pump();
+    let value = "a".repeat(MAX_RETAINED_SPLICE_BYTES + 1);
+    let frame = wire(serde_json::json!({"type":"response.create","response":{
+        "instructions":"replace","metadata":{"value":value}
+    }}));
+    let edited = pump.client_frame(&frame.0).unwrap().unwrap();
+    assert!(matches!(edited, Cow::Owned(_)));
+    let output: serde_json::Value = serde_json::from_slice(&edited).unwrap();
+    assert_eq!(output["response"]["metadata"]["value"], value);
+    drop(edited);
+    assert!(pump
+        .spliced
+        .iter()
+        .all(|buffer| buffer.capacity() <= MAX_RETAINED_SPLICE_BYTES));
+}
+
+#[test]
+fn tool_only_estimate_does_not_displace_a_gemini_usage_report() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    p.on_server_frame(gemini_report(serde_json::json!({}), 20, 8), &mut sink);
+    p.on_server_frame(
+        wire(serde_json::json!({"toolCall":{"functionCalls":"unavailable"}})),
+        &mut sink,
+    );
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    assert_eq!(billed_tokens(&sink), (20, 8));
+}
+
+#[test]
+fn late_gemini_usage_replaces_the_previous_turns_tool_estimate() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    p.on_server_frame(
+        wire(serde_json::json!({"toolCall":{"functionCalls":"unavailable"}})),
+        &mut sink,
+    );
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    assert!(sink.closed.is_empty());
+    p.on_server_frame(gemini_report(serde_json::json!({}), 20, 8), &mut sink);
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed.len(), 1);
+    assert_eq!(billed_tokens(&sink), (20, 8));
+}
+
+#[test]
+fn gemini_provider_meter_reuses_frame_storage() {
+    use crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES;
+
+    let mut pump = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let delta = wire(serde_json::json!({"serverContent":{"outputTranscription":{"text":"hello"}}}));
+    pump.on_server_frame(delta.clone(), &mut sink);
+    assert!(pump.caller_arena.allocated_bytes() > 0);
+    let limit = Some(2 * MAX_RETAINED_ARENA_BYTES);
+    pump.caller_arena.set_allocation_limit(limit);
+    pump.on_server_frame(delta, &mut sink);
+    assert_eq!(pump.caller_arena.allocation_limit(), limit);
 }

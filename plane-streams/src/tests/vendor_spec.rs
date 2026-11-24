@@ -53,7 +53,7 @@ fn locked_sessions() -> Vec<SessionConfig> {
             input_audio_format: Some(AudioFormat::G711Ulaw),
             output_audio_format: Some(AudioFormat::G711Ulaw),
             turn_detection: Some(Some(IrVad::ServerVad {
-                threshold: 0.5,
+                threshold: crate::codec::ir::config::default_threshold(),
                 prefix_padding_ms: 300,
                 silence_duration_ms: 500,
                 create_response: true,
@@ -72,8 +72,8 @@ fn locked_sessions() -> Vec<SessionConfig> {
             output_audio_format: Some(AudioFormat::Pcm16),
             turn_detection: Some(Some(IrVad::SemanticVad {
                 eagerness: Eagerness::Auto,
-                create_response: true,
-                interrupt_response: true,
+                create_response: false,
+                interrupt_response: false,
                 idle_timeout_ms: None,
             })),
             tools: vec![tool],
@@ -122,6 +122,31 @@ fn the_locked_openai_session_update_is_a_documented_client_event() {
                 .locked_frame(locked)
                 .expect("a realtime session is told its locked session"),
         );
+        assert!(frame.pointer("/session/model").is_none());
+        let vad = frame.pointer("/session/audio/input/turn_detection");
+        match &locked.turn_detection {
+            None => assert!(vad.is_none()),
+            Some(None) => assert_eq!(vad, Some(&Value::Null)),
+            Some(Some(
+                IrVad::ServerVad {
+                    create_response,
+                    interrupt_response,
+                    ..
+                }
+                | IrVad::SemanticVad {
+                    create_response,
+                    interrupt_response,
+                    ..
+                },
+            )) => {
+                let vad = vad.expect("configured turn detector");
+                assert_eq!(vad["create_response"].as_bool(), Some(*create_response));
+                assert_eq!(
+                    vad["interrupt_response"].as_bool(),
+                    Some(*interrupt_response)
+                );
+            }
+        }
         let side = openai
             .side_of("session.update")
             .expect("the document gives session.update one side");
@@ -130,6 +155,54 @@ fn the_locked_openai_session_update_is_a_documented_client_event() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn the_openai_session_lock_sets_the_configured_history_threshold() {
+    let settings = crate::config::StreamsCfg {
+        context_window_tokens: 16_384,
+        max_output_tokens: 1_024,
+        ..Default::default()
+    };
+    let locked = crate::plane::with_ceilings(settings.session.clone(), &settings);
+    let frame = parsed(
+        &OpenAiRealtimeCodec
+            .locked_frame(&locked)
+            .expect("locked session"),
+    );
+    assert_eq!(
+        frame["session"]["truncation"],
+        json!({
+            "type": "retention_ratio",
+            "retention_ratio": 1.0,
+            "token_limits": {"post_instructions": 15_360},
+        })
+    );
+    OpenAi::new()
+        .check(check::Side::Client, &frame)
+        .expect("GA session update");
+}
+
+#[test]
+fn openai_server_vad_boundaries_survive_the_session_lock() {
+    let openai = OpenAi::new();
+    for (threshold, timeout) in [(0.0, 5_000), (1.0, 30_000)] {
+        let locked: SessionConfig = serde_json::from_value(json!({
+            "turn_detection": {"type": "server_vad", "threshold": threshold, "idle_timeout_ms": timeout}
+        })).expect("server VAD settings");
+        locked.validate_openai().expect("admissible server VAD");
+        let frame = parsed(
+            &OpenAiRealtimeCodec
+                .locked_frame(&locked)
+                .expect("locked session"),
+        );
+        let vad = &frame["session"]["audio"]["input"]["turn_detection"];
+        assert_eq!(vad["threshold"], threshold);
+        assert_eq!(vad["idle_timeout_ms"], timeout);
+        openai
+            .check(check::Side::Client, &frame)
+            .expect("GA session update");
+    }
 }
 
 #[test]

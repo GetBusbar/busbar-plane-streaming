@@ -6,12 +6,9 @@ use crate::meta;
 
 /// The plane's own bookkeeping for the current, still-open turn.
 ///
-/// Closed (its counts reset to zero) every time a turn is ANSWERED — a usage report, an upstream error or
-/// a carrier `stop`, each of which states them on its own facts — and CARRIED, not reset, when a
-/// barge-in supersedes the open turn, because a superseded turn is never answered and nothing else
-/// would ever state what it served. These are the quantities [`crate::codec::ir::usage::IrDuplexUsage`] does not carry and this plane must
-/// derive itself: `audio_seconds_in` from the byte counts of ingress audio frames, `tool_calls` from
-/// counting the tool calls the far end opens as they are read.
+/// OpenAI response completion and Gemini turn completion settle the admitted audio and tool
+/// calls for a turn. Session shutdown settles the remaining counters. A provider error event
+/// or barge-in leaves those counters open until a turn boundary or shutdown.
 ///
 /// **The session is one unit, so its uplink audio is converted once.** Two
 /// positions are carried from turn to turn rather than reset with the turn's counts: the bytes of
@@ -48,6 +45,7 @@ const _: () = {
     assert!(TICKS_PER_MS.is_multiple_of(AudioFormat::Pcm16.bytes_per_ms()));
     assert!(TICKS_PER_MS.is_multiple_of(AudioFormat::Pcm16At16k.bytes_per_ms()));
     assert!(TICKS_PER_MS.is_multiple_of(AudioFormat::G711Ulaw.bytes_per_ms()));
+    assert!(TICKS_PER_MS.is_multiple_of(AudioFormat::G711Alaw.bytes_per_ms()));
 };
 
 impl TurnCounters {
@@ -60,9 +58,9 @@ impl TurnCounters {
         self.audio_ticks_rem = total % TICKS_PER_MS;
     }
 
-    /// Count one tool call the upstream opened.
-    pub fn open_tool_call(&mut self) {
-        self.tool_calls = self.tool_calls.saturating_add(1);
+    /// Count the tool calls the upstream opened in this frame.
+    pub fn open_tool_calls(&mut self, count: u64) {
+        self.tool_calls = self.tool_calls.saturating_add(count);
     }
 
     /// Whether nothing has been counted since the turn opened.

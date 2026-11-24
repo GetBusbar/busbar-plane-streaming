@@ -197,7 +197,7 @@ fn audit_twilio_owned_decode_and_item_paths_enforce_node_budget() {
 /// for every audio a far end sends.
 #[test]
 fn the_written_envelopes_are_the_templates_bytes() {
-    use crate::codec::ir::codec::wire;
+    use crate::codec::ir::codec::openai_wire as wire;
     use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
 
     for sid in [
@@ -326,4 +326,17 @@ fn governed_fields_have_one_interpretation_for_both_writers() {
             "event":"media","streamSid":"new","media":{"track":"inbound","payload":"AQID"},"future":{"a":[1,2]}
         })
     );
+}
+
+#[test]
+fn ordinary_carrier_audio_after_large_frame_releases_peak_capacity() {
+    use super::{TwilioBridge, MAX_RETAINED_FRAME_BYTES};
+    let mut bridge = TwilioBridge::default();
+    bridge.caller_event(&start_of("MZ1", "audio/x-mulaw", 8000));
+    let audio = "AQID".repeat(MAX_RETAINED_FRAME_BYTES / 4 + 1);
+    let event = frame(serde_json::json!({"type":"response.output_audio.delta", "delta":audio}));
+    let wire = bridge.to_caller(&event).unwrap();
+    let delivered: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(delivered["media"]["payload"], audio);
+    assert!(bridge.out.capacity() <= MAX_RETAINED_FRAME_BYTES);
 }

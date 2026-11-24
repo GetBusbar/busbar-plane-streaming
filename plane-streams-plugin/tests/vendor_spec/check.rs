@@ -9,7 +9,8 @@
 //!
 //! - OpenAI Realtime: the client and server event schemas, extracted unchanged from the openai-openapi
 //!   document plane-llm pins (`openai-realtime-schemas.json`, extraction in `openai-realtime-extraction.txt`).
-//!   An event is valid when it is an instance, under JSON Schema, of a schema documented for its `type`.
+//!   The checker validates each event against its documented schema. For the overlapping
+//!   `response.create` conversation alternatives it uses the enum named by the field's prose.
 //! - Gemini Live: the Live API WebSockets reference (`gemini-live-websockets-api.md`). Its data models
 //!   are tables of field names; a message is valid when every member it carries is a field the
 //!   document names for that message, down through every nested type the document itself defines.
@@ -114,9 +115,27 @@ pub struct OpenAi {
 
 impl OpenAi {
     pub fn new() -> Self {
-        let doc: Value = serde_json::from_slice(OPENAI_SCHEMAS).expect("the closure is JSON");
+        let mut doc: Value = serde_json::from_slice(OPENAI_SCHEMAS).expect("the closure is JSON");
+        // At this pin the GA conversation enum overlaps a plain string in oneOf. Both
+        // documented choices match twice, while an unsupported string matches once.
+        // Keep the enumerated branch only when these exact two alternatives are present.
+        let alternatives = doc
+            .pointer_mut(
+                "/components/schemas/RealtimeResponseCreateParams/properties/conversation/oneOf",
+            )
+            .and_then(Value::as_array_mut);
+        if let Some(options) = alternatives {
+            if options.as_slice()
+                == [
+                    serde_json::json!({"type":"string"}),
+                    serde_json::json!({"type":"string","default":"auto","enum":["auto","none"]}),
+                ]
+            {
+                options.remove(0);
+            }
+        }
         Self {
-            components: doc["components"].clone(),
+            components: doc["components"].take(),
             validators: RefCell::new(HashMap::new()),
         }
     }
@@ -127,22 +146,30 @@ impl OpenAi {
             .expect("the closure has components.schemas")
     }
 
-    /// The documented event schemas of `side` whose `type` can be `event_type`. The `Translation`
-    /// events belong to the document's separate translation socket, not this plane's sessions.
+    /// Members of this side's GA event union whose discriminator matches `event_type`.
     pub fn candidates(&self, side: Side, event_type: &str) -> Vec<String> {
-        let marker = match side {
-            Side::Client => "ClientEvent",
-            Side::Server => "ServerEvent",
+        let union = match side {
+            Side::Client => "RealtimeClientEvent",
+            Side::Server => "RealtimeServerEvent",
         };
-        self.schemas()
+        let schemas = self.schemas();
+        schemas[union]["anyOf"]
+            .as_array()
+            .expect("GA event union has anyOf members")
             .iter()
-            .filter(|(name, _)| name.contains(marker) && !name.contains("Translation"))
-            .filter(|(_, schema)| {
-                schema["properties"]["type"]["enum"]
+            .filter_map(|member| {
+                let name = member["$ref"]
+                    .as_str()
+                    .and_then(|reference| reference.strip_prefix("#/components/schemas/"))
+                    .expect("GA event union member references a local schema");
+                let types = schemas[name]["properties"]["type"]["enum"]
                     .as_array()
-                    .is_some_and(|names| names.iter().any(|n| n == event_type))
+                    .expect("GA event schema enumerates its type");
+                types
+                    .iter()
+                    .any(|t| t == event_type)
+                    .then(|| name.to_owned())
             })
-            .map(|(name, _)| name.clone())
             .collect()
     }
 
@@ -464,8 +491,7 @@ impl GeminiDoc {
         }
     }
 
-    /// `Ok` when `message` is a Live API client or server message every member of which the document
-    /// names; `side` is the side it is sent from.
+    /// Check the documented fields and message union for the side sending the message.
     pub fn check(&self, side: Side, message: &Value) -> Result<(), String> {
         let Some(top) = message.as_object() else {
             return Err("a message is a JSON object".to_owned());
@@ -488,6 +514,17 @@ impl GeminiDoc {
             }
             Side::Server => {
                 let known = self.server_messages();
+                // The reference lists usageMetadata and voiceActivity outside messageType.
+                let message_types = top
+                    .keys()
+                    .filter(|key| {
+                        !matches!(key.as_str(), "usageMetadata" | "voiceActivity")
+                            && known.contains_key(*key)
+                    })
+                    .count();
+                if message_types > 1 {
+                    return Err("a server message carries at most one messageType member".into());
+                }
                 for (key, value) in top {
                     match known.get(key) {
                         Some(Some(id)) => self.undocumented(id, value, key, &mut out),

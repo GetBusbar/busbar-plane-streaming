@@ -5,6 +5,11 @@
 //! carrier's envelope where the session came in over the telephony door, the session's
 //! cumulative units and its wall-clock ceiling.
 
+use std::time::Duration;
+
+use std::sync::Arc;
+
+use crate::calls::CallInputFormat;
 use crate::codec::ir::codec::peek::Head;
 use crate::codec::ir::codec::DuplexReader;
 use crate::codec::ir::config::SessionConfig;
@@ -34,16 +39,24 @@ pub const CLASSES: [&str; 8] = [
 /// floor bills.
 pub const TEXT_TOKENS_OUT: u32 = 3;
 
-/// The session's units so far, per class: every closed turn adds to them, and the session always
-/// continues (the kernel owns the cut).
+// A scale-zero USAGE is converted to signed 64-bit ledger micro-units.
+const MAX_WHOLE_UNITS: u64 = i64::MAX as u64 / 1_000_000;
+
+/// The session's units so far, per class. Each reported source must fit the host ledger.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CumulativeUnits(pub [u64; CLASSES.len()]);
+pub struct CumulativeUnits {
+    /// Cumulative amounts from all sources in declared class order.
+    pub totals: [u64; CLASSES.len()],
+    /// The portion of the output text total admitted from settled floor reports.
+    pub floor_text_out: u64,
+    /// A settled class exceeded the largest cumulative amount the host can record.
+    overflowed: bool,
+}
 
 impl CumulativeUnits {
     /// The units as the door reports them: (class index, amount), the zero classes left out.
     pub fn reported_counts(self) -> impl Iterator<Item = (u32, u64)> {
-        let Self(counts) = self;
-        (0u32..).zip(counts).filter(|&(_, n)| n != 0)
+        (0u32..).zip(self.totals).filter(|&(_, n)| n != 0)
     }
 
     /// The units as the door reports them, as a list of their own: the tests' reading.
@@ -56,8 +69,26 @@ impl CumulativeUnits {
 
 impl TurnSink for CumulativeUnits {
     fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters) {
-        for (total, n) in self.0.iter_mut().zip(class_amounts(usage, counters)) {
-            *total = total.saturating_add(n);
+        let is_floor = usage.is_some_and(|report| report.floor);
+        for (i, (total, increment)) in self
+            .totals
+            .iter_mut()
+            .zip(class_amounts(usage, counters))
+            .enumerate()
+        {
+            let output = i == TEXT_TOKENS_OUT as usize;
+            let floor = if output { self.floor_text_out } else { 0 };
+            let subtotal = if output && is_floor {
+                floor
+            } else {
+                *total - floor
+            };
+            let admitted = increment.min(MAX_WHOLE_UNITS - subtotal);
+            self.overflowed |= admitted < increment;
+            *total += admitted;
+            if output && is_floor {
+                self.floor_text_out += admitted;
+            }
         }
     }
 }
@@ -116,17 +147,10 @@ pub struct SessionUnit<C> {
     /// How much of the model's audio the telephony caller heard, by the carrier's echoed marks:
     /// the call's own state, whatever envelope reads and writes the carrier's frames.
     playback: Playback,
-    /// The far end has been sent the locked session the telephony carrier's start called for, or
-    /// a native socket's caller's first frame settled the lock it owed ([`Self::owe_lock`]).
-    locked_told: bool,
     /// A native socket's far end accepted it and has not yet been told the locked session.
     lock_owed: bool,
-    /// A turn of the session billed the plane's floor (its output tokens): the far end's usage
-    /// report could not be read.
-    floored: bool,
-    /// The far end's frames mirror a call another session already meters (the browser sideband):
-    /// they are relayed and bill nothing. What the session's own caller sends is still metered.
-    mirrored: bool,
+    /// A prepared first-frame prefix, retained if the candidate caller frame is discarded.
+    prepared_lock: Option<crate::codec::ir::codec::WireEvent>,
     ended: bool,
 }
 
@@ -139,7 +163,7 @@ where
     match pump.client_frame(frame) {
         None => return false,
         Some(None) => to.far_end(frame),
-        Some(Some(edited)) => to.far_end(edited),
+        Some(Some(edited)) => to.far_end(&edited),
     }
     true
 }
@@ -157,10 +181,8 @@ where
             units: CumulativeUnits::default(),
             carrier: telephony.then(|| CarrierBridge::new(C::DIALECT)),
             playback: Playback::default(),
-            locked_told: false,
             lock_owed: false,
-            floored: false,
-            mirrored: false,
+            prepared_lock: None,
             ended: false,
         }
     }
@@ -170,11 +192,24 @@ where
     /// call busbar placed, whose own session already meters the provider's events (a mirrored
     /// usage report or tool call is never billed twice; docs/voice.md, the sideband door).
     pub fn open_for(codec: C, locked: SessionConfig, door: Door) -> Self {
+        let negotiate_input = door == Door::Sdp && locked.input_audio_format.is_none();
         let mut session = Self::open(codec, locked, crate::dialect::is_carrier(door));
+        if negotiate_input {
+            session.pump.negotiated_input = Some(Arc::default());
+        }
         session.caller = Some(door);
-        session.mirrored = door == Door::Sideband;
+        session.pump.mirrored = door == Door::Sideband;
         session
     }
+    /// The primary call's observed input format, shared with each sideband at attachment.
+    pub(crate) fn negotiated_input(&self) -> Option<Arc<CallInputFormat>> {
+        self.pump.negotiated_input.clone()
+    }
+
+    pub(crate) fn follow_call_input(&mut self, input: &Arc<CallInputFormat>) {
+        self.pump.follow_call_input(input);
+    }
+
     /// The session's cumulative units, per class in [`CLASSES`] order: every closed turn's, and
     /// the open turn's as it would settle now (its uplink audio, the tool calls it opened so far and
     /// the far end's last usage report for it). Core keeps the last amount stated, so a report the
@@ -197,25 +232,32 @@ where
     /// the lock. So the far end reads one client configuration in the protocol's order, and nothing
     /// of the caller's reaches it unlocked.
     pub fn owe_lock(&mut self) {
-        if !self.locked_told {
+        if !self.pump.locked_told {
             self.lock_owed = true;
         }
     }
 
     /// A native socket's caller frame, the owed lock settled first.
     fn relay_native(&mut self, bytes: &[u8], to: &mut dyn Carry) {
+        if !self.lock_owed {
+            relay_caller(&mut self.pump, bytes, to);
+            return;
+        }
         let configures = self.pump.configures(bytes);
-        if self.lock_owed && !configures {
-            self.lock_owed = false;
-            self.locked_told = true;
-            if let Some(w) = self.pump.locked_update() {
-                to.far_end(&w.0);
+        if !configures && self.prepared_lock.is_none() {
+            self.prepared_lock = self.pump.locked_update();
+        }
+        let Some(relayed) = self.pump.client_frame(bytes) else {
+            return;
+        };
+        if let Some(lock) = self.prepared_lock.take() {
+            if !configures {
+                to.far_end(&lock.0);
             }
         }
-        if relay_caller(&mut self.pump, bytes, to) && configures {
-            self.lock_owed = false;
-            self.locked_told = true;
-        }
+        to.far_end(relayed.as_deref().unwrap_or(bytes));
+        self.lock_owed = false;
+        self.pump.locked_told = true;
     }
 
     /// A piece from the caller: what it owes the far end goes to `to`. Answers whether the
@@ -242,8 +284,8 @@ where
             }
             CallerStep::Nothing => None,
         };
-        if started && !self.locked_told {
-            self.locked_told = true;
+        if started && !self.pump.locked_told {
+            self.pump.locked_told = true;
             if let Some(w) = self.pump.locked_update() {
                 to.far_end(&w.0);
             }
@@ -255,42 +297,48 @@ where
         false
     }
 
-    /// A piece from the far end: what it owes the caller goes to `to`. The session always
-    /// continues after it (the kernel owns the cut).
-    pub fn far_end_piece_into(&mut self, bytes: &[u8], to: &mut dyn Carry) {
+    /// Carry a far-end piece and report whether it ended the session.
+    pub fn far_end_piece_into(&mut self, bytes: &[u8], to: &mut dyn Carry) -> bool {
         if self.ended || bytes.is_empty() {
-            return;
+            return false;
         }
         // The frame's head is read once: the meter and the carrier's envelope both read it. Its
         // arena is this piece's own, and holds nothing unless the head's `type` holds an escape.
         let arena = bumpalo::Bump::new();
-        let head = Head::read_naming_in(bytes, C::METERED_MEMBERS, &arena);
+        let head = C::provider_head(bytes, &arena);
         // The far end's own organisation limits are not the caller's to read: the frame is not relayed.
         if head.as_ref().and_then(|h| h.ty)
-            == Some(crate::codec::ir::codec::wire::RATE_LIMITS_UPDATED)
+            == Some(crate::codec::ir::codec::openai_wire::RATE_LIMITS_UPDATED)
         {
-            return;
+            return false;
         }
-        self.meter(head.as_ref(), bytes);
-        self.deliver(bytes, to);
+        if self.meter(head.as_ref(), bytes) {
+            return true;
+        }
+        self.deliver(bytes, to)
     }
 
-    pub(crate) fn meter_output(&mut self, bytes: &[u8]) {
+    pub(crate) fn meter_output(&mut self, bytes: &[u8]) -> bool {
         let arena = bumpalo::Bump::new();
-        let head = Head::read_naming_in(bytes, C::METERED_MEMBERS, &arena);
-        self.meter(head.as_ref(), bytes);
+        let head = C::provider_head(bytes, &arena);
+        self.meter(head.as_ref(), bytes)
     }
 
-    fn meter(&mut self, head: Option<&Head<'_>>, bytes: &[u8]) {
+    fn meter(&mut self, head: Option<&Head<'_>>, bytes: &[u8]) -> bool {
         // A mirrored frame is the provider's copy of what the call it mirrors already metered: it
         // closes no turn, opens no tool call and floors nothing here.
-        if !self.mirrored {
-            self.floored |= self.pump.server_frame(head, bytes, &mut self.units);
+        if !self.pump.mirrored {
+            self.pump.server_frame(head, bytes, &mut self.units);
+            if self.units.overflowed {
+                self.end_session();
+                return true;
+            }
         }
+        false
     }
 
-    pub(crate) fn deliver_output(&mut self, frame: &[u8], to: &mut dyn Carry) {
-        self.deliver(frame, to);
+    pub(crate) fn deliver_output(&mut self, frame: &[u8], to: &mut dyn Carry) -> bool {
+        self.deliver(frame, to)
     }
 
     pub(crate) fn output_mark(&mut self, to: &mut dyn Carry) {
@@ -299,25 +347,30 @@ where
         }
     }
 
-    fn deliver(&mut self, bytes: &[u8], to: &mut dyn Carry) {
+    fn deliver(&mut self, bytes: &[u8], to: &mut dyn Carry) -> bool {
         match self.carrier.as_mut() {
             Some(bridge) => {
-                // The item the caller spoke over is cut, in the far end's dialect, at what they
+                // The items the caller spoke over are cut, in the far end's dialect, at what they
                 // heard; a dialect with no such frame cuts its own turn.
-                if bridge.rewrite_for_caller(bytes, &mut self.playback, to) {
-                    if let Some(cut) = self.playback.barge_in(CarrierBridge::AUDIO) {
-                        if let Some(w) = self.pump.truncate(cut.item_id, cut.audio_end_ms) {
-                            to.far_end(&w.0);
-                        }
+                let result = bridge.rewrite_for_caller(bytes, &mut self.playback, to, |cut, to| {
+                    if let Some(w) = self.pump.truncate(cut.item_id, cut.audio_end_ms) {
+                        to.far_end(&w.0);
                     }
+                });
+                if result.is_err() {
+                    tracing::warn!("Twilio playback accounting limit reached; ending the call");
+                    self.end_session();
+                    return true;
                 }
                 self.pump.client_append(bridge.flush_ready(to));
                 if bridge.closed {
                     self.end_session();
+                    return true;
                 }
             }
             None => to.caller(bytes),
         }
+        false
     }
 
     pub fn set_carrier_limits(&mut self, limits: crate::ir::bridge::Limits) {
@@ -332,7 +385,7 @@ where
 
     /// The governed configuration has been relayed to the provider.
     pub(crate) fn lock_sent(&self) -> bool {
-        self.locked_told
+        self.pump.locked_told
     }
 
     /// Whether the session owes the per-session fee once its far end accepts it. One call bills one
@@ -340,13 +393,14 @@ where
     /// which already paid it, so it owes none; the units its own caller sends are still its own.
     #[must_use]
     pub fn owes_session_fee(&self) -> bool {
-        !self.mirrored
+        !self.pump.mirrored
     }
 
     /// Whether a turn of the session billed the plane's floor: its output tokens are the floor's.
+    #[cfg(test)]
     #[must_use]
     pub fn floored(&self) -> bool {
-        self.floored
+        self.units.floor_text_out != 0
     }
 
     /// The session reached the wall-clock ceiling of `ceiling_secs` its host measured: it is
@@ -354,22 +408,22 @@ where
     pub fn close_at_ceiling_into(&mut self, ceiling_secs: u64, to: &mut dyn Carry) {
         self.close_with_reason_into(
             crate::session_pump::SESSION_CEILING_REASON,
-            ceiling_secs,
+            Duration::from_secs(ceiling_secs),
             to,
         );
     }
 
     /// Settle usage once, then emit the final control frame in the caller's dialect.
-    /// `seconds` is the remaining drain window for `server_draining`.
-    pub fn close_with_reason_into(&mut self, code: &str, seconds: u64, to: &mut dyn Carry) {
+    /// `window` carries the remaining drain duration for `server_draining`.
+    pub fn close_with_reason_into(&mut self, code: &str, window: Duration, to: &mut dyn Carry) {
         if self.ended {
             return;
         }
         self.end_session();
         let told = if self.caller.is_none() && code == crate::session_pump::SESSION_CEILING_REASON {
-            self.pump.ceiling_error(seconds)
+            self.pump.ceiling_error(window.as_secs())
         } else {
-            self.pump.end_error(self.caller, code, seconds)
+            self.pump.end_error(self.caller, code, window)
         };
         // The telephony carrier's envelope has no frame for an error: its caller is told by the
         // close alone.
@@ -383,6 +437,9 @@ where
         if !self.ended {
             self.ended = true;
             self.pump.settle_open_turn(&mut self.units);
+            if self.units.overflowed {
+                tracing::warn!("streaming usage exceeded the host cumulative counter range; ending the session with the largest representable totals");
+            }
         }
     }
 }
@@ -406,7 +463,7 @@ where
     #[allow(clippy::wrong_self_convention)]
     pub fn from_far_end(&mut self, bytes: &[u8]) -> Plan {
         let mut plan = Plan::default();
-        self.far_end_piece_into(bytes, &mut plan);
+        plan.end = self.far_end_piece_into(bytes, &mut plan);
         crate::tests::session_recording::unit_step("far", bytes, &plan, self.units());
         plan
     }

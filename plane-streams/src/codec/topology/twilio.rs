@@ -10,11 +10,14 @@ use crate::dialect::ModelAudio;
 use crate::ir::bridge::{Converter, Limits, Queue};
 use crate::ir::event::{Carrier, Down, Part, Payload, Up};
 use crate::ir::seam::{Direction, Dropped, Drops, Seam};
-use crate::playback::{Mark, Playback};
+use crate::playback::{Cut, Mark, Playback, PlaybackLimit};
 use crate::session_unit::Carry;
 #[cfg(test)]
 use bytes::Bytes;
 use bytes::BytesMut;
+
+/// Carrier scratch above this is released after the frame is delivered.
+const MAX_RETAINED_FRAME_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 struct AudioFilters {
@@ -230,37 +233,50 @@ impl TwilioBridge {
         self.caller_piece(frame, &mut crate::session_unit::Plan::default())
     }
 
-    /// Render the provider's typed event for the carrier. Return true when
-    /// playback was interrupted so the session can truncate the provider item.
+    /// Render the provider's typed event for the carrier. Each cut playback requests (a barge-in
+    /// over unheard audio, or a deferred cut released when the item's first part finishes) goes
+    /// to `truncate` for the session to write in the far end's dialect. `Err`: a further named
+    /// item could not be tracked, and the call ends before its audio is relayed.
     pub fn rewrite_for_caller(
         &mut self,
         frame: &[u8],
         playback: &mut Playback,
         to: &mut dyn Carry,
-    ) -> bool {
+        mut truncate: impl FnMut(Cut<'_>, &mut dyn Carry),
+    ) -> Result<(), PlaybackLimit> {
         let arena = bumpalo::Bump::new();
         let Some(event) = (self.model.read)(frame, &arena, FORMAT) else {
-            return false;
+            return Ok(());
         };
-        self.render(&event.kind, playback, to)
+        let result = self.render(&event.kind, playback, to, &mut truncate);
+        // Release unusually large carrier scratch after delivery.
+        if self.out.capacity() > MAX_RETAINED_FRAME_BYTES {
+            self.out = BytesMut::new();
+        }
+        result
     }
 
-    fn render(&mut self, event: &Down<'_>, playback: &mut Playback, to: &mut dyn Carry) -> bool {
+    fn render(
+        &mut self,
+        event: &Down<'_>,
+        playback: &mut Playback,
+        to: &mut dyn Carry,
+        truncate: &mut dyn FnMut(Cut<'_>, &mut dyn Carry),
+    ) -> Result<(), PlaybackLimit> {
         match event {
             Down::Batch(events) => {
-                let mut interrupted = false;
                 for event in *events {
-                    interrupted |= self.render(event, playback, to);
+                    self.render(event, playback, to, truncate)?;
                     if self.closed {
                         break;
                     }
                 }
-                return interrupted;
+                return Ok(());
             }
             Down::Ready(_) if self.started() => self.awaiting_setup = false,
             Down::GoAway { .. } | Down::Closed { .. } => {
                 self.closed = true;
-                return false;
+                return Ok(());
             }
             Down::Error { .. } if self.awaiting_setup => {
                 tracing::warn!(
@@ -268,35 +284,71 @@ impl TwilioBridge {
                     "provider refused carrier setup"
                 );
                 self.closed = true;
-                return false;
+                return Ok(());
             }
-            _ if self.awaiting_setup => return false,
-            Down::SpeechStarted { .. } if self.model.pcm => return false,
+            _ if self.awaiting_setup => return Ok(()),
+            Down::SpeechStarted { .. } if self.model.pcm => return Ok(()),
             Down::ItemAdded(item) if self.conversion.is_some() => {
                 for part in item.parts {
                     match part {
-                        Part::Audio { chunk, .. } => self.render_pcm(*chunk, playback, to),
+                        Part::Audio { chunk, .. } => self.render_pcm(*chunk, playback, to)?,
                         Part::ToolCall(_) => self.note_response(to, "function_call"),
                         Part::Text { .. } => self.note_response(to, "text"),
                         _ => {}
                     }
                 }
-                return false;
+                return Ok(());
             }
-
+            // An assistant message is tracked from its announcement, so a clear before its first
+            // audio still interrupts it.
+            Down::ItemAdded(item) if self.started() => {
+                if let (Some(id), Some("assistant")) = (item.id, item.role) {
+                    if !item
+                        .parts
+                        .iter()
+                        .any(|part| matches!(part, Part::ToolCall(_)))
+                    {
+                        playback.announced(id)?;
+                    }
+                }
+            }
+            // The item stopped streaming; its queued marks can still be echoed or cleared.
+            Down::ItemDone(item) => {
+                if let Some(id) = item.id {
+                    playback.item_done(id);
+                }
+            }
+            // Realtime truncates only the first content part: a cut withheld until its audio
+            // completed is released now.
+            Down::AudioDone(position) if position.content_index == Some(0) => {
+                if let Some(cut) = position
+                    .item_id
+                    .and_then(|id| playback.audio_done(id, Self::AUDIO))
+                {
+                    truncate(cut, to);
+                }
+            }
             _ => {}
         }
+        let part_zero = matches!(
+            event,
+            Down::AudioDelta { position, .. } if position.content_index == Some(0)
+        );
         let envelope = self.stream.as_ref().map(|(_, envelope)| envelope);
         match write::down(event, envelope, &mut self.out) {
             write::Output::Media { item_id, len } => {
-                let mark = if let Some(item_id) = item_id {
-                    let Some(mark) = playback.relay(item_id, len) else {
+                let mark = match item_id.map(|item_id| playback.relay(item_id, len, part_zero)) {
+                    Some(Ok(Some(mark))) => Some(mark),
+                    // A cut item's audio stays suppressed.
+                    Some(Ok(None)) => {
                         self.out.clear();
-                        return false;
-                    };
-                    Some(mark)
-                } else {
-                    None
+                        return Ok(());
+                    }
+                    Some(Err(limit)) => {
+                        self.out.clear();
+                        return Err(limit);
+                    }
+                    None => None,
                 };
                 to.caller(&self.out);
                 self.out.clear();
@@ -305,7 +357,6 @@ impl TwilioBridge {
                     to.caller(&self.out);
                     self.out.clear();
                 }
-                false
             }
             write::Output::Clear => {
                 if let Some(envelope) = envelope {
@@ -313,21 +364,23 @@ impl TwilioBridge {
                 }
                 if let Some(conversion) = &mut self.conversion {
                     conversion.downlink.reset();
-                    if playback.barge_in(Self::AUDIO).is_some() {
+                    let mut cut = false;
+                    playback.barge_in(Self::AUDIO, |_| cut = true);
+                    if cut {
                         self.note_request(to, "truncate");
                     }
-                    return false;
+                } else {
+                    playback.barge_in(Self::AUDIO, |cut| truncate(cut, to));
                 }
-                true
             }
             write::Output::Omitted(path) => {
                 if let Some(dropped) = self.drop_event(Direction::Response, path) {
                     to.degraded(dropped);
                 }
-                false
             }
-            write::Output::Nothing => false,
+            write::Output::Nothing => {}
         }
+        Ok(())
     }
 
     /// A playback checkpoint carries a completed output item's screening facts.
@@ -351,45 +404,55 @@ impl TwilioBridge {
         chunk: crate::ir::event::Chunk<'_>,
         playback: &mut Playback,
         to: &mut dyn Carry,
-    ) {
+    ) -> Result<(), PlaybackLimit> {
         let (Some((_, envelope)), Some(conversion)) = (&self.stream, &mut self.conversion) else {
-            return;
+            return Ok(());
         };
         let Payload::Base64(data) = chunk.payload else {
-            return;
+            return Ok(());
         };
         if chunk.format.encoding != "pcm_s16le"
             || chunk.format.channels != 1
             || chunk.format.rate != 24_000
         {
             self.note_response(to, "delta");
-            return;
+            return Ok(());
         }
         let Some((data, _)) = conversion.downlink.convert(data, false) else {
             self.note_response(to, "delta");
-            return;
+            return Ok(());
         };
         let chunk = crate::ir::event::Chunk {
             format: FORMAT,
             payload: Payload::Base64(data),
         };
         if matches!(chunk.payload, Payload::Base64("")) {
-            return;
+            return Ok(());
         }
         let Some(len) = envelope.media(chunk, &mut self.out) else {
-            return;
+            return Ok(());
+        };
+        let mark = match playback.relay_unnamed(len) {
+            Ok(mark) => mark,
+            Err(limit) => {
+                self.out.clear();
+                return Err(limit);
+            }
         };
         to.caller(&self.out);
         self.out.clear();
-        envelope.mark(playback.relay_unnamed(len), &mut self.out);
-        to.caller(&self.out);
-        self.out.clear();
+        if let Some(mark) = mark {
+            envelope.mark(mark, &mut self.out);
+            to.caller(&self.out);
+            self.out.clear();
+        }
+        Ok(())
     }
 
     #[cfg(test)]
     pub fn carry(&mut self, frame: &[u8]) -> crate::session_unit::Plan {
         let mut plan = crate::session_unit::Plan::default();
-        self.rewrite_for_caller(frame, &mut Playback::default(), &mut plan);
+        let _ = self.rewrite_for_caller(frame, &mut Playback::default(), &mut plan, |_, _| {});
         plan
     }
 

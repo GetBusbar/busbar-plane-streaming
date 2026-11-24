@@ -175,10 +175,17 @@
                       "default": true
                     },
                     "idle_timeout_ms": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 4294967295,
-                      "x-busbar-integer-token": "signed"
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 4294967295,
+                          "x-busbar-integer-token": "signed"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "additionalProperties": false,
@@ -210,10 +217,17 @@
                       "default": true
                     },
                     "idle_timeout_ms": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "maximum": 4294967295,
-                      "x-busbar-integer-token": "signed"
+                      "anyOf": [
+                        {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 4294967295,
+                          "x-busbar-integer-token": "signed"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "additionalProperties": false,
@@ -233,10 +247,20 @@
             },
             "tools": {
               "type": "array",
-              "items": true,
-              "default": [
-
-              ]
+              "items": {
+                "not": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "const": "mcp"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ]
+                }
+              },
+              "default": []
             },
             "tool_choice": {
               "description": "Opaque OpenAI Realtime tool-choice JSON, retained verbatim. Gemini Live refuses an explicit tool_choice policy; omit this field for Gemini."
@@ -299,6 +323,7 @@
           "additionalProperties": false
         },
         "context_window_tokens": {
+          "description": "Basis for provider history management after reserving tokens for output. OpenAI Realtime applies a conversation threshold that excludes instructions and tool definitions. Gemini Live uses a sliding-window compression trigger checked before a turn. Total context and billing are outside the scope of this setting.",
           "type": "integer",
           "minimum": 2,
           "maximum": 4294967295,

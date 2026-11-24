@@ -29,7 +29,9 @@
 //! It states intents (`I_ISSUE_FOR_RESOURCE`, `ENTITLE`, `RENDEZVOUS`, `UP_NEW`, `FORWARD`) and
 //! reports usage; core decides and runs them.
 
-use std::sync::Mutex;
+use std::time::Duration;
+
+use std::{borrow::Cow, sync::Mutex};
 
 use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::host::{level, Host, HostExt};
@@ -40,7 +42,7 @@ use busbar_plugin_abi::records::{core_cfg, settled, tag as gt, Full, Out, Record
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
 
-use crate::calls::Calls;
+use crate::calls::{Attachment, Calls};
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 use crate::codec::ir::codec::OpenAiRealtimeCodec;
 use crate::codec::ir::config::{MaxOutputTokens, SessionConfig};
@@ -69,7 +71,7 @@ fn rendered_cut(h: &Host) {
     );
 }
 
-/// The per-session fee unit: a count of 0 or 1, reported 1 once the far end first answers the session.
+/// The class key the per-session fee is counted under.
 pub const PER_SESSION: &str = meta::CLASS_SESSION;
 
 /// The upstream dialects the plane dials, in the order D_DIALECT lists them: the two realtime
@@ -123,9 +125,8 @@ const USAGE_CLASSES: [(&str, u32); 9] = [
     (PER_SESSION, p::UNIT_COUNT),
 ];
 
-/// The section's token ceilings over the session params `locked`: the per-response output cap is
-/// `streams.max_output_tokens`, or the session's own where that is lower, and the context window is
-/// `streams.context_window_tokens`.
+/// Apply the section's per-response output cap (keeping a lower session cap) and the configured
+/// basis for the provider's history management threshold.
 #[must_use]
 pub fn with_ceilings(mut locked: SessionConfig, cfg: &StreamsCfg) -> SessionConfig {
     let cap = match locked.max_output_tokens {
@@ -139,7 +140,7 @@ pub fn with_ceilings(mut locked: SessionConfig, cfg: &StreamsCfg) -> SessionConf
 
 /// The session `door` locks under `cfg`: the section's session, with the carrier's 8 kHz µ-law both
 /// ways on the telephony door (so it passes straight through with no resample; the format is
-/// physical, so it is asserted again after any later edit), under the section's two ceilings.
+/// physical, so it is asserted again after any later edit), with the section's token settings.
 /// The telephony lock names no tool: the carrier speaks only media, mark and clear, so a tool call
 /// would hang the turn on an answer nobody can give.
 #[must_use]
@@ -157,6 +158,33 @@ pub fn locked_for(
         base.tool_choice = None;
     }
     with_ceilings(base, cfg)
+}
+
+/// The effective lock admitted for a new session, including an SDP ticket's recovered settings.
+fn admit_lock(door: Door, cfg: &StreamsCfg, base: SessionConfig) -> Result<SessionConfig, Fail> {
+    // A sealed SDP ticket retains its admitted history allowance and wire model. A tighter
+    // current output cap still applies, without increasing history by the freed output reserve.
+    let issued_limits = (base.context_window_tokens, base.max_output_tokens);
+    let mut locked = locked_for(door, cfg, base, None);
+    if let (Door::Sdp, (Some(window), Some(issued)), Some(current)) =
+        (door, issued_limits, locked.max_output_tokens)
+    {
+        if let (MaxOutputTokens::Limit(issued), MaxOutputTokens::Limit(current)) =
+            (issued.realtime(), current.realtime())
+        {
+            let history = window.saturating_sub(issued);
+            locked.context_window_tokens = Some(
+                cfg.context_window_tokens
+                    .min(history.saturating_add(current)),
+            );
+        }
+    }
+    let validation = match door {
+        Door::Gemini => locked.validate_gemini(),
+        _ => locked.validate_openai(),
+    };
+    validation.map_err(|why| config_refusal(why.to_owned()))?;
+    Ok(locked)
 }
 
 /// The session over its door's codec.
@@ -199,9 +227,48 @@ impl Unit {
     fn open(door: Door, locked: SessionConfig) -> Unit {
         Self::for_provider(door, door, locked, Default::default())
     }
+
+    /// Close with core's `code`; a draining `window` is rendered to the caller. A protocol bridge
+    /// states the window in whole seconds.
+    fn close_with_reason_into(&mut self, code: &str, window: Duration, to: &mut dyn Carry) {
+        match self {
+            Unit::Translated(b) => b.close_with_reason_into(code, window.as_secs(), to),
+            Unit::Realtime(u) => u.close_with_reason_into(code, window, to),
+            Unit::Gemini(u) => u.close_with_reason_into(code, window, to),
+        }
+    }
+
+    /// Relay one whole far-end message; `true` when it ends the session.
+    fn far_end_piece_into(&mut self, bytes: &[u8], to: &mut dyn Carry) -> bool {
+        match self {
+            Unit::Translated(b) => {
+                b.far_end_piece_into(bytes, to);
+                b.closed()
+            }
+            Unit::Realtime(u) => u.far_end_piece_into(bytes, to),
+            Unit::Gemini(u) => u.far_end_piece_into(bytes, to),
+        }
+    }
+
+    /// The input format the browser's call negotiated, for a sideband to follow (a protocol bridge
+    /// negotiates none).
+    fn negotiated_input(&self) -> Option<std::sync::Arc<crate::calls::CallInputFormat>> {
+        match self {
+            Unit::Translated(_) => None,
+            Unit::Realtime(u) => u.negotiated_input(),
+            Unit::Gemini(u) => u.negotiated_input(),
+        }
+    }
+
+    fn follow_call_input(&mut self, input: &std::sync::Arc<crate::calls::CallInputFormat>) {
+        match self {
+            Unit::Translated(_) => {}
+            Unit::Realtime(u) => u.follow_call_input(input),
+            Unit::Gemini(u) => u.follow_call_input(input),
+        }
+    }
 }
 
-/// Decode core's fixed ending record without treating unknown reasons as a normal close.
 fn deadline(now: u64, seconds: u32) -> u64 {
     now.saturating_add(u64::from(seconds) * 1_000_000_000)
 }
@@ -213,7 +280,8 @@ fn arm(live: &Live, out: &mut impl Writer) -> Result<(), Full> {
     Ok(())
 }
 
-fn core_ending(bytes: &[u8]) -> Option<(&'static str, u64)> {
+/// Decode core's fixed ending record without treating unknown reasons as a normal close.
+fn core_ending(bytes: &[u8]) -> Option<(&'static str, Duration)> {
     // The original ABI record includes both reason and reserved word.
     bytes.get(..8)?;
     let reason = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
@@ -225,12 +293,12 @@ fn core_ending(bytes: &[u8]) -> Option<(&'static str, u64)> {
         p::END_POLICY_BLOCKED => "policy_blocked",
         _ => return None,
     };
-    let seconds = if reason == p::END_DRAINING && bytes.len() != 8 {
-        u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?) / 1000
+    let window = if reason == p::END_DRAINING && bytes.len() != 8 {
+        Duration::from_millis(u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?))
     } else {
-        0
+        Duration::ZERO
     };
-    Some((code, seconds))
+    Some((code, window))
 }
 
 /// One live duplex session on a socket door.
@@ -240,6 +308,7 @@ struct Live {
     configure_at: Option<u64>,
     ceiling_at: Option<u64>,
     entry: String,
+    messages: DuplexMessages,
     drops: crate::ir::seam::Drops,
     door: Door,
     far: Door,
@@ -247,7 +316,7 @@ struct Live {
     locked: SessionConfig,
     unit: Option<Unit>,
     /// The provider's call a sideband attaches to.
-    attach: Option<String>,
+    attach: Option<std::sync::Arc<Attachment>>,
     /// The far end accepted the session: its fee unit is incurred, where the session owes one (a
     /// sideband's call already paid it: `SessionUnit::owes_session_fee`).
     accepted: bool,
@@ -263,10 +332,24 @@ struct Live {
     told: Told,
 }
 
+impl Live {
+    fn open_unit(&mut self, locked: SessionConfig) {
+        let mut unit = Unit::open(self.door, locked);
+        if let Some(input) = self
+            .attach
+            .as_ref()
+            .and_then(|attachment| attachment.negotiated_input.as_ref())
+        {
+            unit.follow_call_input(input);
+        }
+        self.unit = Some(unit);
+    }
+}
+
 /// The SDP door's call: busbar terminates the browser's media and places its own call.
 struct Call {
     entry: String,
-    pending_offer: Option<Vec<u8>>,
+    messages: DuplexMessages,
     locked: SessionConfig,
     /// Core-redeemed provider credential, presented only on the matching provider leg.
     grant: Option<reply::ProviderGrant>,
@@ -274,8 +357,8 @@ struct Call {
     /// The calls this instance holds: the row of this call is freed when the session is dropped,
     /// whether it ended or core cancelled it.
     calls: std::sync::Arc<Mutex<Calls>>,
-    /// The member's base path, as the attempt named it: busbar's own call is placed under it.
-    base_path: String,
+    /// The selected provider leg, retained to bind sidebands to this call.
+    origin: Option<reply::MintTarget>,
     /// Busbar's own call id (named in the `Location` the browser is answered with).
     id: String,
     /// The description busbar answered the browser's offer with, until the call is placed.
@@ -285,15 +368,36 @@ struct Call {
     provider_call: Option<String>,
     /// The provider's answer description, as it arrives.
     remote: Vec<u8>,
-    /// The browser's data channel stream, and the provider's, as first seen.
+    /// The first usable mirrored browser channel, for a final control notice.
     client_stream: Option<u64>,
-    far_stream: Option<u64>,
-    /// The browser has its answer: the call is placed.
-    answered: bool,
-    accepted: bool,
     ended: bool,
-    /// The usage core was last told.
+    /// The usage core was last told, including whether the browser has its SDP answer.
     told: Told,
+}
+
+impl Call {
+    /// The selected catalog entry this call states as its member.
+    fn member(&self) -> Option<&str> {
+        Some(self.entry.as_str())
+    }
+}
+
+impl reply::MintTarget {
+    fn from_attempt(target: &p::Target<'_>) -> Self {
+        Self {
+            provider: crate::cold::owned(target.provider.get()),
+            upstream: crate::cold::owned(target.upstream.get()),
+            base_path: crate::cold::owned(target.base_path.get()),
+            path: static_path(target).map(crate::cold::owned),
+        }
+    }
+
+    fn matches(&self, target: &p::Target<'_>) -> bool {
+        self.provider == target.provider.get()
+            && self.upstream == target.upstream.get()
+            && self.base_path == target.base_path.get()
+            && self.path.as_deref() == static_path(target)
+    }
 }
 
 impl std::fmt::Debug for Call {
@@ -313,6 +417,8 @@ struct Mint {
     locked: SessionConfig,
     /// The member the ticket's call will be routed to, when the section names a model.
     entry: String,
+    /// Retained only until the member entitlement decision.
+    request: Option<reply::MintRequest>,
     /// The validated client lifetime, also enforced if the provider returns a longer expiry.
     ttl_s: u64,
     target: Option<reply::MintTarget>,
@@ -327,7 +433,25 @@ enum MintStage {
     Grant,
     Upstream,
     Issue,
+    /// A provider accepted the POST but its answer was unusable. Mark that member
+    /// failed and decline every later candidate so the mint is never replayed.
+    FailedProvider(&'static str),
     Done,
+}
+
+impl Mint {
+    fn failed_provider(&mut self, reason: &'static str, out: &mut impl Writer) -> Result<(), Full> {
+        self.remote = Vec::new();
+        self.stage = MintStage::FailedProvider(reason);
+        out.put_pod(
+            t::ATTEMPT,
+            &p::AttemptRec {
+                verdict: p::ATT_RETRY,
+                class: p::FC_PROTOCOL,
+                retry_after_s: 0,
+            },
+        )
+    }
 }
 
 impl std::fmt::Debug for Mint {
@@ -347,8 +471,23 @@ pub struct Session {
 #[derive(Debug)]
 enum State {
     Mint(Box<Mint>),
+    CallGrant(Option<Box<PendingCall>>),
     Call(Box<Call>),
     Live(Box<Live>),
+}
+
+/// The named principal's offer while core decides its member grant. No call row or media peer exists.
+struct PendingCall {
+    subject: String,
+    entry: String,
+    locked: SessionConfig,
+    offer: Vec<u8>,
+}
+
+impl std::fmt::Debug for PendingCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingCall").finish_non_exhaustive()
+    }
 }
 
 /// The check id the plane's one `ENTITLE`, `I_ISSUE_FOR_RESOURCE` or `RENDEZVOUS` intent carries.
@@ -407,6 +546,151 @@ fn subject_of(identity: Bytes<'_>) -> String {
         .unwrap_or_default()
 }
 
+/// Resolve the public member that core retained with an already-issued ticket. A nonempty
+/// ticket record and its identity prefix are delivered together after core's verification.
+/// The SDP door names a ticket's member by its recorded `entry` (or its locked wire model); this
+/// recovery from the verified scope claim is kept for the ticket fixtures that exercise it.
+#[cfg_attr(not(test), allow(dead_code))]
+fn restore_ticket_member(grant: &mut reply::ProviderGrant, identity: &[u8]) -> Result<(), Fail> {
+    if grant.member.is_none() {
+        let member = Records::new(identity)
+            .map_while(Result::ok)
+            .filter(|rec| rec.tag == gt::ID_CLAIM)
+            .filter_map(|rec| rec.pair().ok())
+            .find(|(name, _)| *name == "scope")
+            .and_then(|(_, value)| std::str::from_utf8(value).ok())
+            .and_then(|scope| scope.split_once(':'))
+            .filter(|(kind, member)| *kind == settings::ROOT_TERM && !member.is_empty())
+            .map(|(_, member)| crate::cold::owned(member))
+            .ok_or_else(|| Fail::refused_because(refused::R_EXPIRED, reply::TICKET_UNREAD_TEXT))?;
+        grant.member = Some(member);
+    }
+    Ok(())
+}
+
+fn forward_call(out: &mut impl Writer, member: Option<&str>) -> Result<(), Full> {
+    out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
+    if let Some(member) = member {
+        out.put_fact_text(p::W_MODEL, member)?;
+    }
+    Ok(())
+}
+
+/// Enough space in a default 32 MiB plane answer for one unchanged message, including the
+/// 8-byte record header and the largest message prefix (16-byte EX_MSG). An answer that
+/// grows during rewriting or includes additional records is still subject to the host limit.
+const MESSAGE_BYTES: usize = (32 << 20) - 24;
+/// WebSockets use just stream zero. RTC normally supplies complete messages. Bound metadata
+/// as well as payloads if several RTC streams have unfinished messages in one direction.
+const PARTIAL_STREAMS: usize = 8;
+const RETAINED_FRAGMENT_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct DuplexMessages {
+    caller: MessageParts,
+    provider: MessageParts,
+}
+
+impl DuplexMessages {
+    fn replace_provider(&mut self) {
+        self.provider = MessageParts::default();
+    }
+}
+
+impl std::fmt::Debug for DuplexMessages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DuplexMessages").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct MessageParts {
+    streams: Vec<PartialMessage>,
+    spare: Vec<u8>,
+}
+
+struct PartialMessage {
+    stream: u64,
+    kind: u32,
+    bytes: Vec<u8>,
+}
+
+impl MessageParts {
+    /// Keep one ordinary fragmented frame allocation after its synchronous relay.
+    fn recycle(&mut self, frame: Cow<'_, [u8]>) {
+        if let Cow::Owned(mut bytes) = frame {
+            if bytes.capacity() <= RETAINED_FRAGMENT_BYTES
+                && bytes.capacity() > self.spare.capacity()
+            {
+                bytes.clear();
+                self.spare = bytes;
+            }
+        }
+    }
+
+    /// Buffer through FIN. A complete unfragmented event borrows the incoming bytes.
+    /// Full cancels the session at the pinned host, so no discarded prefix can ever be
+    /// mistaken for a complete event. Invalid complete binary text is skipped on its own.
+    fn receive<'a>(
+        &mut self,
+        stream: u64,
+        flags: u32,
+        piece: &'a [u8],
+    ) -> Result<Option<Cow<'a, [u8]>>, Fail> {
+        let kind = flags & (p::P_BINARY | p::P_TEXT);
+        let fin = flags & p::P_FIN != 0;
+        if piece.len() > MESSAGE_BYTES {
+            return Err(Full.into());
+        }
+        let position = self.streams.iter().position(|part| part.stream == stream);
+        let frame = match position {
+            None if fin => Cow::Borrowed(piece),
+            _ => {
+                let mut part = if let Some(index) = position {
+                    self.streams.swap_remove(index)
+                } else {
+                    if self.streams.len() == PARTIAL_STREAMS {
+                        return Err(Full.into());
+                    }
+                    self.streams.try_reserve(1).map_err(|_| Full)?;
+                    PartialMessage {
+                        stream,
+                        kind,
+                        bytes: std::mem::take(&mut self.spare),
+                    }
+                };
+                if part.kind != kind {
+                    return Err(Fail::refused_because(
+                        refused::R_INVALID,
+                        "message kind changed before FIN",
+                    ));
+                }
+                let available = self.streams.iter().fold(MESSAGE_BYTES, |remaining, other| {
+                    remaining.saturating_sub(other.bytes.capacity())
+                });
+                let mut limit = available.saturating_sub(self.spare.capacity());
+                if part.bytes.len().saturating_add(piece.len()) > limit {
+                    self.spare = Vec::new();
+                    limit = available;
+                }
+                if !append_bounded(&mut part.bytes, piece, limit) {
+                    return Err(Full.into());
+                }
+                if !fin {
+                    self.streams.push(part);
+                    return Ok(None);
+                }
+                Cow::Owned(part.bytes)
+            }
+        };
+        if kind & p::P_BINARY != 0 && std::str::from_utf8(&frame).is_err() {
+            self.recycle(frame);
+            return Ok(None);
+        }
+        Ok(Some(frame))
+    }
+}
+
 /// One whole answer: status, content type and a body, then END.
 fn respond(
     out: &mut impl Writer,
@@ -438,6 +722,13 @@ fn to_client(out: &mut Out<'_>, frame: &[u8]) -> Result<(), Full> {
         },
         frame,
     )
+}
+
+/// A session ending was rendered if its caller frame was written.
+fn to_client_rendered(h: &Host, out: &mut Out<'_>, frame: &[u8]) -> Result<(), Full> {
+    to_client(out, frame)?;
+    rendered_cut(h);
+    Ok(())
 }
 
 /// One message to the upstream on exchange 0.
@@ -472,46 +763,42 @@ fn finish(out: &mut Out<'_>) -> Result<(), Full> {
     out.put(t::FINISH, &[])
 }
 
-/// What a session last told core of its usage: its cumulative units, whether a turn billed the
-/// floor, and whether the fee unit is incurred.
+/// What a session last told core of its usage: its units by class and source, and whether it owes the fee.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Told {
     units: CumulativeUnits,
-    floored: bool,
     accepted: bool,
 }
 
-/// The session's cumulative units, as `USAGE` records. Core keeps the last amount stated for a
-/// class, so the running total is stated only when it moved from what the session last `told`: a
-/// frame that closes no turn, opens no tool call and completes no second of audio states nothing.
-/// The fee unit is 1 once the far end first answered the session.
+/// Core keeps the last amount for each (class, source) pair. Whenever the session's totals
+/// change, restate all nonzero subtotals. The accepted session's fee is one unit.
 fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> {
     if *told == now {
         return Ok(());
     }
-    let Told {
-        units,
-        floored,
-        accepted,
-    } = now;
+    let Told { units, accepted } = now;
     for (index, amount) in units.reported_counts() {
         let Some(class) = usize::try_from(index).ok().and_then(|i| CLASSES.get(i)) else {
             continue;
         };
-        let source = if floored && index == TEXT_TOKENS_OUT {
-            p::SRC_FLOOR
+        let floor = if index == TEXT_TOKENS_OUT {
+            units.floor_text_out
         } else {
-            p::SRC_REPORTED
+            0
         };
-        out.put_pod_tail(
-            t::USAGE,
-            &p::UsageRec {
-                amount,
-                scale: 0,
-                source,
-            },
-            class.as_bytes(),
-        )?;
+        for (source, subtotal) in [(p::SRC_REPORTED, amount - floor), (p::SRC_FLOOR, floor)] {
+            if subtotal != 0 {
+                out.put_pod_tail(
+                    t::USAGE,
+                    &p::UsageRec {
+                        amount: subtotal,
+                        scale: 0,
+                        source,
+                    },
+                    class.as_bytes(),
+                )?;
+            }
+        }
     }
     if accepted {
         out.put_pod_tail(
@@ -603,9 +890,40 @@ fn read_head(bytes: &[u8]) -> (u32, Option<&str>) {
     (status, location)
 }
 
-/// The far end accepted the upgrade or the call.
-fn accepted_status(status: u32) -> bool {
-    (101..300).contains(&status)
+/// The provider switched the WebSocket carrier to its upgraded protocol.
+fn upgrade_accepted(status: u32) -> bool {
+    status == 101
+}
+
+/// A final HTTP success for a provider SDP call.
+fn sdp_accepted(status: u32) -> bool {
+    (200..300).contains(&status)
+}
+
+/// Maximum aggregate size of a provider mint envelope or SDP answer. Matches the host's
+/// default HTTP body allowance.
+const CONTROL_BODY_MAX: usize = 32 * 1024 * 1024;
+
+fn append_bounded(buffer: &mut Vec<u8>, piece: &[u8], limit: usize) -> bool {
+    if piece.len() > limit.saturating_sub(buffer.len()) {
+        return false;
+    }
+    let end = buffer.len() + piece.len();
+    if end > buffer.capacity() {
+        let capacity = end.max(buffer.capacity().saturating_mul(2)).min(limit);
+        if buffer.try_reserve_exact(capacity - buffer.len()).is_err() {
+            return false;
+        }
+    }
+    buffer.extend_from_slice(piece);
+    true
+}
+
+/// A usable description envelope. The RTC transport checks the SDP grammar.
+fn description(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// The attempt verdict and failure class for a far end that refused a socket door's upgrade with
@@ -635,21 +953,101 @@ fn require_protocol(door: Door, dialect: &str) -> Result<(), Fail> {
     }
 }
 
-/// The path a session dials upstream: the member's base path, the door's socket and its query.
-fn dial_target(base_path: &str, door: Door, model: Option<&str>, attach: Option<&str>) -> String {
-    let mut target = String::new();
-    target.push_str(base_path.trim_end_matches('/'));
-    target.push_str(door.dial_path());
-    if let Some(call) = attach {
-        target.push_str("?call_id=");
-        target.extend(url::form_urlencoded::byte_serialize(call.as_bytes()));
-    } else if door != Door::Gemini {
-        if let Some(model) = model.filter(|m| !m.is_empty()) {
-            target.push_str("?model=");
-            target.extend(url::form_urlencoded::byte_serialize(model.as_bytes()));
+fn decline(out: &mut impl Writer, reason: &str) -> Result<(), Full> {
+    out.put_pod_tail(
+        t::ATTEMPT,
+        &p::AttemptRec {
+            verdict: p::ATT_DECLINE,
+            class: p::FC_NONE,
+            retry_after_s: 0,
+        },
+        reason.as_bytes(),
+    )
+}
+
+fn static_path<'a>(target: &'a p::Target<'_>) -> Option<&'a str> {
+    target
+        .params
+        .get()
+        .iter()
+        .find(|param| param.name.get() == "path")
+        .and_then(|param| std::str::from_utf8(param.value.get()).ok())
+}
+
+fn provider_path(base: &str, fixed: Option<&str>, default: &str) -> String {
+    match fixed {
+        Some(path) => {
+            let bytes = path.as_bytes();
+            let mut encoded = String::with_capacity(bytes.len());
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            for (at, &byte) in bytes.iter().enumerate() {
+                let escape = byte == b'%'
+                    && bytes
+                        .get(at + 1..at + 3)
+                        .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit));
+                if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(&byte) || escape
+                {
+                    encoded.push(char::from(byte));
+                } else {
+                    encoded.push('%');
+                    encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+                    encoded.push(char::from(HEX[usize::from(byte & 15)]));
+                }
+            }
+            encoded
+        }
+        None => crate::cold::words(format_args!("{}{default}", base.trim_end_matches('/'))),
+    }
+}
+
+/// Use the configured endpoint and preserve its unrelated query fields byte-for-byte.
+/// OpenAI's model and sideband call selection come from the current governed session.
+fn dial_target(
+    base: &str,
+    fixed: Option<&str>,
+    door: Door,
+    model: Option<&str>,
+    attach: Option<&str>,
+) -> String {
+    let path = provider_path(base, fixed, door.dial_path());
+    if door == Door::Gemini {
+        return path;
+    }
+    let binding = attach.map(|call| ("call_id", call)).or_else(|| {
+        model
+            .filter(|v| !v.is_empty())
+            .map(|value| ("model", value))
+    });
+    let mut result = path;
+    let mut configured = String::new();
+    if let Some(at) = result.find('?') {
+        configured = result.split_off(at);
+    }
+    let mut separator = "?";
+    if let Some(query) = configured.strip_prefix('?') {
+        result.push('?');
+        separator = "";
+        for field in query.split('&').filter(|_| !query.is_empty()) {
+            let name = url::form_urlencoded::parse(field.as_bytes())
+                .next()
+                .map(|(name, _)| name);
+            if name.as_deref() == Some("call_id")
+                || (binding.is_some() && name.as_deref() == Some("model"))
+            {
+                continue;
+            }
+            result.push_str(separator);
+            result.push_str(field);
+            separator = "&";
         }
     }
-    target
+    if let Some((name, value)) = binding {
+        result.push_str(separator);
+        result.push_str(name);
+        result.push('=');
+        result.extend(url::form_urlencoded::byte_serialize(value.as_bytes()));
+    }
+    result
 }
 
 impl Open for Streaming {
@@ -664,7 +1062,7 @@ impl Open for Streaming {
             log: crate::log_bridge::LogBridge::dispatch(h),
             cfg: read.cfg,
             selection: read.selection,
-            calls: std::sync::Arc::new(Mutex::new(Calls::default())),
+            calls: crate::call_registry::open(h).await,
             canonical: read.canonical,
             media,
         })
@@ -708,6 +1106,16 @@ impl Open for Streaming {
         for door in Door::ALL {
             d.item(t::D_ROUTE_ADMISSION, &door.admission().item(door.route()));
             d.item(t::D_ROUTE_CALLER, &caller_item(door));
+            // Sidebands mirror a primary session. RTC placement on this ABI has no
+            // positive remote-application receipt. Both keep their original usage classes.
+            if matches!(door, Door::Sideband | Door::Sdp) {
+                let names = USAGE_CLASSES.map(|(class, _)| class);
+                if let Some(body) =
+                    busbar_plugin_abi::vocab::route1::charges_body(door.route(), &names)
+                {
+                    d.item(t::D_ROUTE_CHARGES, &body);
+                }
+            }
         }
         for dialect in DIALECTS {
             d.item_text(t::D_DIALECT, dialect);
@@ -783,14 +1191,34 @@ fn first<T: busbar_plugin_abi::records::Pod>(bytes: &[u8], tag: u16) -> Option<(
 fn refusal_answer(door: Option<Door>, out: &mut impl Writer, arg: &[u8]) -> Result<(), Fail> {
     let (refusal, text) =
         first::<p::RefusalRec>(arg, t::REFUSAL).ok_or_else(|| Fail::refused(refused::R_INVALID))?;
+    write_refusal(door, out, refusal, text)?;
+    Ok(())
+}
+
+/// Write a decoded core refusal with the dialect's status and error body.
+fn write_refusal(
+    door: Option<Door>,
+    out: &mut impl Writer,
+    refusal: p::RefusalRec,
+    text: &[u8],
+) -> Result<(), Full> {
     let text = std::str::from_utf8(text).unwrap_or_default();
     let status = reply::refusal_status(refusal.status, refusal.code);
     respond_json(
         out,
         status,
         &crate::dialect::refusal(door, status, refusal.code, text),
-    )?;
-    Ok(())
+    )
+}
+
+/// Render the host's pre-commit walk or media refusal, then finish the request.
+fn finish_refused(door: Option<Door>, out: &mut impl Writer, bytes: &[u8]) -> Result<(), Full> {
+    if let Some((refusal, text)) = first::<p::RefusalRec>(bytes, t::REFUSAL) {
+        write_refusal(door, out, refusal, text)?;
+    } else {
+        respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(0))?;
+    }
+    out.put(t::FINISH, &[])
 }
 
 /// The failure of an `Out` that is full, or of a host that cannot draw randomness.
@@ -828,17 +1256,8 @@ fn ask_issue(
             &reply::mint_failed("provider mint expired"),
         );
     }
-    let record = match reply::ticket_record(entry, locked, minted, target) {
-        Ok(record) if u64::try_from(record.len()).is_ok_and(|len| len <= p::MAX_ISSUED_RECORD) => {
-            record
-        }
-        Ok(_) => {
-            return respond_json(
-                out,
-                reply::MINT_FAILED_STATUS,
-                &reply::mint_failed(reply::RECORD_TOO_LARGE_TEXT),
-            );
-        }
+    let record = match reply::ticket_record(entry, locked, entry, minted, target) {
+        Ok(record) => record,
         Err(reason) => {
             return respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(&reason));
         }
@@ -858,9 +1277,8 @@ fn ask_issue(
     )
 }
 
-/// The intent that asks core whether the presenting key is granted `entry`, the member the mint's
-/// ticket will be bound to, under the plane's one grant kind (its root term): the same grant the
-/// session the ticket sells is walked under.
+/// Ask core whether the presenting principal may use this public session member. Minting a
+/// ticket and reserving a direct SDP call use the same root grant as the socket walk.
 fn ask_entitle(out: &mut impl Writer, entry: &str) -> Result<(), Full> {
     out.put_pod_tail(
         t::ENTITLE,
@@ -878,20 +1296,25 @@ fn answer_issued(
     out: &mut impl Writer,
     minted: &reply::ProviderMint,
     bytes: &[u8],
+    now_s: u64,
 ) -> Result<(), Full> {
     match first::<p::IssuedRec>(bytes, t::I_ISSUED) {
         Some((issued, credential))
             if issued.status == 0 && issued.check == CHECK && !credential.is_empty() =>
         {
+            let expires_at = issued.expires_at_s.min(minted.expires_at);
+            if expires_at <= now_s {
+                return respond_json(
+                    out,
+                    reply::MINT_FAILED_STATUS,
+                    &reply::mint_failed("issued ticket expired"),
+                );
+            }
             match std::str::from_utf8(credential) {
                 Ok(credential) => respond_json(
                     out,
                     200,
-                    &reply::minted_body(
-                        credential,
-                        issued.expires_at_s.min(minted.expires_at),
-                        &minted.session,
-                    ),
+                    &reply::minted_body(credential, expires_at, &minted.session),
                 ),
                 Err(_) => respond_json(
                     out,
@@ -923,17 +1346,6 @@ fn session_base(
         .map_err(|_| Fail::refused_because(refused::R_EXPIRED, reply::TICKET_UNREAD_TEXT))
 }
 
-fn accept_offer(out: &mut Out<'_>, offer: &[u8]) -> Result<(), Full> {
-    out.put_pod_tail(
-        t::RENDEZVOUS,
-        &p::RendezvousRec {
-            exchange: CLIENT_EXCHANGE,
-            flags: p::RV_ACCEPT,
-        },
-        offer,
-    )
-}
-
 fn granted(bytes: &[u8]) -> bool {
     first::<p::EntitleAns>(bytes, t::ENTITLE_ANS)
         .is_some_and(|(ans, _)| ans.check == CHECK && ans.granted == 1)
@@ -945,28 +1357,33 @@ impl Streaming {
         h.mono_ns() / 1_000_000
     }
 
-    fn selected_lock(&self, door: Door, entry: &str) -> SessionConfig {
+    /// The lock a selected catalog entry opens with on `door`: the section's session, the entry's
+    /// wire model and the door's voice, admitted (and validated) for the door.
+    fn selected_lock(&self, door: Door, entry: &str) -> Result<SessionConfig, Fail> {
         let mut base = self.cfg.session.clone();
         base.model = Some(crate::cold::owned(self.selection.wire_name(entry)));
         if let Some(voice) = self.selection.voice(door) {
             base.voice = Some(crate::cold::owned(voice));
         }
-        locked_for(door, &self.cfg, base, None)
+        admit_lock(door, &self.cfg, base)
     }
 
     fn open_mint(&self, body: &[u8], out: &mut Out<'_>) -> Result<Session, Fail> {
         let invalid = |reason| Fail::refused_because(refused::R_INVALID, reason);
         let mut ask = reply::MintAsk::read(body).map_err(invalid)?;
         let model = ask.take_model().map_err(invalid)?;
+        let request = ask.request().map_err(invalid)?;
         let entry = self.selection.requested(Door::Mint, model.as_deref())?;
-        let locked = self.selected_lock(Door::Mint, entry);
-        let ttl_s = ask.ttl(&locked).map_err(invalid)?;
+        let locked = self.selected_lock(Door::Mint, entry)?;
+        // Nothing is dialled or issued until the caller's grant has been checked; the body's
+        // session constraints are judged after that grant.
         ask_entitle(out, entry)?;
         Ok(Session {
             state: State::Mint(Box::new(Mint {
                 locked,
                 entry: crate::cold::owned(entry),
-                ttl_s,
+                ttl_s: request.ttl_s,
+                request: Some(request),
                 target: None,
                 status: 0,
                 remote: Vec::new(),
@@ -1026,7 +1443,10 @@ impl Streaming {
                         ))
                     }
                 };
-                (entry, locked_for(Door::Sdp, &self.cfg, base, None))
+                (
+                    crate::cold::owned(entry),
+                    admit_lock(Door::Sdp, &self.cfg, base)?,
+                )
             }
             // No ticket record: a key holder's own call. A ticket is known by its record alone
             // (`PlaneReq.ticket_record`, never the caller class): the mint door issues every
@@ -1035,49 +1455,108 @@ impl Streaming {
             None => {
                 let model = crate::selection::query_model(req.query.get())?;
                 let entry = self.selection.requested(Door::Sdp, model.as_deref())?;
-                (entry, self.selected_lock(Door::Sdp, entry))
+                (
+                    crate::cold::owned(entry),
+                    self.selected_lock(Door::Sdp, entry)?,
+                )
             }
         };
         locked.output_transcription = req.flags & p::RQ_OUTPUT != 0;
         let offer = std::str::from_utf8(body.get())
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
+        if grant.is_none() {
+            // The key holder's grant for the selected member is checked before any call capacity
+            // is reserved or media peer opened. Core has already bounded this body by the
+            // configured request limit; it must also fit the u32 body length of the eventual
+            // rendezvous record.
+            if offer.len() > u32::MAX as usize - std::mem::size_of::<p::RendezvousRec>() {
+                return Err(Full.into());
+            }
+            ask_entitle(out, &entry)?;
+            let mut held = Vec::new();
+            held.try_reserve_exact(offer.len()).map_err(|_| Full)?;
+            held.extend_from_slice(offer.as_bytes());
+            return Ok(Session {
+                state: State::CallGrant(Some(Box::new(PendingCall {
+                    subject,
+                    entry,
+                    locked,
+                    offer: held,
+                }))),
+            });
+        }
+        self.start_call(h, &subject, entry, locked, grant, offer.as_bytes(), out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_call(
+        &self,
+        h: &Host,
+        subject: &str,
+        entry: String,
+        locked: SessionConfig,
+        grant: Option<reply::ProviderGrant>,
+        offer: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<Session, Fail> {
         let random = h.random::<16>().map_err(|_| internal())?;
-        let id = reply::call_id(&random);
-        let pending_offer = if grant.is_none() {
-            ask_entitle(out, entry)?;
-            Some(offer.as_bytes().to_vec())
-        } else {
-            accept_offer(out, offer.as_bytes())?;
-            None
-        };
-        if !lock(&self.calls).record(&id, &subject, Self::now_ms(h)) {
+        Self::accept_call(
+            &self.calls,
+            reply::call_id(&random),
+            subject,
+            Self::now_ms(h),
+            (entry, locked, grant),
+            offer,
+            out,
+        )
+    }
+
+    /// Reserve a call and accept its media offer through the output writer.
+    fn accept_call(
+        calls: &std::sync::Arc<Mutex<Calls>>,
+        id: String,
+        subject: &str,
+        now_ms: u64,
+        (entry, locked, grant): (String, SessionConfig, Option<reply::ProviderGrant>),
+        offer: &[u8],
+        out: &mut impl Writer,
+    ) -> Result<Session, Fail> {
+        let recorded = lock(calls).record(&id, subject, now_ms);
+        if !recorded {
             return Err(Fail::refused_because(
                 refused::R_RATE_LIMITED,
                 reply::CALLS_FULL_TEXT,
             ));
         }
-        Ok(Session {
+        // The session owns the reservation before the fallible rendezvous write.
+        let session = Session {
             state: State::Call(Box::new(Call {
-                entry: crate::cold::owned(entry),
-                pending_offer,
+                entry,
+                messages: DuplexMessages::default(),
                 unit: Unit::open(Door::Sdp, locked.clone()),
                 locked,
                 grant,
                 id,
-                calls: std::sync::Arc::clone(&self.calls),
-                base_path: String::new(),
+                calls: std::sync::Arc::clone(calls),
+                origin: None,
                 answer: None,
                 status: 0,
                 provider_call: None,
                 remote: Vec::new(),
                 client_stream: None,
-                far_stream: None,
-                answered: false,
-                accepted: false,
                 ended: false,
                 told: Told::default(),
             })),
-        })
+        };
+        out.put_pod_tail(
+            t::RENDEZVOUS,
+            &p::RendezvousRec {
+                exchange: CLIENT_EXCHANGE,
+                flags: p::RV_ACCEPT,
+            },
+            offer,
+        )?;
+        Ok(session)
     }
 
     fn open_live(
@@ -1087,6 +1566,7 @@ impl Streaming {
         req: &p::PlaneReq<'_>,
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
+        // Resolve ownership before reading the sideband's session settings.
         let attach = if door == Door::Sideband {
             let call = sideband_call_id(req.path.get())
                 .ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
@@ -1106,17 +1586,21 @@ impl Streaming {
         } else {
             None
         };
-        let entry = match &attach {
-            Some((_, entry)) => entry.as_str(),
-            None => self.selection.requested(door, model.as_deref())?,
-        };
-        let mut locked = self.selected_lock(door, entry);
-        locked.output_transcription = req.flags & p::RQ_OUTPUT != 0;
-        if door == Door::Gemini {
-            if let Err(why) = locked.validate_gemini() {
-                return Err(Fail::refused_because(refused::R_CONFIG, why.to_owned()));
+        // A sideband inherits the accepted call's member and session policy.
+        let (mut locked, entry) = match &attach {
+            Some(attachment) => {
+                let entry = attachment
+                    .member
+                    .clone()
+                    .ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
+                (attachment.locked.clone(), entry)
             }
-        }
+            None => {
+                let entry = self.selection.requested(door, model.as_deref())?;
+                (self.selected_lock(door, entry)?, crate::cold::owned(entry))
+            }
+        };
+        locked.output_transcription = req.flags & p::RQ_OUTPUT != 0;
         // FORWARD: core picks the member and calls `upstream`. The upgrade route's commit, RESPOND(101),
         // is the answer to the far end's acceptance (the attempt rule): a request answer never carries
         // both a FORWARD and a to-client record (IF §8.6, FAULT BadRecords naming FORWARD).
@@ -1127,7 +1611,7 @@ impl Streaming {
                 _r: 0,
             },
         )?;
-        out.put_fact_text(p::W_MODEL, entry)?;
+        out.put_fact_text(p::W_MODEL, &entry)?;
         out.put_fact(p::W_STREAM, 1)?;
         Ok(Session {
             state: State::Live(Box::new(Live {
@@ -1136,13 +1620,14 @@ impl Streaming {
                     .then(|| Box::new(SocketOutput::new(door))),
                 configure_at: None,
                 ceiling_at: None,
-                entry: crate::cold::owned(entry),
+                entry,
+                messages: DuplexMessages::default(),
                 drops: crate::ir::seam::Drops::default(),
                 door,
                 far: door,
                 locked,
                 unit: None,
-                attach: attach.map(|(call, _)| call),
+                attach,
                 accepted: false,
                 committed: false,
                 refused_attempt: false,
@@ -1162,7 +1647,17 @@ impl Streaming {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         if from == p::FROM_CORE && flags & p::P_ENTITLE != 0 && m.stage == MintStage::Grant {
+            let request = m.request.take().ok_or_else(internal)?;
             if granted(bytes) {
+                if let Err(reason) = request.validate_session(&m.locked) {
+                    m.stage = MintStage::Done;
+                    respond_json(
+                        out,
+                        400,
+                        &reply::refusal_render(400, refused::R_INVALID, reason),
+                    )?;
+                    return Ok(());
+                }
                 m.stage = MintStage::Upstream;
                 out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
                 out.put_fact_text(p::W_MODEL, &m.entry)?;
@@ -1195,14 +1690,18 @@ impl Streaming {
                     &reply::mint_failed("provider mint expired"),
                 )?;
             } else {
-                answer_issued(out, &minted, bytes)?;
+                answer_issued(out, &minted, bytes, now_s)?;
             }
         } else if from == p::FROM_UPSTREAM && m.stage == MintStage::Upstream {
             if flags & p::P_HEAD != 0 {
                 m.status = read_head(bytes).0;
             }
-            if flags & p::P_BODY != 0 && (200..300).contains(&m.status) {
-                m.remote.extend_from_slice(bytes);
+            if flags & p::P_BODY != 0
+                && (200..300).contains(&m.status)
+                && !append_bounded(&mut m.remote, bytes, CONTROL_BODY_MAX)
+            {
+                m.failed_provider("provider mint response exceeds available space", out)?;
+                return Ok(());
             }
             if flags & (p::P_END | p::P_ERROR) != 0 {
                 m.stage = MintStage::Done;
@@ -1227,21 +1726,25 @@ impl Streaming {
                         m.minted = Some(minted);
                         m.stage = MintStage::Issue;
                     }
+                    Err(reason) if flags & p::P_ERROR == 0 && (200..300).contains(&m.status) => {
+                        m.failed_provider(reason, out)?;
+                    }
                     Err(reason) => {
                         respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(reason))?
                     }
                 }
             }
-        } else if from == p::FROM_CORE
-            && flags & p::P_EXHAUSTED != 0
-            && m.stage == MintStage::Upstream
-        {
+        } else if from == p::FROM_CORE && flags & p::P_EXHAUSTED != 0 {
+            let reason = match m.stage {
+                MintStage::Upstream if (200..300).contains(&m.status) => {
+                    "provider mint response was interrupted"
+                }
+                MintStage::Upstream => "no provider accepted the mint",
+                MintStage::FailedProvider(reason) => reason,
+                _ => return Ok(()),
+            };
             m.stage = MintStage::Done;
-            respond_json(
-                out,
-                reply::MINT_FAILED_STATUS,
-                &reply::mint_failed("no provider accepted the mint"),
-            )?;
+            respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(reason))?;
         }
         Ok(())
     }
@@ -1260,78 +1763,60 @@ impl Streaming {
         if call.ended {
             return Ok(());
         }
-        if call.pending_offer.is_some() {
-            if flags & p::P_CLIENT_GONE != 0
-                || (from == p::FROM_CORE && flags & (p::P_ENDING | p::P_EXHAUSTED) != 0)
-            {
-                call.pending_offer = None;
-                call.ended = true;
-                out.put(t::FINISH, &[])?;
-            } else if from == p::FROM_CORE && flags & p::P_ENTITLE != 0 {
-                let offer = call.pending_offer.take().ok_or_else(internal)?;
-                if granted(bytes) {
-                    accept_offer(out, &offer)?;
-                } else {
-                    call.ended = true;
-                    respond_json(
-                        out,
-                        403,
-                        &reply::refusal_render(
-                            403,
-                            refused::R_POLICY,
-                            "the caller is not granted the selected stream model",
-                        ),
-                    )?;
-                    out.put(t::FINISH, &[])?;
-                }
-            }
-            return Ok(());
-        }
         match from {
             p::FROM_CORE if flags & p::P_ENDING != 0 => {
-                if let Some((code, seconds)) = core_ending(bytes) {
-                    let near = call.client_stream;
-                    let mut writer = PieceWriter::new(
+                Self::finish_call(h, call, core_ending(bytes), out)?;
+            }
+            p::FROM_CORE if flags & p::P_TIMER != 0 && call.told.accepted => {
+                if let Some(secs) = self.cfg.session_max_secs {
+                    Self::finish_call(
+                        h,
+                        call,
+                        Some((
+                            crate::session_pump::SESSION_CEILING_REASON,
+                            Duration::from_secs(u64::from(secs.get())),
+                        )),
                         out,
-                        |_, _| Ok(()),
-                        |o, frame| match near {
-                            Some(stream) => {
-                                on_exchange(o, CLIENT_EXCHANGE, stream, frame)?;
-                                rendered_cut(h);
-                                Ok(())
-                            }
-                            None => Ok(()),
-                        },
-                    );
-                    each!(&mut call.unit, |u| u.close_with_reason_into(
-                        code,
-                        seconds,
-                        &mut writer
-                    ));
-                    writer.result?;
-                } else {
-                    each!(&mut call.unit, |u| u.end_session());
+                    )?;
                 }
-                Self::call_usage(call, out)?;
-                call.ended = true;
-                out.put(t::FINISH, &[])?;
             }
             // No vendor dialect defines a monetary warning event. Core already owns the
             // once-crossing observations; leave the unsettled turn and its usage untouched.
             p::FROM_CORE if flags & p::P_LOW_BALANCE != 0 => {}
-            p::FROM_CORE if flags & p::P_RV_FAILED != 0 || flags & p::P_EXHAUSTED != 0 => {
-                call.ended = true;
-                respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(0))?;
-                out.put(t::FINISH, &[])?;
+            p::FROM_CORE
+                if flags & (p::P_RV_FAILED | p::P_EXHAUSTED) != 0
+                    || (flags & p::P_ERROR != 0
+                        && matches!(exchange, CLIENT_EXCHANGE | RTC_EXCHANGE)) =>
+            {
+                if call.told.accepted {
+                    Self::finish_call(h, call, None, out)?;
+                } else {
+                    finish_refused(Some(Door::Sdp), out, bytes)?;
+                    call.ended = true;
+                }
             }
-            p::FROM_CORE if flags & p::P_RENDEZVOUS != 0 && exchange == CLIENT_EXCHANGE => {
+            p::FROM_CORE
+                if flags & p::P_RENDEZVOUS != 0
+                    && exchange == CLIENT_EXCHANGE
+                    && !call.told.accepted =>
+            {
                 // Busbar's answer to the browser's offer is held until the provider's call is up.
-                call.answer = std::str::from_utf8(bytes).ok().map(crate::cold::owned);
-                out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
-                out.put_fact_text(p::W_MODEL, &call.entry)?;
+                let Some(answer) = description(bytes) else {
+                    return Self::fail_call(call, 0, out);
+                };
+                call.answer = Some(crate::cold::owned(answer));
+                forward_call(out, call.member())?;
             }
-            p::FROM_CORE if flags & p::P_RENDEZVOUS != 0 && exchange == RTC_EXCHANGE => {
+            p::FROM_CORE
+                if flags & p::P_RENDEZVOUS != 0
+                    && exchange == RTC_EXCHANGE
+                    && !call.told.accepted =>
+            {
                 // The RTC leg's local offer: placed as busbar's own call to the provider.
+                if description(bytes).is_none() {
+                    return Self::fail_call(call, 0, out);
+                }
+                let origin = call.origin.as_ref().ok_or_else(internal)?;
                 let mut form = reply::call_form(&call.locked);
                 form.extend_from_slice(bytes);
                 form.extend_from_slice(
@@ -1352,11 +1837,11 @@ impl Streaming {
                     },
                 )?;
                 out.put_text(gt::H_METHOD, "POST")?;
-                let path = crate::cold::words(format_args!(
-                    "{}{}",
-                    call.base_path.trim_end_matches('/'),
-                    crate::door::CALLS_PATH
-                ));
+                let path = provider_path(
+                    &origin.base_path,
+                    origin.path.as_deref(),
+                    crate::door::CALLS_PATH,
+                );
                 out.put_text(gt::H_PATH, &path)?;
                 if let Some(grant) = &call.grant {
                     let bearer =
@@ -1367,34 +1852,42 @@ impl Streaming {
                 out.put(t::UP_BODY, &form)?;
                 out.put(t::UP_END, &[])?;
             }
-            p::FROM_UPSTREAM if exchange == CALL_EXCHANGE => {
+            p::FROM_UPSTREAM if exchange == CALL_EXCHANGE && !call.told.accepted => {
                 if flags & p::P_HEAD != 0 {
                     let (status, location) = read_head(bytes);
                     call.status = status;
                     call.provider_call = location.and_then(reply::call_id_of);
                 }
-                if flags & p::P_BODY != 0 {
-                    call.remote.extend_from_slice(bytes);
+                if flags & p::P_BODY != 0
+                    && sdp_accepted(call.status)
+                    && !append_bounded(&mut call.remote, bytes, CONTROL_BODY_MAX)
+                {
+                    call.remote = Vec::new();
+                    return Self::fail_call(call, 0, out);
                 }
                 if flags & p::P_ERROR != 0 {
                     call.status = 0;
                 }
                 if flags & (p::P_END | p::P_ERROR) != 0 {
-                    Self::call_placed(call, out)?;
+                    self.call_placed(h, call, out)?;
                 }
             }
             p::FROM_CLIENT if exchange == CLIENT_EXCHANGE => {
                 if flags & (p::P_TEXT | p::P_BINARY) != 0 {
-                    if let Some((stream, frame)) = split_stream(bytes) {
+                    if let Some((stream, piece)) = split_stream(bytes) {
+                        let Some(frame) = call.messages.caller.receive(stream, flags, piece)?
+                        else {
+                            return Ok(());
+                        };
                         call.client_stream.get_or_insert(stream);
-                        let far = call.far_stream.unwrap_or(stream);
                         let mut writer = PieceWriter::new(
                             out,
-                            |o, f| on_exchange(o, RTC_EXCHANGE, far, f),
+                            |o, f| on_exchange(o, RTC_EXCHANGE, stream, f),
                             |o, f| on_exchange(o, CLIENT_EXCHANGE, stream, f),
                         );
                         let ended =
-                            each!(&mut call.unit, |u| u.caller_piece_into(frame, &mut writer));
+                            each!(&mut call.unit, |u| u.caller_piece_into(&frame, &mut writer));
+                        call.messages.caller.recycle(frame);
                         writer.result?;
                         Self::call_usage(call, out)?;
                         if ended {
@@ -1411,17 +1904,28 @@ impl Streaming {
             }
             p::FROM_UPSTREAM if exchange == RTC_EXCHANGE => {
                 if flags & (p::P_TEXT | p::P_BINARY) != 0 {
-                    if let Some((stream, frame)) = split_stream(bytes) {
-                        call.far_stream.get_or_insert(stream);
-                        let near = call.client_stream.unwrap_or(stream);
+                    if let Some((stream, piece)) = split_stream(bytes) {
+                        let Some(frame) = call.messages.provider.receive(stream, flags, piece)?
+                        else {
+                            return Ok(());
+                        };
                         let mut writer = PieceWriter::new(
                             out,
                             |o, f| on_exchange(o, RTC_EXCHANGE, stream, f),
-                            |o, f| on_exchange(o, CLIENT_EXCHANGE, near, f),
+                            |o, f| {
+                                on_exchange(o, CLIENT_EXCHANGE, stream, f)?;
+                                call.client_stream.get_or_insert(stream);
+                                Ok(())
+                            },
                         );
-                        each!(&mut call.unit, |u| u.far_end_piece_into(frame, &mut writer));
+                        let ended = call.unit.far_end_piece_into(&frame, &mut writer);
+                        call.messages.provider.recycle(frame);
                         writer.result?;
                         Self::call_usage(call, out)?;
+                        if ended {
+                            call.ended = true;
+                            finish(out)?;
+                        }
                     }
                 } else if flags & (p::P_END | p::P_ERROR) != 0 {
                     call.ended = true;
@@ -1435,23 +1939,63 @@ impl Streaming {
         Ok(())
     }
 
-    /// The provider's answer to busbar's call is whole: the browser is answered, or told why not.
-    fn call_placed(call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
-        if call.answered {
-            return Ok(());
-        }
-        call.answered = true;
-        if !accepted_status(call.status) {
-            call.ended = true;
-            respond_json(
+    /// Settle the call and let core close the transports after any final browser frame.
+    fn finish_call(
+        h: &Host,
+        call: &mut Call,
+        reason: Option<(&str, Duration)>,
+        out: &mut Out<'_>,
+    ) -> Result<(), Fail> {
+        if let Some((code, window)) = reason {
+            let near = call.client_stream;
+            let mut writer = PieceWriter::new(
                 out,
-                reply::CALL_FAILED_STATUS,
-                &reply::call_failed(call.status),
-            )?;
-            out.put(t::FINISH, &[])?;
+                |_, _| Ok(()),
+                |o, frame| match near {
+                    Some(stream) => {
+                        on_exchange(o, CLIENT_EXCHANGE, stream, frame)?;
+                        rendered_cut(h);
+                        Ok(())
+                    }
+                    None => Ok(()),
+                },
+            );
+            call.unit.close_with_reason_into(code, window, &mut writer);
+            writer.result?;
+        } else {
+            each!(&mut call.unit, |u| u.end_session());
+        }
+        Self::call_usage(call, out)?;
+        call.ended = true;
+        out.put(t::FINISH, &[])?;
+        Ok(())
+    }
+
+    /// Answer a call whose browser response has yet to be committed.
+    fn fail_call(call: &mut Call, status: u32, out: &mut Out<'_>) -> Result<(), Fail> {
+        respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(status))?;
+        out.put(t::FINISH, &[])?;
+        call.ended = true;
+        Ok(())
+    }
+
+    /// The provider's answer to busbar's call is whole: the browser is answered, or told why not.
+    fn call_placed(&self, h: &Host, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+        if call.told.accepted {
             return Ok(());
         }
-        let remote = String::from_utf8_lossy(&call.remote);
+        if !sdp_accepted(call.status) {
+            let status = call.status;
+            return Self::fail_call(call, status, out);
+        }
+        let remote = std::mem::take(&mut call.remote);
+        let (Some(answer), Some(remote)) = (call.answer.as_deref(), description(&remote)) else {
+            return Self::fail_call(call, 0, out);
+        };
+        let now_ms = Self::now_ms(h);
+        if !lock(&call.calls).activate(&call.id, now_ms) {
+            return Self::fail_call(call, 0, out);
+        }
         out.put_pod_tail(
             t::RENDEZVOUS,
             &p::RendezvousRec {
@@ -1460,37 +2004,70 @@ impl Streaming {
             },
             remote.as_bytes(),
         )?;
-        if let Some(provider) = call.provider_call.as_deref() {
-            lock(&call.calls).named(&call.id, provider, &call.entry);
-        }
-        call.accepted = true;
-        let answer = call.answer.take().unwrap_or_default();
+        let sideband = match (call.provider_call.take(), call.origin.take()) {
+            (Some(call_id), Some(origin)) => {
+                let attachment = Attachment {
+                    call_id,
+                    origin,
+                    member: Some(call.entry.clone()),
+                    locked: call.locked.clone(),
+                    negotiated_input: call.unit.negotiated_input(),
+                };
+                lock(&call.calls).named(&call.id, attachment, now_ms)
+            }
+            _ => false,
+        };
         out.put_pod(
             t::RESPOND,
             &p::Respond {
-                status: 201,
+                status: if sideband { 201 } else { 200 },
                 flags: 0,
             },
         )?;
         out.put_pair(gt::PAIR, "content-type", reply::SDP_CONTENT_TYPE.as_bytes())?;
-        out.put_pair(
-            gt::PAIR,
-            "location",
-            reply::call_location(&call.id).as_bytes(),
-        )?;
+        if sideband {
+            out.put_pair(
+                gt::PAIR,
+                "location",
+                reply::call_location(&call.id).as_bytes(),
+            )?;
+        }
         out.put(t::BODY, answer.as_bytes())?;
         out.put(t::END, &[])?;
-        Self::call_usage(call, out)?;
+        self.schedule_session_ceiling(h, out)?;
+        let now = Told {
+            accepted: true,
+            ..Self::call_totals(call)
+        };
+        usage(out, &mut call.told, now)?;
+        call.answer = None;
         Ok(())
     }
 
-    fn call_usage(call: &mut Call, out: &mut Out<'_>) -> Result<(), Full> {
-        let now = Told {
+    fn call_totals(call: &Call) -> Told {
+        Told {
             units: each!(&call.unit, |u| u.units()),
-            floored: each!(&call.unit, |u| u.floored()),
-            accepted: call.accepted,
-        };
+            accepted: call.told.accepted,
+        }
+    }
+
+    fn call_usage(call: &mut Call, out: &mut Out<'_>) -> Result<(), Full> {
+        let now = Self::call_totals(call);
         usage(out, &mut call.told, now)
+    }
+
+    /// Ask core to wake an accepted session at its configured monotonic deadline.
+    fn schedule_session_ceiling(&self, h: &Host, out: &mut Out<'_>) -> Result<(), Full> {
+        if let Some(secs) = self.cfg.session_max_secs {
+            let duration_ns = u64::from(secs.get()).saturating_mul(1_000_000_000);
+            out.put_pod(
+                t::WAKE_AT,
+                &p::WakeAt {
+                    mono_ns: h.mono_ns().saturating_add(duration_ns),
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// A socket door's piece.
@@ -1515,52 +2092,66 @@ impl Streaming {
             // duplicate core's audit, metric and export observations on this notice.
             p::FROM_CORE if flags & p::P_LOW_BALANCE != 0 => {}
             p::FROM_CLIENT if message => {
+                let Some(frame) = live.messages.caller.receive(0, flags, bytes)? else {
+                    return Ok(());
+                };
                 // The locked session is copied only where no attempt has opened the unit yet.
                 if live.unit.is_none() {
-                    live.unit = Some(Unit::open(live.door, live.locked.clone()));
+                    live.open_unit(live.locked.clone());
                 }
                 let Some(unit) = live.unit.as_mut() else {
                     return Ok(());
                 };
-                // A gated caller frame is screened whole: its fragments are held until the last.
-                let gated;
-                let frame: &[u8] = match &mut live.output {
-                    Some(output) => match output.caller_message(bytes, flags & p::P_FIN != 0) {
-                        Some(Some(frame)) => {
-                            gated = frame;
-                            &*gated
-                        }
-                        Some(None) => return Ok(()),
-                        None => return Self::end_live(h, live, Some(("policy_blocked", 0)), out),
-                    },
-                    None => bytes,
-                };
-                let wire = live.locked.model.as_deref().unwrap_or(&live.entry);
-                if let Err(refusal) = crate::dialect::check_selection(
-                    &self.selection,
-                    live.door,
-                    frame,
-                    &live.entry,
-                    wire,
-                ) {
-                    return Err(Self::refuse_live(h, unit, &mut live.ended, refusal));
-                }
-                let mut sent = false;
-                let mut writer = PieceWriter::new(
-                    out,
-                    |o, frame: &[u8]| {
-                        sent = true;
-                        to_far(o, frame)
-                    },
-                    to_client,
-                );
-                let ended = each!(unit, |u| u.caller_piece_into(frame, &mut writer));
-                writer.result?;
-                if sent {
-                    if let Some(output) = &mut live.output {
-                        output.gate.caller(frame);
+                let ended = {
+                    // A gated caller frame is screened whole: the message is already reassembled.
+                    let gated;
+                    let screened: &[u8] = match &mut live.output {
+                        Some(output) => match output.caller_message(&frame, true) {
+                            Some(Some(whole)) => {
+                                gated = whole;
+                                &*gated
+                            }
+                            Some(None) => return Ok(()),
+                            None => {
+                                return Self::end_live(
+                                    h,
+                                    live,
+                                    Some(("policy_blocked", Duration::ZERO)),
+                                    out,
+                                )
+                            }
+                        },
+                        None => &frame,
+                    };
+                    let wire = live.locked.model.as_deref().unwrap_or(&live.entry);
+                    if let Err(refusal) = crate::dialect::check_selection(
+                        &self.selection,
+                        live.door,
+                        screened,
+                        &live.entry,
+                        wire,
+                    ) {
+                        return Err(Self::refuse_live(h, unit, &mut live.ended, refusal));
                     }
-                }
+                    let mut sent = false;
+                    let mut writer = PieceWriter::new(
+                        out,
+                        |o, frame: &[u8]| {
+                            sent = true;
+                            to_far(o, frame)
+                        },
+                        to_client,
+                    );
+                    let ended = each!(unit, |u| u.caller_piece_into(screened, &mut writer));
+                    writer.result?;
+                    if sent {
+                        if let Some(output) = &mut live.output {
+                            output.gate.caller(screened);
+                        }
+                    }
+                    ended
+                };
+                live.messages.caller.recycle(frame);
                 if live.configure_at.is_some()
                     && matches!(unit,Unit::Translated(b) if !b.needs_configure())
                 {
@@ -1579,7 +2170,7 @@ impl Streaming {
             p::FROM_UPSTREAM if live.refused_attempt => {}
             p::FROM_UPSTREAM if flags & p::P_HEAD != 0 => {
                 let (status, _) = read_head(bytes);
-                if !accepted_status(status) {
+                if !upgrade_accepted(status) {
                     if live.committed {
                         live.ended = true;
                         return finish(out).map_err(Fail::from);
@@ -1587,6 +2178,7 @@ impl Streaming {
                     // Before the commit a refusal is this attempt's, not the client's: core dials the
                     // next member or answers P_EXHAUSTED, and nothing reaches the client until then.
                     live.refused_attempt = true;
+                    live.messages.replace_provider();
                     let (verdict, class) = attempt_verdict(status);
                     out.put_pod_tail(
                         t::ATTEMPT,
@@ -1650,13 +2242,14 @@ impl Streaming {
             }
             p::FROM_UPSTREAM if message && live.output.is_some() => {
                 if !Self::screen_piece(live, flags, bytes, out)? {
-                    Self::end_live(h, live, Some(("policy_blocked", 0)), out)?;
+                    Self::end_live(h, live, Some(("policy_blocked", Duration::ZERO)), out)?;
                 } else {
                     Self::live_usage(live, out)?;
-                    if live
-                        .unit
-                        .as_ref()
-                        .is_some_and(|unit| each!(unit, |u| u.closed()))
+                    if live.ended
+                        || live
+                            .unit
+                            .as_ref()
+                            .is_some_and(|unit| each!(unit, |u| u.closed()))
                     {
                         live.ended = true;
                         finish(out)?;
@@ -1664,13 +2257,17 @@ impl Streaming {
                 }
             }
             p::FROM_UPSTREAM if message => {
+                let Some(frame) = live.messages.provider.receive(0, flags, bytes)? else {
+                    return Ok(());
+                };
                 let Some(unit) = live.unit.as_mut() else {
                     return Ok(());
                 };
                 let mut writer = PieceWriter::new(out, to_far, to_client);
-                each!(unit, |u| u.far_end_piece_into(bytes, &mut writer));
+                let ended = unit.far_end_piece_into(&frame, &mut writer);
+                live.messages.provider.recycle(frame);
                 writer.result?;
-                let ended = each!(unit, |u| u.closed());
+                let ended = ended || each!(unit, |u| u.closed());
                 Self::live_usage(live, out)?;
                 if ended {
                     live.ended = true;
@@ -1689,7 +2286,7 @@ impl Streaming {
                             live,
                             Some((
                                 crate::session_pump::SESSION_CEILING_REASON,
-                                u64::from(seconds.get()),
+                                Duration::from_secs(u64::from(seconds.get())),
                             )),
                             out,
                         );
@@ -1697,7 +2294,9 @@ impl Streaming {
                     if let (Some(seconds), Some(unit)) =
                         (self.cfg.session_max_secs, live.unit.as_mut())
                     {
-                        let mut writer = PieceWriter::new(out, to_far, to_client);
+                        let mut writer = PieceWriter::new(out, to_far, |o, frame| {
+                            to_client_rendered(h, o, frame)
+                        });
                         each!(unit, |u| u
                             .close_at_ceiling_into(u64::from(seconds.get()), &mut writer));
                         writer.result?;
@@ -1721,7 +2320,7 @@ impl Streaming {
                 if flags & (p::P_END | p::P_ERROR) != 0
                     && live.output.as_deref().is_some_and(SocketOutput::incomplete) =>
             {
-                Self::end_live(h, live, Some(("policy_blocked", 0)), out)?;
+                Self::end_live(h, live, Some(("policy_blocked", Duration::ZERO)), out)?;
             }
             _ if flags & (p::P_END | p::P_ERROR | p::P_CLIENT_GONE | p::P_EXHAUSTED) != 0 => {
                 if let Some(unit) = live.unit.as_mut() {
@@ -1741,20 +2340,7 @@ impl Streaming {
                 } else {
                     // The client never had its 101: it is told why (core's refusal when core gave
                     // up on every member, else the far end's failure), then the session ends.
-                    let (status, body) = match first::<p::RefusalRec>(bytes, t::REFUSAL) {
-                        Some((refusal, text)) => (
-                            refusal.status,
-                            crate::dialect::refusal(
-                                Some(live.door),
-                                refusal.status,
-                                refusal.code,
-                                std::str::from_utf8(text).unwrap_or_default(),
-                            ),
-                        ),
-                        None => (reply::CALL_FAILED_STATUS, reply::call_failed(0)),
-                    };
-                    respond_json(out, status, &body)?;
-                    out.put(t::FINISH, &[])?;
+                    finish_refused(Some(live.door), out, bytes)?;
                 }
             }
             _ => {}
@@ -1801,7 +2387,9 @@ impl Streaming {
             }
             return Ok(true);
         }
-        unit.meter_output(&frame);
+        // A unit whose metering or delivery ends the session (a counter or playback ledger past
+        // its bound) is marked ended; the caller finishes it once usage is stated.
+        let mut ended = unit.meter_output(&frame);
         let Some(delivery) = output.gate.read(&frame) else {
             return Ok(false);
         };
@@ -1812,7 +2400,7 @@ impl Streaming {
                 to_client(o, frame)
             });
             for frame in &delivery.frames {
-                unit.deliver_output(frame, &mut writer);
+                ended |= unit.deliver_output(frame, &mut writer);
             }
             writer.result?;
         }
@@ -1832,6 +2420,9 @@ impl Streaming {
         if sent {
             state_output(&delivery, out)?;
         }
+        if ended {
+            live.ended = true;
+        }
         Ok(true)
     }
 
@@ -1849,13 +2440,13 @@ impl Streaming {
     fn end_live(
         h: &Host,
         live: &mut Live,
-        reason: Option<(&str, u64)>,
+        reason: Option<(&str, Duration)>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let gated = live.output.take().is_some();
         live.ended = true;
         if let Some(unit) = live.unit.as_mut() {
-            if let Some((code, seconds)) = reason {
+            if let Some((code, window)) = reason {
                 let mut writer = PieceWriter::new(out, to_far, |o, frame| {
                     // Core screens last words independently of the refused window.
                     if gated {
@@ -1868,11 +2459,7 @@ impl Streaming {
                     rendered_cut(h);
                     Ok(())
                 });
-                each!(unit, |u| u.close_with_reason_into(
-                    code,
-                    seconds,
-                    &mut writer
-                ));
+                unit.close_with_reason_into(code, window, &mut writer);
                 writer.result?;
             } else {
                 each!(unit, |u| u.end_session());
@@ -1895,7 +2482,6 @@ impl Streaming {
         };
         let now = Told {
             units: each!(unit, |u| u.units()),
-            floored: each!(unit, |u| u.floored()),
             // A sideband's call already paid the session fee: one call, one fee.
             accepted: live.accepted
                 && each!(unit, |u| u.owes_session_fee())
@@ -1947,16 +2533,29 @@ impl Plane for Streaming {
             State::Live(live) => (live.door, &live.locked),
             State::Call(call) => (Door::Sdp, &call.locked),
             State::Mint(mint) => (Door::Mint, &mint.locked),
+            // No attempt is dialled before the member grant is answered.
+            State::CallGrant(_) => return Err(Fail::refused(refused::R_DENIED)),
         };
+        if let State::Live(live) = &s.state {
+            if live
+                .attach
+                .as_ref()
+                .is_some_and(|attachment| !attachment.origin.matches(target))
+            {
+                decline(out, "the member did not place this realtime call")?;
+                return Ok(());
+            }
+        }
         // An unstated dialect establishes no transcription capability. Both supported
         // dialects supply output transcripts: OpenAI intrinsically, Gemini by the forced
         // setup setting. A provider unable to honor that setup must refuse the session.
         if session_lock.output_transcription && !crate::dialect::speaks(door, target.dialect.get())
         {
-            return Err(Fail::refused_because(
-                refused::R_UNSUPPORTED,
+            decline(
+                out,
                 "the gated voice session requires a far end with output transcription",
-            ));
+            )?;
+            return Ok(());
         }
         // The output gate screens the far end's frames in the caller's own dialect, so a gated
         // session is never bridged to a far end of another dialect.
@@ -1982,6 +2581,7 @@ impl Plane for Streaming {
             ));
         }
         match &mut s.state {
+            State::CallGrant(_) => Err(Fail::refused(refused::R_DENIED)),
             State::Live(live) => {
                 let far = crate::dialect::far_door(live.door, target.dialect.get());
                 live.far = far;
@@ -1990,7 +2590,17 @@ impl Plane for Streaming {
                 if far != live.door {
                     crate::dialect::project_lock(&mut lock, far)?;
                 }
-                live.unit = Some(Unit::for_provider(live.door, far, lock, self.cfg.bridge));
+                // The caller socket survives a provider retry. Drop just that provider's partial message.
+                live.messages.replace_provider();
+                let mut unit = Unit::for_provider(live.door, far, lock, self.cfg.bridge);
+                if let Some(input) = live
+                    .attach
+                    .as_ref()
+                    .and_then(|attachment| attachment.negotiated_input.as_ref())
+                {
+                    unit.follow_call_input(input);
+                }
+                live.unit = Some(unit);
                 // Each attempt screens its own far end's output: a translated unit hands the
                 // gate frames already in the caller's dialect, any other its far end's own.
                 if live.locked.output_transcription {
@@ -2003,7 +2613,15 @@ impl Plane for Streaming {
                 live.accepted = false;
                 live.refused_attempt = false;
                 let model = live.locked.model.as_deref();
-                let path = dial_target(target.base_path.get(), far, model, live.attach.as_deref());
+                let path = dial_target(
+                    target.base_path.get(),
+                    static_path(target),
+                    far,
+                    model,
+                    live.attach
+                        .as_ref()
+                        .map(|attachment| attachment.call_id.as_str()),
+                );
                 out.put_pod(
                     t::UP_CARRIER,
                     &p::UpCarrier {
@@ -2019,22 +2637,23 @@ impl Plane for Streaming {
                 Ok(())
             }
             State::Call(call) => {
-                if call.pending_offer.is_some() || call.ended {
+                if call.ended {
                     return Err(internal());
                 }
                 if let Some(grant) = &call.grant {
-                    if grant.expires_at <= h.now_s()
-                        || grant.target.provider != target.provider.get()
-                        || grant.target.upstream != target.upstream.get()
-                        || grant.target.base_path != target.base_path.get()
-                    {
+                    if grant.expires_at <= h.now_s() || !grant.target.matches(target) {
                         return Err(Fail::refused_because(
                             refused::R_EXPIRED,
                             reply::TICKET_UNREAD_TEXT,
                         ));
                     }
                 }
-                call.base_path = crate::cold::owned(target.base_path.get());
+                // A member can fail partway through placement before the browser sees any reply.
+                call.messages.replace_provider();
+                call.remote.clear();
+                call.status = 0;
+                call.provider_call = None;
+                call.origin = Some(reply::MintTarget::from_attempt(target));
                 // Exchange 0 is the RTC leg busbar dials, mirroring the browser's accepted leg.
                 out.put_pod(
                     t::UP_CARRIER,
@@ -2047,14 +2666,20 @@ impl Plane for Streaming {
                 Ok(())
             }
             State::Mint(m) => {
+                // A broken response body can advance the host walk without a final
+                // piece. A successful head already means the POST may have minted.
+                if m.stage == MintStage::Upstream && (200..300).contains(&m.status) {
+                    m.remote = Vec::new();
+                    m.stage = MintStage::FailedProvider("provider mint response was interrupted");
+                }
+                if matches!(m.stage, MintStage::FailedProvider(_)) {
+                    decline(out, "the provider mint was already attempted")?;
+                    return Ok(());
+                }
                 if m.stage != MintStage::Upstream {
                     return Err(internal());
                 }
-                m.target = Some(reply::MintTarget {
-                    provider: crate::cold::owned(target.provider.get()),
-                    upstream: crate::cold::owned(target.upstream.get()),
-                    base_path: crate::cold::owned(target.base_path.get()),
-                });
+                m.target = Some(reply::MintTarget::from_attempt(target));
                 m.status = 0;
                 m.remote.clear();
                 out.put_pod(
@@ -2065,11 +2690,11 @@ impl Plane for Streaming {
                     },
                 )?;
                 out.put_text(gt::H_METHOD, "POST")?;
-                let path = crate::cold::words(format_args!(
-                    "{}{}",
-                    target.base_path.get().trim_end_matches('/'),
-                    Door::Mint.pattern()
-                ));
+                let path = provider_path(
+                    target.base_path.get(),
+                    static_path(target),
+                    Door::Mint.pattern(),
+                );
                 out.put_text(gt::H_PATH, &path)?;
                 out.put_pair(
                     gt::PAIR,
@@ -2095,6 +2720,55 @@ impl Plane for Streaming {
     ) -> Result<(), Fail> {
         let bytes = bytes.get();
         crate::log_bridge::within(&self.log, || match &mut s.state {
+            State::CallGrant(pending) => {
+                if flags & p::P_CLIENT_GONE != 0
+                    || (from == p::FROM_CORE && flags & (p::P_ENDING | p::P_EXHAUSTED) != 0)
+                {
+                    // The browser left (or core ended the request) before the grant: no call was
+                    // reserved, so nothing is released.
+                    if pending.take().is_some() {
+                        out.put(t::FINISH, &[])?;
+                    }
+                    return Ok(());
+                }
+                if from != p::FROM_CORE || exchange != 0 || flags & p::P_ENTITLE == 0 {
+                    return Ok(());
+                }
+                let Some(pending) = pending.take() else {
+                    return Ok(());
+                };
+                let mut records = Records::new(bytes);
+                let granted = records
+                    .next()
+                    .and_then(Result::ok)
+                    .filter(|record| record.tag == t::ENTITLE_ANS)
+                    .and_then(|record| record.pod_tail::<p::EntitleAns>().ok())
+                    .is_some_and(|(answer, tail)| {
+                        answer.check == CHECK && answer.granted == 1 && tail.is_empty()
+                    })
+                    && records.next().is_none();
+                if !granted {
+                    respond_json(
+                        out,
+                        403,
+                        &reply::refusal_render(
+                            403,
+                            refused::R_POLICY,
+                            "the caller is not granted the selected stream model",
+                        ),
+                    )?;
+                    out.put(t::FINISH, &[])?;
+                    return Ok(());
+                }
+                let PendingCall {
+                    subject,
+                    entry,
+                    locked,
+                    offer,
+                } = *pending;
+                *s = self.start_call(h, &subject, entry, locked, None, &offer, out)?;
+                Ok(())
+            }
             State::Mint(m) => Self::piece_mint(m, from, flags, bytes, h.now_s(), out),
             State::Call(call) => {
                 if from == p::FROM_CORE
@@ -2110,15 +2784,30 @@ impl Plane for Streaming {
                         reply::TICKET_UNREAD_TEXT,
                     ));
                 }
-                self.piece_call(h, call, (from, exchange), flags, bytes, out)
+                let result = self.piece_call(h, call, (from, exchange), flags, bytes, out);
+                if call.ended || result.is_err() {
+                    call.messages = DuplexMessages::default();
+                }
+                result
             }
-            State::Live(live) => self.piece_live(h, live, from, flags, bytes, out),
+            State::Live(live) => {
+                // The socket relay has only exchange zero. Other exchanges cannot contribute
+                // fragments to either direction of this WebSocket.
+                if exchange != 0 && flags & (p::P_TEXT | p::P_BINARY) != 0 {
+                    return Ok(());
+                }
+                let result = self.piece_live(h, live, from, flags, bytes, out);
+                if live.ended || result.is_err() {
+                    live.messages = DuplexMessages::default();
+                }
+                result
+            }
         })
     }
 
     fn end(&self, _h: &Host, s: Session, out: &mut Out<'_>) -> Result<(), Fail> {
-        match s.state {
-            State::Mint(_) => Ok(()),
+        tracing::dispatcher::with_default(&self.log, || match s.state {
+            State::Mint(_) | State::CallGrant(_) => Ok(()),
             // The session's last word states its totals whole, whatever core was told before.
             State::Live(mut live) => {
                 if let Some(unit) = live.unit.as_mut() {
@@ -2132,10 +2821,9 @@ impl Plane for Streaming {
             }
             State::Call(mut call) => {
                 each!(&mut call.unit, |u| u.end_session());
-                call.told = Told::default();
-                Self::call_usage(&mut call, out).map_err(Fail::from)
+                usage(out, &mut Told::default(), Self::call_totals(&call)).map_err(Fail::from)
             }
-        }
+        })
     }
 
     fn render(
@@ -2213,6 +2901,7 @@ mod root_term {
             provider: "rt".to_owned(),
             upstream: "rt-upstream".to_owned(),
             base_path: String::new(),
+            path: None,
         };
         assert!(ask_issue(
             &mut out,

@@ -3,7 +3,15 @@
 
 //! The session pump: what one live session does with each frame, in both directions, sans I/O.
 
-use crate::codec::ir::codec::peek::{Head, Lite};
+use std::borrow::Cow;
+use std::time::Duration;
+
+use std::sync::Arc;
+
+use bumpalo::Bump;
+
+use crate::calls::CallInputFormat;
+use crate::codec::ir::codec::peek::{reset_frame_arena, Head, Lite};
 use crate::codec::ir::codec::{DuplexReader, Metered, WireEvent};
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::media::AudioFormat;
@@ -13,6 +21,9 @@ use crate::splice::{splice_into, LockedKeys, Rule};
 
 /// The reason code of the error frame a session past its configured ceiling is closed with.
 pub const SESSION_CEILING_REASON: &str = "session_expired";
+
+/// Reuse ordinary updates; release larger governed rewrites after their caller has sent them.
+const MAX_RETAINED_SPLICE_BYTES: usize = 64 * 1024;
 
 /// One frame's plan, each frame kept: the tests' reading of [`SessionPump::client_frame`] and
 /// [`SessionPump::server_frame`].
@@ -25,9 +36,9 @@ pub struct Outbound {
     pub downlink: Vec<WireEvent>,
 }
 
-/// Where a closed turn goes: its usage and its counters.
+/// Receives settled counter increments and provider usage adjustments.
 pub trait TurnSink {
-    /// One turn closed.
+    /// Apply these counters and any reported usage. A late report can arrive after its turn.
     fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters);
 }
 
@@ -35,26 +46,39 @@ pub trait TurnSink {
 #[derive(Debug)]
 pub struct SessionPump<C> {
     codec: C,
+    /// A sideband mirrors an existing call: its session settings are read-only and the call
+    /// meters its own provider events. Audio the sideband injects is metered here.
+    pub(crate) mirrored: bool,
     /// Authored control frames are written here and frozen without an intermediate Vec copy.
     authored: bytes::BytesMut,
     turn: TurnCounters,
     /// The open turn's last usage report, where the dialect's report does not close its turn
     /// ([`DuplexReader::REPORT_ENDS_TURN`]): a later report replaces it, and the turn's end settles it.
     report: Option<IrDuplexUsage>,
-    /// The far end ended a turn before it reported the turn's usage: the next report is that
-    /// turn's, and settles as it comes.
+    /// The last boundary had no usage. A standalone report can settle that turn's tokens.
+    /// A report attached to another boundary belongs to the turn ending there.
     report_owed: bool,
+    /// Fallback for tool activity in the current turn, and in the immediately previous
+    /// turn while it can still receive an authoritative standalone usage report.
+    tool_estimate: Option<IrDuplexUsage>,
+    owed_estimate: Option<IrDuplexUsage>,
     /// The locked `session` config: its keys are spliced over a caller's own.
     locked_config: Option<SessionConfig>,
     /// The format uplink audio is counted in when a frame's wire states none: the locked config's
     /// input format, else the one the caller's session update states, else PCM16.
     audio_in: AudioFormat,
+    /// Shared only by a negotiable SDP call and the sidebands following its provider events.
+    pub(crate) negotiated_input: Option<Arc<CallInputFormat>>,
+    /// The initial configuration has been relayed by the session unit.
+    pub(crate) locked_told: bool,
     /// The governed splice of the object that configures the session, built once at the lock.
     configure: Option<Rule>,
     /// The governed splice of the object that asks for one response, built once at the lock.
     response: Option<Rule>,
     /// The two buffers a caller frame's splices are written into, in turn, reused frame to frame.
     spliced: [Vec<u8>; 2],
+    /// Empty between frames. Ordinary appends reuse its backing chunk.
+    caller_arena: Bump,
     /// What the far end's frame says that the session meters, reused frame to frame.
     metered: Vec<Metered>,
     /// Whether the session already said, once, that it refused a caller's audio it cannot meter.
@@ -82,25 +106,40 @@ where
         };
         SessionPump {
             codec,
+            mirrored: false,
+            locked_told: false,
             authored: bytes::BytesMut::new(),
             configure,
             response,
             spliced: [Vec::new(), Vec::new()],
+            caller_arena: Bump::new(),
             metered: Vec::new(),
             turn: TurnCounters::default(),
             report: None,
             report_owed: false,
+            tool_estimate: None,
+            owed_estimate: None,
             locked_config,
             audio_in,
+            negotiated_input: None,
             told_unmeterable: false,
             told_dropped: false,
         }
     }
 
+    pub(crate) fn follow_call_input(&mut self, input: &Arc<CallInputFormat>) {
+        self.audio_in = input.current();
+        self.negotiated_input = Some(Arc::clone(input));
+    }
+
     /// The error frame a session past its `ceiling_secs` ceiling is told before it closes, in
     /// its dialect; `None` when the dialect has no place to say so.
     pub fn ceiling_error(&mut self, ceiling_secs: u64) -> Option<WireEvent> {
-        self.end_error(None, SESSION_CEILING_REASON, ceiling_secs)
+        self.end_error(
+            None,
+            SESSION_CEILING_REASON,
+            Duration::from_secs(ceiling_secs),
+        )
     }
 
     /// Render a control frame using the ingress door, independently of the metered far end.
@@ -108,13 +147,13 @@ where
         &mut self,
         door: Option<crate::door::Door>,
         code: &str,
-        seconds: u64,
+        window: Duration,
     ) -> Option<WireEvent> {
         match door {
-            Some(door) => crate::dialect::ending_frame(door, code, seconds, &mut self.authored),
+            Some(door) => crate::dialect::ending_frame(door, code, window, &mut self.authored),
             None => self
                 .codec
-                .ceiling_frame_into(code, seconds, &mut self.authored),
+                .ceiling_frame_into(code, window, &mut self.authored),
         }
         .map(WireEvent)
     }
@@ -142,72 +181,149 @@ where
     /// lock's configure rule governs (`session.update`'s `session`, Gemini's `setup`), so, relayed,
     /// it carries the locked session spliced over it.
     pub fn configures(&self, frame: &[u8]) -> bool {
-        self.configure
-            .as_ref()
-            .is_some_and(|rule| crate::splice::holds_object(frame, rule.at))
+        let Some(rule) = &self.configure else {
+            return false;
+        };
+        let arena = bumpalo::Bump::new();
+        Lite::read_in(frame, &arena).is_some_and(|read| {
+            matches!(read.only(rule.at), Ok(Some(member @ Lite::Obj(_))) if member.as_number().is_none())
+                && Self::configure_kind(&read)
+        })
+    }
+
+    fn configure_kind(event: &Lite<'_>) -> bool {
+        C::CONFIGURE_TYPE.is_none_or(
+            |kind| matches!(event.only("type"), Ok(Some(Lite::Str(ty))) if ty.as_ref() == kind),
+        )
     }
 
     /// A frame from the far end whose head the caller already read as `head` (`None`: it is not
     /// a JSON object), what it meters settled into `sink`: the frame's one head read, shared with
     /// whatever envelope it is relayed in. The frame itself, when it is not empty, is relayed to
-    /// the caller unchanged: the caller of this writes it in that envelope. Answers whether the
-    /// far end reported usage the reader could not read (the turn bills the plane's floor).
-    pub fn server_frame(
-        &mut self,
-        head: Option<&Head<'_>>,
-        frame: &[u8],
-        sink: &mut dyn TurnSink,
-    ) -> bool {
+    /// the caller unchanged: the caller of this writes it in that envelope.
+    pub fn server_frame(&mut self, head: Option<&Head<'_>>, frame: &[u8], sink: &mut dyn TurnSink) {
         if frame.is_empty() {
-            return false;
+            return;
         }
-        let mut unreadable = false;
-        let mut metered = std::mem::take(&mut self.metered);
-        metered.clear();
-        self.codec.meter_head(head, frame, &mut metered);
-        for m in metered.drain(..) {
-            match m {
-                Metered::Usage(u) => {
-                    unreadable |= u.floor;
-                    // A report that follows the end it belongs to (`report_owed`) is that turn's.
-                    if C::REPORT_ENDS_TURN || std::mem::take(&mut self.report_owed) {
-                        sink.turn_closed(Some(&u), self.turn.close());
-                    } else {
-                        self.report = Some(u);
-                    }
+        if let (Some(input), Some("session.created" | "session.updated")) =
+            (&self.negotiated_input, head.and_then(|head| head.ty))
+        {
+            // Only the primary consumes provider frames here. Reject ambiguous session
+            // envelopes before using the same format decoder as the uplink.
+            let arena = bumpalo::Bump::new();
+            let valid = Lite::read_in(frame, &arena).is_some_and(|event| {
+                event.only("type").is_ok()
+                    && matches!(event.only("session"), Ok(Some(Lite::Obj(_))))
+            });
+            if valid {
+                if let Ok(Some(format)) = self.codec.uplink_format(frame) {
+                    input.observe(format);
                 }
-                Metered::TurnEnd => match self.report.take() {
-                    Some(u) => sink.turn_closed(Some(&u), self.turn.close()),
-                    None => self.report_owed = true,
-                },
-                Metered::ToolOpen => self.turn.open_tool_call(),
             }
         }
-        self.metered = metered;
-        unreadable
+        self.metered.clear();
+        self.codec
+            .meter_head_in(head, frame, &mut self.metered, &self.caller_arena);
+        reset_frame_arena(&mut self.caller_arena);
+        let mut report = None;
+        let mut ends_turn = false;
+        for fact in self.metered.drain(..) {
+            match fact {
+                Metered::Usage(usage) => report = Some(usage),
+                Metered::ToolEstimate(estimate) => {
+                    // A tool-only event has no report to attribute to a preceding turn.
+                    self.tool_estimate.get_or_insert(estimate);
+                }
+                Metered::TurnEnd => ends_turn = true,
+                Metered::ToolOpens(count) => self.turn.open_tool_calls(count),
+            }
+        }
+        if ends_turn || (C::REPORT_ENDS_TURN && report.is_some()) {
+            // A report on the closing frame supersedes any earlier report for this turn.
+            let final_report = report.or(self.report.take());
+            if let Some(estimate) = self.owed_estimate.take() {
+                sink.turn_closed(Some(&estimate), TurnCounters::default());
+            }
+            self.report_owed = final_report.is_none();
+            self.owed_estimate = self.tool_estimate.take().filter(|_| self.report_owed);
+            let counters = self.turn.close();
+            if final_report.is_some() || !counters.is_empty() {
+                sink.turn_closed(final_report.as_ref(), counters);
+            }
+        } else if let Some(usage) = report {
+            if std::mem::take(&mut self.report_owed) {
+                // The preceding boundary already settled its counters. This turn stays open.
+                self.owed_estimate = None;
+                sink.turn_closed(Some(&usage), TurnCounters::default());
+            } else {
+                self.report = Some(usage);
+            }
+        }
     }
 
     /// A FRAME FROM THE CALLER: what the far end is sent for it. `None`: it is not relayed;
     /// `Some(None)`: the frame itself, as it came; `Some(Some(edited))`: its governed splice,
     /// written into the pump's reused buffer.
-    pub fn client_frame(&mut self, frame: &[u8]) -> Option<Option<&[u8]>> {
+    pub fn client_frame(&mut self, frame: &[u8]) -> Option<Option<Cow<'_, [u8]>>> {
+        let mut arena = std::mem::take(&mut self.caller_arena);
+        let last = self.prepare_client_frame(frame, &arena);
+        // Reset releases all but the current chunk. Return that chunk only if it fits,
+        // including when parsing or admission refused the frame.
+        reset_frame_arena(&mut arena);
+        self.caller_arena = arena;
+        let edited = last.flatten().filter(|&i| self.spliced[i] != frame);
+        for (i, buffer) in self.spliced.iter_mut().enumerate() {
+            if Some(i) != edited && buffer.capacity() > MAX_RETAINED_SPLICE_BYTES {
+                *buffer = Vec::new();
+            }
+        }
+        last?;
+        Some(edited.map(|i| {
+            let buffer = &mut self.spliced[i];
+            if buffer.capacity() > MAX_RETAINED_SPLICE_BYTES {
+                Cow::Owned(std::mem::take(buffer))
+            } else {
+                Cow::Borrowed(buffer.as_slice())
+            }
+        }))
+    }
+
+    /// Admit the frame and return the buffer index of its last splice, if any.
+    fn prepare_client_frame(&mut self, frame: &[u8], arena: &Bump) -> Option<Option<usize>> {
         let mut switch = None;
 
         // A frame the meter cannot read (not JSON, or more values than it reads) is never
         // relayed: whatever audio it carries could not be counted.
-        let arena = bumpalo::Bump::new();
-        let Some(read) = Lite::read_in(frame, &arena) else {
+        let Some(read) = Lite::read_in(frame, arena) else {
             self.dropped("it is not a JSON frame the meter reads");
             return None;
         };
+        if self.locked_told && C::INITIAL_ONLY_CONFIG.is_some_and(|field| read.get(field).is_some())
+        {
+            self.dropped("the provider accepts this configuration only as its first client frame");
+            return None;
+        }
+        if self.mirrored {
+            match read.only("type") {
+                Ok(Some(Lite::Str(ty))) if ty.as_ref() == "session.update" => {
+                    self.dropped("a sideband cannot change the call's session settings");
+                    return None;
+                }
+                Err(_) => {
+                    self.dropped("the sideband event type is ambiguous");
+                    return None;
+                }
+                _ => {}
+            }
+        }
         let plain =
             Lite::keys(&read).is_some_and(|mut keys| !keys.any(|k| C::GOVERNED.contains(&k)));
+        let locked_format = self
+            .locked_config
+            .as_ref()
+            .and_then(|c| c.input_audio_format);
         if !plain {
-            let locked_format = self
-                .locked_config
-                .as_ref()
-                .and_then(|c| c.input_audio_format);
-            let Ok(named) = self.codec.uplink_format(frame) else {
+            let Ok(named) = self.codec.uplink_format_in(frame, &read) else {
                 self.dropped("it names an uplink audio format the plane cannot meter");
                 return None;
             };
@@ -216,10 +332,18 @@ where
                     self.dropped("it names an uplink audio format other than the locked one");
                     return None;
                 }
-                (None, Some(named)) => switch = Some(named),
+                (None, Some(named)) if !self.mirrored => {
+                    if C::CONFIGURE_TYPE.is_some() && read.only("type").is_err() {
+                        self.dropped("a format update has an ambiguous event type");
+                        return None;
+                    }
+                    if Self::configure_kind(&read) {
+                        switch = Some(named);
+                    }
+                }
                 _ => {}
             }
-            if self.locked_config.is_some() && self.codec.authors_instructions(frame) {
+            if self.locked_config.is_some() && self.codec.authors_instructions_in(frame, &read) {
                 self.dropped("it authors an instruction the locked session holds");
                 return None;
             }
@@ -233,6 +357,12 @@ where
             let mut unread = false;
             let [first, second] = &mut self.spliced;
             for rule in self.configure.iter().chain(self.response.iter()) {
+                // A rule edits only the inside of its named top-level object. Other
+                // rules therefore cannot introduce its key. A present key, including
+                // a duplicate, still goes through the ordinary raw splice.
+                if matches!(read, Lite::Obj(_)) && read.get(rule.at).is_none() {
+                    continue;
+                }
                 let (from, into): (&[u8], &mut Vec<u8>) = match last {
                     None => (frame, &mut *first),
                     Some(0) => (&first[..], &mut *second),
@@ -256,11 +386,21 @@ where
 
         // One read of the frame's audio: counted only once all of it is known to be countable.
         let mut counted = self.turn;
-        let audio_in = switch.unwrap_or(self.audio_in);
+        let audio_in = if self.mirrored {
+            self.negotiated_input
+                .as_ref()
+                .map_or(self.audio_in, |input| input.current())
+        } else {
+            switch.unwrap_or(self.audio_in)
+        };
+        let mut format_mismatch = false;
         if self
             .codec
             .uplink_audio(&read, &mut |format, len| {
-                counted.admit_audio(format.unwrap_or(audio_in), len)
+                format_mismatch |= format
+                    .zip(locked_format)
+                    .is_some_and(|(stated, locked)| stated != locked);
+                counted.admit_audio(format.unwrap_or(audio_in), len);
             })
             .is_err()
         {
@@ -274,14 +414,15 @@ where
             return None;
         }
 
+        if format_mismatch {
+            self.dropped("its audio uses a format other than the locked input format");
+            return None;
+        }
         if let Some(named) = switch {
             self.audio_in = named;
         }
         self.turn = counted;
-        Some(
-            last.map(|i| &self.spliced[i][..])
-                .filter(|bytes| **bytes != *frame),
-        )
+        Some(last)
     }
 
     /// Bill the carrier's admitted bytes in the negotiated source format.
@@ -295,7 +436,7 @@ where
         let input = frame.0.clone();
         let mut out = Outbound::default();
         self.server_frame(
-            Head::read_naming(&frame.0, C::METERED_MEMBERS).as_ref(),
+            C::provider_head(&frame.0, &bumpalo::Bump::new()).as_ref(),
             &frame.0,
             sink,
         );
@@ -316,7 +457,7 @@ where
             Some(None) => out.upstream.push(frame),
             Some(Some(edited)) => out
                 .upstream
-                .push(WireEvent(bytes::Bytes::copy_from_slice(edited))),
+                .push(WireEvent(bytes::Bytes::copy_from_slice(&edited))),
         }
         crate::tests::session_recording::pump_step("caller", &input, &out, self.turn);
         out
@@ -350,7 +491,10 @@ where
     /// once.
     pub fn settle_open_turn(&mut self, sink: &mut dyn TurnSink) {
         self.report_owed = false;
-        let report = self.report.take();
+        if let Some(estimate) = self.owed_estimate.take() {
+            sink.turn_closed(Some(&estimate), TurnCounters::default());
+        }
+        let report = self.report.take().or(self.tool_estimate.take());
         if self.turn.is_empty() && report.is_none() {
             return;
         }
