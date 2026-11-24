@@ -335,24 +335,21 @@ pub fn locked_by(record: &[u8]) -> Result<SessionConfig, &'static str> {
         .map_err(|_| "the ticket's record is not a session config")
 }
 
-/// The `setup` members a session locked to `cfg` states, as the governed splice puts them over a caller setup.
-#[must_use]
-pub(crate) fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, serde_json::Value> {
-    use serde_json::Value;
-    match setup_from_session_config(cfg) {
-        Value::Object(mut m) => match m.remove(GEMINI_SETUP) {
-            Some(Value::Object(setup)) => setup,
-            _ => serde_json::Map::new(),
-        },
-        _ => serde_json::Map::new(),
-    }
-}
-
 /// The Gemini Live message member the locked setup is told in.
 const GEMINI_SETUP: &str = "setup";
 
-/// THE `setup` FRAME a session locked to `cfg` is told, with the locked session's members in Gemini's wire shape.
+/// The Gemini Live setup frame carrying the locked session.
 pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> serde_json::Value {
+    let mut frame = serde_json::Map::new();
+    frame.insert(
+        GEMINI_SETUP.into(),
+        serde_json::Value::Object(setup_locked(cfg)),
+    );
+    serde_json::Value::Object(frame)
+}
+
+/// The setup members used both for the locked frame and the governed splice.
+fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, serde_json::Value> {
     use serde_json::{json, Value};
     let mut setup = serde_json::Map::new();
     if let Some(model) = &cfg.model {
@@ -361,14 +358,14 @@ pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> serde_json::Valu
         } else {
             format!("models/{model}")
         };
-        setup.insert("model".into(), json!(model));
+        setup.insert("model".into(), Value::String(model));
     }
     let mut gc = serde_json::Map::new();
     if !cfg.modalities.is_empty() {
         let mods: Vec<Value> = cfg
             .modalities
             .iter()
-            .map(|m| json!(m.to_ascii_uppercase()))
+            .map(|m| Value::String(m.to_ascii_uppercase()))
             .collect();
         gc.insert("responseModalities".into(), Value::Array(mods));
     }
@@ -379,10 +376,10 @@ pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> serde_json::Valu
         );
     }
     if let Some(MaxOutputTokens::Limit(n)) = cfg.max_output_tokens {
-        gc.insert("maxOutputTokens".into(), json!(n));
+        gc.insert(MAX_OUTPUT_TOKENS_LIVE.into(), json!(n));
     }
     if !gc.is_empty() {
-        setup.insert("generationConfig".into(), Value::Object(gc));
+        setup.insert(GENERATION_CONFIG.into(), Value::Object(gc));
     }
     if let Some(instr) = &cfg.instructions {
         setup.insert(
@@ -442,7 +439,7 @@ pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> serde_json::Valu
             );
         }
     }
-    json!({ GEMINI_SETUP: Value::Object(setup) })
+    setup
 }
 
 impl AudioFormat {
@@ -774,14 +771,10 @@ pub(crate) fn realtime_locked_frame_into(
 ) -> Option<()> {
     let mut session = locked.ga_session();
     session.remove("model");
-    serde_json::to_writer(
-        out,
-        &serde_json::json!({
-            "type": "session.update",
-            "session": serde_json::Value::Object(session),
-        }),
-    )
-    .ok()
+    let mut frame = serde_json::Map::new();
+    frame.insert("type".into(), serde_json::Value::from("session.update"));
+    frame.insert("session".into(), serde_json::Value::Object(session));
+    serde_json::to_writer(out, &frame).ok()
 }
 
 /// Gemini Live's `setup` rule, locked to `locked`.
@@ -798,7 +791,7 @@ pub(crate) fn gemini_configure_rule(locked: &SessionConfig) -> Rule {
         set.remove(GENERATION_CONFIG);
     }
     RuleSpec {
-        at: "setup",
+        at: GEMINI_SETUP,
         cut: LIVE_CUT.to_vec(),
         cut_under: Vec::new(),
         set,

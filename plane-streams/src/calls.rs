@@ -20,7 +20,7 @@ pub const MAX_CALLS_PER_SUBJECT: usize = MAX_BROKERED_CALLS / 64;
 
 /// The longest an OpenAI Realtime call lives, in milliseconds: OpenAI's published limit, "The
 /// maximum duration of a Realtime session is 60 minutes."
-pub const REALTIME_CALL_MAX_MS: u64 = 60 * 60 * 1000;
+pub const REALTIME_CALL_MAX_MS: u64 = crate::config::SESSION_CEILING_SECS as u64 * 1000;
 
 /// One brokered call's row.
 struct Row {
