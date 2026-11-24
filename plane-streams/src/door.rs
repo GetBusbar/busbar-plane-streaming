@@ -98,6 +98,13 @@ impl Door {
         }
     }
 
+    /// Whether the door's units ask core to issue a credential (`I_ISSUE_FOR_RESOURCE`, stated as
+    /// `D_ROUTE_ISSUES`): the mint door alone. Core refuses an issue on any other door.
+    #[must_use]
+    pub const fn issues(self) -> bool {
+        matches!(self, Door::Mint)
+    }
+
     /// The door's caller class (`D_ROUTE_CALLER`): who the route admits, never how core verifies
     /// them. The telephony door's caller is a signed sender: the carrier signs each request, and the
     /// route is not served until core config binds it to the auth instances that verify it
