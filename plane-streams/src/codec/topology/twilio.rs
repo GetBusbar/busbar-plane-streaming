@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::media::{base64_decode, base64_encode};
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::codec::ir::codec::peek::{base64_len, Head, Lite};
+use crate::codec::ir::codec::peek::{base64_shape, reset_frame_arena, Head, Lite};
 use crate::codec::ir::codec::{openai_wire::INPUT_AUDIO_APPEND, WireEvent};
 use crate::codec::ir::media::AudioFormat;
 use crate::playback::{Cut, Mark, Playback, PlaybackLimit};
@@ -464,6 +464,7 @@ impl fmt::Display for FormatRefusal<'_> {
 /// unchanged and only the envelope is rewritten.
 #[derive(Debug, Default)]
 pub struct TwilioBridge {
+    arena: bumpalo::Bump,
     drops: crate::ir::seam::Drops,
     stream_sid: Option<String>,
     /// The call's envelope pieces, written once at the admitted `start`.
@@ -522,8 +523,15 @@ impl TwilioBridge {
 
     /// Read one caller frame. A start with no stream id, or in another media format, is refused; so is malformed media.
     pub fn read_caller(&mut self, frame: &[u8]) -> CallerStep {
-        let arena = bumpalo::Bump::new();
-        let Some(top) = Lite::read_in(frame, &arena) else {
+        let mut arena = std::mem::take(&mut self.arena);
+        let step = self.read_caller_in(frame, &arena);
+        reset_frame_arena(&mut arena);
+        self.arena = arena;
+        step
+    }
+
+    fn read_caller_in(&mut self, frame: &[u8], arena: &bumpalo::Bump) -> CallerStep {
+        let Some(top) = Lite::read_in(frame, arena) else {
             return refused(&TwilioError::Malformed);
         };
         match read_event(&top) {
@@ -557,13 +565,13 @@ impl TwilioBridge {
                 payload,
             }) => {
                 // The payload is counted, never decoded: it is relayed as the carrier wrote it.
-                let Some(audio_len) = base64_len(payload) else {
+                let Some(shape) = base64_shape(payload) else {
                     return refused(&TwilioError::BadPayload);
                 };
                 // A JSON-decoded payload may contain literal control characters (a
                 // source \n that base64_len skips as whitespace). Embedding them in
                 // the append frame below produces invalid JSON, so reject them.
-                if payload.bytes().any(|b| b < 0x20) {
+                if shape.has_control {
                     return refused(&TwilioError::BadPayload);
                 }
                 if stream_sid.is_empty() || self.stream_sid.as_deref() != Some(stream_sid) {
@@ -571,7 +579,7 @@ impl TwilioBridge {
                 }
                 CallerStep::Append {
                     frame: WireEvent(self.append(payload)),
-                    audio_len,
+                    audio_len: shape.decoded_len,
                 }
             }
             Ok(Event::Stop { stream_sid }) => match self.stream_sid.as_deref().zip(stream_sid) {
@@ -736,22 +744,36 @@ impl TwilioBridge {
         playback: &mut Playback,
         to: &mut dyn Carry,
     ) -> Result<(), PlaybackLimit> {
+        let mut arena = std::mem::take(&mut self.arena);
+        let result = self.relay_audio_in(frame, playback, to, &arena);
+        reset_frame_arena(&mut arena);
+        self.arena = arena;
+        result
+    }
+
+    fn relay_audio_in(
+        &mut self,
+        frame: &[u8],
+        playback: &mut Playback,
+        to: &mut dyn Carry,
+        arena: &bumpalo::Bump,
+    ) -> Result<(), PlaybackLimit> {
         let Some(envelope) = self.envelope.as_ref() else {
             return Ok(());
         };
         // The frame is read whole (as `Lite::read` reads it), for its `delta` and `item_id`.
-        let arena = bumpalo::Bump::new();
-        let top = Lite::read_in(frame, &arena);
+        let top = Lite::read_in(frame, arena);
         let parsed = top.as_ref().and_then(|top| {
             let audio = text(top, "delta")?;
-            Some((top, audio, base64_len(audio)?))
+            Some((top, audio, base64_shape(audio)?))
         });
-        let Some((top, audio, len)) = parsed else {
+        let Some((top, audio, shape)) = parsed else {
             if !std::mem::replace(&mut self.told_unreadable, true) {
                 tracing::warn!("the carrier hears a gap because the model audio delta could not be read as base64");
             }
             return Ok(());
         };
+        let len = shape.decoded_len;
         let mark = match text(top, "item_id") {
             Some(item_id) => match playback.relay(item_id, len, truncatable_content(top))? {
                 Some(mark) => Some(mark),
@@ -771,7 +793,7 @@ impl TwilioBridge {
         self.out.put_slice(sid);
         self.out.put_slice(MEDIA_PAYLOAD);
         // The base64 reader accepts folded data. The carrier payload is plain base64.
-        if audio.bytes().any(|b| b.is_ascii_whitespace()) {
+        if shape.has_whitespace {
             for digit in audio.bytes().filter(|b| !b.is_ascii_whitespace()) {
                 self.out.put_u8(digit);
             }
