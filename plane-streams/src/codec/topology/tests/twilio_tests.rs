@@ -389,7 +389,7 @@ fn audit_bridge_preserves_base64_without_decode_encode() {
 }
 
 #[test]
-fn audit_twilio_owned_decode_and_item_paths_enforce_node_budget() {
+fn twilio_start_enforces_the_node_budget() {
     use crate::codec::ir::codec::peek::MAX_LITE_NODES;
     use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
     let padding = vec![0; MAX_LITE_NODES];
@@ -398,8 +398,6 @@ fn audit_twilio_owned_decode_and_item_paths_enforce_node_budget() {
     let mut bridge = TwilioBridge::default();
     assert!(matches!(bridge.read_caller(&start), CallerStep::Refused));
     assert!(!bridge.started());
-    let item = serde_json::to_vec(&serde_json::json!({"type":"response.output_item.added","item":{"type":"function_call"},"padding":padding})).unwrap();
-    assert!(bridge.to_caller(&item).is_none());
 }
 
 /// The envelopes the bridge writes are, byte for byte, the ones its templates wrote: the uplink

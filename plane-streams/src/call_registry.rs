@@ -3,6 +3,7 @@
 
 //! Share live SDP calls across overlapping opens of one configured instance in this image.
 
+use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use busbar_plugin_abi::host::{level, Host, HostExt};
@@ -32,17 +33,25 @@ async fn namespace_marker(host: &Host) -> Option<Marker> {
         return Some(marker);
     }
     let candidate = host.random::<32>().ok().filter(|m| *m != [0; 32])?;
-    match record(Record::Claim {
+    let outcome = record(Record::Claim {
         key: MARKER_KEY,
         value: &candidate,
         ttl_s: 0,
     })
     .await
-    .ok()?
-    {
+    .ok()?;
+    claimed_marker(outcome, candidate, read_marker()).await
+}
+
+async fn claimed_marker(
+    outcome: RecordOut,
+    candidate: Marker,
+    reread: impl Future<Output = Result<Option<Marker>, ()>>,
+) -> Option<Marker> {
+    match outcome {
         RecordOut::Won(true) => Some(candidate),
         // Another open claimed this namespace first. Its marker establishes the shared identity.
-        RecordOut::Won(false) => read_marker().await.ok().flatten(),
+        RecordOut::Won(false) => reread.await.ok().flatten(),
         _ => None,
     }
 }
@@ -129,6 +138,27 @@ mod tests {
             attached.negotiated_input.as_ref().unwrap().current(),
             AudioFormat::G711Alaw
         );
+    }
+
+    #[test]
+    fn losing_the_first_claim_joins_the_winning_registry() {
+        use std::task::{Context, Poll, Waker};
+
+        let deployment = [7; 16];
+        let winner = [8; 32];
+        let existing = shared(deployment, winner);
+        let losing = claimed_marker(
+            RecordOut::Won(false),
+            [9; 32],
+            std::future::ready(Ok(Some(winner))),
+        );
+        let Poll::Ready(Some(marker)) = std::pin::pin!(losing)
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("a lost claim must use the winner's stored marker");
+        };
+        assert!(Arc::ptr_eq(&existing, &shared(deployment, marker)));
     }
 
     #[test]
