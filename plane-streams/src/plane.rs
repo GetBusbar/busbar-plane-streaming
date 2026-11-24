@@ -1268,8 +1268,17 @@ impl Open for Streaming {
             d.item(t::D_USAGE_CLASS, &body);
         }
         d.item(t::D_UNIT_SUM, &tokens_sum_item());
+        for name in HEAD_READ {
+            p::head_read(d, name);
+        }
     }
 }
+
+/// The client head fields this plane reads (D_HEAD_READ): none. No door reads a request head field: a media
+/// session is opened from the body and the route, the signature of a telephony door is verified by core's
+/// binding, and the plane writes its own upstream head (`content-type`, the credential core seals). A plane
+/// that states none is lent no client head field (fail closed), which is exactly what this plane needs.
+pub const HEAD_READ: &[&str] = &[];
 
 /// The body of the plane's `D_SESSION_CEILING_S` item: [`crate::config::SESSION_CEILING_SECS`] as
 /// one little-endian `u64`.
