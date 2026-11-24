@@ -14,8 +14,8 @@ Busbar's core authenticates, admits, meters, prices, audits and runs every socke
 operator's reference: what `streams:` gets you, its grammar, the doors it mounts, how a session is
 metered, and what the deployment must compose around it.
 
-Cross-references: [Circuit breaker](/docs/circuit-breaker/) · [Configuration](/docs/configuration/) ·
-[Observability](/docs/observability/) · [Hooks](/docs/hooks/) · [Operations](/docs/operations/).
+Cross-references: [Circuit breaker](https://github.com/GetBusbar/busbar/blob/main/docs/circuit-breaker.md) · [Configuration](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md) ·
+[Observability](https://github.com/GetBusbar/busbar/blob/main/docs/observability.md) · [Hooks](https://github.com/GetBusbar/busbar/blob/main/docs/hooks.md) · [Operations](https://github.com/GetBusbar/busbar/blob/main/docs/operations.md).
 
 ---
 
@@ -352,7 +352,7 @@ The plane's front door counts on the shared per-plane request family
 (`busbar_plane_requests_total` / `busbar_plane_request_duration_seconds`) with `plane="streams"`.
 The outbound provider dial counts on the shared `busbar_upstream_attempts_total` /
 `busbar_upstream_failures_total` families and runs under the same circuit breaker as every other
-plane's egress. See [Observability](/docs/observability/) for the shared metric families.
+plane's egress. See [Observability](https://github.com/GetBusbar/busbar/blob/main/docs/observability.md) for the shared metric families.
 
 The plane declares plugin diagnostic 7113 and emits it through `Host::log_error` at info
 level after writing a session-end control frame into the host output. It is emitted once
