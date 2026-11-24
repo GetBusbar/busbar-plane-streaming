@@ -1013,8 +1013,8 @@ fn gemini_messages<'a>(
     let target = TargetIn {
         attempt: 0,
         flags: 0,
-        dialect: "gemini_live",
-        model: "gemini-live",
+        protocol: "gemini_live",
+        member: "gemini-live",
         base_path: "",
         upstream: "voice",
         provider: "{}",
@@ -1175,8 +1175,8 @@ fn gated_voice_declines_incompatible_candidates_without_aborting_the_walk() {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect,
-            model: "gemini-live",
+            protocol: dialect,
+            member: "gemini-live",
             base_path: "",
             upstream: "voice",
             provider: "{}",
@@ -1231,8 +1231,8 @@ fn a_committed_session_ends_its_output_before_finishing_a_requested_close() {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect: "openai_realtime",
-            model: "realtime",
+            protocol: "openai_realtime",
+            member: "realtime",
             base_path: "",
             upstream: "voice",
             provider: "{}",
@@ -1486,8 +1486,8 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         let target = busbar_plugin_test::TargetIn {
             attempt: 0,
             flags: 0,
-            dialect: door.provider().expect("provider dialect"),
-            model: if door == Door::Gemini {
+            protocol: door.provider().expect("provider dialect"),
+            member: if door == Door::Gemini {
                 "gemini-live"
             } else {
                 "realtime"
@@ -2389,8 +2389,8 @@ fn live_setup_must_name_the_admitted_entry_or_the_session_is_refused_before_the_
     let target = TargetIn {
         attempt: 0,
         flags: 0,
-        dialect: "gemini_live",
-        model: "wire",
+        protocol: "gemini_live",
+        member: "wire",
         base_path: "",
         upstream: "local",
         provider: "{}",
@@ -2624,8 +2624,8 @@ fn a_realtime_caller_is_bridged_to_a_live_member_through_the_event_ir() {
     let target = TargetIn {
         attempt: 0,
         flags: 0,
-        dialect: "gemini_live",
-        model: "gemini-live",
+        protocol: "gemini_live",
+        member: "gemini-live",
         base_path: "",
         upstream: "live",
         provider: "g",

@@ -48,8 +48,8 @@ fn target() -> TargetIn<'static> {
     TargetIn {
         attempt: 0,
         flags: 0,
-        dialect: "openai_realtime",
-        model: "gpt-realtime",
+        protocol: "openai_realtime",
+        member: "gpt-realtime",
         base_path: "/proxy",
         upstream: "rt-upstream",
         provider: "rt",
