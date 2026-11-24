@@ -131,6 +131,9 @@ fn the_schema_and_the_reader_agree() {
         (r#"{"bridge":{"configure_secs":0}}"#, false),
         (r#"{"bridge":{"queue":1}}"#, false),
         (r#"{"nonsense":1}"#, false),
+        // The 1.5 section `media` listener moved to core route config; the schema refuses it as the reader does.
+        (r#"{"media":{"listen":"203.0.113.5:4000"}}"#, false),
+        (r#"{"media":null}"#, false),
         (r#"{"public_url":5}"#, false),
         (r#"{"max_output_tokens":"many"}"#, false),
     ] {
