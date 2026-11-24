@@ -4,7 +4,10 @@
 //! Read once into Lite; all payloads and unknown spans borrow the frame/arena.
 
 use super::{Fact, Frame, Piece, SourceMime, UsageCount, UsageShape};
-use crate::codec::ir::codec::peek::Lite;
+use crate::codec::ir::codec::{
+    gemini::usage::{Split, UsageMetadata},
+    peek::Lite,
+};
 use crate::codec::ir::usage::{read_gemini_count, IrDuplexUsage};
 use crate::ir::event::*;
 use bumpalo::{collections::Vec as ArenaVec, Bump};
@@ -833,8 +836,7 @@ fn count(node: Node<'_>) -> Option<u64> {
     read_gemini_count(node.value)
 }
 
-// The production projection only exposes the cached scalar. A same-dialect
-// edit must also respect every cache token that the untouched native rows retain.
+// A same-dialect edit must be bounded by every count retained in the native cache rows.
 fn cache_detail_count(array: Node<'_>) -> Option<u64> {
     if !matches!(array.value, Lite::Arr(_)) {
         return None;
@@ -845,56 +847,37 @@ fn cache_detail_count(array: Node<'_>) -> Option<u64> {
     })
 }
 
-#[derive(Default)]
-struct TokenDetails {
-    audio: u64,
-    image: u64,
-    video: u64,
-    total: u64,
+fn detail_counts<'f>(array: Node<'f>, mut bind: impl FnMut(Node<'f>)) -> Option<Split> {
+    if !matches!(array.value, Lite::Arr(_)) {
+        return None;
+    }
+    let mut split = Split::default();
+    for (_, row) in array.children() {
+        if !matches!(row.value, Lite::Obj(_)) || row.value.as_number().is_some() {
+            return None;
+        }
+        let mut modality = "";
+        let mut tokens = 0;
+        for (key, node) in row.fields(["modality", "tokenCount"])? {
+            bind(node);
+            if key == "modality" {
+                modality = node.string().unwrap_or("");
+            } else {
+                tokens = count(node)?;
+            }
+        }
+        split.record(modality, tokens);
+    }
+    Some(split)
 }
 
 impl<'f> Reader<'f> {
-    fn detail_counts(&mut self, array: Node<'f>, event: usize) -> Option<TokenDetails> {
-        if !matches!(array.value, Lite::Arr(_)) {
-            return None;
-        }
-        let mut counts = TokenDetails::default();
-        for (_, row) in array.children() {
-            if !matches!(row.value, Lite::Obj(_)) || row.value.as_number().is_some() {
-                return None;
-            }
-            let mut modality = "";
-            let mut tokens = 0;
-            for (key, node) in row.fields(["modality", "tokenCount"])? {
-                match key {
-                    "modality" => modality = node.string().unwrap_or(""),
-                    _ => tokens = count(node)?,
-                }
-                self.bind(node, event, Fact::UsageSource(node.raw));
-            }
-            counts.total = counts.total.saturating_add(tokens);
-            if modality.eq_ignore_ascii_case("AUDIO") {
-                counts.audio = counts.audio.saturating_add(tokens);
-            } else if modality.eq_ignore_ascii_case("IMAGE") {
-                counts.image = counts.image.saturating_add(tokens);
-            } else if modality.eq_ignore_ascii_case("VIDEO") {
-                counts.video = counts.video.saturating_add(tokens);
-            }
-        }
-        Some(counts)
-    }
-
     fn usage(&mut self, report: Node<'f>, event: usize) -> Option<IrDuplexUsage> {
         if !matches!(report.value, Lite::Obj(_)) || report.value.as_number().is_some() {
             return None;
         }
-        let mut prompt = TokenDetails::default();
+        let mut native = UsageMetadata::default();
         let mut has_prompt_details = false;
-        let mut tool = TokenDetails::default();
-        let mut response = TokenDetails::default();
-        let (mut prompt_count, mut response_count, mut cached, mut total) =
-            (None, None, None, None);
-        let (mut tool_count, mut thoughts) = (0, 0);
         let (mut input_breakdown, mut output_breakdown) = (false, false);
         let mut scalars = ArenaVec::new_in(self.arena);
         for (key, node) in report.fields([
@@ -909,99 +892,92 @@ impl<'f> Reader<'f> {
             "responseTokensDetails",
         ])? {
             let field = match key {
-                "promptTokensDetails" => {
-                    has_prompt_details = true;
-                    input_breakdown = true;
-                    prompt = self.detail_counts(node, event)?;
-                    continue;
-                }
-                "toolUsePromptTokensDetails" => {
-                    input_breakdown = true;
-                    tool = self.detail_counts(node, event)?;
-                    continue;
-                }
-                "responseTokensDetails" => {
-                    output_breakdown = true;
-                    response = self.detail_counts(node, event)?;
+                "promptTokensDetails" | "toolUsePromptTokensDetails" | "responseTokensDetails" => {
+                    let split = detail_counts(node, |value| {
+                        self.bind(value, event, Fact::UsageSource(value.raw))
+                    })?;
+                    match key {
+                        "promptTokensDetails" => {
+                            has_prompt_details = true;
+                            input_breakdown = true;
+                            native.prompt = split;
+                        }
+                        "toolUsePromptTokensDetails" => {
+                            input_breakdown = true;
+                            native.tool = split;
+                        }
+                        _ => {
+                            output_breakdown = true;
+                            native.response = split;
+                        }
+                    }
                     continue;
                 }
                 "toolUsePromptTokenCount" => {
                     input_breakdown = true;
-                    tool_count = count(node)?;
+                    native.tool_count = count(node)?;
                     self.bind(node, event, Fact::UsageSource(node.raw));
                     continue;
                 }
                 "thoughtsTokenCount" => {
                     output_breakdown = true;
-                    thoughts = count(node)?;
+                    native.thoughts = count(node)?;
                     self.bind(node, event, Fact::UsageSource(node.raw));
                     continue;
                 }
-                "promptTokenCount" => (&mut prompt_count, UsageCount::Prompt),
-                "responseTokenCount" => (&mut response_count, UsageCount::Response),
-                "cachedContentTokenCount" => (&mut cached, UsageCount::Cached),
-                _ => (&mut total, UsageCount::Total),
+                "promptTokenCount" => (&mut native.prompt_count, UsageCount::Prompt),
+                "responseTokenCount" => (&mut native.response_count, UsageCount::Response),
+                "cachedContentTokenCount" => (&mut native.cached_count, UsageCount::Cached),
+                _ => (&mut native.total_count, UsageCount::Total),
             };
             *field.0 = Some(count(node)?);
             scalars.push((node, field.1));
         }
-        let output = response_count
-            .unwrap_or(0)
-            .max(response.total)
-            .saturating_add(thoughts);
-        let tool_tokens = tool_count.max(tool.total);
-        let input = prompt_count
-            .unwrap_or(0)
-            .max(prompt.total)
-            .saturating_add(tool_tokens)
-            .max(total.unwrap_or(0).saturating_sub(output));
-        let audio_in = prompt.audio.saturating_add(tool.audio);
-        let image_in = prompt.image.saturating_add(tool.image);
-        let video_in = prompt.video.saturating_add(tool.video);
-        let original = IrDuplexUsage {
-            audio_in,
-            image_in,
-            video_in,
-            audio_out: response.audio,
-            text_in: input
-                .saturating_sub(audio_in)
-                .saturating_sub(image_in)
-                .saturating_sub(video_in),
-            text_out: output.saturating_sub(response.audio),
-            cached: cached.unwrap_or(0),
-            floor: false,
+        let (cache_detail_count, editable_cached) = match report
+            .fields(["cacheTokensDetails"])
+            .map(|mut fields| fields.next())
+        {
+            Some(None) => (Some(0), native.cached_count.is_some()),
+            Some(Some((_, array))) => {
+                native.cache = detail_counts(array, |_| {}).unwrap_or_default();
+                (cache_detail_count(array), false)
+            }
+            None => (None, false),
         };
-        let consistent_total = total.is_none() || total == input.checked_add(output);
-        // A native prompt scalar and a total both constrain new cache counts.
-        // In a partial report, use only attributed prompt tokens; the old cache
-        // by itself supports a decrease but says nothing about room for growth.
-        let residual_prompt = total.map(|n| n.saturating_sub(output).saturating_sub(tool_tokens));
-        let reported_prompt = prompt_count.or(has_prompt_details.then_some(prompt.total));
+        let original = native.classes();
+        let input = original.text_in + original.audio_in + original.image_in + original.video_in;
+        let output = original.text_out + original.audio_out;
+        let consistent_total =
+            native.total_count.is_none() || native.total_count == input.checked_add(output);
+        // New cache counts need independent prompt evidence. A cache-only report
+        // can lower its scalar, along with the corresponding input class.
+        let residual_prompt = native.total_count.map(|n| {
+            n.saturating_sub(output)
+                .saturating_sub(native.tool_tokens())
+        });
+        let reported_prompt = native
+            .prompt_count
+            .or(has_prompt_details.then_some(native.prompt.total));
         let prompt_limit = match (reported_prompt, residual_prompt) {
             (Some(prompt), Some(residual)) => prompt.min(residual),
             (Some(limit), None) | (None, Some(limit)) => limit,
             (None, None) => original.cached,
         };
-        let (cache_detail_count, editable_cached) = match report
-            .fields(["cacheTokensDetails"])
-            .map(|mut fields| fields.next())
-        {
-            Some(None) => (Some(0), cached.is_some()),
-            Some(Some((_, array))) => (cache_detail_count(array), false),
-            None => (None, false),
-        };
         let shape = self.arena.alloc(UsageShape {
             original,
+            native,
             prompt_limit,
             cache_detail_count,
-            // With no prompt count or breakdown the native total itself carries
-            // the residual text input. A conflicting explicit prompt is ambiguous.
             editable_input: !input_breakdown
                 && consistent_total
-                && (prompt_count == Some(input) || (prompt_count.is_none() && total.is_some())),
+                && (native.prompt_count == Some(input)
+                    || (native.prompt_count.is_none() && native.total_count.is_some())),
             editable_output: !output_breakdown
                 && consistent_total
-                && response_count == Some(output),
+                && (native.response_count == Some(output)
+                    || (native.response_count.is_none()
+                        && native.prompt_count.is_some()
+                        && native.total_count.is_some())),
             editable_cached,
         });
         self.bind_open(report, event, Fact::UsageObject(shape));

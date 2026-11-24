@@ -15,6 +15,8 @@ pub mod counts {
         counter.with(|value| value.set(value.get() + 1));
     }
 }
+#[path = "../src/codec/ir/codec/gemini/usage.rs"]
+pub mod gemini_usage;
 #[path = "../src/codec/ir/media.rs"]
 pub mod media;
 #[path = "../src/codec/ir/codec/peek.rs"]
@@ -26,6 +28,9 @@ pub mod codec {
         pub use crate::{media, usage};
         pub mod codec {
             pub use crate::peek;
+            pub mod gemini {
+                pub use crate::gemini_usage as usage;
+            }
         }
     }
 }
@@ -488,6 +493,35 @@ fn gemini_total_alone_can_carry_a_replacement_residual() {
 }
 
 #[test]
+fn gemini_edits_residual_output_and_prompt_around_retained_cached_media() {
+    let source = br#"{"usageMetadata":{"promptTokenCount":100,"total_token_count":125,"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":80,"native":true}]}}"#;
+    let arena = Bump::new();
+    let mut frame = gemini_live::read::down(source, &arena).unwrap();
+    let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
+        panic!("expected usage")
+    };
+    assert_eq!(
+        (
+            original.text_in,
+            original.audio_in,
+            original.text_out,
+            original.cached
+        ),
+        (20, 80, 25, 80)
+    );
+    let mut edited = *original;
+    edited.text_in = 10;
+    edited.text_out = 14;
+    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    frame.event.origin.bytes = &[];
+    let mut output = bytes::BytesMut::new();
+    gemini_live::write::down(&frame, &mut output).unwrap();
+    assert_eq!(&output[..], br#"{"usageMetadata":{"promptTokenCount":90,"total_token_count":104,"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":80,"native":true}]}}"#);
+    let next = gemini_live::read::down(&output, &arena).unwrap();
+    assert!(matches!(next.event.kind,Down::Batch([Down::Usage(u)]) if *u == edited));
+}
+
+#[test]
 fn gemini_refuses_underdetermined_or_missing_usage_without_partial_output() {
     let arena = Bump::new();
     let archived =
@@ -640,12 +674,6 @@ fn gemini_cache_bounds_in_partial_native_reports() {
             3,
             4,
         ),
-        (
-            json!({"toolUsePromptTokenCount":5,"cachedContentTokenCount":2}),
-            "cachedContentTokenCount",
-            1,
-            3,
-        ),
     ] {
         let source = json!({"usageMetadata": metadata});
         let bytes = serde_json::to_vec(&source).unwrap();
@@ -679,6 +707,34 @@ fn gemini_cache_bounds_in_partial_native_reports() {
             }
         }
     }
+}
+
+#[test]
+fn gemini_sole_cache_scalar_also_carries_the_prompt() {
+    let source = br#"{"usageMetadata":{"toolUsePromptTokenCount":5,"cachedContentTokenCount":2}}"#;
+    let arena = Bump::new();
+    let mut frame = gemini_live::read::down(source, &arena).unwrap();
+    let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
+        panic!("expected usage")
+    };
+    assert_eq!((original.text_in, original.cached), (7, 2));
+    let mut edited = *original;
+    let mut output = bytes::BytesMut::new();
+    for (input, cached) in [(7, 1), (8, 3)] {
+        edited.text_in = input;
+        edited.cached = cached;
+        frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+        assert!(gemini_live::write::down(&frame, &mut output).is_err());
+        assert!(output.is_empty());
+    }
+    edited.text_in = 6;
+    edited.cached = 1;
+    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
+    gemini_live::write::down(&frame, &mut output).unwrap();
+    assert_eq!(
+        &output[..],
+        br#"{"usageMetadata":{"toolUsePromptTokenCount":5,"cachedContentTokenCount":1}}"#
+    );
 }
 
 #[test]

@@ -222,6 +222,76 @@ fn usage_metadata_extracts_split_token_classes() {
     assert_eq!(u.cached, 5);
 }
 
+#[test]
+fn partial_reports_attribute_the_missing_direction_and_cache_subset() {
+    for (metadata, expected) in [
+        (
+            json!({"promptTokenCount":80, "totalTokenCount":100}),
+            (80, 0, 0, 0, 20, 0, 0),
+        ),
+        (
+            json!({"promptTokenCount":0, "totalTokenCount":10}),
+            (0, 0, 0, 0, 10, 0, 0),
+        ),
+        (
+            json!({"responseTokenCount":0, "totalTokenCount":10}),
+            (10, 0, 0, 0, 0, 0, 0),
+        ),
+        (
+            json!({"promptTokenCount":5,"responseTokenCount":2,"cacheTokensDetails":[{"modality":"TEXT","tokenCount":"future"}]}),
+            (5, 0, 0, 0, 2, 0, 0),
+        ),
+        (
+            json!({"cached_content_token_count":7}),
+            (7, 0, 0, 0, 0, 0, 7),
+        ),
+        (
+            json!({
+                "prompt_token_count":100, "total_token_count":130,
+                "cache_tokens_details":[{"modality":"AUDIO","token_count":80}],
+                "response_tokens_details":[{"modality":"AUDIO","token_count":6}]
+            }),
+            (20, 80, 0, 0, 24, 6, 80),
+        ),
+        (
+            json!({
+                "promptTokensDetails":[{"modality":"TEXT","tokenCount":9},{"modality":"AUDIO","tokenCount":4}],
+                "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":6},{"modality":"IMAGE","tokenCount":5},{"modality":"VIDEO","tokenCount":3}],
+                "toolUsePromptTokensDetails":[{"modality":"AUDIO","tokenCount":2}]
+            }),
+            (9, 8, 5, 3, 0, 0, 14),
+        ),
+        (
+            json!({"promptTokensDetails":[{"tokenCount":12}],
+                "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}),
+            (5, 7, 0, 0, 0, 0, 7),
+        ),
+    ] {
+        let frame = json!({"usageMetadata":metadata}).to_string();
+        let metered = GeminiLiveCodec.meter_down(frame.as_bytes());
+        let [Metered::Usage(u)] = metered.as_slice() else {
+            panic!("expected usage for {frame}")
+        };
+        assert!(!u.floor);
+        assert_eq!(
+            (
+                u.text_in,
+                u.audio_in,
+                u.image_in,
+                u.video_in,
+                u.text_out,
+                u.audio_out,
+                u.cached
+            ),
+            expected,
+            "{frame}"
+        );
+        let mut projected = Vec::new();
+        projection::meter(frame.as_bytes(), &mut projected);
+        assert_eq!(projected, metered);
+    }
+}
+
 /// Top-level `usageMetadata` can accompany a message type, including setup completion.
 #[test]
 fn usage_metadata_alongside_a_message_type_is_metered() {

@@ -39,6 +39,7 @@ pub(crate) struct SourceMime<'f> {
 #[derive(Debug)]
 pub(crate) struct UsageShape {
     original: IrDuplexUsage,
+    native: crate::codec::ir::codec::gemini::usage::UsageMetadata,
     prompt_limit: u64,
     // A malformed native breakdown can be relayed but cannot constrain a new prompt.
     cache_detail_count: Option<u64>,
