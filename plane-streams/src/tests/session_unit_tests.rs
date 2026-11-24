@@ -381,6 +381,24 @@ fn a_deferred_cut_survives_another_item_and_counts_only_the_first_content_part()
 }
 
 #[test]
+fn twilio_item_completion_changes_playback_only_within_the_node_budget() {
+    use crate::codec::ir::codec::peek::MAX_LITE_NODES;
+
+    let mut session = telephony();
+    session.from_caller(&start("audio/x-mulaw"));
+    let audio = model_audio("pending", 16);
+    assert_eq!(session.from_far_end(&audio).to_caller.len(), 2);
+    let done = item_done("pending");
+    let mut over_budget: serde_json::Value = serde_json::from_slice(&done).unwrap();
+    over_budget["padding"] = serde_json::json!(vec![0; MAX_LITE_NODES]);
+    session.from_far_end(&json(over_budget));
+    assert_eq!(session.from_far_end(&audio).to_caller.len(), 2);
+    session.from_far_end(&done);
+    assert!(session.from_far_end(&audio).to_caller.is_empty());
+    assert!(!session.ended());
+}
+
+#[test]
 fn item_completion_holds_queued_audio_and_releases_settled_slots() {
     let mut s = telephony();
     s.from_caller(&start("audio/x-mulaw"));

@@ -38,7 +38,7 @@ Core reads them with its member grammar and resolves them against `providers:` f
 model's provider and wire model.
 
 - `session`: the locked session every live session opens with (the plane's flat session configuration:
-  model, modalities, instructions, voice, audio formats, `turn_detection`, tools, `tool_choice`).
+  model, modalities, instructions, voice, audio formats, `turn_detection`, tools, `tool_choice`, and `max_output_tokens`).
   The plane translates the other keys into each provider's wire format. It passes accepted
   `tools` entries through verbatim and refuses provider-executed tools of type `mcp`. OpenAI GA audio settings
   become nested `audio.input`/`audio.output` objects. Default: server VAD, 500 ms of silence,

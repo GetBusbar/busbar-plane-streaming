@@ -271,6 +271,7 @@ fn locked_vad_thresholds_survive_settings_mint_and_projection() {
         ("0.99999999", "99999999e-8", "1.0"),
         ("0.50000000000000000001", "50000000000000000001e-20", "0.5"),
         ("0.000000001", "1e-9", "0"),
+        ("0.25", "25e-2", "-0.25"),
     ] {
         let settings = format!(
             r#"{{"session":{{"turn_detection":{{"type":"server_vad","threshold":{raw}}}}}}}"#
