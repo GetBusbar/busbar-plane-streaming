@@ -192,6 +192,10 @@ fn a_door_dials_its_own_socket_under_the_members_base_path() {
 
 #[test]
 fn fixed_paths_preserve_provider_query_and_use_the_approved_socket_binding() {
+    assert_eq!(
+        provider_path("", Some("/custom path/ä:%2f?key=a b&f=#&bare=%"), "unused"),
+        "/custom%20path/%C3%A4:%2f?key=a%20b&f=%23&bare=%25"
+    );
     for raw in ["/native?", "/native?a&&b%2Fc&", "/native?&"] {
         assert_eq!(dial_target("", Some(raw), Door::Realtime, None, None), raw);
     }
