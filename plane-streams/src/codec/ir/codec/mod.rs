@@ -323,19 +323,25 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
             usage_object(details, member)?;
         }
     }
-    let audio_in = billed_count(ind, "audio_tokens")?;
-    let image_in = billed_count(ind, "image_tokens")?;
+    // Cached input is a subset of input, so a valid breakdown establishes a lower bound
+    // for each modality when the outer report omits or understates it.
+    let cached_details = ind.and_then(|details| details.get("cached_tokens_details"));
+    let input_class = |name| -> Result<u64, Unreadable<'l, 'a>> {
+        Ok(billed_count(ind, name)?.max(billed_count(cached_details, name)?))
+    };
+    let audio_in = input_class("audio_tokens")?;
+    let image_in = input_class("image_tokens")?;
+    let text_in = input_class("text_tokens")?;
     let reported_input = reported_count(Some(u), "input_tokens")?;
     let reported_output = reported_count(Some(u), "output_tokens")?;
-    let mut input = reported_input.unwrap_or_default().max(
-        audio_in
-            .saturating_add(billed_count(ind, "text_tokens")?)
-            .saturating_add(image_in),
-    );
+    let mut input = reported_input
+        .unwrap_or_default()
+        .max(audio_in.saturating_add(text_in).saturating_add(image_in));
     let audio_out = billed_count(outd, "audio_tokens")?;
+    let text_out = billed_count(outd, "text_tokens")?;
     let mut output = reported_output
         .unwrap_or_default()
-        .max(audio_out.saturating_add(billed_count(outd, "text_tokens")?));
+        .max(audio_out.saturating_add(text_out));
     let remainder =
         billed_count(Some(u), "total_tokens")?.saturating_sub(input.saturating_add(output));
     // Attribute an unexplained remainder to the missing direction if only input was reported.
@@ -348,8 +354,8 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
     Ok(IrDuplexUsage {
         audio_in,
         audio_out,
-        text_in: input.saturating_sub(audio_in).saturating_sub(image_in),
-        text_out: output.saturating_sub(audio_out),
+        text_in: text_in.max(input.saturating_sub(audio_in).saturating_sub(image_in)),
+        text_out: text_out.max(output.saturating_sub(audio_out)),
         image_in,
         video_in: 0,
         cached: billed_count(ind, "cached_tokens")?,
