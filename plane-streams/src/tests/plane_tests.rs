@@ -454,6 +454,7 @@ fn usage_is_stated_only_when_it_moved() {
     let first = Told {
         units,
         accepted: true,
+        session_ms: 0,
     };
     assert!(usage(&mut out, &mut told, first).is_ok());
     assert_eq!(stated(&out), 2, "the class that moved and the fee unit");
@@ -497,6 +498,8 @@ fn accepted_live(door: Door) -> Live {
         refused_attempt: false,
         ended: false,
         told: Told::default(),
+        clock: SessionClock::default(),
+        checkpoint_at: None,
     }
 }
 
@@ -624,6 +627,46 @@ fn the_billable_classes_are_the_declared_ones() {
         CLASSES[TEXT_TOKENS_OUT as usize],
         meta::CLASS_TEXT_TOKENS_OUT
     );
+}
+
+/// THE PLANE DECLARES ONE UNIT SUM (D_UNIT_SUM 0x01C8): `tokens` over exactly its token classes (every
+/// class of `TOKEN_CLASSES`, each once), read back by the engine's own loader rule
+/// (`unit_sum::read`). The members keep the unit they are declared in.
+#[test]
+fn the_tokens_sum_is_the_token_classes() {
+    use busbar_plugin_abi::unit_sum;
+    assert_eq!(t::D_UNIT_SUM, 0x01C8);
+    let declared = |class: &str| USAGE_CLASSES.iter().any(|(c, _)| *c == class);
+    let body = tokens_sum_item();
+    let sum = unit_sum::read(&body, &declared).expect("a loadable sum");
+    assert_eq!(sum.name, "tokens");
+    let members = sum
+        .classes
+        .collect::<Result<Vec<_>, _>>()
+        .expect("judged members");
+    assert_eq!(
+        members,
+        [
+            "audio_tokens_in",
+            "audio_tokens_out",
+            "text_tokens_in",
+            "text_tokens_out",
+            "image_tokens_in",
+            "video_tokens_in",
+        ]
+    );
+    let token_classes: Vec<&str> = USAGE_CLASSES
+        .iter()
+        .filter(|(class, unit)| *unit == p::UNIT_COUNT && class.contains("tokens"))
+        .map(|(class, _)| *class)
+        .collect();
+    assert_eq!(
+        members, token_classes,
+        "the sum is every token class, no other"
+    );
+    assert!(!members.contains(&meta::CLASS_AUDIO_SECONDS_IN));
+    assert!(!members.contains(&meta::CLASS_TOOL_CALLS));
+    assert!(!members.contains(&PER_SESSION));
 }
 
 /// Every protocol with a default outbound binding is a declared protocol word, and the binding is
@@ -823,4 +866,204 @@ fn live_selection_errors_use_google_status_fields() {
         assert_eq!(value["error"]["status"], name);
         assert_eq!(value["error"]["code"], status);
     }
+}
+
+/// GENERIC UNITS: a session's duration is a unit, `session_ms`, declared in `UNIT_MILLISECONDS` beside the
+/// classes a session reports, and outside the turn counters (`CLASSES`, whose index ties to turn counts).
+#[test]
+fn session_ms_is_a_declared_millisecond_class_outside_the_turn_counters() {
+    assert_eq!(SESSION_MS, "session_ms");
+    assert!(USAGE_CLASSES.contains(&(SESSION_MS, p::UNIT_MILLISECONDS)));
+    assert_eq!(
+        USAGE_CLASSES
+            .iter()
+            .filter(|(class, _)| *class == SESSION_MS)
+            .count(),
+        1
+    );
+    assert!(!CLASSES.contains(&SESSION_MS));
+}
+
+/// The session clock counts whole milliseconds from the far end's acceptance on the host's monotonic
+/// readings: nothing before acceptance, the first acceptance only, and never a figure below one already
+/// measured.
+#[test]
+fn the_session_clock_counts_from_acceptance_and_never_decreases() {
+    const T0: u64 = 7_000_000_000;
+    let mut clock = SessionClock::default();
+    clock.read(T0 - 5_000_000_000);
+    assert_eq!(clock.measure(), 0, "no duration before the far end accepts");
+    clock.read(T0);
+    clock.accept();
+    assert_eq!(clock.measure(), 0);
+    clock.read(T0 + 2_500_999_999);
+    assert_eq!(clock.measure(), 2500, "whole milliseconds since acceptance");
+    clock.accept();
+    clock.read(T0 + 2_600_000_000);
+    assert_eq!(clock.measure(), 2600, "the first acceptance is the start");
+    clock.read(T0 + 1_000_000_000);
+    assert_eq!(clock.measure(), 2600, "a lower reading keeps the figure");
+    clock.read(T0 + 4_000_000_000);
+    assert_eq!(clock.measure(), 4000);
+}
+
+/// The `session_ms` USAGE records an answer states, in order.
+fn session_ms_stated(r: &Reply) -> Vec<u64> {
+    usage_stated(r)
+        .into_iter()
+        .filter(|(class, _)| class == SESSION_MS)
+        .map(|(_, amount)| amount)
+        .collect()
+}
+
+/// A session that lasts T: each checkpoint (core's timer, which measures the clock before the totals are
+/// stated) states the running total of its milliseconds, the totals stay unstated while nothing moved, the
+/// figure never decreases, and the session's last word (`end`) states the whole duration T, to the
+/// millisecond, measured as it ends.
+#[test]
+fn a_session_states_its_duration_at_checkpoints_and_at_end() {
+    const T0: u64 = 11_000_000_000;
+    const T: u64 = 61_234;
+    let mut live = accepted_live(Door::Realtime);
+    live.clock.read(T0);
+    live.clock.accept();
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut live, &mut out).is_ok());
+    assert!(
+        session_ms_stated(&out).is_empty(),
+        "no time has passed at acceptance"
+    );
+
+    let mut seen = Vec::new();
+    for at_ms in [1_000, 30_000, 30_000, 45_500] {
+        // The timer path: the reading, the measurement, then the totals.
+        live.clock.read(T0 + at_ms * 1_000_000);
+        live.clock.measure();
+        let mut out = Reply::new();
+        assert!(Streaming::live_usage(&mut live, &mut out).is_ok());
+        seen.extend(session_ms_stated(&out));
+    }
+    assert_eq!(
+        seen,
+        [1_000, 30_000, 45_500],
+        "one running total per checkpoint that moved, none when it did not"
+    );
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "never decreases");
+
+    let mut out = Reply::new();
+    assert!(Streaming::live_final_usage(&mut live, T0 + T * 1_000_000 + 999_999, &mut out).is_ok());
+    let stated = usage_stated(&out);
+    assert_eq!(session_ms_stated(&out), [T], "the whole duration, once");
+    assert!(
+        stated.contains(&(PER_SESSION.to_owned(), 1)),
+        "the last word restates every total"
+    );
+    assert!(T >= *seen.last().expect("a checkpoint"));
+}
+
+/// A session whose fee is not owed states no time: a sideband's time is its call's (the call busbar placed
+/// counts it, as it pays the one fee), however long the sideband runs.
+#[test]
+fn a_sideband_states_no_session_time() {
+    let mut sideband = accepted_live(Door::Sideband);
+    sideband.clock.read(1_000_000_000);
+    sideband.clock.accept();
+    sideband.clock.read(9_000_000_000);
+    sideband.clock.measure();
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut sideband, &mut out).is_ok());
+    assert!(session_ms_stated(&out).is_empty());
+    let mut out = Reply::new();
+    assert!(Streaming::live_final_usage(&mut sideband, 20_000_000_000, &mut out).is_ok());
+    assert!(session_ms_stated(&out).is_empty());
+}
+
+/// The WAKE_AT times an answer asks for, in order.
+fn wakes(r: &Reply) -> Vec<u64> {
+    Records::new(r.as_bytes())
+        .filter_map(Result::ok)
+        .filter(|rec| rec.tag == t::WAKE_AT)
+        .filter_map(|rec| rec.pod::<p::WakeAt>().ok())
+        .map(|wake| wake.mono_ns)
+        .collect()
+}
+
+/// A quiet live session (no frame, no turn) still states its running `session_ms` once per checkpoint
+/// period: the acceptance arms the first checkpoint, and each checkpoint (core's timer, which core clears as
+/// it fires) states the totals and arms the next one a period on.
+#[test]
+fn a_quiet_session_states_session_ms_at_each_period() {
+    const T0: u64 = 5_000_000_000;
+    let period = deadline(0, CHECKPOINT_SECS);
+    let mut live = accepted_live(Door::Realtime);
+    live.clock.read(T0);
+    live.clock.accept();
+    schedule_checkpoint(&mut live, T0);
+    let mut out = Reply::new();
+    assert!(arm(&live, &mut out).is_ok());
+    assert_eq!(wakes(&out), [T0 + period], "the first checkpoint is armed");
+
+    let mut wake = T0 + period;
+    for k in 1..=3u64 {
+        let mut out = Reply::new();
+        assert!(Streaming::checkpoint(&mut live, wake, &mut out).is_ok());
+        assert_eq!(
+            session_ms_stated(&out),
+            [k * u64::from(CHECKPOINT_SECS) * 1000],
+            "checkpoint {k} states the running total"
+        );
+        assert_eq!(wakes(&out), [wake + period], "and arms the next");
+        wake += period;
+    }
+}
+
+/// The checkpoint never displaces the other timers: the next wake is the earliest of the configure timer,
+/// the wall-clock ceiling and the checkpoint.
+#[test]
+fn the_earliest_of_ceiling_configure_and_period_wins() {
+    const T0: u64 = 2_000_000_000;
+    let period = deadline(0, CHECKPOINT_SECS);
+    let mut live = accepted_live(Door::Realtime);
+    schedule_checkpoint(&mut live, T0);
+    for (ceiling, configure, want) in [
+        (Some(T0 + 4_000_000_000), None, T0 + 4_000_000_000),
+        (Some(T0 + 30_000_000_000), None, T0 + period),
+        (None, Some(T0 + 1_000_000_000), T0 + 1_000_000_000),
+        (Some(T0 + period + 1), Some(T0 + period + 2), T0 + period),
+    ] {
+        live.ceiling_at = ceiling;
+        live.configure_at = configure;
+        let mut out = Reply::new();
+        assert!(arm(&live, &mut out).is_ok());
+        assert_eq!(wakes(&out), [want], "{ceiling:?} {configure:?}");
+    }
+}
+
+/// No wake outlives the session or belongs to a session whose time is not its own: an ended session arms
+/// nothing and keeps no checkpoint, its last word asks for no wake, and a sideband (its time is its call's)
+/// is given no checkpoint at all.
+#[test]
+fn no_checkpoint_wake_after_end_or_for_a_sideband() {
+    const T0: u64 = 3_000_000_000;
+    let mut live = accepted_live(Door::Realtime);
+    live.clock.read(T0);
+    live.clock.accept();
+    schedule_checkpoint(&mut live, T0);
+    assert!(live.checkpoint_at.is_some());
+    live.ended = true;
+    let mut out = Reply::new();
+    assert!(arm(&live, &mut out).is_ok());
+    assert!(wakes(&out).is_empty(), "an ended session asks for no wake");
+    schedule_checkpoint(&mut live, T0 + 1);
+    assert_eq!(live.checkpoint_at, None, "and keeps no checkpoint");
+    let mut out = Reply::new();
+    assert!(Streaming::live_final_usage(&mut live, T0 + 20_000_000_000, &mut out).is_ok());
+    assert!(wakes(&out).is_empty(), "the last word asks for no wake");
+
+    let mut sideband = accepted_live(Door::Sideband);
+    schedule_checkpoint(&mut sideband, T0);
+    assert_eq!(sideband.checkpoint_at, None);
+    let mut out = Reply::new();
+    assert!(arm(&sideband, &mut out).is_ok());
+    assert!(wakes(&out).is_empty(), "a sideband's time is its call's");
 }

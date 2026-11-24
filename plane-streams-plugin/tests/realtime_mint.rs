@@ -351,7 +351,7 @@ fn assert_upstream_mint(requested_ttl: u64, host_expiry: u64, public_expiry: u64
         p::P_RENDEZVOUS,
         b"local answer",
         &mut |out| {
-            if let PlaneOut::Want(p::W_MODEL, value) = out {
+            if let PlaneOut::Want(p::W_MEMBER, value) = out {
                 walked = Some(format!("{value:?}"));
             }
         },
@@ -431,7 +431,7 @@ fn assert_upstream_mint(requested_ttl: u64, host_expiry: u64, public_expiry: u64
     let mut walked = None;
     let mut sideband = port
         .request(&attach, b"", &mut |o| {
-            if let PlaneOut::Want(p::W_MODEL, value) = o {
+            if let PlaneOut::Want(p::W_MEMBER, value) = o {
                 walked = Some(format!("{value:?}"));
             }
         })
@@ -702,7 +702,7 @@ fn door_selection_never_substitutes_a_default_for_an_explicit_name() {
         let mut walked = None;
         let session = port
             .request(&req, b"", &mut |out| {
-                if let PlaneOut::Want(p::W_MODEL, name) = out {
+                if let PlaneOut::Want(p::W_MEMBER, name) = out {
                     walked = Some(format!("{name:?}"));
                 }
             })
