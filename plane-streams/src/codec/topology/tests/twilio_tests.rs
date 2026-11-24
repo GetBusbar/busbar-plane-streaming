@@ -509,3 +509,34 @@ fn seam_twilio_marks_and_keypresses_warn_once_per_session_and_type() {
     assert_eq!(lines.matches("path=mark").count(), 2, "{lines}");
     assert_eq!(lines.matches("path=dtmf").count(), 2, "{lines}");
 }
+
+#[test]
+fn both_carrier_directions_reuse_bounded_parser_storage() {
+    use super::{CallerStep, TwilioBridge};
+    use crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES;
+
+    let mut bridge = TwilioBridge::default();
+    bridge.read_caller(&start_of("MZ1", "audio/x-mulaw", 8000));
+    let inbound = media_of("MZ1");
+    let outbound = br#"{"type":"response.output_audio.delta","delta":"AAAA"}"#;
+    assert!(matches!(
+        bridge.read_caller(&inbound),
+        CallerStep::Append { .. }
+    ));
+    assert!(bridge.to_caller(outbound).is_some());
+    assert!(bridge.arena.allocated_bytes() > 0);
+    let limit = Some(2 * MAX_RETAINED_ARENA_BYTES);
+    bridge.arena.set_allocation_limit(limit);
+    assert!(matches!(
+        bridge.read_caller(&inbound),
+        CallerStep::Append { .. }
+    ));
+    assert!(bridge.to_caller(outbound).is_some());
+    assert_eq!(bridge.arena.allocation_limit(), limit);
+    bridge.arena.set_allocation_limit(None);
+    let escaped = r"\u005a".repeat(MAX_RETAINED_ARENA_BYTES + 1);
+    let large =
+        format!(r#"{{"type":"response.output_audio.delta","delta":"AAAA","other":"{escaped}"}}"#);
+    assert!(bridge.to_caller(large.as_bytes()).is_some());
+    assert_eq!(bridge.arena.allocated_bytes_including_metadata(), 0);
+}

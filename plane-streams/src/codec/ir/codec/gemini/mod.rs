@@ -211,12 +211,21 @@ impl DuplexReader for GeminiLiveCodec {
     /// Each call a `toolCall` opens, each usage report, and the end of a turn a `serverContent`
     /// states (a frame that is a `setupComplete` opens no calls).
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
+        self.meter_head_in(head, frame, out, &bumpalo::Bump::new());
+    }
+
+    fn meter_head_in(
+        &self,
+        head: Option<&Head<'_>>,
+        frame: &[u8],
+        out: &mut Vec<Metered>,
+        arena: &bumpalo::Bump,
+    ) {
         let metered = head.is_none_or(|h| h.named);
         if !metered {
             return;
         }
-        let arena = bumpalo::Bump::new();
-        if let Some(top) = Lite::read_in(frame, &arena) {
+        if let Some(top) = Lite::read_in(frame, arena) {
             if matches!(top, Lite::Obj(_)) && top.as_number().is_none() {
                 read_server(&top, frame.len(), out);
             }

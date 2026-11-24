@@ -1177,7 +1177,7 @@ fn ordinary_caller_appends_reuse_reset_scratch() {
     assert!(capacity > 0);
     // A distinct allocation limit identifies the warmed arena across moves. The
     // extra room avoids turning a capacity regression into an allocation failure.
-    let limit = Some(2 * MAX_RETAINED_CALLER_ARENA_BYTES);
+    let limit = Some(2 * crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES);
     p.caller_arena.set_allocation_limit(limit);
     for _ in 0..16 {
         assert_eq!(p.client_frame(&append.0), Some(None));
@@ -1191,7 +1191,7 @@ fn ordinary_caller_appends_reuse_reset_scratch() {
 fn large_caller_parse_chunks_are_released_on_acceptance_and_refusal() {
     let mut p = pump();
     // An escaped value needs arena storage even when its name is unmodeled.
-    let escaped = r"\u0061".repeat(MAX_RETAINED_CALLER_ARENA_BYTES + 1);
+    let escaped = r"\u0061".repeat(crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES + 1);
     let append = uplink_bytes(48);
     for (audio, suffix, accepted) in [("AAAA", "", true), ("!", "", false), ("AAAA", "!", false)] {
         assert_eq!(p.client_frame(&append.0), Some(None));
@@ -1249,4 +1249,19 @@ fn late_gemini_usage_replaces_the_previous_turns_tool_estimate() {
     p.settle_open_turn(&mut sink);
     assert_eq!(sink.closed.len(), 1);
     assert_eq!(billed_tokens(&sink), (20, 8));
+}
+
+#[test]
+fn gemini_provider_meter_reuses_frame_storage() {
+    use crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES;
+
+    let mut pump = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let delta = wire(serde_json::json!({"serverContent":{"outputTranscription":{"text":"hello"}}}));
+    pump.on_server_frame(delta.clone(), &mut sink);
+    assert!(pump.caller_arena.allocated_bytes() > 0);
+    let limit = Some(2 * MAX_RETAINED_ARENA_BYTES);
+    pump.caller_arena.set_allocation_limit(limit);
+    pump.on_server_frame(delta, &mut sink);
+    assert_eq!(pump.caller_arena.allocation_limit(), limit);
 }
