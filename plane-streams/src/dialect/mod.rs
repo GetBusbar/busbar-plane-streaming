@@ -245,14 +245,29 @@ pub(crate) fn translation(door: Door, far: Door, out: &mut impl Writer) -> Resul
     Ok(())
 }
 
-/// The lock as the far end `far` takes it: a Live member refuses what Live cannot carry, and on
-/// any bridged member detection the operator never wrote is left to the caller.
+/// The lock as the far end `far` takes it from a caller of `door`: a Live member refuses what Live
+/// cannot carry, and on any bridged member detection the operator never wrote is left to the
+/// caller. The telephony carrier's audio formats are the carrier's own (its bridge converts them
+/// to and from the member's PCM), so a Live member never judges them; they stay on the lock, which
+/// meters the carrier's source bytes.
 pub(crate) fn project_lock(
     lock: &mut SessionConfig,
+    door: Door,
     far: Door,
 ) -> Result<(), busbar_plugin_abi::fail::Fail> {
     if far == Door::Gemini {
-        lock.validate_gemini().map_err(|why| {
+        let carrier = is_carrier(door).then(|| {
+            (
+                lock.input_audio_format.take(),
+                lock.output_audio_format.take(),
+            )
+        });
+        let checked = lock.validate_gemini();
+        if let Some((input, output)) = carrier {
+            lock.input_audio_format = input;
+            lock.output_audio_format = output;
+        }
+        checked.map_err(|why| {
             busbar_plugin_abi::fail::Fail::refused_because(
                 busbar_plugin_abi::fail::refused::R_CONFIG,
                 why,
