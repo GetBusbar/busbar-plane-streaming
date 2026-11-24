@@ -11,7 +11,7 @@ use std::sync::Arc;
 use bumpalo::Bump;
 
 use crate::calls::CallInputFormat;
-use crate::codec::ir::codec::peek::{Head, Lite};
+use crate::codec::ir::codec::peek::{reset_frame_arena, Head, Lite};
 use crate::codec::ir::codec::{DuplexReader, Metered, WireEvent};
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::media::AudioFormat;
@@ -22,8 +22,6 @@ use crate::splice::{splice_into, LockedKeys, Rule};
 /// The reason code of the error frame a session past its configured ceiling is closed with.
 pub const SESSION_CEILING_REASON: &str = "session_expired";
 
-/// Maximum heap storage retained for parsing the next caller frame, including chunk metadata.
-const MAX_RETAINED_CALLER_ARENA_BYTES: usize = 4 * 1024;
 /// Reuse ordinary updates; release larger governed rewrites after their caller has sent them.
 const MAX_RETAINED_SPLICE_BYTES: usize = 64 * 1024;
 
@@ -223,7 +221,9 @@ where
             }
         }
         self.metered.clear();
-        self.codec.meter_head(head, frame, &mut self.metered);
+        self.codec
+            .meter_head_in(head, frame, &mut self.metered, &self.caller_arena);
+        reset_frame_arena(&mut self.caller_arena);
         let mut report = None;
         let mut ends_turn = false;
         for fact in self.metered.drain(..) {
@@ -263,10 +263,8 @@ where
         let last = self.prepare_client_frame(frame, &arena);
         // Reset releases all but the current chunk. Return that chunk only if it fits,
         // including when parsing or admission refused the frame.
-        arena.reset();
-        if arena.allocated_bytes_including_metadata() <= MAX_RETAINED_CALLER_ARENA_BYTES {
-            self.caller_arena = arena;
-        }
+        reset_frame_arena(&mut arena);
+        self.caller_arena = arena;
         let edited = last.flatten().filter(|&i| self.spliced[i] != frame);
         for (i, buffer) in self.spliced.iter_mut().enumerate() {
             if Some(i) != edited && buffer.capacity() > MAX_RETAINED_SPLICE_BYTES {

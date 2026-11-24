@@ -147,6 +147,17 @@ pub trait DuplexReader {
     /// it; nothing for a frame that says none of it.
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>);
 
+    /// Meter a frame using session-owned parser storage when the dialect needs it.
+    fn meter_head_in(
+        &self,
+        head: Option<&Head<'_>>,
+        frame: &[u8],
+        out: &mut Vec<Metered>,
+        _arena: &bumpalo::Bump,
+    ) {
+        self.meter_head(head, frame, out);
+    }
+
     /// For each uplink audio blob in the caller frame, pass its stated format and decoded byte
     /// count to `admit`. A missing format uses the session's current ingress format.
     fn uplink_audio(
