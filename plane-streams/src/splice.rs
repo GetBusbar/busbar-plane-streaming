@@ -11,6 +11,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::Serialize;
 
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
+use crate::codec::ir::codec::peek::Lite;
 use crate::codec::ir::codec::{openai_wire::ITEM_TRUNCATE, OpenAiRealtimeCodec};
 use crate::codec::ir::config::{self, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
@@ -170,15 +171,47 @@ pub trait LockedKeys {
     /// per-response input item, in a role that instructs the model (`system`, `developer`). Such a
     /// frame goes nowhere. A frame whose bytes cannot be read here is answered `true`.
     fn authors_instructions(&self, frame: &[u8]) -> bool;
+    /// Check the already parsed caller frame. By default the dialect checks its original bytes.
+    fn authors_instructions_in(&self, frame: &[u8], _read: &Lite<'_>) -> bool {
+        self.authors_instructions(frame)
+    }
     /// The uplink audio format `frame` configures the session to (`Ok(None)`: it names none), read
     /// from every key the dialect's far end reads one from. `Err` when it names one the plane
     /// cannot meter, or names two that disagree: such a frame goes nowhere, because the far end
     /// would read audio at a rate the plane does not count it at.
     fn uplink_format(&self, frame: &[u8]) -> Result<Option<AudioFormat>, Unmeterable>;
+    /// Read a format from the parsed caller frame, preserving the dialect's raw reader by default.
+    fn uplink_format_in(
+        &self,
+        frame: &[u8],
+        _read: &Lite<'_>,
+    ) -> Result<Option<AudioFormat>, Unmeterable> {
+        self.uplink_format(frame)
+    }
 }
 
 /// The roles an item instructs the model in: never the caller's to author.
 const INSTRUCTING_ROLES: &[&str] = &["system", "developer"];
+
+/// Every occurrence of a decoded object key, including duplicates and escaped spellings.
+fn members_named<'r, 'f>(
+    value: &'r Lite<'f>,
+    key: &'static str,
+) -> impl Iterator<Item = &'r Lite<'f>> {
+    let fields = match value {
+        Lite::Obj(fields) => *fields,
+        _ => &[],
+    };
+    fields
+        .iter()
+        .filter_map(move |(name, value)| (name == key).then_some(value))
+}
+
+fn instructing_role(role: &str) -> bool {
+    INSTRUCTING_ROLES
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(role.trim()))
+}
 
 /// The OpenAI Realtime `error` event, its members in name order. The document requires an
 /// `event_id` of every server event; the plane writes one such event per session, so the id
@@ -306,6 +339,42 @@ impl LockedKeys for OpenAiRealtimeCodec {
             Ok::<(), Unmeterable>(())
         });
         read.is_none() || instructs_model
+    }
+
+    fn authors_instructions_in(&self, _frame: &[u8], read: &Lite<'_>) -> bool {
+        if !matches!(read, Lite::Obj(_)) {
+            return true;
+        }
+        let instructs = |item: &Lite<'_>| {
+            members_named(item, "role")
+                .any(|role| matches!(role, Lite::Str(s) if instructing_role(s)))
+        };
+        members_named(read, "item").any(instructs)
+            || members_named(read, "response")
+                .flat_map(|response| members_named(response, "input"))
+                .any(|input| matches!(input, Lite::Arr(items) if items.iter().any(instructs)))
+    }
+
+    fn uplink_format_in(
+        &self,
+        frame: &[u8],
+        read: &Lite<'_>,
+    ) -> Result<Option<AudioFormat>, Unmeterable> {
+        if !matches!(read, Lite::Obj(_)) {
+            return Err(Unmeterable);
+        }
+        let has_format = members_named(read, "session").any(|session| {
+            session.get("input_audio_format").is_some()
+                || members_named(session, "audio")
+                    .flat_map(|audio| members_named(audio, "input"))
+                    .any(|input| input.get("format").is_some())
+        });
+        if has_format {
+            // The raw reader compares exact decimal rate spellings and all duplicate values.
+            self.uplink_format(frame)
+        } else {
+            Ok(None)
+        }
     }
 
     /// The legacy `session.input_audio_format` and the GA `session.audio.input.format`, every
@@ -438,9 +507,7 @@ fn instructs(b: &[u8], at: usize) -> Option<bool> {
     each_member(b, at, |key, m| {
         if key == "role" {
             if let Some(role) = text_of(&b[m.at..m.end]) {
-                instructing |= INSTRUCTING_ROLES
-                    .iter()
-                    .any(|r| r.eq_ignore_ascii_case(role.trim()));
+                instructing |= instructing_role(&role);
             }
         }
         Ok::<(), Unmeterable>(())
@@ -767,6 +834,8 @@ fn members_to_close<E>(
     if b.get(open) != Some(&b'{') {
         return None;
     }
+    #[cfg(test)]
+    crate::counts::bump(&crate::counts::GOVERNED_OBJECT_SCANS);
     let mut keys = true;
     spans::scan(b, open, |m| keys &= text_of(m.raw_key).is_some())?;
     if !keys {
