@@ -365,6 +365,54 @@ fn a_rendezvous_piece_leads_with_its_stream_id() {
     assert_eq!(split_stream(&bytes[..8]), Some((7, &b""[..])));
 }
 
+/// The SDP door's D_ROUTE_MEDIA (0x01C9) item is the one the engine's loader admits: its own route,
+/// `accepts` 1, MS_REMOTE with MS_MIRROR_ONLY (MS_REMOTE needs it) and no other bit, `_r` 0.
+#[test]
+fn the_sdp_door_declares_its_media_sessions() {
+    assert_eq!(t::D_ROUTE_MEDIA, 0x01C9);
+    let item = route_media_item();
+    assert_eq!(item.route, Door::Sdp.route());
+    assert_eq!(item.accepts, 1);
+    assert_eq!(item.flags, p::MS_REMOTE | p::MS_MIRROR_ONLY);
+    assert_eq!(item._r, 0);
+}
+
+/// A rendezvous stream's head is read by the core-written STREAM_KIND alone: the first record after
+/// the stream id. The transport's own pairs after it are not read, and a head whose first record is
+/// anything else (a transport pair naming itself a channel included) states no kind.
+#[test]
+fn a_stream_head_states_its_kind_by_the_core_written_record_alone() {
+    let head = |stream: u64, build: &dyn Fn(&mut Reply) -> Result<(), Full>| {
+        [stream.to_le_bytes().as_slice(), records(build).as_bytes()].concat()
+    };
+    let kind = |kind: u32, word: &'static str| {
+        move |r: &mut Reply| {
+            r.put_pod_tail(
+                t::STREAM_KIND,
+                &p::StreamKindRec { kind, line: 1 },
+                word.as_bytes(),
+            )
+        }
+    };
+    let channel = head(5, &|r| {
+        kind(p::SK_CHANNEL, "oai-events")(r)?;
+        r.put_pair(gt::PAIR, "kind", b"media")
+    });
+    assert_eq!(stream_kind(&channel), Some((5, p::SK_CHANNEL)));
+    let media = head(2, &|r| {
+        kind(p::SK_MEDIA, "audio")(r)?;
+        r.put_pair(gt::PAIR, "label", b"oai-events")
+    });
+    assert_eq!(stream_kind(&media), Some((2, p::SK_MEDIA)));
+    let pairs_first = head(3, &|r| {
+        r.put_pair(gt::PAIR, "label", b"oai-events")?;
+        kind(p::SK_CHANNEL, "oai-events")(r)
+    });
+    assert_eq!(stream_kind(&pairs_first), None);
+    assert_eq!(stream_kind(&head(4, &|_| Ok(()))), None);
+    assert_eq!(stream_kind(&channel[..7]), None);
+}
+
 /// A FROM_UPSTREAM head is its status and the field the call is named in; any other field is not read.
 #[test]
 fn an_upstream_head_names_its_status_and_location() {

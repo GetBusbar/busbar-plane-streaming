@@ -9,8 +9,8 @@
 //! `describe` declares the one root config key it owns (`D_ROOT_TERM`, `streams`); six doors
 //! (`D_ROUTE`, [`Door`]): the ticket mint, the SDP offer door, and four socket doors marked
 //! `ROUTE_UPGRADE` (sideband, Gemini Live, telephony, plain OpenAI Realtime), each with its caller
-//! class (`D_ROUTE_CALLER`); the realtime far-end dialects it dials (`D_PROVIDER_PROTOCOL`, the provider
-//! words; the telephony caller dialect is never dialled and is not one); the billable classes a
+//! class (`D_ROUTE_CALLER`), the SDP door alone declaring media sessions (`D_ROUTE_MEDIA`); the
+//! realtime far-end dialects it dials (`D_PROVIDER_PROTOCOL`, the provider words; the telephony caller dialect is never dialled and is not one); the billable classes a
 //! session counts in (`D_USAGE_CLASS`) and the `tokens` sum of its token classes (`D_UNIT_SUM`); core's `public_url` position (`D_PUBLIC_URL_PATH`); each
 //! far-end protocol word's default outbound binding (`D_PROTOCOL_AUTH`: an auth style and its
 //! settings), which core binds for a keyed provider that states no `auth:`. How a
@@ -448,8 +448,9 @@ struct Call {
     provider_call: Option<String>,
     /// The provider's answer description, as it arrives.
     remote: Vec<u8>,
-    /// The first usable mirrored browser channel, for a final control notice.
+    /// The browser's event channel and the provider leg's, as core's STREAM_KIND heads named them.
     client_stream: Option<u64>,
+    far_stream: Option<u64>,
     ended: bool,
     /// The usage core was last told, including whether the browser has its SDP answer.
     told: Told,
@@ -1242,6 +1243,9 @@ impl Open for Streaming {
                 p::route_issues(d, door.route());
             }
         }
+        // Media sessions are a declared capability of the SDP door alone: one accepted offer per
+        // session, and a dialled leg that opens by `mirror` only and takes the provider's answer.
+        d.item_pod_nested(t::D_ROUTE_MEDIA, &route_media_item(), |_| Ok(()));
         for dialect in DIALECTS {
             d.item_text(t::D_PROVIDER_PROTOCOL, dialect);
         }
@@ -1306,6 +1310,32 @@ fn session_ceiling_item() -> [u8; 8] {
 /// credentials core issued for it by its class alone).
 fn route_words(door: Door) -> [u32; 4] {
     [door.route(), door.methods(), door.flags(), 0]
+}
+
+/// The plane's one `D_ROUTE_MEDIA` item: the SDP door opens media sessions, states RV_ACCEPT at most
+/// once per session (the browser's offer, on the client exchange), and its dialled leg opens by
+/// `mirror` only (MS_MIRROR_ONLY) and takes the provider's answer as RV_REMOTE (MS_REMOTE).
+fn route_media_item() -> p::RouteMediaRec {
+    p::RouteMediaRec {
+        route: Door::Sdp.route(),
+        accepts: 1,
+        flags: p::MS_REMOTE | p::MS_MIRROR_ONLY,
+        _r: 0,
+    }
+}
+
+/// What the core-written head of a rendezvous stream states: the stream id (the 8-byte LE prefix every
+/// piece of the stream carries) and its STREAM_KIND (`SK_MEDIA` or `SK_CHANNEL`), read from the first
+/// record after the id and nowhere else (the transport's own pairs after it are not read). A head
+/// whose first record is not STREAM_KIND states no kind.
+fn stream_kind(bytes: &[u8]) -> Option<(u64, u32)> {
+    let (stream, records) = split_stream(bytes)?;
+    let rec = Records::new(records).next()?.ok()?;
+    if rec.tag != t::STREAM_KIND {
+        return None;
+    }
+    let (kind, _word) = rec.pod_tail::<p::StreamKindRec>().ok()?;
+    Some((stream, kind.kind))
 }
 
 /// The body of `door`'s `D_ROUTE_CALLER` item: a `RouteCallerRec` (route, class), no tail.
@@ -1689,6 +1719,7 @@ impl Streaming {
                 provider_call: None,
                 remote: Vec::new(),
                 client_stream: None,
+                far_stream: None,
                 ended: false,
                 told: Told::default(),
                 clock: SessionClock::default(),
@@ -2025,16 +2056,30 @@ impl Streaming {
                 }
             }
             p::FROM_CLIENT if exchange == CLIENT_EXCHANGE => {
-                if flags & (p::P_TEXT | p::P_BINARY) != 0 {
-                    if let Some((stream, piece)) = split_stream(bytes) {
+                if flags & p::P_HEAD != 0 {
+                    // Core names each stream once, before its first message: the browser's
+                    // event channel is the stream its STREAM_KIND says is a channel.
+                    if let Some((stream, _)) =
+                        stream_kind(bytes).filter(|&(_, kind)| kind == p::SK_CHANNEL)
+                    {
+                        call.client_stream.get_or_insert(stream);
+                    }
+                } else if flags & (p::P_TEXT | p::P_BINARY) != 0 {
+                    // Only the named channel carries session events; a media line's frame is none
+                    // (busbar does not relay media between the legs), and is never reassembled.
+                    let channel = call.client_stream;
+                    if let Some((stream, piece)) =
+                        split_stream(bytes).filter(|(stream, _)| channel == Some(*stream))
+                    {
                         let Some(frame) = call.messages.caller.receive(stream, flags, piece)?
                         else {
                             return Ok(());
                         };
-                        call.client_stream.get_or_insert(stream);
+                        // The far leg's named channel; until its head, the mirrored identity.
+                        let far = call.far_stream.unwrap_or(stream);
                         let mut writer = PieceWriter::new(
                             out,
-                            |o, f| on_exchange(o, RTC_EXCHANGE, stream, f),
+                            |o, f| on_exchange(o, RTC_EXCHANGE, far, f),
                             |o, f| on_exchange(o, CLIENT_EXCHANGE, stream, f),
                         );
                         let ended =
@@ -2055,20 +2100,28 @@ impl Streaming {
                 }
             }
             p::FROM_UPSTREAM if exchange == RTC_EXCHANGE => {
-                if flags & (p::P_TEXT | p::P_BINARY) != 0 {
-                    if let Some((stream, piece)) = split_stream(bytes) {
+                if flags & p::P_HEAD != 0 {
+                    // The far end's event channel, as core's STREAM_KIND names it.
+                    if let Some((stream, _)) =
+                        stream_kind(bytes).filter(|&(_, kind)| kind == p::SK_CHANNEL)
+                    {
+                        call.far_stream.get_or_insert(stream);
+                    }
+                } else if flags & (p::P_TEXT | p::P_BINARY) != 0 {
+                    let channel = call.far_stream;
+                    if let Some((stream, piece)) =
+                        split_stream(bytes).filter(|(stream, _)| channel == Some(*stream))
+                    {
                         let Some(frame) = call.messages.provider.receive(stream, flags, piece)?
                         else {
                             return Ok(());
                         };
+                        // The browser's named channel; until its head, the mirrored identity.
+                        let near = call.client_stream.unwrap_or(stream);
                         let mut writer = PieceWriter::new(
                             out,
                             |o, f| on_exchange(o, RTC_EXCHANGE, stream, f),
-                            |o, f| {
-                                on_exchange(o, CLIENT_EXCHANGE, stream, f)?;
-                                call.client_stream.get_or_insert(stream);
-                                Ok(())
-                            },
+                            |o, f| on_exchange(o, CLIENT_EXCHANGE, near, f),
                         );
                         let ended = call.unit.far_end_piece_into(&frame, &mut writer);
                         call.messages.provider.recycle(frame);
@@ -2855,6 +2908,8 @@ impl Plane for Streaming {
                 }
                 // A member can fail partway through placement before the browser sees any reply.
                 call.messages.replace_provider();
+                // The new leg names its own streams.
+                call.far_stream = None;
                 call.remote.clear();
                 call.status = 0;
                 call.provider_call = None;
