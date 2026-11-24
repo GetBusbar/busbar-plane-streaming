@@ -1234,3 +1234,19 @@ fn tool_only_estimate_does_not_displace_a_gemini_usage_report() {
     p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
     assert_eq!(billed_tokens(&sink), (20, 8));
 }
+
+#[test]
+fn late_gemini_usage_replaces_the_previous_turns_tool_estimate() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    p.on_server_frame(
+        wire(serde_json::json!({"toolCall":{"functionCalls":"unavailable"}})),
+        &mut sink,
+    );
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    assert!(sink.closed.is_empty());
+    p.on_server_frame(gemini_report(serde_json::json!({}), 20, 8), &mut sink);
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed.len(), 1);
+    assert_eq!(billed_tokens(&sink), (20, 8));
+}
