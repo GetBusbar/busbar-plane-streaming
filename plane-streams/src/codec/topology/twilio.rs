@@ -25,6 +25,9 @@ const LOGGED_CHARS: usize = 64;
 /// The plane's UTF-8 storage budget for the carrier identifier of a live call.
 const MAX_STREAM_SID_BYTES: usize = 8 * 1024;
 
+/// Keep ordinary audio framing scratch between messages.
+const MAX_RETAINED_FRAME_BYTES: usize = 64 * 1024;
+
 /// `text` as a log line may carry it: escaped (no line break or control character the carrier
 /// wrote reaches the log as itself) and cut at [`LOGGED_CHARS`] characters.
 struct Loggable<'a>(&'a str);
@@ -618,7 +621,12 @@ impl TwilioBridge {
         self.out.put_slice(MIDDLE);
         self.out.put_slice(audio.as_bytes());
         self.out.put_slice(TAIL);
-        self.out.split().freeze()
+        let frame = self.out.split().freeze();
+        if frame.len() > MAX_RETAINED_FRAME_BYTES || self.out.capacity() > MAX_RETAINED_FRAME_BYTES
+        {
+            self.out = BytesMut::new();
+        }
+        frame
     }
 
     /// The call's envelope pieces, written once at the admitted `start` with the `streamSid`
@@ -753,7 +761,11 @@ impl TwilioBridge {
         };
         let sid = envelope.quoted_sid();
         self.out.reserve(
-            MEDIA_HEAD.len() + sid.len() + MEDIA_PAYLOAD.len() + audio.len() + MEDIA_SUFFIX.len(),
+            MEDIA_HEAD.len()
+                + sid.len()
+                + MEDIA_PAYLOAD.len()
+                + len.div_ceil(3) * 4
+                + MEDIA_SUFFIX.len(),
         );
         self.out.put_slice(MEDIA_HEAD);
         self.out.put_slice(sid);
@@ -778,6 +790,9 @@ impl TwilioBridge {
                 to.caller(&self.out);
             }
             self.out.clear();
+        }
+        if self.out.capacity() > MAX_RETAINED_FRAME_BYTES {
+            self.out = BytesMut::new();
         }
         Ok(())
     }
