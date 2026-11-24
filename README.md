@@ -44,9 +44,9 @@ section.
   including a written session that omits `turn_detection`; explicit `null` disables VAD. A key the plane does not model is refused, naming its path.
   Gemini Live has no tool-choice policy field: omit `tool_choice` for a Gemini model. An explicit
   policy is refused instead of being silently ignored; OpenAI Realtime supports this setting.
-- `session_max_secs`: the wall-clock ceiling of one session, in seconds. Default: the plane's own
-  3600 s ceiling (the longest session OpenAI Realtime allows), which the engine enforces. Zero and
-  any value above 3600 are refused; an operator may only shorten a session.
+- `session_max_secs` accepts 1–3600 seconds. The listener enforces the plane's 3600-second
+  WebSocket limit. An explicit shorter value requests a timer after provider acceptance.
+  A pending socket write can delay its delivery.
 - `context_window_tokens`: the basis for the provider's history management threshold after
   reserving output tokens. Default 32768. See [provider-specific limits](docs/voice.md#the-streams-section).
 - `max_output_tokens`: the output ceiling per response. Default 4096. Must be below
