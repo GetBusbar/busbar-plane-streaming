@@ -7,10 +7,11 @@
 //! read by the same checker: what the plane renders is held to what the vendors publish, never the
 //! other way round.
 //!
-//! - OpenAI Realtime: the locked `session.update`, the uplink `input_audio_buffer.append` and the
-//!   session-ceiling `error` event, each an instance of its documented event schema.
+//! - OpenAI Realtime: the locked `session.update`, the uplink `input_audio_buffer.append`, the
+//!   barge-in `conversation.item.truncate` and the session-ceiling `error` event, each an instance
+//!   of its documented event schema.
 //! - Gemini Live: the locked `setup`, naming only what the Live API reference names.
-//! - Twilio Media Streams: the `media` and `clear` frames sent to Twilio carry exactly the
+//! - Twilio Media Streams: the `media`, `mark` and `clear` frames sent to Twilio carry exactly the
 //!   documented members, and `connected`, `start` and the rest the plane reads are the documented
 //!   frames' shape.
 
@@ -23,7 +24,7 @@ use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 use crate::codec::ir::codec::OpenAiRealtimeCodec;
 use crate::codec::ir::config::{Eagerness, IrVad, MaxOutputTokens, SessionConfig};
 use crate::codec::ir::AudioFormat;
-use crate::codec::topology::twilio::{CallerStep, TwilioBridge, TwilioEnvelope};
+use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
 use crate::splice::LockedKeys;
 use check::{GeminiDoc, OpenAi, TwilioDoc};
 
@@ -52,11 +53,12 @@ fn locked_sessions() -> Vec<SessionConfig> {
             input_audio_format: Some(AudioFormat::G711Ulaw),
             output_audio_format: Some(AudioFormat::G711Ulaw),
             turn_detection: Some(Some(IrVad::ServerVad {
-                threshold: 0.5,
+                threshold: crate::codec::ir::config::default_threshold(),
                 prefix_padding_ms: 300,
                 silence_duration_ms: 500,
                 create_response: true,
                 interrupt_response: true,
+                idle_timeout_ms: None,
             })),
             tools: vec![tool.clone()],
             tool_choice: Some(json!("auto")),
@@ -70,6 +72,9 @@ fn locked_sessions() -> Vec<SessionConfig> {
             output_audio_format: Some(AudioFormat::Pcm16),
             turn_detection: Some(Some(IrVad::SemanticVad {
                 eagerness: Eagerness::Auto,
+                create_response: false,
+                interrupt_response: false,
+                idle_timeout_ms: None,
             })),
             tools: vec![tool],
             max_output_tokens: Some(MaxOutputTokens::Inf),
@@ -95,7 +100,7 @@ fn started_bridge() -> TwilioBridge {
         "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1}},
         "streamSid": "MZ1"});
     assert!(matches!(
-        bridge.from_caller(start.to_string().as_bytes()),
+        bridge.caller_event(start.to_string().as_bytes()),
         CallerStep::Nothing
     ));
     assert!(bridge.started());
@@ -117,6 +122,31 @@ fn the_locked_openai_session_update_is_a_documented_client_event() {
                 .locked_frame(locked)
                 .expect("a realtime session is told its locked session"),
         );
+        assert!(frame.pointer("/session/model").is_none());
+        let vad = frame.pointer("/session/audio/input/turn_detection");
+        match &locked.turn_detection {
+            None => assert!(vad.is_none()),
+            Some(None) => assert_eq!(vad, Some(&Value::Null)),
+            Some(Some(
+                IrVad::ServerVad {
+                    create_response,
+                    interrupt_response,
+                    ..
+                }
+                | IrVad::SemanticVad {
+                    create_response,
+                    interrupt_response,
+                    ..
+                },
+            )) => {
+                let vad = vad.expect("configured turn detector");
+                assert_eq!(vad["create_response"].as_bool(), Some(*create_response));
+                assert_eq!(
+                    vad["interrupt_response"].as_bool(),
+                    Some(*interrupt_response)
+                );
+            }
+        }
         let side = openai
             .side_of("session.update")
             .expect("the document gives session.update one side");
@@ -125,6 +155,54 @@ fn the_locked_openai_session_update_is_a_documented_client_event() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn the_openai_session_lock_sets_the_configured_history_threshold() {
+    let settings = crate::config::StreamsCfg {
+        context_window_tokens: 16_384,
+        max_output_tokens: 1_024,
+        ..Default::default()
+    };
+    let locked = crate::plane::with_ceilings(settings.session.clone(), &settings);
+    let frame = parsed(
+        &OpenAiRealtimeCodec
+            .locked_frame(&locked)
+            .expect("locked session"),
+    );
+    assert_eq!(
+        frame["session"]["truncation"],
+        json!({
+            "type": "retention_ratio",
+            "retention_ratio": 1.0,
+            "token_limits": {"post_instructions": 15_360},
+        })
+    );
+    OpenAi::new()
+        .check(check::Side::Client, &frame)
+        .expect("GA session update");
+}
+
+#[test]
+fn openai_server_vad_boundaries_survive_the_session_lock() {
+    let openai = OpenAi::new();
+    for (threshold, timeout) in [(0.0, 5_000), (1.0, 30_000)] {
+        let locked: SessionConfig = serde_json::from_value(json!({
+            "turn_detection": {"type": "server_vad", "threshold": threshold, "idle_timeout_ms": timeout}
+        })).expect("server VAD settings");
+        locked.validate_openai().expect("admissible server VAD");
+        let frame = parsed(
+            &OpenAiRealtimeCodec
+                .locked_frame(&locked)
+                .expect("locked session"),
+        );
+        let vad = &frame["session"]["audio"]["input"]["turn_detection"];
+        assert_eq!(vad["threshold"], threshold);
+        assert_eq!(vad["idle_timeout_ms"], timeout);
+        openai
+            .check(check::Side::Client, &frame)
+            .expect("GA session update");
+    }
 }
 
 #[test]
@@ -148,7 +226,7 @@ fn the_uplink_append_is_a_documented_client_event() {
     let openai = OpenAi::new();
     let mut bridge = started_bridge();
     let media = json!({"event": "media", "streamSid": "MZ1", "media": {"payload": "AQID"}});
-    let CallerStep::Append { frame, .. } = bridge.from_caller(media.to_string().as_bytes()) else {
+    let CallerStep::Append { frame, .. } = bridge.caller_event(media.to_string().as_bytes()) else {
         panic!("the started call's media is appended");
     };
     let frame = parsed(&frame.0);
@@ -186,7 +264,7 @@ fn the_locked_gemini_setup_names_only_what_the_reference_names() {
 #[test]
 fn the_frames_sent_to_twilio_carry_exactly_the_documented_members() {
     let doc = TwilioDoc::pinned();
-    let bridge = started_bridge();
+    let mut bridge = started_bridge();
     let mut sent = vec![(
         "media from the model",
         bridge
@@ -199,10 +277,6 @@ fn the_frames_sent_to_twilio_carry_exactly_the_documented_members() {
             .to_caller(br#"{"type":"input_audio_buffer.speech_started"}"#)
             .expect("a barge-in clears the carrier's buffer"),
     ));
-    sent.push((
-        "encode_media",
-        TwilioEnvelope::encode_media("MZ1", &[0, 1, 2]).into(),
-    ));
     for (what, frame) in sent {
         let frame = parsed(&frame);
         if let Err(why) = doc.check(false, &frame, true) {
@@ -210,3 +284,51 @@ fn the_frames_sent_to_twilio_carry_exactly_the_documented_members() {
         }
     }
 }
+
+/// The barge-in frames: the `mark` that follows each relayed chunk of model audio carries exactly
+/// Twilio's documented members, and the truncate the far end is told is a documented client event.
+#[test]
+fn the_barge_in_mark_and_truncate_are_documented_frames() {
+    use crate::session_unit::SessionUnit;
+    let doc = TwilioDoc::pinned();
+    let openai = OpenAi::new();
+    let locked = SessionConfig {
+        input_audio_format: Some(AudioFormat::G711Ulaw),
+        output_audio_format: Some(AudioFormat::G711Ulaw),
+        ..SessionConfig::default()
+    };
+    let mut session = SessionUnit::open(OpenAiRealtimeCodec, locked, true);
+    let start = json!({"event": "start", "sequenceNumber": "1", "start": {
+        "accountSid": "AC1", "streamSid": "MZ1", "callSid": "CA1", "tracks": ["inbound"],
+        "mediaFormat": {"encoding": "audio/x-mulaw", "sampleRate": 8000, "channels": 1}},
+        "streamSid": "MZ1"});
+    let _ = session.from_caller(start.to_string().as_bytes());
+    let delta = json!({"type": "response.output_audio.delta", "event_id": "ev1",
+        "response_id": "resp1", "item_id": "item1", "output_index": 0, "content_index": 0,
+        "delta": "AQID"});
+    let down = session.from_far_end(delta.to_string().as_bytes()).to_caller;
+    assert_eq!(down.len(), 2, "the media, then its mark");
+    let mark = parsed(&down[1]);
+    assert_eq!(mark["event"], "mark", "{mark}");
+    if let Err(why) = doc.check(false, &mark, true) {
+        panic!("mark after media: {why}\n{mark}");
+    }
+    let barge = json!({"type": "input_audio_buffer.speech_started", "event_id": "ev2",
+        "audio_start_ms": 0, "item_id": "in1"});
+    let up = session
+        .from_far_end(barge.to_string().as_bytes())
+        .to_far_end;
+    assert_eq!(up.len(), 1, "the far end is told what the caller heard");
+    let truncate = parsed(&up[0]);
+    let side = openai
+        .side_of("conversation.item.truncate")
+        .expect("the document gives conversation.item.truncate one side");
+    if let Err(why) = openai.check(side, &truncate) {
+        panic!("{why}\n{truncate}");
+    }
+}
+
+/// STREAMS-P3-S3-COVERAGE: every caller x member pair replayed through the unit the plane builds for
+/// it, every frame it synthesizes held to these documents by the same checker.
+#[path = "coverage.rs"]
+mod coverage;

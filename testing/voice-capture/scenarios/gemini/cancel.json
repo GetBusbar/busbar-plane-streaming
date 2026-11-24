@@ -1,0 +1,10 @@
+{"scenario":"cancel","dialect":"gemini","about":"Settles design s3 item 2: does an empty clientContent interrupt generation (interrupted arrives, audio stops)? The tail wait shows whether generation continues.",
+"setup":{"generationConfig":{"responseModalities":["AUDIO"]},"systemInstruction":{"parts":[{"text":"You are a concise voice assistant."}]},"inputAudioTranscription":{},"outputAudioTranscription":{}},
+"steps":[
+{"wait_for":"setupComplete","timeout_ms":10000},
+{"send":{"realtimeInput":{"text":"Count slowly from one to thirty, one number per sentence."}}},
+{"wait_for":"serverContent.modelTurn","timeout_ms":20000},
+{"wait_ms":800},
+{"send":{"clientContent":{}}},
+{"wait_ms":9000}
+]}

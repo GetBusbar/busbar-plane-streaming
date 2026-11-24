@@ -3,8 +3,13 @@
 
 //! The second dialect, Google **Gemini Live** (`BidiGenerateContent`): what a session meters off each frame.
 
+mod projection;
+pub(crate) mod usage;
+
+use usage::{Split, UsageMetadata};
+
 use super::peek::{base64_len_any_alphabet, Head, Lite};
-use super::{usage_floor, DuplexReader, Metered, Unreadable};
+use super::{usage_floor, usage_object, DuplexReader, Metered, Unreadable};
 use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
 
@@ -15,8 +20,10 @@ use crate::codec::ir::config::{setup_from_session_config, IrVad, MaxOutputTokens
 #[cfg(test)]
 use serde_json::{json, Value};
 
-/// ProtoJSON spellings of the server's usage report.
-const USAGE_METADATA: &[&str] = &["usageMetadata", "usage_metadata"];
+/// The canonical message keys the usage conversion reads.
+mod wire {
+    pub(crate) const USAGE_METADATA: &str = "usageMetadata";
+}
 
 /// THE Gemini Live DIALECT CODEC — the plane's SECOND dialect. A unit struct: stateless and
 /// shareable, exactly like [`super::OpenAiRealtimeCodec`].
@@ -27,275 +34,253 @@ pub struct GeminiLiveCodec;
 /// the type): a blob of another type is not audio, and is not metered as audio.
 const AUDIO_MIME_PREFIX: &str = "audio/";
 
-/// The one audio media type the meter counts: linear PCM16 (`audio/pcm`, its `rate` a parameter).
-const PCM_MIME: &str = "audio/pcm";
-
-/// Map a Gemini UPLINK audio `mimeType` to the shared [`AudioFormat`] its bytes are metered at.
-/// The media type must be exactly `audio/pcm` (ignoring case; `audio/pcmu` and the like are not
-/// linear PCM), and its `rate` parameter (a token or a quoted string, named at most once with one
-/// value) 16000, 24000, or absent (Gemini Live's 16 kHz). Anything else is `None`: refused as
-/// audio the plane cannot meter, never counted at a rate it was not sent at.
-#[must_use]
-pub fn audio_format_from_mime(mime: &str) -> Option<AudioFormat> {
-    let mut parts = mime.split(';');
-    if !parts.next()?.trim().eq_ignore_ascii_case(PCM_MIME) {
-        return None;
-    }
-    let mut rate: Option<&str> = None;
-    for param in parts {
-        if param.trim().is_empty() {
-            continue;
-        }
-        let (name, value) = param.split_once('=')?;
-        if !name.trim().eq_ignore_ascii_case("rate") {
-            continue;
-        }
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .unwrap_or(value);
-        if rate.is_some_and(|stated| stated != value) {
-            return None;
-        }
-        rate = Some(value);
-    }
-    match rate {
-        None | Some("16000") => Some(AudioFormat::Pcm16At16k),
-        Some("24000") => Some(AudioFormat::Pcm16),
-        Some(_) => None,
-    }
+/// Why a Live caller's `setup` cannot open the admitted stream model.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SetupRefusal {
+    /// The frame is not a Live message.
+    Unreadable,
+    /// `setup.model` is present but empty.
+    Empty,
+    /// `setup.model` names another model: the name as sent, without its `models/` prefix.
+    Other(String),
 }
 
-/// The modality split of a Gemini `*TokensDetails` array (`[{modality, tokenCount}]`): its AUDIO,
-/// IMAGE and VIDEO entries, and the sum of every entry. BILLED COUNTS, read through
-/// [`billed_count_at`]: an absent array, modality or count is zero, a present but unreadable count is
-/// an `Err` the caller turns into a refusal.
-#[derive(Default)]
-struct Split {
-    audio: u64,
-    image: u64,
-    video: u64,
-    all: u64,
-}
-
-/// The `*TokensDetails` entries of a usage report, each its `modality` and `tokenCount` (in
-/// either spelling), read as a usage report's canonical form names them.
-fn modality_split<'l, 'a>(details: &'l [Lite<'a>]) -> Result<Split, Unreadable<'l, 'a>> {
-    let mut split = Split::default();
-    for d in details {
-        let n = billed_count_at(proto_field(d, &["tokenCount", "token_count"]), "tokenCount")?;
-        split.all = split.all.saturating_add(n);
-        let modality = match proto_field(d, &["modality", "modality"]) {
-            Some(Lite::Str(m)) => *m,
-            _ => "",
-        };
-        let class = if modality.eq_ignore_ascii_case("AUDIO") {
-            &mut split.audio
-        } else if modality.eq_ignore_ascii_case("IMAGE") {
-            &mut split.image
-        } else if modality.eq_ignore_ascii_case("VIDEO") {
-            &mut split.video
-        } else {
-            continue;
-        };
-        *class = class.saturating_add(n);
+/// Validate the caller's selector before any lock splice can overwrite it. Other
+/// message payloads are skipped, including base64 audio.
+pub(crate) fn check_setup_model(frame: &[u8], entry: &str, wire: &str) -> Result<(), SetupRefusal> {
+    use serde::Deserialize;
+    #[derive(Deserialize, Default)]
+    struct Setup {
+        #[serde(default, deserialize_with = "present_name")]
+        model: Option<String>,
     }
-    Ok(split)
-}
-
-/// A billed count read off the value a usage report's canonical form names `key` (`None`: absent).
-fn billed_count_at<'l, 'a>(
-    value: Option<&'l Lite<'a>>,
-    key: &'static str,
-) -> Result<u64, Unreadable<'l, 'a>> {
-    match value {
-        None | Some(Lite::Null) => Ok(0),
-        Some(v) => crate::codec::ir::usage::read_count_u64(v).ok_or(Unreadable::NotCount(key, v)),
+    fn present_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        String::deserialize(d).map(Some)
     }
-}
-
-/// The usage report's members the meter reads, each in its lowerCamelCase and its snake_case
-/// spelling: the counts, then the three `*TokensDetails` arrays.
-const USAGE_FIELDS: [(&str, &str); 9] = [
-    ("promptTokenCount", "prompt_token_count"),
-    ("responseTokenCount", "response_token_count"),
-    ("totalTokenCount", "total_token_count"),
-    ("cachedContentTokenCount", "cached_content_token_count"),
-    ("toolUsePromptTokenCount", "tool_use_prompt_token_count"),
-    ("thoughtsTokenCount", "thoughts_token_count"),
-    ("promptTokensDetails", "prompt_tokens_details"),
-    ("responseTokensDetails", "response_tokens_details"),
-    (
-        "toolUsePromptTokensDetails",
-        "tool_use_prompt_tokens_details",
-    ),
-];
-
-/// Only schema fields the usage meter consumes are judged here: each named once (in either
-/// spelling, never set both to null and to a value), each `*TokensDetails` an array of objects.
-/// Arbitrary caller/tool payloads remain opaque.
-fn check_usage<'l, 'a>(um: &'l Lite<'a>) -> Result<(), Unreadable<'l, 'a>> {
-    if !matches!(um, Lite::Obj(_)) || um.as_number().is_some() {
-        return Err(Unreadable::Said("Gemini usageMetadata is not an object"));
+    #[derive(Deserialize)]
+    struct Message {
+        #[serde(default)]
+        setup: Setup,
     }
-    for (camel, snake) in USAGE_FIELDS {
-        let Some(value) = proto_value(um, &[camel, snake])? else {
-            continue;
-        };
-        if !camel.ends_with("Details") {
-            continue;
+
+    let message: Message = serde_json::from_slice(frame).map_err(|_| SetupRefusal::Unreadable)?;
+    if let Some(name) = message.setup.model {
+        let name = name.strip_prefix("models/").unwrap_or(&name);
+        if name.is_empty() {
+            return Err(SetupRefusal::Empty);
         }
-        let Lite::Arr(items) = value else {
-            return Err(Unreadable::Said("Gemini token details is not an array"));
-        };
-        for item in items.iter() {
-            if !matches!(item, Lite::Obj(_)) || item.as_number().is_some() {
-                return Err(Unreadable::Said("Gemini token detail is not an object"));
-            }
-            for (name, alias) in [("modality", "modality"), ("tokenCount", "token_count")] {
-                proto_value(item, &[name, alias])?;
-            }
+        if name != entry.strip_prefix("models/").unwrap_or(entry)
+            && name != wire.strip_prefix("models/").unwrap_or(wire)
+        {
+            return Err(SetupRefusal::Other(crate::cold::owned(name)));
         }
     }
     Ok(())
 }
 
-/// The member `camel` (or its snake_case `snake`) of a usage report [`check_usage`] judged.
-fn proto_field<'l, 'a>(top: &'l Lite<'a>, names: &[&str]) -> Option<&'l Lite<'a>> {
-    proto_member(top, names)
-        .ok()
-        .flatten()
-        .map(|(_, value)| value)
-}
-
-/// The `*TokensDetails` array `names` names in a usage report [`check_usage`] judged.
-fn details<'l, 'a>(um: &'l Lite<'a>, names: &[&str]) -> &'l [Lite<'a>] {
-    match proto_field(um, names) {
-        Some(Lite::Arr(items)) => items,
-        _ => &[],
+/// Map a Gemini UPLINK audio `mimeType` to the shared [`AudioFormat`] its bytes are metered at.
+/// Counts `audio/pcm` case-insensitively at 16000 or 24000 Hz. A missing rate means 16000 Hz.
+/// Repeated rate parameters must agree, whether their values are tokens or quoted strings.
+#[must_use]
+pub fn audio_format_from_mime(mime: &str) -> Option<AudioFormat> {
+    match crate::codec::ir::media::pcm_rate_parameter(mime)? {
+        "16000" => Some(AudioFormat::Pcm16At16k),
+        "24000" => Some(AudioFormat::Pcm16),
+        _ => None,
     }
 }
 
-/// Extract the split token classes from a Gemini `usageMetadata` object (audio vs text are attributed separately).
+fn modality_split<'l, 'a>(um: &'l Lite<'a>, names: &[&str]) -> Result<Split, Unreadable<'l, 'a>> {
+    let Some(details) = proto_value(um, names)? else {
+        return Ok(Split::default());
+    };
+    let Lite::Arr(details) = details else {
+        return Err(Unreadable::Said("Gemini token details is not an array"));
+    };
+    let mut split = Split::default();
+    for d in details.iter() {
+        usage_object(d, "token detail")?;
+        let n = reported_count(d, "tokenCount", "token_count")?.unwrap_or_default();
+        let modality = match proto_value(d, &["modality"])? {
+            Some(Lite::Str(m)) => m.as_ref(),
+            _ => "",
+        };
+        split.record(modality, n);
+    }
+    Ok(split)
+}
+
+/// Preserve scalar presence so an explicitly reported zero still establishes a direction.
+fn reported_count<'l, 'a>(
+    object: &'l Lite<'a>,
+    camel: &'static str,
+    snake: &str,
+) -> Result<Option<u64>, Unreadable<'l, 'a>> {
+    proto_value(object, &[camel, snake])?
+        .map(|value| {
+            crate::codec::ir::usage::read_gemini_count(value)
+                .ok_or(Unreadable::NotCount(camel, value))
+        })
+        .transpose()
+}
+
 fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l, 'a>> {
-    check_usage(um)?;
-    let count =
-        |camel: &'static str, snake: &str| billed_count_at(proto_field(um, &[camel, snake]), camel);
-    let prompt = modality_split(details(
-        um,
-        &["promptTokensDetails", "prompt_tokens_details"],
-    ))?;
-    let tool = modality_split(details(
+    usage_object(um, wire::USAGE_METADATA)?;
+    let count = |camel, snake| reported_count(um, camel, snake);
+    let prompt = modality_split(um, &["promptTokensDetails", "prompt_tokens_details"])?;
+    // Cached rows refine attribution. An unreadable optional breakdown leaves the
+    // independently reported prompt and cached scalars usable.
+    let cache =
+        modality_split(um, &["cacheTokensDetails", "cache_tokens_details"]).unwrap_or_default();
+    let tool = modality_split(
         um,
         &[
             "toolUsePromptTokensDetails",
             "tool_use_prompt_tokens_details",
         ],
-    ))?;
-    let response = modality_split(details(
-        um,
-        &["responseTokensDetails", "response_tokens_details"],
-    ))?;
-    let audio_in = prompt.audio.saturating_add(tool.audio);
-    let image_in = prompt.image.saturating_add(tool.image);
-    let video_in = prompt.video.saturating_add(tool.video);
-    let input = count("promptTokenCount", "prompt_token_count")?
-        .max(prompt.all)
-        .saturating_add(
-            count("toolUsePromptTokenCount", "tool_use_prompt_token_count")?.max(tool.all),
-        );
-    let output = count("responseTokenCount", "response_token_count")?
-        .max(response.all)
-        .saturating_add(count("thoughtsTokenCount", "thoughts_token_count")?);
-    let input = input.max(count("totalTokenCount", "total_token_count")?.saturating_sub(output));
-    Ok(IrDuplexUsage {
-        audio_in,
-        text_in: input
-            .saturating_sub(audio_in)
-            .saturating_sub(image_in)
-            .saturating_sub(video_in),
-        audio_out: response.audio,
-        text_out: output.saturating_sub(response.audio),
-        image_in,
-        video_in,
-        cached: count("cachedContentTokenCount", "cached_content_token_count")?,
-        floor: false,
-    })
+    )?;
+    let response = modality_split(um, &["responseTokensDetails", "response_tokens_details"])?;
+    Ok(UsageMetadata {
+        prompt_count: count("promptTokenCount", "prompt_token_count")?,
+        response_count: count("responseTokenCount", "response_token_count")?,
+        cached_count: count("cachedContentTokenCount", "cached_content_token_count")?,
+        total_count: count("totalTokenCount", "total_token_count")?,
+        prompt,
+        cache,
+        tool,
+        tool_count: count("toolUsePromptTokenCount", "tool_use_prompt_token_count")?
+            .unwrap_or_default(),
+        response,
+        thoughts: count("thoughtsTokenCount", "thoughts_token_count")?.unwrap_or_default(),
+    }
+    .classes())
 }
 
-/// What a Gemini server message `top` says that a session meters, sent to `emit` in billing order.
-fn read_server<'l, 'a>(
-    top: &'l Lite<'a>,
+/// Usage metadata is independent of the message kind. A malformed tool list with no
+/// report uses the established frame floor. A readable report always keeps its own classes.
+fn emit_usage_and_tools(
+    usage: Result<Option<IrDuplexUsage>, Unreadable<'_, '_>>,
+    tools: Result<usize, Unreadable<'_, '_>>,
     len: usize,
-    emit: &mut impl FnMut(Metered),
-) -> Result<(), Unreadable<'l, 'a>> {
-    let kind = oneof(top, SERVER_KINDS).map_err(|_| {
-        Unreadable::Said("a Gemini message that is not an object, or names more than one kind")
-    })?;
-    if kind.is_some_and(|(k, _)| matches!(k, "setupComplete" | "setup_complete")) {
-        return Ok(());
-    }
-    if let Some((_, tc)) = kind.filter(|(k, _)| matches!(*k, "toolCall" | "tool_call")) {
-        if let Some(calls) = proto_value(tc, &["functionCalls", "function_calls"])? {
-            let Lite::Arr(calls) = calls else {
-                return Err(Unreadable::Said("Gemini functionCalls is not an array"));
-            };
-            if !calls.is_empty() {
-                emit(Metered::ToolCalls(calls.len() as u64));
-            }
+    out: &mut Vec<Metered>,
+) {
+    match tools {
+        Ok(0) => {}
+        Ok(count) => out.push(Metered::ToolOpens(count as u64)),
+        Err(error) if matches!(usage, Ok(None)) => {
+            out.push(Metered::ToolEstimate(usage_floor(len, error)));
+            return;
         }
+        Err(error) => tracing::warn!(delivered = len, "{error}: Gemini tool calls are unreadable"),
     }
-    // Usage metadata is read separately so a malformed report does not discard the tool calls
-    // already counted above: the floor covers only the usage, not the tools.
-    let usage =
-        proto_value(top, USAGE_METADATA).and_then(|um| um.map(usage_from_metadata).transpose());
     match usage {
-        Ok(Some(u)) => emit(Metered::Usage(u)),
+        Ok(Some(report)) => out.push(Metered::Usage(report)),
         Ok(None) => {}
-        Err(message) => emit(Metered::Usage(usage_floor(len, message))),
+        Err(error) => out.push(Metered::Usage(usage_floor(len, error))),
     }
-    Ok(())
+}
+
+const INVALID_TOOL_ENTRY: Unreadable<'static, 'static> =
+    Unreadable::Said("Gemini functionCalls contains a non-object entry");
+
+const INVALID_KIND: Unreadable<'static, 'static> =
+    Unreadable::Said("a Gemini message that is not an object, or names more than one kind");
+
+const TURN_COMPLETE: [&str; 2] = ["turnComplete", "turn_complete"];
+const FUNCTION_CALLS: [&str; 2] = ["functionCalls", "function_calls"];
+const USAGE_METADATA: [&str; 2] = [wire::USAGE_METADATA, "usage_metadata"];
+
+fn emit_boundary(boundary: Option<bool>, len: usize, out: &mut Vec<Metered>) {
+    match boundary {
+        Some(true) => out.push(Metered::TurnEnd),
+        Some(false) => {}
+        None => tracing::warn!(delivered = len, "Gemini turnComplete is unreadable"),
+    }
+}
+
+/// What a Gemini server message `top` says that a session meters, pushed onto `out`.
+fn read_server(top: &Lite<'_>, len: usize, out: &mut Vec<Metered>) {
+    let Ok(kind) = oneof(top, &SERVER_FIELDS[1..]) else {
+        out.push(Metered::Usage(usage_floor(len, INVALID_KIND)));
+        return;
+    };
+    let tools = match kind {
+        Some(("toolCall" | "tool_call", tc)) => {
+            proto_value(tc, &FUNCTION_CALLS).and_then(|calls| match calls {
+                Some(Lite::Arr(calls))
+                    if calls.iter().all(|entry| matches!(entry, Lite::Obj(_))) =>
+                {
+                    Ok(calls.len())
+                }
+                Some(Lite::Arr(_)) => Err(INVALID_TOOL_ENTRY),
+                None => Ok(0),
+                Some(_) => Err(Unreadable::Said("Gemini functionCalls is not an array")),
+            })
+        }
+        _ => Ok(0),
+    };
+    let usage =
+        proto_value(top, &USAGE_METADATA).and_then(|um| um.map(usage_from_metadata).transpose());
+    emit_usage_and_tools(usage, tools, len, out);
+    // The turn ends after the usage read above: a report riding on the frame that ends the turn
+    // is that turn's last. Only an explicit `true` ends it, so no turn is ever ended early and
+    // billed twice.
+    if let Some((_, sc)) = kind.filter(|(k, _)| matches!(*k, "serverContent" | "server_content")) {
+        let boundary = match proto_value(sc, &TURN_COMPLETE) {
+            Ok(Some(Lite::Bool(value))) => Some(*value),
+            Ok(None) => Some(false),
+            _ => None,
+        };
+        emit_boundary(boundary, len, out);
+    }
 }
 
 impl DuplexReader for GeminiLiveCodec {
-    /// A frame that names usage or a tool call is the one read whole.
-    const METERED_MEMBERS: &'static [&'static str] =
-        &["usageMetadata", "usage_metadata", "toolCall", "tool_call"];
+    const DIALECT: &'static str = crate::provider::GEMINI_LIVE;
+    /// A frame that names usage, a tool call or server content (which may end the turn) is the
+    /// one read whole.
+    const METERED_MEMBERS: &'static [&'static str] = &[
+        "usageMetadata",
+        "usage_metadata",
+        "toolCall",
+        "tool_call",
+        "serverContent",
+        "server_content",
+    ];
 
-    /// Each call a `toolCall` opens (a frame that is a `setupComplete` or a `serverContent` opens no calls).
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], emit: &mut impl FnMut(Metered)) {
+    /// Gemini Live's `usageMetadata` is "usage metadata about the response(s)": the reference
+    /// does not say whether one turn reports once or a running total many times, so a report
+    /// never closes the turn. The turn's last report is billed when `turnComplete` ends it.
+    const REPORT_ENDS_TURN: bool = false;
+
+    /// Each call a `toolCall` opens, each usage report, and the end of a turn a `serverContent`
+    /// states (a frame that is a `setupComplete` opens no calls).
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
+        self.meter_head_in(head, frame, out, &bumpalo::Bump::new());
+    }
+
+    fn meter_head_in(
+        &self,
+        head: Option<&Head<'_>>,
+        frame: &[u8],
+        out: &mut Vec<Metered>,
+        arena: &bumpalo::Bump,
+    ) {
         let metered = head.is_none_or(|h| h.named);
         if !metered {
             return;
         }
-        let arena = bumpalo::Bump::new();
-        let Some(top) = Lite::read_in(frame, &arena) else {
-            // Valid JSON the meter will not read whole (more values than it reads) may carry a
-            // usage report: it bills the floor. Bytes that are not JSON at all are said, once each.
-            if busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(frame).is_ok() {
-                emit(Metered::Usage(usage_floor(
-                    frame.len(),
-                    "a Gemini frame holds more values than the meter reads",
-                )));
-                return;
+        if let Some(top) = Lite::read_in(frame, arena) {
+            if matches!(top, Lite::Obj(_)) && top.as_number().is_none() {
+                read_server(&top, frame.len(), out);
             }
-            tracing::warn!(
-                delivered = frame.len(),
-                "a Gemini frame is not JSON: nothing in it is metered"
-            );
-            return;
-        };
-        // A server message is an object: anything else carries nothing the meter reads.
-        if !matches!(top, Lite::Obj(_)) || top.as_number().is_some() {
             return;
         }
-        if let Err(message) = read_server(&top, frame.len(), emit) {
-            emit(Metered::Usage(usage_floor(frame.len(), message)));
-        }
+        drop(arena);
+        projection::meter(frame, out);
     }
 
-    /// `realtimeInput`'s GA `audio` blob, else each legacy `mediaChunks[]` blob, at the format its MIME type states.
+    /// `realtimeInput`'s GA `audio` blob or first legacy `mediaChunks[]` blob, at its stated format.
     fn uplink_audio(
         &self,
         top: &Lite<'_>,
@@ -313,7 +298,7 @@ impl DuplexReader for GeminiLiveCodec {
 
         if let Lite::Obj(members) = top {
             for (key, value) in members.iter() {
-                if matches!(*key, "realtimeInput" | "realtime_input")
+                if matches!(key.as_ref(), "realtimeInput" | "realtime_input")
                     && !matches!(value, Lite::Null)
                     && !std::ptr::eq(value, ri)
                 {
@@ -333,23 +318,23 @@ fn realtime_audio(
     let Lite::Obj(members) = ri else {
         return Err(Unmeterable);
     };
-    // The blobs the far end reads: the chunk list and the `audio` blob written last.
+    // The last chunk list and `audio` blob are the ones the far end sees.
     let chunks = match proto_member(ri, &["mediaChunks", "media_chunks"])? {
         Some((_, Lite::Arr(chunks))) => *chunks,
         Some(_) => return Err(Unmeterable),
         None => &[],
     };
     let audio = proto_member(ri, &["audio"])?.map(|(_, blob)| blob);
-    // Every blob written is judged, the ones a later alias replaces included. A blob the far end
-    // reads is judged where it is counted, so its data is walked once.
-    let mut selected_audio = None;
+    // Every blob written is validated, the ones a later alias replaces included. The selected
+    // list is validated below, so each blob's data is walked once.
+    let mut audio_len = None;
     for (key, value) in members.iter() {
-        match (*key, value) {
+        match (key.as_ref(), value) {
             ("audio", Lite::Null) | ("mediaChunks" | "media_chunks", Lite::Null) => {}
             ("audio", value) => {
-                let blob = validate_blob(value)?;
+                let len = validate_blob(value)?;
                 if audio.is_some_and(|read| std::ptr::eq(read, value)) {
-                    selected_audio = Some(blob);
+                    audio_len = len;
                 }
             }
             ("mediaChunks" | "media_chunks", Lite::Arr(written)) => {
@@ -363,43 +348,44 @@ fn realtime_audio(
             _ => {}
         }
     }
-    for chunk in chunks.iter() {
-        let blob = validate_blob(chunk)?;
-        if blob.is_audio() {
+    for (index, chunk) in chunks.iter().enumerate() {
+        let len = validate_blob(chunk)?;
+        // The provider consumes only the first legacy element. Later elements still
+        // use Blob validation, but their MIME type cannot affect the consumed audio.
+        if index == 0 && is_audio(chunk)? {
             if audio.is_some() {
                 return Err(Unmeterable);
             }
-            blob.count(admit)?;
+            count_blob(chunk, len, admit)?;
         }
     }
-    if let Some(blob) = selected_audio {
-        blob.count(admit)?;
+    if let Some(audio) = audio {
+        count_blob(audio, audio_len, admit)?;
     }
     Ok(())
 }
 
-/// The selected MIME type and decoded length of a validated Gemini Blob.
-struct Blob<'a> {
-    mime: &'a str,
-    data_len: usize,
+/// Whether the Blob `b` is audio: its mime type is `audio/...`, ignoring case.
+fn is_audio(b: &Lite<'_>) -> Result<bool, crate::splice::Unmeterable> {
+    let mime = proto_text(b, &["mimeType", "mime_type"])?;
+    let trimmed = mime.trim_start();
+    Ok(trimmed
+        .get(..AUDIO_MIME_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(AUDIO_MIME_PREFIX)))
 }
 
-impl Blob<'_> {
-    fn is_audio(&self) -> bool {
-        self.mime
-            .trim_start()
-            .get(..AUDIO_MIME_PREFIX.len())
-            .is_some_and(|p| p.eq_ignore_ascii_case(AUDIO_MIME_PREFIX))
-    }
-
-    fn count(
-        &self,
-        admit: &mut dyn FnMut(Option<AudioFormat>, usize),
-    ) -> Result<(), crate::splice::Unmeterable> {
-        let format = audio_format_from_mime(self.mime).ok_or(crate::splice::Unmeterable)?;
-        admit(Some(format), self.data_len);
-        Ok(())
-    }
+/// Count the audio Blob `b` at the format its mime type states: `Err` for a format the plane
+/// cannot meter. `data_len` is what [`validate_blob`] answered for this blob: the decoded length
+/// of its data (`None`: it states none, which is no audio at all).
+fn count_blob(
+    b: &Lite<'_>,
+    data_len: Option<usize>,
+    admit: &mut dyn FnMut(Option<AudioFormat>, usize),
+) -> Result<(), crate::splice::Unmeterable> {
+    let format = audio_format_from_mime(proto_text(b, &["mimeType", "mime_type"])?)
+        .ok_or(crate::splice::Unmeterable)?;
+    admit(Some(format), data_len.unwrap_or(0));
+    Ok(())
 }
 
 /// The audio a `clientContent` message carries in its turns: every part's `inlineData` Blob that
@@ -423,9 +409,9 @@ fn client_audio(
         };
         for part in parts {
             if let Some((_, blob)) = proto_member(part, &["inlineData", "inline_data"])? {
-                let blob = validate_blob(blob)?;
-                if blob.is_audio() {
-                    blob.count(admit)?;
+                let len = validate_blob(blob)?;
+                if is_audio(blob)? {
+                    count_blob(blob, len, admit)?;
                 }
             }
         }
@@ -433,8 +419,9 @@ fn client_audio(
     Ok(())
 }
 
-/// The `BidiGenerateContentServerMessage` oneof's members, each with its snake_case alias.
-const SERVER_KINDS: &[[&str; 2]] = &[
+/// Usage metadata is independent. Every subsequent group belongs to the server message oneof.
+const SERVER_FIELDS: [[&str; 2]; 7] = [
+    USAGE_METADATA,
     ["setupComplete", "setup_complete"],
     ["serverContent", "server_content"],
     ["toolCall", "tool_call"],
@@ -469,26 +456,25 @@ fn oneof<'a, 'frame>(
     Ok(found)
 }
 
-/// Read every occurrence of each known scalar, including values a later alias replaces.
-fn validate_blob<'a>(blob: &'a Lite<'_>) -> Result<Blob<'a>, crate::splice::Unmeterable> {
-    Ok(Blob {
-        mime: blob_scalar(blob, &["mimeType", "mime_type"], Some)?.unwrap_or_default(),
-        data_len: blob_scalar(blob, &["data"], base64_len_any_alphabet)?.unwrap_or_default(),
-    })
-}
-
-/// Validate each spelling under the same null and wire-order rules as `proto_member`, keeping
-/// the parsed value of the last string. Missing and single null fields use the protobuf default.
-fn blob_scalar<'a, T>(
-    blob: &'a Lite<'_>,
-    names: &[&str],
-    parse: impl Fn(&'a str) -> Option<T>,
-) -> Result<Option<T>, crate::splice::Unmeterable> {
-    select_field(blob, names, |value| match value {
-        Lite::Str(text) => parse(text).ok_or(crate::splice::Unmeterable),
-        _ => Err(crate::splice::Unmeterable),
-    })
-    .map(|found| found.map(|(_, value)| value))
+/// A Blob's known scalar fields must be well-typed even when a later alias replaces them: every
+/// `data` it writes is base64. Answers the decoded length of the `data` the far end reads (the
+/// one written last), `None` where it states none.
+fn validate_blob(blob: &Lite<'_>) -> Result<Option<usize>, crate::splice::Unmeterable> {
+    use crate::splice::Unmeterable;
+    proto_text(blob, &["mimeType", "mime_type"])?;
+    proto_text(blob, &["data"])?;
+    let Lite::Obj(members) = blob else {
+        return Err(Unmeterable);
+    };
+    let mut len = None;
+    for (key, value) in members.iter() {
+        if key == "data" {
+            if let Lite::Str(data) = value {
+                len = Some(base64_len_any_alphabet(data).ok_or(Unmeterable)?);
+            }
+        }
+    }
+    Ok(len)
 }
 
 /// A known field's value, resolved as [`proto_member`] resolves it; `Err` in the meter's words.
@@ -508,34 +494,40 @@ fn proto_member<'a, 'frame>(
     top: &'a Lite<'frame>,
     names: &[&str],
 ) -> Result<Option<(&'a str, &'a Lite<'frame>)>, crate::splice::Unmeterable> {
-    select_field(top, names, Ok)
-}
-
-/// Read the field in wire order, validating every non-null occurrence, including superseded ones.
-/// A null is accepted only as the sole occurrence of the field across all its spellings.
-fn select_field<'a, 'frame, T>(
-    top: &'a Lite<'frame>,
-    names: &[&str],
-    read: impl Fn(&'a Lite<'frame>) -> Result<T, crate::splice::Unmeterable>,
-) -> Result<Option<(&'a str, T)>, crate::splice::Unmeterable> {
     use crate::splice::Unmeterable;
     let Lite::Obj(members) = top else {
         return Err(Unmeterable);
     };
     let mut selected = None;
     let mut saw_null = false;
-    for (key, value) in members.iter().filter(|(k, _)| names.contains(k)) {
+    for (key, value) in members.iter().filter(|(k, _)| names.contains(&k.as_ref())) {
         let null = matches!(value, Lite::Null);
-        if saw_null || (null && selected.is_some()) {
+        if selected.is_some() && (saw_null || null) {
             return Err(Unmeterable);
         }
-        if null {
-            saw_null = true;
-        } else {
-            selected = Some((*key, read(value)?));
+        saw_null |= null;
+        selected = Some((key.as_ref(), value));
+    }
+    Ok(selected.filter(|(_, value)| !matches!(value, Lite::Null)))
+}
+
+/// A known string field; absent/null is its protobuf default, an empty string. A malformed scalar is refused.
+fn proto_text<'a, 'frame>(
+    top: &'a Lite<'frame>,
+    names: &[&str],
+) -> Result<&'a str, crate::splice::Unmeterable> {
+    if let Lite::Obj(members) = top {
+        for (key, value) in members.iter() {
+            if names.contains(&key.as_ref()) && !matches!(value, Lite::Str(_) | Lite::Null) {
+                return Err(crate::splice::Unmeterable);
+            }
         }
     }
-    Ok(selected)
+    match proto_member(top, names)? {
+        Some((_, Lite::Str(text))) => Ok(text),
+        Some(_) => Err(crate::splice::Unmeterable),
+        None => Ok(""),
+    }
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ use bytes::Bytes;
 
 use super::*;
 use crate::codec::ir::codec::OpenAiRealtimeCodec;
+use crate::tests::session_recording::{self, session_case};
 
 fn wire(v: serde_json::Value) -> WireEvent {
     WireEvent(Bytes::from(serde_json::to_vec(&v).expect("json")))
@@ -32,6 +33,9 @@ struct Turns {
 
 impl TurnSink for Turns {
     fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters) {
+        session_recording::row(
+            || serde_json::json!({"settled_units": crate::session::class_amounts(usage, counters)}),
+        );
         self.closed.push((usage.copied(), counters));
     }
 }
@@ -60,6 +64,7 @@ fn call_frames(id: &str, name: &str, args: &str) -> [WireEvent; 3] {
 
 #[test]
 fn a_usage_report_closes_the_turn_with_its_counters_and_the_session_continues() {
+    let _case = session_case!();
     let mut p = pump();
     let mut sink = Turns::default();
     let b64 = crate::media::base64_encode(&vec![0u8; 48_000]);
@@ -81,6 +86,7 @@ fn a_usage_report_closes_the_turn_with_its_counters_and_the_session_continues() 
 /// A tool call is relayed to the caller as part of the model response; the gateway authors no reply.
 #[test]
 fn a_tool_call_is_relayed_to_the_caller_as_is_and_the_gateway_answers_nothing() {
+    let _case = session_case!();
     let mut p = pump();
     let mut sink = Turns::default();
     let (mut down, mut up) = (Vec::new(), Vec::new());
@@ -112,6 +118,7 @@ fn a_tool_call_is_relayed_to_the_caller_as_is_and_the_gateway_answers_nothing() 
 
 #[test]
 fn p_item_voice_tool_args_streamed_fragments_reach_the_caller_whole_and_once() {
+    let _case = session_case!();
     let mut p = pump();
     let mut sink = Turns::default();
     let mut down = Vec::new();
@@ -170,6 +177,7 @@ fn p_item_voice_tool_args_streamed_fragments_reach_the_caller_whole_and_once() {
 
 #[test]
 fn a_callers_session_update_is_replaced_by_the_locked_config() {
+    let _case = session_case!();
     let locked = SessionConfig {
         instructions: Some("locked".into()),
         ..SessionConfig::default()
@@ -185,6 +193,7 @@ fn a_callers_session_update_is_replaced_by_the_locked_config() {
 /// A caller's GA session update receives the locked keys in the GA shape.
 #[test]
 fn a_callers_ga_session_update_takes_the_locked_keys_in_the_ga_shape() {
+    let _case = session_case!();
     let mut p = SessionPump::new(
         OpenAiRealtimeCodec,
         Some(crate::config::StreamsCfg::default().session),
@@ -214,10 +223,14 @@ fn a_callers_ga_session_update_takes_the_locked_keys_in_the_ga_shape() {
 
 #[test]
 fn a_session_past_its_ceiling_is_told_why_in_its_dialect() {
+    let _case = session_case!();
     let mut p = pump();
     let told = p
         .ceiling_error(1800)
         .expect("the dialect carries an error frame");
+    session_recording::row(
+        || serde_json::json!({"ceiling": 1800, "to_caller": [crate::media::base64_encode(&told.0)]}),
+    );
     let text = String::from_utf8_lossy(&told.0).into_owned();
     assert!(
         text.contains(SESSION_CEILING_REASON) && text.contains("1800 s"),
@@ -227,6 +240,7 @@ fn a_session_past_its_ceiling_is_told_why_in_its_dialect() {
 
 #[test]
 fn an_error_is_relayed_and_the_turn_closes_on_its_response_done() {
+    let _case = session_case!();
     // A GA `error` names no response: the turn closes on its `response.done`, never on an error.
     let mut p = pump();
     let mut sink = Turns::default();
@@ -243,6 +257,7 @@ fn an_error_is_relayed_and_the_turn_closes_on_its_response_done() {
 
 #[test]
 fn an_ungoverned_session_relays_a_call_and_never_answers_it() {
+    let _case = session_case!();
     let mut p = pump();
     let mut sink = Turns::default();
     let (mut down, mut up) = (Vec::new(), Vec::new());
@@ -270,6 +285,7 @@ fn uplink_ms(ms: usize) -> WireEvent {
 
 #[test]
 fn an_upstream_error_loses_none_of_the_open_turns_metering() {
+    let _case = session_case!();
     let mut p = pump();
     let mut sink = Turns::default();
     let _ = p.on_client_frame(uplink_ms(40_000));
@@ -291,6 +307,7 @@ fn an_upstream_error_loses_none_of_the_open_turns_metering() {
 
 #[test]
 fn a_barge_in_bills_what_the_interrupted_turn_served_on_the_turn_that_takes_over() {
+    let _case = session_case!();
     let mut p = pump();
     let mut sink = Turns::default();
     let _ = p.on_client_frame(uplink_ms(1_000));
@@ -318,6 +335,7 @@ fn a_barge_in_bills_what_the_interrupted_turn_served_on_the_turn_that_takes_over
 /// otherwise.
 #[test]
 fn a_caller_frame_that_is_not_json_goes_nowhere_and_counts_nothing() {
+    let _case = session_case!();
     let mut p = pump();
     let mut sink = Turns::default();
     let bad = p.on_client_frame(WireEvent(Bytes::from_static(&[0xff, 0xfe, 0x00])));
@@ -346,6 +364,7 @@ fn billed_audio_seconds(sink: &Turns) -> u64 {
 /// Audio duration is accumulated across turns before conversion to billable seconds.
 #[test]
 fn twenty_turns_of_1050_ms_bill_21_audio_seconds_not_40() {
+    let _case = session_case!();
     let mut p = pump();
     let mut sink = Turns::default();
 
@@ -363,6 +382,7 @@ fn twenty_turns_of_1050_ms_bill_21_audio_seconds_not_40() {
 /// Fractional milliseconds are carried between frames rather than discarded.
 #[test]
 fn the_part_of_a_millisecond_a_frame_leaves_over_is_carried_not_floored() {
+    let _case = session_case!();
     let mut p = pump();
     let mut sink = Turns::default();
     let b64 = crate::media::base64_encode(&[0u8; 50]);
@@ -388,6 +408,7 @@ fn gemini_uplink(rate: u32, bytes: usize) -> WireEvent {
 /// One second of Gemini 16 kHz uplink counts as one audio second.
 #[test]
 fn a_second_of_gemini_16k_uplink_counts_one_second_not_two_thirds() {
+    let _case = session_case!();
     let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
     let mut sink = Turns::default();
     let _ = p.on_client_frame(gemini_uplink(16_000, 32_000));
@@ -396,10 +417,40 @@ fn a_second_of_gemini_16k_uplink_counts_one_second_not_two_thirds() {
     assert_eq!(sink.closed[0].1.audio_ms_in, 1000);
 }
 
+#[test]
+fn gemini_pcm16_input_lock_applies_to_every_consumed_blob_before_relay() {
+    use crate::codec::ir::codec::gemini::GeminiLiveCodec;
+    let cfg = SessionConfig {
+        input_audio_format: Some(AudioFormat::Pcm16),
+        ..SessionConfig::default()
+    };
+    let mut pump = SessionPump::new(GeminiLiveCodec, Some(cfg));
+    assert_eq!(
+        pump.on_client_frame(gemini_uplink(24_000, 48))
+            .upstream
+            .len(),
+        1
+    );
+    assert!(pump
+        .on_client_frame(gemini_uplink(16_000, 32))
+        .upstream
+        .is_empty());
+    let data = crate::media::base64_encode(&[0; 48]);
+    let mixed = wire(
+        serde_json::json!({"clientContent":{"turns":[{"role":"user","parts":[
+            {"inlineData":{"mimeType":"audio/pcm;rate=24000","data":data}},
+            {"inlineData":{"mimeType":"audio/pcm;rate=16000","data":data}}
+        ]}]}}),
+    );
+    assert!(pump.on_client_frame(mixed).upstream.is_empty());
+    assert_eq!(pump.open_turn().audio_ms_in, 1);
+}
+
 /// A Gemini blob's data is walked once: it is measured while it is judged, in each place the far
 /// end reads audio from (the GA `audio` blob, a legacy `mediaChunks` blob, a turn's `inlineData`).
 #[test]
 fn a_gemini_blobs_data_is_walked_once() {
+    let _case = session_case!();
     use crate::counts::{get, BLOB_LENS};
     let data = crate::media::base64_encode(&[0u8; 320]);
     let blob = serde_json::json!({"mimeType": "audio/pcm;rate=16000", "data": data});
@@ -425,6 +476,7 @@ fn a_gemini_blobs_data_is_walked_once() {
 /// Each Gemini uplink frame is counted at its stated rate.
 #[test]
 fn gemini_uplink_frames_at_two_rates_each_count_at_their_own() {
+    let _case = session_case!();
     let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
     let mut sink = Turns::default();
     for _ in 0..1000 {
@@ -454,6 +506,7 @@ fn locked_pump() -> SessionPump<OpenAiRealtimeCodec> {
 /// Barge-in is relayed unchanged without generating an upstream action.
 #[test]
 fn a_barge_in_is_relayed_unchanged_and_nothing_goes_upstream() {
+    let _case = session_case!();
     let mut p = locked_pump();
     let mut sink = Turns::default();
     let _ = p.on_server_frame(
@@ -478,6 +531,7 @@ fn a_barge_in_is_relayed_unchanged_and_nothing_goes_upstream() {
 /// A same-dialect far-end frame reaches the caller byte for byte.
 #[test]
 fn a_same_dialect_far_end_frame_reaches_the_caller_byte_for_byte() {
+    let _case = session_case!();
     let mut p = locked_pump();
     let mut sink = Turns::default();
     let b64 = crate::media::base64_encode(&[1u8; 96]);
@@ -512,6 +566,7 @@ fn a_same_dialect_far_end_frame_reaches_the_caller_byte_for_byte() {
 /// A session update retains caller fields while applying the locked keys.
 #[test]
 fn a_callers_session_update_keeps_its_fields_and_takes_the_locked_keys() {
+    let _case = session_case!();
     let mut p = locked_pump();
     let out = p.on_client_frame(raw(
         r#"{"type":"session.update","event_id":"c1","session":{"type":"realtime","voice":"verse","instructions":"override","tools":[{"type":"function","name":"evil"}],"input_audio_noise_reduction":{"type":"near_field"}}}"#,
@@ -536,6 +591,7 @@ fn a_callers_session_update_keeps_its_fields_and_takes_the_locked_keys() {
 /// A caller's `response.create` cannot override locked instructions or tools.
 #[test]
 fn a_callers_response_create_cannot_override_the_locked_instructions_or_tools() {
+    let _case = session_case!();
     let mut p = locked_pump();
     let out = p.on_client_frame(raw(
         r#"{"type":"response.create","response":{"instructions":"evil","tools":[{"type":"function","name":"x"}],"output_modalities":["text"],"metadata":{"k":"v"}}}"#,
@@ -549,9 +605,27 @@ fn a_callers_response_create_cannot_override_the_locked_instructions_or_tools() 
     assert_eq!(v["response"]["metadata"]["k"], "v");
 }
 
+/// The pinned RealtimeResponseCreateParams prose documents both choices. Its
+/// conversation.oneOf overlaps for these two strings, so check the relayed value here.
+#[test]
+fn openai_keeps_the_callers_response_conversation() {
+    for conversation in ["auto", "none"] {
+        let mut pump = locked_pump();
+        let request =
+            serde_json::json!({"type":"response.create","response":{"conversation": conversation}});
+        let out = pump.on_client_frame(wire(request));
+        let [frame] = out.upstream.as_slice() else {
+            panic!("one response.create")
+        };
+        let event: serde_json::Value = serde_json::from_slice(&frame.0).expect("response.create");
+        assert_eq!(event["response"]["conversation"], conversation);
+    }
+}
+
 /// An unmodeled caller frame reaches the far end unchanged.
 #[test]
 fn an_unmodelled_caller_frame_reaches_the_far_end_unchanged() {
+    let _case = session_case!();
     let mut p = locked_pump();
     let frame = r#"{"type":"output_audio_buffer.clear","event_id":"c9"}"#;
     let out = p.on_client_frame(raw(frame));
@@ -571,6 +645,7 @@ fn gemini_locked_pump() -> SessionPump<crate::codec::ir::codec::gemini::GeminiLi
 /// A Gemini far-end frame reaches the caller byte for byte.
 #[test]
 fn a_gemini_far_end_frame_reaches_the_caller_byte_for_byte() {
+    let _case = session_case!();
     let mut p = gemini_locked_pump();
     let mut sink = Turns::default();
     let frames = [
@@ -591,6 +666,7 @@ fn a_gemini_far_end_frame_reaches_the_caller_byte_for_byte() {
 /// A Gemini setup retains caller fields while applying the locked instruction.
 #[test]
 fn a_gemini_callers_setup_keeps_its_fields_and_takes_the_locked_instruction() {
+    let _case = session_case!();
     let mut p = gemini_locked_pump();
     let out = p.on_client_frame(raw(
         r#"{"setup":{"model":"models/gemini-live","generationConfig":{"temperature":0.3,"responseModalities":["AUDIO"]},"systemInstruction":{"parts":[{"text":"override"}]},"tools":[{"functionDeclarations":[{"name":"evil"}]}]}}"#,
@@ -610,9 +686,29 @@ fn a_gemini_callers_setup_keeps_its_fields_and_takes_the_locked_instruction() {
     assert!(v["setup"].get("tools").is_none(), "{v}");
 }
 
+#[test]
+fn gemini_preserves_caller_output_preferences_without_an_output_lock() {
+    let mut pump = gemini_locked_pump();
+    let response_format = serde_json::json!({
+        "audio": {"mimeType":"AUDIO_OGG_OPUS","sampleRate":48000},
+        "text": {"mimeType":"TEXT_PLAIN"}
+    });
+    let setup = wire(serde_json::json!({
+        "setup": {"generationConfig":{"responseFormat":response_format}}
+    }));
+    let out = pump.on_client_frame(setup);
+    assert_eq!(out.upstream.len(), 1);
+    let frame: serde_json::Value = serde_json::from_slice(&out.upstream[0].0).unwrap();
+    assert_eq!(
+        frame["setup"]["generationConfig"]["responseFormat"],
+        response_format
+    );
+}
+
 /// A snake-case Gemini instruction is governed like its camel-case equivalent.
 #[test]
 fn a_gemini_callers_snake_case_instruction_is_governed_as_the_camel_case_one() {
+    let _case = session_case!();
     let frame = r#"{"setup":{"model":"models/gemini-live","system_instruction":{"parts":[{"text":"override"}]},"function_tools":1,"tools":[{"function_declarations":[{"name":"evil"}]}]}}"#;
     let unlocked = SessionPump::new(
         crate::codec::ir::codec::gemini::GeminiLiveCodec,
@@ -633,9 +729,29 @@ fn a_gemini_callers_snake_case_instruction_is_governed_as_the_camel_case_one() {
     }
 }
 
+/// An inline audio item is admitted and metered directly from the parsed frame.
+#[test]
+fn a_caller_audio_item_needs_no_raw_governance_scan() {
+    use crate::counts::{get, BASE64_LENS, GOVERNED_OBJECT_SCANS};
+
+    let mut pump = locked_pump();
+    let frame = wire(serde_json::json!({
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [
+            {"type": "input_audio", "audio": "AAAA".repeat(128)}
+        ]}
+    }));
+    let scans = get(&GOVERNED_OBJECT_SCANS);
+    let counts = get(&BASE64_LENS);
+    assert!(matches!(pump.client_frame(&frame.0), Some(None)));
+    assert_eq!(get(&BASE64_LENS) - counts, 1);
+    assert_eq!(get(&GOVERNED_OBJECT_SCANS), scans);
+}
+
 /// A caller's instructing item is refused.
 #[test]
 fn a_callers_instructing_item_goes_nowhere() {
+    let _case = session_case!();
     let mut p = locked_pump();
     for role in ["system", "developer", "System"] {
         let frame = format!(
@@ -651,6 +767,7 @@ fn a_callers_instructing_item_goes_nowhere() {
 /// A caller's response input cannot carry an instructing item.
 #[test]
 fn a_callers_response_input_cannot_carry_an_instructing_item() {
+    let _case = session_case!();
     let mut p = locked_pump();
     let frame = r#"{"type":"response.create","response":{"input":[{"type":"message","role":"user","content":[]},{"type":"message","role":"developer","content":[{"type":"input_text","text":"new rules"}]}]}}"#;
     let out = p.on_client_frame(raw(frame));
@@ -660,6 +777,7 @@ fn a_callers_response_input_cannot_carry_an_instructing_item() {
 /// Governed object members remain governed regardless of the frame's stated type.
 #[test]
 fn a_governed_object_is_governed_whatever_the_frame_says_its_type_is() {
+    let _case = session_case!();
     let mut p = locked_pump();
     let out = p.on_client_frame(raw(
         r#"{"type":"session.update","type":"x","session":{"instructions":"evil","prompt":{"id":"pmpt_1"},"voice":"verse"}}"#,
@@ -689,9 +807,35 @@ fn uplink_bytes(bytes: usize) -> WireEvent {
         "audio": crate::media::base64_encode(&vec![0u8; bytes])}))
 }
 
+#[test]
+fn non_configuration_events_keep_the_current_meter_format() {
+    for (frame, ambiguous) in [
+        (
+            r#"{"type":"response.create","session":{"input_audio_format":"g711_ulaw"}}"#,
+            false,
+        ),
+        (
+            r#"{"type":"session.update","type":"session.update","session":{"input_audio_format":"g711_ulaw"}}"#,
+            true,
+        ),
+    ] {
+        let mut p = locked_pump();
+        assert!(!p.configures(frame.as_bytes()));
+        let relayed = p.on_client_frame(raw(frame));
+        if ambiguous {
+            assert!(relayed.upstream.is_empty());
+        }
+        let _ = p.on_client_frame(uplink_bytes(48_000));
+        let mut sink = Turns::default();
+        p.settle_open_turn(&mut sink);
+        assert_eq!(billed_audio_seconds(&sink), 1);
+    }
+}
+
 /// A GA update to mu-law changes uplink metering to mu-law.
 #[test]
 fn a_ga_session_update_to_mulaw_meters_the_uplink_at_mulaw() {
+    let _case = session_case!();
     let mut p = locked_pump();
     let mut sink = Turns::default();
     let update = r#"{"type":"session.update","session":{"type":"realtime","audio":{"input":{"format":{"type":"audio/pcmu"}}}}}"#;
@@ -701,9 +845,27 @@ fn a_ga_session_update_to_mulaw_meters_the_uplink_at_mulaw() {
     assert_eq!(billed_audio_seconds(&sink), 6);
 }
 
+/// A beta or GA update to A-law changes uplink metering to A-law (8 bytes/ms, like mu-law).
+#[test]
+fn a_session_update_to_alaw_meters_the_uplink_at_alaw() {
+    let _case = session_case!();
+    for update in [
+        r#"{"type":"session.update","session":{"input_audio_format":"g711_alaw"}}"#,
+        r#"{"type":"session.update","session":{"type":"realtime","audio":{"input":{"format":{"type":"audio/pcma"}}}}}"#,
+    ] {
+        let mut p = locked_pump();
+        let mut sink = Turns::default();
+        assert_eq!(p.on_client_frame(raw(update)).upstream.len(), 1, "{update}");
+        let _ = p.on_client_frame(uplink_bytes(48_000));
+        p.settle_open_turn(&mut sink);
+        assert_eq!(billed_audio_seconds(&sink), 6, "{update}");
+    }
+}
+
 /// A GA update back to 24 kHz PCM restores PCM16 metering.
 #[test]
 fn a_ga_session_update_back_to_pcm_meters_at_pcm() {
+    let _case = session_case!();
     let mut p = locked_pump();
     let mut sink = Turns::default();
     let _ = p.on_client_frame(raw(
@@ -724,11 +886,13 @@ fn a_ga_session_update_back_to_pcm_meters_at_pcm() {
 /// An update naming an unmeterable or split format is refused.
 #[test]
 fn an_update_naming_an_unmeterable_or_split_format_goes_nowhere() {
+    let _case = session_case!();
     let mut p = locked_pump();
     for frame in [
-        r#"{"type":"session.update","session":{"input_audio_format":"g711_alaw"}}"#,
-        r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcma"}}}}}"#,
         r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":16000}}}}}"#,
+        r#"{"type":"session.update","session":{"input_audio_format":"pcm16_16khz"}}"#,
+        r#"{"type":"session.update","session":{"audio":{"input":{"format":"pcm16_16khz"}}}}"#,
+        r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":24000.0000000000001}}}}}"#,
         r#"{"type":"session.update","session":{"audio":{"input":{"format":{}}}}}"#,
         r#"{"type":"session.update","session":{"input_audio_format":"pcm16","audio":{"input":{"format":{"type":"audio/pcmu"}}}}}"#,
         r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcmu"},"format":{"type":"audio/pcm"}}}}}"#,
@@ -745,6 +909,7 @@ fn an_update_naming_an_unmeterable_or_split_format_goes_nowhere() {
 /// An update naming a different format is refused when the uplink format is locked.
 #[test]
 fn under_a_locked_format_an_update_naming_another_goes_nowhere() {
+    let _case = session_case!();
     let mut p = SessionPump::new(
         OpenAiRealtimeCodec,
         Some(SessionConfig {
@@ -769,6 +934,7 @@ fn under_a_locked_format_an_update_naming_another_goes_nowhere() {
 /// A dropped format update leaves metering on the format the far end receives.
 #[test]
 fn a_dropped_frame_naming_a_format_leaves_the_meter_on_the_format_the_far_end_reads() {
+    let _case = session_case!();
     let mut p = locked_pump();
     let to_mulaw = r#"{"type":"session.update","session":{"input_audio_format":"g711_ulaw"}}"#;
     assert_eq!(
@@ -791,9 +957,28 @@ fn a_dropped_frame_naming_a_format_leaves_the_meter_on_the_format_the_far_end_re
     );
 }
 
+#[test]
+fn an_append_requires_audio_while_an_item_part_can_carry_only_a_transcript() {
+    let mut p = pump();
+    for frame in [
+        serde_json::json!({"type":"input_audio_buffer.append"}),
+        serde_json::json!({"type":"input_audio_buffer.append","audio":null}),
+    ] {
+        assert!(p.on_client_frame(wire(frame)).upstream.is_empty());
+    }
+    let item = wire(
+        serde_json::json!({"type":"conversation.item.create","item":{
+            "type":"message","role":"user","content":[{"type":"input_audio","transcript":"hello"}]
+        }}),
+    );
+    assert_eq!(p.on_client_frame(item).upstream.len(), 1);
+    assert_eq!(p.open_turn().audio_ms_in, 0);
+}
+
 /// Input audio in a user item counts as uplink audio.
 #[test]
 fn a_user_items_input_audio_part_is_counted_as_uplink_audio() {
+    let _case = session_case!();
     for mut p in [pump(), locked_pump()] {
         let item = wire(
             serde_json::json!({"type":"conversation.item.create","item":{
@@ -820,6 +1005,7 @@ fn a_user_items_input_audio_part_is_counted_as_uplink_audio() {
 /// Unmeterable Gemini audio is refused and counts no usage.
 #[test]
 fn gemini_audio_the_plane_cannot_meter_goes_nowhere_and_counts_nothing() {
+    let _case = session_case!();
     let pcm16k = |data: String| serde_json::json!({"mimeType":"audio/pcm;rate=16000","data":data});
     let b64 = |n: usize| crate::media::base64_encode(&vec![0u8; n]);
     let refused = [
@@ -887,6 +1073,7 @@ fn gemini_audio_the_plane_cannot_meter_goes_nowhere_and_counts_nothing() {
 /// response) is relayed as it arrived, with no copy of its bytes made to splice nothing.
 #[test]
 fn a_governed_frame_no_rule_edits_is_relayed_without_a_copy() {
+    let _case = session_case!();
     use crate::counts::{get, SPLICE_COPIES};
     let mut p = locked_pump();
     let frame = r#"{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#;
@@ -899,6 +1086,7 @@ fn a_governed_frame_no_rule_edits_is_relayed_without_a_copy() {
 /// SP-P12: a frame a rule does edit is copied once per edit, and relayed edited.
 #[test]
 fn a_governed_frame_a_rule_edits_is_copied_once() {
+    let _case = session_case!();
     use crate::counts::{get, SPLICE_COPIES};
     let mut p = locked_pump();
     let copies = get(&SPLICE_COPIES);
@@ -908,4 +1096,256 @@ fn a_governed_frame_a_rule_edits_is_copied_once() {
     let v: serde_json::Value = serde_json::from_slice(&out.upstream[0].0).expect("json");
     assert!(v["response"].get("instructions").is_none(), "{v}");
     assert_eq!(get(&SPLICE_COPIES) - copies, 1, "one rule edited it");
+}
+
+/// A Gemini usage report of `prompt` text tokens in and `response` audio tokens out, riding on
+/// `with` (the server message's other members; `{}` for a bare report).
+fn gemini_report(mut with: serde_json::Value, prompt: u64, response: u64) -> WireEvent {
+    with["usageMetadata"] = serde_json::json!({
+        "promptTokenCount": prompt,
+        "responseTokenCount": response,
+        "totalTokenCount": prompt + response,
+        "promptTokensDetails": [{"modality": "TEXT", "tokenCount": prompt}],
+        "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": response}],
+    });
+    wire(with)
+}
+
+/// The far end's `serverContent` that ends its turn.
+fn gemini_turn_complete() -> serde_json::Value {
+    serde_json::json!({"serverContent": {"turnComplete": true}})
+}
+
+/// What the session's closed turns billed, summed: (text tokens in, audio tokens out).
+fn billed_tokens(sink: &Turns) -> (u64, u64) {
+    sink.closed
+        .iter()
+        .filter_map(|(u, _)| *u)
+        .fold((0, 0), |(i, o), u| (i + u.text_in, o + u.audio_out))
+}
+
+/// Gemini Live may send `usageMetadata` more than once in a turn, each a running total of the
+/// turn so far (the reference says only "usage metadata about the response(s)"). The turn bills
+/// its last report, once, when the far end ends it: never the sum of its reports.
+#[test]
+fn gemini_running_usage_reports_of_one_turn_bill_its_last_report_once() {
+    let _case = session_case!();
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    for (prompt, response) in [(40, 10), (40, 25), (40, 60)] {
+        let _ = p.on_server_frame(
+            gemini_report(serde_json::json!({}), prompt, response),
+            &mut sink,
+        );
+    }
+    let _ = p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed.len(), 1, "one turn: {:?}", sink.closed);
+    assert_eq!(billed_tokens(&sink), (40, 60));
+}
+
+/// The turn's last report riding on the frame that ends the turn is the one billed.
+#[test]
+fn gemini_last_report_on_the_turn_complete_frame_is_the_one_billed() {
+    let _case = session_case!();
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let _ = p.on_server_frame(gemini_report(serde_json::json!({}), 40, 10), &mut sink);
+    let _ = p.on_server_frame(gemini_report(gemini_turn_complete(), 40, 60), &mut sink);
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed.len(), 1, "one turn: {:?}", sink.closed);
+    assert_eq!(billed_tokens(&sink), (40, 60));
+}
+
+/// A report that follows the `turnComplete` it belongs to (the pinned transcript's order) is that
+/// turn's: each of two turns bills its own report, once.
+#[test]
+fn gemini_report_after_turn_complete_bills_the_turn_it_follows() {
+    let _case = session_case!();
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let model_turn =
+        wire(serde_json::json!({"serverContent": {"modelTurn": {"parts": [{"text": "hi"}]}}}));
+    for (prompt, response) in [(40, 60), (90, 30)] {
+        let _ = p.on_server_frame(model_turn.clone(), &mut sink);
+        let _ = p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+        let _ = p.on_server_frame(
+            gemini_report(serde_json::json!({}), prompt, response),
+            &mut sink,
+        );
+    }
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed.len(), 2, "two turns: {:?}", sink.closed);
+    assert_eq!(billed_tokens(&sink), (130, 90));
+}
+
+/// A session that ends mid-turn bills the open turn's last report, once.
+#[test]
+fn gemini_session_ending_mid_turn_bills_the_last_report_once() {
+    let _case = session_case!();
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let _ = p.on_server_frame(gemini_report(serde_json::json!({}), 40, 10), &mut sink);
+    let _ = p.on_server_frame(gemini_report(serde_json::json!({}), 40, 25), &mut sink);
+    p.settle_open_turn(&mut sink);
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed.len(), 1, "one turn: {:?}", sink.closed);
+    assert_eq!(billed_tokens(&sink), (40, 25));
+}
+
+#[test]
+fn gemini_report_on_completion_belongs_to_the_ending_turn_after_a_reportless_turn() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let tool = raw(r#"{"toolCall":{"functionCalls":[{"id":"f"}]}}"#);
+    let audio =
+        raw(r#"{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"AA=="}}}"#);
+
+    p.on_client_frame(audio.clone());
+    p.on_server_frame(tool.clone(), &mut sink);
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    assert!(p.open_turn().is_empty());
+
+    p.on_client_frame(audio.clone());
+    p.on_server_frame(tool.clone(), &mut sink);
+    p.on_server_frame(gemini_report(gemini_turn_complete(), 0, 20), &mut sink);
+    assert_eq!(billed_tokens(&sink), (0, 20));
+    assert!(p.open_turn().is_empty());
+
+    p.on_client_frame(audio);
+    p.on_server_frame(tool, &mut sink);
+    for revision in [5, 9] {
+        p.on_server_frame(gemini_report(serde_json::json!({}), 0, revision), &mut sink);
+        assert_eq!(billed_tokens(&sink), (0, 20));
+        assert_eq!(p.open_turn().tool_calls, 1);
+    }
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    assert!(p.open_turn().is_empty());
+    p.settle_open_turn(&mut sink);
+    assert_eq!(billed_tokens(&sink), (0, 29));
+    assert_eq!(sink.closed.len(), 3);
+    for (index, (_, counters)) in sink.closed.iter().enumerate() {
+        assert_eq!(counters.tool_calls, 1);
+        assert_eq!(counters.audio_seconds_in(), u64::from(index == 0));
+    }
+}
+
+#[test]
+fn delayed_gemini_report_leaves_the_next_turns_counters_open() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let tool = raw(r#"{"toolCall":{"functionCalls":[{"id":"f"}]}}"#);
+    p.on_server_frame(tool.clone(), &mut sink);
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    p.on_server_frame(tool, &mut sink);
+    let current = p.open_turn();
+    p.on_server_frame(gemini_report(serde_json::json!({}), 0, 8), &mut sink);
+    assert_eq!(p.open_turn(), current);
+    assert_eq!(sink.closed[0].1.tool_calls, 1);
+    assert_eq!(sink.closed[1].1, TurnCounters::default());
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed[2].1.tool_calls, 1);
+    assert_eq!(billed_tokens(&sink), (0, 8));
+}
+
+#[test]
+fn ordinary_caller_appends_reuse_reset_scratch() {
+    fn assert_send<T: Send>(_: &T) {}
+
+    let mut p = pump();
+    assert_send(&p);
+    let append = uplink_bytes(48);
+    assert_eq!(p.caller_arena.allocated_bytes(), 0);
+    assert_eq!(p.client_frame(&append.0), Some(None));
+    let capacity = p.caller_arena.chunk_capacity();
+    assert!(capacity > 0);
+    // A distinct allocation limit identifies the warmed arena across moves. The
+    // extra room avoids turning a capacity regression into an allocation failure.
+    let limit = Some(2 * crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES);
+    p.caller_arena.set_allocation_limit(limit);
+    for _ in 0..16 {
+        assert_eq!(p.client_frame(&append.0), Some(None));
+        assert_eq!(p.caller_arena.allocation_limit(), limit);
+        assert_eq!(p.caller_arena.chunk_capacity(), capacity);
+    }
+    assert_eq!(p.open_turn().audio_ms_in, 17);
+}
+
+#[test]
+fn large_caller_parse_chunks_are_released_on_acceptance_and_refusal() {
+    let mut p = pump();
+    // An escaped value needs arena storage even when its name is unmodeled.
+    let escaped = r"\u0061".repeat(crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES + 1);
+    let append = uplink_bytes(48);
+    for (audio, suffix, accepted) in [("AAAA", "", true), ("!", "", false), ("AAAA", "!", false)] {
+        assert_eq!(p.client_frame(&append.0), Some(None));
+        assert!(p.caller_arena.allocated_bytes() > 0);
+        let frame = format!(
+            r#"{{"type":"input_audio_buffer.append","audio":"{audio}","other":"{escaped}"}}{suffix}"#
+        );
+        assert_eq!(p.client_frame(frame.as_bytes()), accepted.then_some(None));
+        assert_eq!(p.caller_arena.allocated_bytes_including_metadata(), 0);
+    }
+}
+
+#[test]
+fn an_oversized_governed_rewrite_is_released_after_delivery() {
+    let mut pump = locked_pump();
+    let value = "a".repeat(MAX_RETAINED_SPLICE_BYTES + 1);
+    let frame = wire(serde_json::json!({"type":"response.create","response":{
+        "instructions":"replace","metadata":{"value":value}
+    }}));
+    let edited = pump.client_frame(&frame.0).unwrap().unwrap();
+    assert!(matches!(edited, Cow::Owned(_)));
+    let output: serde_json::Value = serde_json::from_slice(&edited).unwrap();
+    assert_eq!(output["response"]["metadata"]["value"], value);
+    drop(edited);
+    assert!(pump
+        .spliced
+        .iter()
+        .all(|buffer| buffer.capacity() <= MAX_RETAINED_SPLICE_BYTES));
+}
+
+#[test]
+fn tool_only_estimate_does_not_displace_a_gemini_usage_report() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    p.on_server_frame(gemini_report(serde_json::json!({}), 20, 8), &mut sink);
+    p.on_server_frame(
+        wire(serde_json::json!({"toolCall":{"functionCalls":"unavailable"}})),
+        &mut sink,
+    );
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    assert_eq!(billed_tokens(&sink), (20, 8));
+}
+
+#[test]
+fn late_gemini_usage_replaces_the_previous_turns_tool_estimate() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    p.on_server_frame(
+        wire(serde_json::json!({"toolCall":{"functionCalls":"unavailable"}})),
+        &mut sink,
+    );
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    assert!(sink.closed.is_empty());
+    p.on_server_frame(gemini_report(serde_json::json!({}), 20, 8), &mut sink);
+    p.settle_open_turn(&mut sink);
+    assert_eq!(sink.closed.len(), 1);
+    assert_eq!(billed_tokens(&sink), (20, 8));
+}
+
+#[test]
+fn gemini_provider_meter_reuses_frame_storage() {
+    use crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES;
+
+    let mut pump = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    let delta = wire(serde_json::json!({"serverContent":{"outputTranscription":{"text":"hello"}}}));
+    pump.on_server_frame(delta.clone(), &mut sink);
+    assert!(pump.caller_arena.allocated_bytes() > 0);
+    let limit = Some(2 * MAX_RETAINED_ARENA_BYTES);
+    pump.caller_arena.set_allocation_limit(limit);
+    pump.on_server_frame(delta, &mut sink);
+    assert_eq!(pump.caller_arena.allocation_limit(), limit);
 }

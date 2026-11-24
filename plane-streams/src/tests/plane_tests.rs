@@ -16,6 +16,149 @@ fn records(build: impl FnOnce(&mut Reply) -> Result<(), Full>) -> Reply {
     r
 }
 
+#[test]
+fn control_response_pieces_share_one_bound() {
+    let mut body = Vec::new();
+    assert!(append_bounded(&mut body, b"ab", 4));
+    assert!(append_bounded(&mut body, b"cd", 4));
+    assert!(append_bounded(&mut body, b"", 4));
+    assert!(!append_bounded(&mut body, b"e", 4));
+    assert_eq!(body, b"abcd");
+}
+
+#[test]
+fn unfinished_data_channels_are_independent_and_released_at_fin() {
+    let mut parts = MessageParts::default();
+    for (stream, start) in [(2, b"a"), (5, b"b")] {
+        assert!(parts.receive(stream, p::P_TEXT, start).unwrap().is_none());
+    }
+    let complete = p::P_TEXT | p::P_FIN;
+    assert!(matches!(
+        parts.receive(7, complete, b"whole").unwrap(),
+        Some(Cow::Borrowed(_))
+    ));
+    assert_eq!(
+        parts.receive(5, complete, b"2").unwrap().as_deref(),
+        Some(b"b2".as_slice())
+    );
+    assert_eq!(
+        parts.receive(2, complete, b"1").unwrap().as_deref(),
+        Some(b"a1".as_slice())
+    );
+    assert!(parts.streams.is_empty());
+}
+
+#[test]
+fn ordinary_fragment_buffers_are_reused_without_retaining_oversized_frames() {
+    let mut parts = MessageParts::default();
+    let fin = p::P_TEXT | p::P_FIN;
+    assert!(parts.receive(0, p::P_TEXT, b"prefix").unwrap().is_none());
+    let frame = parts.receive(0, fin, b"end").unwrap().unwrap();
+    let address = frame.as_ptr();
+    parts.recycle(frame);
+    assert!(parts.receive(1, p::P_TEXT, b"next").unwrap().is_none());
+    let next = parts.receive(1, fin, b"end").unwrap().unwrap();
+    assert_eq!(next.as_ref(), b"nextend");
+    assert_eq!(next.as_ptr(), address);
+    parts.recycle(next);
+    let large = vec![0; RETAINED_FRAGMENT_BYTES + 1];
+    assert!(parts.receive(0, p::P_TEXT, &large).unwrap().is_none());
+    let frame = parts.receive(0, fin, b"").unwrap().unwrap();
+    parts.recycle(frame);
+    assert_eq!(parts.spare.capacity(), 0);
+}
+
+#[test]
+fn a_replacement_provider_cannot_complete_the_previous_providers_message() {
+    let mut messages = DuplexMessages::default();
+    assert!(messages
+        .caller
+        .receive(0, p::P_TEXT, b"left")
+        .unwrap()
+        .is_none());
+    assert!(messages
+        .provider
+        .receive(0, p::P_BINARY, b"old")
+        .unwrap()
+        .is_none());
+    messages.replace_provider();
+    let next = messages
+        .provider
+        .receive(0, p::P_TEXT | p::P_FIN, b"new")
+        .unwrap();
+    assert!(matches!(next, Some(Cow::Borrowed(bytes)) if bytes == b"new"));
+    let pending = messages
+        .caller
+        .receive(0, p::P_TEXT | p::P_FIN, b"right")
+        .unwrap();
+    assert_eq!(pending.as_deref(), Some(b"leftright".as_slice()));
+}
+
+#[test]
+fn unfinished_empty_rtc_messages_have_a_stream_limit() {
+    let mut parts = MessageParts::default();
+    for stream in 0..PARTIAL_STREAMS as u64 {
+        assert!(parts.receive(stream, p::P_TEXT, b"").unwrap().is_none());
+    }
+    let error = parts
+        .receive(PARTIAL_STREAMS as u64, p::P_TEXT, b"")
+        .unwrap_err();
+    assert_eq!(error.code(), busbar_plugin_abi::fail::failed::F_LIMIT);
+}
+
+#[test]
+fn a_failed_rendezvous_write_releases_the_call_reservation() {
+    use busbar_plugin_abi::{fail::failed, records::Fixed};
+
+    let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
+    let mut out = Fixed::new(&mut []);
+    let result = Streaming::accept_call(
+        &calls,
+        "rtc_test".into(),
+        "alice",
+        0,
+        ("realtime".to_owned(), StreamsCfg::default().session, None),
+        b"",
+        &mut out,
+    );
+    assert_eq!(result.expect_err("output is full").code(), failed::F_LIMIT);
+    assert!(lock(&calls).is_empty());
+}
+
+#[test]
+fn a_rejected_duplicate_keeps_the_existing_call_reservation() {
+    let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
+    let mut accepted = Reply::new();
+    let owner = Streaming::accept_call(
+        &calls,
+        "rtc_test".into(),
+        "alice",
+        0,
+        ("realtime".to_owned(), StreamsCfg::default().session, None),
+        b"",
+        &mut accepted,
+    )
+    .expect("first call is accepted");
+    let mut duplicate = Reply::new();
+    let result = Streaming::accept_call(
+        &calls,
+        "rtc_test".into(),
+        "alice",
+        1,
+        ("realtime".to_owned(), StreamsCfg::default().session, None),
+        b"",
+        &mut duplicate,
+    );
+    assert_eq!(
+        result.expect_err("duplicate ID").code(),
+        refused::R_RATE_LIMITED
+    );
+    assert!(duplicate.as_bytes().is_empty());
+    assert!(lock(&calls).holds("rtc_test"));
+    drop(owner);
+    assert!(lock(&calls).is_empty());
+}
+
 /// A pod of words followed by its tail is the record body core reads: little-endian words, then bytes.
 #[test]
 fn a_pod_is_its_words_in_field_order_then_its_tail() {
@@ -32,7 +175,7 @@ fn a_pod_is_its_words_in_field_order_then_its_tail() {
 #[test]
 fn the_plane_states_the_providers_session_ceiling() {
     assert_eq!(crate::config::SESSION_CEILING_SECS, 3600);
-    assert_eq!(D_SESSION_CEILING_S, 0x019C);
+    assert_eq!(t::D_SESSION_CEILING_S, 0x019C);
     assert_eq!(session_ceiling_item(), 3600u64.to_le_bytes());
 }
 
@@ -41,26 +184,69 @@ fn the_plane_states_the_providers_session_ceiling() {
 #[test]
 fn a_door_dials_its_own_socket_under_the_members_base_path() {
     assert_eq!(
-        dial_target("", Door::Realtime, Some("gpt realtime"), None),
+        dial_target("", None, Door::Realtime, Some("gpt realtime"), None),
         "/v1/realtime?model=gpt+realtime"
     );
     assert_eq!(
-        dial_target("/proxy/", Door::Twilio, Some("m"), None),
+        dial_target("/proxy/", None, Door::Twilio, Some("m"), None),
         "/proxy/v1/realtime?model=m"
     );
     assert_eq!(
-        dial_target("", Door::Sideband, Some("m"), Some("rtc_abc")),
+        dial_target("", None, Door::Sideband, Some("m"), Some("rtc_abc")),
         "/v1/realtime?call_id=rtc_abc",
         "a sideband attaches to the call, never names a model"
     );
     assert_eq!(
-        dial_target("/g", Door::Gemini, Some("m"), None),
+        dial_target("/g", None, Door::Gemini, Some("m"), None),
         "/g/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     );
-    assert_eq!(dial_target("", Door::Realtime, None, None), "/v1/realtime");
     assert_eq!(
-        dial_target("", Door::Realtime, Some(""), None),
+        dial_target("", None, Door::Realtime, None, None),
         "/v1/realtime"
+    );
+    assert_eq!(
+        dial_target("", None, Door::Realtime, Some(""), None),
+        "/v1/realtime"
+    );
+}
+
+#[test]
+fn fixed_paths_preserve_provider_query_and_use_the_approved_socket_binding() {
+    assert_eq!(
+        provider_path("", Some("/custom path/ä:%2f?key=a b&f=#&bare=%"), "unused"),
+        "/custom%20path/%C3%A4:%2f?key=a%20b&f=%23&bare=%25"
+    );
+    for raw in ["/native?", "/native?a&&b%2Fc&", "/native?&"] {
+        assert_eq!(dial_target("", Some(raw), Door::Realtime, None, None), raw);
+    }
+    assert_eq!(
+        dial_target("", Some("/native?"), Door::Sideband, None, Some("id")),
+        "/native?call_id=id"
+    );
+    assert_eq!(
+        dial_target("", Some("/native?a&&"), Door::Sideband, None, Some("id")),
+        "/native?a&&&call_id=id"
+    );
+    let fixed = Some("/native?version=vendor%2Fv1&model=static&call_id=static&tag=a+b");
+    assert_eq!(
+        dial_target("/unused", fixed, Door::Sideband, None, Some("current call")),
+        "/native?version=vendor%2Fv1&tag=a+b&call_id=current+call"
+    );
+    assert_eq!(
+        dial_target("/unused", fixed, Door::Realtime, Some("selected"), None),
+        "/native?version=vendor%2Fv1&tag=a+b&model=selected"
+    );
+    assert_eq!(
+        provider_path("/unused", fixed, Door::Mint.pattern()),
+        fixed.unwrap()
+    );
+    assert_eq!(
+        provider_path("/unused", fixed, crate::door::CALLS_PATH),
+        fixed.unwrap()
+    );
+    assert_eq!(
+        dial_target("/unused", fixed, Door::Gemini, None, None),
+        fixed.unwrap()
     );
 }
 
@@ -68,16 +254,40 @@ fn a_door_dials_its_own_socket_under_the_members_base_path() {
 /// plane's words are not this plane's and are declined on every door that dials.
 #[test]
 fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
-    assert!(speaks(Door::Realtime, crate::provider::OPENAI_REALTIME));
-    assert!(speaks(Door::Twilio, ""));
-    assert!(!speaks(Door::Realtime, crate::provider::GEMINI_LIVE));
-    assert!(speaks(Door::Gemini, crate::provider::GEMINI_LIVE));
-    assert!(!speaks(Door::Gemini, crate::provider::OPENAI_REALTIME));
+    assert!(require_protocol(Door::Realtime, crate::provider::OPENAI_REALTIME).is_ok());
+    assert!(require_protocol(Door::Twilio, "").is_err());
+    assert!(require_protocol(Door::Realtime, crate::provider::GEMINI_LIVE).is_ok());
+    assert!(require_protocol(Door::Gemini, crate::provider::GEMINI_LIVE).is_ok());
+    assert!(require_protocol(Door::Gemini, crate::provider::OPENAI_REALTIME).is_ok());
     for word in ["openai", "gemini"] {
-        assert!(!speaks(Door::Realtime, word), "{word}");
-        assert!(!speaks(Door::Gemini, word), "{word}");
+        assert!(require_protocol(Door::Realtime, word).is_err(), "{word}");
+        assert!(require_protocol(Door::Gemini, word).is_err(), "{word}");
     }
-    assert!(speaks(Door::Mint, "anything"));
+    assert!(require_protocol(Door::Mint, "anything").is_err());
+    assert!(require_protocol(Door::Mint, crate::provider::OPENAI_REALTIME).is_ok());
+}
+
+#[test]
+fn native_formats_are_validated_for_the_selected_door() {
+    let defaults = StreamsCfg::default();
+    assert!(admit_lock(Door::Gemini, &defaults, defaults.session.clone()).is_ok());
+    for format in [
+        AudioFormat::Pcm16,
+        AudioFormat::G711Ulaw,
+        AudioFormat::G711Alaw,
+    ] {
+        for (input, output) in [(Some(format), None), (None, Some(format))] {
+            let mut cfg = StreamsCfg::default();
+            cfg.session.input_audio_format = input;
+            cfg.session.output_audio_format = output;
+            assert!(admit_lock(Door::Realtime, &cfg, cfg.session.clone()).is_ok());
+            assert_eq!(
+                admit_lock(Door::Gemini, &cfg, cfg.session.clone()).is_ok(),
+                output.is_none() && format == AudioFormat::Pcm16,
+                "input={input:?}, output={output:?}"
+            );
+        }
+    }
 }
 
 /// The telephony door's carrier is physically 8 kHz µ-law both ways: the lock asserts it whatever the
@@ -85,8 +295,7 @@ fn a_member_is_declined_when_its_protocol_is_not_the_doors() {
 /// ceilings with the attempt's wire model named.
 #[test]
 fn a_session_locks_under_the_ceilings_and_the_telephony_carriers_format() {
-    // The section names the catalog alias as its session model: only that model is renamed to the
-    // attempt's wire model (`StreamsCfg::wire_session`); a session naming any other model is not.
+    // The selected entry uses the upstream model on the provider wire.
     let mut cfg = StreamsCfg::default();
     cfg.session.model = Some("alias".to_owned());
     let mut base = cfg.session.clone();
@@ -156,6 +365,54 @@ fn a_rendezvous_piece_leads_with_its_stream_id() {
     assert_eq!(split_stream(&bytes[..8]), Some((7, &b""[..])));
 }
 
+/// The SDP door's D_ROUTE_MEDIA (0x01C9) item is the one the engine's loader admits: its own route,
+/// `accepts` 1, MS_REMOTE with MS_MIRROR_ONLY (MS_REMOTE needs it) and no other bit, `_r` 0.
+#[test]
+fn the_sdp_door_declares_its_media_sessions() {
+    assert_eq!(t::D_ROUTE_MEDIA, 0x01C9);
+    let item = route_media_item();
+    assert_eq!(item.route, Door::Sdp.route());
+    assert_eq!(item.accepts, 1);
+    assert_eq!(item.flags, p::MS_REMOTE | p::MS_MIRROR_ONLY);
+    assert_eq!(item._r, 0);
+}
+
+/// A rendezvous stream's head is read by the core-written STREAM_KIND alone: the first record after
+/// the stream id. The transport's own pairs after it are not read, and a head whose first record is
+/// anything else (a transport pair naming itself a channel included) states no kind.
+#[test]
+fn a_stream_head_states_its_kind_by_the_core_written_record_alone() {
+    let head = |stream: u64, build: &dyn Fn(&mut Reply) -> Result<(), Full>| {
+        [stream.to_le_bytes().as_slice(), records(build).as_bytes()].concat()
+    };
+    let kind = |kind: u32, word: &'static str| {
+        move |r: &mut Reply| {
+            r.put_pod_tail(
+                t::STREAM_KIND,
+                &p::StreamKindRec { kind, line: 1 },
+                word.as_bytes(),
+            )
+        }
+    };
+    let channel = head(5, &|r| {
+        kind(p::SK_CHANNEL, "oai-events")(r)?;
+        r.put_pair(gt::PAIR, "kind", b"media")
+    });
+    assert_eq!(stream_kind(&channel), Some((5, p::SK_CHANNEL, 1)));
+    let media = head(2, &|r| {
+        kind(p::SK_MEDIA, "audio")(r)?;
+        r.put_pair(gt::PAIR, "label", b"oai-events")
+    });
+    assert_eq!(stream_kind(&media), Some((2, p::SK_MEDIA, 1)));
+    let pairs_first = head(3, &|r| {
+        r.put_pair(gt::PAIR, "label", b"oai-events")?;
+        kind(p::SK_CHANNEL, "oai-events")(r)
+    });
+    assert_eq!(stream_kind(&pairs_first), None);
+    assert_eq!(stream_kind(&head(4, &|_| Ok(()))), None);
+    assert_eq!(stream_kind(&channel[..7]), None);
+}
+
 /// A FROM_UPSTREAM head is its status and the field the call is named in; any other field is not read.
 #[test]
 fn an_upstream_head_names_its_status_and_location() {
@@ -169,8 +426,24 @@ fn an_upstream_head_names_its_status_and_location() {
         (201, Some("/v1/realtime/calls/rtc_abc"))
     );
     assert_eq!(read_head(&[]), (0, None));
-    assert!(accepted_status(101) && accepted_status(201));
-    assert!(!accepted_status(0) && !accepted_status(404) && !accepted_status(502));
+    assert!(upgrade_accepted(101));
+    assert!(!upgrade_accepted(200));
+    assert!(sdp_accepted(200) && sdp_accepted(201));
+    for status in [0, 100, 102, 199, 300, 404, 502] {
+        assert!(
+            !upgrade_accepted(status) && !sdp_accepted(status),
+            "{status}"
+        );
+    }
+    assert!(!sdp_accepted(101));
+}
+
+#[test]
+fn sdp_descriptions_require_nonempty_utf8_without_rewriting() {
+    assert_eq!(description(b"v=0\r\n"), Some("v=0\r\n"));
+    for invalid in [b"".as_slice(), b" \r\n", b"v=\xff"] {
+        assert_eq!(description(invalid), None);
+    }
 }
 
 /// The verified subject is the identity's `ID_SUBJECT`, and a request with no identity has none.
@@ -209,7 +482,7 @@ fn a_record_is_found_by_tag_with_its_tail() {
 }
 
 /// The running totals are stated when they moved from what core was last told, whole (core keeps
-/// the last amount per class), and not again until they move: an answer whose usage is unchanged
+/// the last amount per class and source), and not again until they move: an answer whose usage is unchanged
 /// carries no USAGE record.
 #[test]
 fn usage_is_stated_only_when_it_moved() {
@@ -225,11 +498,11 @@ fn usage_is_stated_only_when_it_moved() {
     assert_eq!(stated(&out), 0, "nothing counted, nothing stated");
 
     let mut units = CumulativeUnits::default();
-    units.0[0] = 7;
+    units.totals[0] = 7;
     let first = Told {
         units,
-        floored: false,
         accepted: true,
+        session_ms: 0,
     };
     assert!(usage(&mut out, &mut told, first).is_ok());
     assert_eq!(stated(&out), 2, "the class that moved and the fee unit");
@@ -237,26 +510,17 @@ fn usage_is_stated_only_when_it_moved() {
     assert!(usage(&mut out, &mut told, first).is_ok());
     assert_eq!(stated(&out), 2, "the same totals are not stated again");
 
-    units.0[TEXT_TOKENS_OUT as usize] = 3;
+    units.totals[TEXT_TOKENS_OUT as usize] = 3;
     let moved = Told { units, ..first };
     assert!(usage(&mut out, &mut told, moved).is_ok());
     assert_eq!(stated(&out), 5, "one class moved: every total is restated");
-    let floored = Told {
-        floored: true,
-        ..moved
-    };
-    assert!(usage(&mut out, &mut told, floored).is_ok());
-    assert_eq!(stated(&out), 8, "the floor's source is a move of its own");
-    let (last_text_out, _) = Records::new(out.as_bytes())
-        .filter_map(Result::ok)
-        .filter(|rec| rec.tag == t::USAGE)
-        .filter_map(|rec| rec.pod_tail::<p::UsageRec>().ok())
-        .filter(|(_, class)| *class == meta::CLASS_TEXT_TOKENS_OUT.as_bytes())
-        .last()
-        .expect("the output text class is stated");
+    units.totals[TEXT_TOKENS_OUT as usize] += 2;
+    units.floor_text_out = 2;
+    assert!(usage(&mut out, &mut told, Told { units, ..first }).is_ok());
     assert_eq!(
-        (last_text_out.amount, last_text_out.source),
-        (3, p::SRC_FLOOR)
+        stated(&out),
+        9,
+        "both output text sources and the other units"
     );
 }
 
@@ -266,16 +530,24 @@ fn accepted_live(door: Door) -> Live {
     let cfg = StreamsCfg::default();
     let locked = locked_for(door, &cfg, cfg.session.clone(), None);
     Live {
+        output: None,
+        configure_at: None,
+        ceiling_at: None,
+        entry: "realtime".to_owned(),
+        drops: crate::ir::seam::Drops::default(),
+        far: door,
+        messages: DuplexMessages::default(),
         door,
         unit: Some(Unit::open(door, locked.clone())),
         locked,
-        binding: None,
-        attach: (door == Door::Sideband).then(|| "rtc_abc".to_owned()),
+        attach: None,
         accepted: true,
         committed: true,
         refused_attempt: false,
         ended: false,
         told: Told::default(),
+        clock: SessionClock::default(),
+        checkpoint_at: None,
     }
 }
 
@@ -336,6 +608,57 @@ fn an_accepted_sideband_bills_no_second_session_fee_but_its_own_audio() {
     );
 }
 
+/// MONEY (STREAMS-P2-MODEL-SELECTION): a Live caller bridged to a Realtime member is dialled before
+/// its `setup` names a model, so the session fee is owed only once that setup reached the member.
+/// A session closed before then (a refused setup, or the bridge's own `goAway` close) pays no fee;
+/// one the plane forwards pays the fee once.
+#[test]
+fn a_bridged_live_caller_pays_the_session_fee_only_once_its_setup_is_sent() {
+    let cfg = StreamsCfg::default();
+    let bridged = || {
+        let mut live = accepted_live(Door::Gemini);
+        live.far = Door::Realtime;
+        live.unit = Some(Unit::for_provider(
+            Door::Gemini,
+            Door::Realtime,
+            live.locked.clone(),
+            cfg.bridge,
+        ));
+        live
+    };
+
+    let mut refused = bridged();
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut refused, &mut out).is_ok());
+    assert!(usage_stated(&out).is_empty(), "no setup sent, no fee");
+    let Some(Unit::Translated(bridge)) = refused.unit.as_mut() else {
+        unreachable!("the Live door on a Realtime member is bridged")
+    };
+    let mut plan = crate::session_unit::Plan::default();
+    bridge.close_with_reason_into("invalid_model", 0, &mut plan);
+    assert!(plan.to_far_end.is_empty(), "nothing reaches the member");
+    assert_eq!(plan.to_caller.len(), 1);
+    assert_eq!(&plan.to_caller[0][..], br#"{"goAway":{"timeLeft":"0s"}}"#);
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut refused, &mut out).is_ok());
+    assert!(usage_stated(&out).is_empty(), "a refused setup pays no fee");
+
+    let mut served = bridged();
+    let Some(Unit::Translated(bridge)) = served.unit.as_mut() else {
+        unreachable!("the Live door on a Realtime member is bridged")
+    };
+    let mut plan = crate::session_unit::Plan::default();
+    assert!(!bridge.caller_piece_into(br#"{"setup":{"model":"models/realtime"}}"#, &mut plan));
+    assert_eq!(
+        plan.to_far_end.len(),
+        1,
+        "the setup became one session.update"
+    );
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut served, &mut out).is_ok());
+    assert_eq!(usage_stated(&out), vec![(PER_SESSION.to_owned(), 1)]);
+}
+
 /// Cumulative units are reported by class name, the floor only on the output text class.
 #[test]
 fn the_billable_classes_are_the_declared_ones() {
@@ -354,17 +677,74 @@ fn the_billable_classes_are_the_declared_ones() {
     );
 }
 
-/// Every dialect with a typed outbound presentation is a declared dialect, and Gemini Live carries
-/// its key in `x-goog-api-key` where OpenAI Realtime uses the bearer.
+/// THE PLANE DECLARES ONE UNIT SUM (D_UNIT_SUM 0x01C8): `tokens` over exactly its token classes (every
+/// class of `TOKEN_CLASSES`, each once), read back by the engine's own loader rule
+/// (`unit_sum::read`). The members keep the unit they are declared in.
 #[test]
-fn every_dialect_auth_row_names_a_declared_dialect() {
-    for (dialect, key_header) in DIALECT_AUTH {
-        assert!(DIALECTS.contains(&dialect), "{dialect}");
-        assert_eq!(
-            key_header.is_some(),
-            dialect.starts_with("gemini"),
-            "{dialect}"
-        );
+fn the_tokens_sum_is_the_token_classes() {
+    use busbar_plugin_abi::unit_sum;
+    assert_eq!(t::D_UNIT_SUM, 0x01C8);
+    let declared = |class: &str| USAGE_CLASSES.iter().any(|(c, _)| *c == class);
+    let body = tokens_sum_item();
+    let sum = unit_sum::read(&body, &declared).expect("a loadable sum");
+    assert_eq!(sum.name, "tokens");
+    let members = sum
+        .classes
+        .collect::<Result<Vec<_>, _>>()
+        .expect("judged members");
+    assert_eq!(
+        members,
+        [
+            "audio_tokens_in",
+            "audio_tokens_out",
+            "text_tokens_in",
+            "text_tokens_out",
+            "image_tokens_in",
+            "video_tokens_in",
+        ]
+    );
+    let token_classes: Vec<&str> = USAGE_CLASSES
+        .iter()
+        .filter(|(class, unit)| *unit == p::UNIT_COUNT && class.contains("tokens"))
+        .map(|(class, _)| *class)
+        .collect();
+    assert_eq!(
+        members, token_classes,
+        "the sum is every token class, no other"
+    );
+    assert!(!members.contains(&meta::CLASS_AUDIO_SECONDS_IN));
+    assert!(!members.contains(&meta::CLASS_TOOL_CALLS));
+    assert!(!members.contains(&PER_SESSION));
+}
+
+/// Every protocol with a default outbound binding is a declared protocol word, and the binding is
+/// byte for byte the one core wrote from the retired D_DIALECT_AUTH rows: OpenAI Realtime the
+/// bearer style, Gemini Live the api-key style carrying the key in `x-goog-api-key`.
+#[test]
+fn every_protocol_auth_row_names_a_declared_protocol_word() {
+    for (word, _, _) in PROTOCOL_AUTH {
+        assert!(DIALECTS.contains(&word), "{word}");
+    }
+    assert_eq!(
+        PROTOCOL_AUTH,
+        [
+            (
+                "openai_realtime",
+                "bearer",
+                r#"{"own":{},"passthrough":{},"families":[],"protocol":"openai_realtime"}"#,
+            ),
+            (
+                "gemini_live",
+                "api-key",
+                r#"{"header":"x-goog-api-key","own":{},"passthrough":{},"families":[],"protocol":"gemini_live"}"#,
+            ),
+        ]
+    );
+    for (word, _, bound) in PROTOCOL_AUTH {
+        let json: serde_json::Value = serde_json::from_str(bound).expect("settings JSON");
+        assert!(json.is_object(), "{word}");
+        assert_eq!(json["protocol"], word);
+        assert!(bound.len() <= 4096, "{word}");
     }
 }
 
@@ -410,7 +790,7 @@ fn a_spent_budget_is_answered_with_the_dialects_status() {
         let arg =
             records(|r| r.put_pod_tail(t::REFUSAL, &p::RefusalRec { status, code }, b"spent"));
         let mut out = Reply::new();
-        assert!(refusal_answer(&mut out, arg.as_bytes()).is_ok());
+        assert!(refusal_answer(Some(Door::Realtime), &mut out, arg.as_bytes()).is_ok());
         let (respond, _) = first::<p::Respond>(out.as_bytes(), t::RESPOND).expect("an answer");
         let body = Records::new(out.as_bytes())
             .filter_map(Result::ok)
@@ -433,7 +813,7 @@ fn a_spent_budget_is_answered_with_the_dialects_status() {
 #[test]
 fn the_mint_answers_expiry_then_value() {
     assert_eq!(
-        reply::minted_body("abc", 1_800_000_000, &SessionConfig::default()),
+        reply::minted_body("abc", 1_800_000_000, &SessionConfig::default().ga_session()),
         br#"{"expires_at":1800000000,"session":{"type":"realtime"},"value":"ek_abc"}"#
     );
 }
@@ -460,7 +840,16 @@ fn a_call_id_round_trips_through_its_location() {
 /// The upstream call's form carries the locked session, and ends where busbar's description begins.
 #[test]
 fn the_call_form_carries_the_locked_session_up_to_the_description() {
-    let form = String::from_utf8(reply::call_form(&StreamsCfg::default().session)).unwrap();
+    let mut locked = StreamsCfg::default().session;
+    locked.instructions = Some("Use the admitted call settings.".into());
+    let form = String::from_utf8(reply::call_form(&locked)).unwrap();
+    let session: serde_json::Value = serde_json::from_str(
+        form.lines()
+            .find(|line| line.starts_with('{'))
+            .expect("JSON session part"),
+    )
+    .unwrap();
+    assert_eq!(session, serde_json::Value::Object(locked.ga_session()));
     assert!(form.starts_with("--busbar-call-form\r\n"));
     assert!(form.contains("name=\"session\""));
     assert!(
@@ -469,51 +858,260 @@ fn the_call_form_carries_the_locked_session_up_to_the_description() {
     );
 }
 
-/// An offer owns capacity only if its initial rendezvous can be written; a successful
-/// session retains that capacity until the session is dropped.
 #[test]
-fn the_initial_rendezvous_and_session_share_the_call_reservations_lifetime() {
-    let streaming = Streaming {
-        cfg: StreamsCfg::default(),
-        calls: std::sync::Arc::new(Mutex::new(Calls::default())),
-        canonical: None,
-        media: None,
-    };
-    let mut bytes = [];
-    let mut full = busbar_plugin_abi::records::Fixed::new(&mut bytes);
-    assert!(streaming
-        .reserved_call(
-            "rtc_failed".to_owned(),
-            "alice",
-            0,
-            SessionConfig::default(),
-            "offer",
-            &mut full
-        )
-        .is_err());
-    assert!(lock(&streaming.calls).is_empty());
+fn core_ending_accepts_the_original_prefix_and_the_additive_drain_window() {
+    let mut record = p::END_DRAINING.to_le_bytes().to_vec();
+    record.extend_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        core_ending(&record),
+        Some(("server_draining", std::time::Duration::ZERO))
+    );
+    record.extend_from_slice(&17_999u64.to_le_bytes());
+    assert_eq!(
+        core_ending(&record),
+        Some(("server_draining", std::time::Duration::from_millis(17_999)))
+    );
+    for (reason, code) in [
+        (p::END_BUDGET_EXHAUSTED, "budget_exhausted"),
+        (p::END_REVOKED, "credential_revoked"),
+        (p::END_DEADLINE, "session_deadline"),
+        (p::END_POLICY_BLOCKED, "policy_blocked"),
+    ] {
+        record[..4].copy_from_slice(&reason.to_le_bytes());
+        assert_eq!(
+            core_ending(&record),
+            Some((code, std::time::Duration::ZERO))
+        );
+    }
+    assert_eq!(core_ending(&[]), None);
+    assert_eq!(core_ending(&p::END_DRAINING.to_le_bytes()), None);
+    record[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(core_ending(&record), None);
+}
+
+#[path = "session_fixtures.rs"]
+mod session_fixtures;
+#[test]
+fn live_selection_errors_use_google_status_fields() {
+    for (status, code, name) in [
+        (400, refused::R_INVALID, "INVALID_ARGUMENT"),
+        (403, refused::R_POLICY, "PERMISSION_DENIED"),
+    ] {
+        let arg = records(|r| {
+            r.put_pod_tail(
+                t::REFUSAL,
+                &p::RefusalRec { status, code },
+                b"model selection",
+            )
+        });
+        let mut out = Reply::new();
+        refusal_answer(Some(Door::Gemini), &mut out, arg.as_bytes()).unwrap();
+        let body = Records::new(out.as_bytes())
+            .filter_map(Result::ok)
+            .find(|r| r.tag == t::BODY)
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(body.body).unwrap();
+        assert_eq!(value["error"]["status"], name);
+        assert_eq!(value["error"]["code"], status);
+    }
+}
+
+/// GENERIC UNITS: a session's duration is a unit, `session_ms`, declared in `UNIT_MILLISECONDS` beside the
+/// classes a session reports, and outside the turn counters (`CLASSES`, whose index ties to turn counts).
+#[test]
+fn session_ms_is_a_declared_millisecond_class_outside_the_turn_counters() {
+    assert_eq!(SESSION_MS, "session_ms");
+    assert!(USAGE_CLASSES.contains(&(SESSION_MS, p::UNIT_MILLISECONDS)));
+    assert_eq!(
+        USAGE_CLASSES
+            .iter()
+            .filter(|(class, _)| *class == SESSION_MS)
+            .count(),
+        1
+    );
+    assert!(!CLASSES.contains(&SESSION_MS));
+}
+
+/// The session clock counts whole milliseconds from the far end's acceptance on the host's monotonic
+/// readings: nothing before acceptance, the first acceptance only, and never a figure below one already
+/// measured.
+#[test]
+fn the_session_clock_counts_from_acceptance_and_never_decreases() {
+    const T0: u64 = 7_000_000_000;
+    let mut clock = SessionClock::default();
+    clock.read(T0 - 5_000_000_000);
+    assert_eq!(clock.measure(), 0, "no duration before the far end accepts");
+    clock.read(T0);
+    clock.accept();
+    assert_eq!(clock.measure(), 0);
+    clock.read(T0 + 2_500_999_999);
+    assert_eq!(clock.measure(), 2500, "whole milliseconds since acceptance");
+    clock.accept();
+    clock.read(T0 + 2_600_000_000);
+    assert_eq!(clock.measure(), 2600, "the first acceptance is the start");
+    clock.read(T0 + 1_000_000_000);
+    assert_eq!(clock.measure(), 2600, "a lower reading keeps the figure");
+    clock.read(T0 + 4_000_000_000);
+    assert_eq!(clock.measure(), 4000);
+}
+
+/// The `session_ms` USAGE records an answer states, in order.
+fn session_ms_stated(r: &Reply) -> Vec<u64> {
+    usage_stated(r)
+        .into_iter()
+        .filter(|(class, _)| class == SESSION_MS)
+        .map(|(_, amount)| amount)
+        .collect()
+}
+
+/// A session that lasts T: each checkpoint (core's timer, which measures the clock before the totals are
+/// stated) states the running total of its milliseconds, the totals stay unstated while nothing moved, the
+/// figure never decreases, and the session's last word (`end`) states the whole duration T, to the
+/// millisecond, measured as it ends.
+#[test]
+fn a_session_states_its_duration_at_checkpoints_and_at_end() {
+    const T0: u64 = 11_000_000_000;
+    const T: u64 = 61_234;
+    let mut live = accepted_live(Door::Realtime);
+    live.clock.read(T0);
+    live.clock.accept();
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut live, &mut out).is_ok());
+    assert!(
+        session_ms_stated(&out).is_empty(),
+        "no time has passed at acceptance"
+    );
+
+    let mut seen = Vec::new();
+    for at_ms in [1_000, 30_000, 30_000, 45_500] {
+        // The timer path: the reading, the measurement, then the totals.
+        live.clock.read(T0 + at_ms * 1_000_000);
+        live.clock.measure();
+        let mut out = Reply::new();
+        assert!(Streaming::live_usage(&mut live, &mut out).is_ok());
+        seen.extend(session_ms_stated(&out));
+    }
+    assert_eq!(
+        seen,
+        [1_000, 30_000, 45_500],
+        "one running total per checkpoint that moved, none when it did not"
+    );
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "never decreases");
 
     let mut out = Reply::new();
-    let session = streaming
-        .reserved_call(
-            "rtc_ok".to_owned(),
-            "alice",
-            0,
-            SessionConfig::default(),
-            "offer",
-            &mut out,
-        )
-        .expect("the rendezvous fits");
-    assert!(lock(&streaming.calls).holds("rtc_ok"));
-    let record = Records::new(out.as_bytes())
-        .next()
-        .expect("one intent")
-        .expect("record");
-    assert_eq!(record.tag, t::RENDEZVOUS);
-    let (head, offer) = record.pod_tail::<p::RendezvousRec>().expect("rendezvous");
-    assert_eq!(head.exchange, CLIENT_EXCHANGE);
-    assert_eq!(head.flags, p::RV_ACCEPT);
-    assert_eq!(offer, b"offer");
-    drop(session);
-    assert!(lock(&streaming.calls).is_empty());
+    assert!(Streaming::live_final_usage(&mut live, T0 + T * 1_000_000 + 999_999, &mut out).is_ok());
+    let stated = usage_stated(&out);
+    assert_eq!(session_ms_stated(&out), [T], "the whole duration, once");
+    assert!(
+        stated.contains(&(PER_SESSION.to_owned(), 1)),
+        "the last word restates every total"
+    );
+    assert!(T >= *seen.last().expect("a checkpoint"));
+}
+
+/// A session whose fee is not owed states no time: a sideband's time is its call's (the call busbar placed
+/// counts it, as it pays the one fee), however long the sideband runs.
+#[test]
+fn a_sideband_states_no_session_time() {
+    let mut sideband = accepted_live(Door::Sideband);
+    sideband.clock.read(1_000_000_000);
+    sideband.clock.accept();
+    sideband.clock.read(9_000_000_000);
+    sideband.clock.measure();
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut sideband, &mut out).is_ok());
+    assert!(session_ms_stated(&out).is_empty());
+    let mut out = Reply::new();
+    assert!(Streaming::live_final_usage(&mut sideband, 20_000_000_000, &mut out).is_ok());
+    assert!(session_ms_stated(&out).is_empty());
+}
+
+/// The WAKE_AT times an answer asks for, in order.
+fn wakes(r: &Reply) -> Vec<u64> {
+    Records::new(r.as_bytes())
+        .filter_map(Result::ok)
+        .filter(|rec| rec.tag == t::WAKE_AT)
+        .filter_map(|rec| rec.pod::<p::WakeAt>().ok())
+        .map(|wake| wake.mono_ns)
+        .collect()
+}
+
+/// A quiet live session (no frame, no turn) still states its running `session_ms` once per checkpoint
+/// period: the acceptance arms the first checkpoint, and each checkpoint (core's timer, which core clears as
+/// it fires) states the totals and arms the next one a period on.
+#[test]
+fn a_quiet_session_states_session_ms_at_each_period() {
+    const T0: u64 = 5_000_000_000;
+    let period = deadline(0, CHECKPOINT_SECS);
+    let mut live = accepted_live(Door::Realtime);
+    live.clock.read(T0);
+    live.clock.accept();
+    schedule_checkpoint(&mut live, T0);
+    let mut out = Reply::new();
+    assert!(arm(&live, &mut out).is_ok());
+    assert_eq!(wakes(&out), [T0 + period], "the first checkpoint is armed");
+
+    let mut wake = T0 + period;
+    for k in 1..=3u64 {
+        let mut out = Reply::new();
+        assert!(Streaming::checkpoint(&mut live, wake, &mut out).is_ok());
+        assert_eq!(
+            session_ms_stated(&out),
+            [k * u64::from(CHECKPOINT_SECS) * 1000],
+            "checkpoint {k} states the running total"
+        );
+        assert_eq!(wakes(&out), [wake + period], "and arms the next");
+        wake += period;
+    }
+}
+
+/// The checkpoint never displaces the other timers: the next wake is the earliest of the configure timer,
+/// the wall-clock ceiling and the checkpoint.
+#[test]
+fn the_earliest_of_ceiling_configure_and_period_wins() {
+    const T0: u64 = 2_000_000_000;
+    let period = deadline(0, CHECKPOINT_SECS);
+    let mut live = accepted_live(Door::Realtime);
+    schedule_checkpoint(&mut live, T0);
+    for (ceiling, configure, want) in [
+        (Some(T0 + 4_000_000_000), None, T0 + 4_000_000_000),
+        (Some(T0 + 30_000_000_000), None, T0 + period),
+        (None, Some(T0 + 1_000_000_000), T0 + 1_000_000_000),
+        (Some(T0 + period + 1), Some(T0 + period + 2), T0 + period),
+    ] {
+        live.ceiling_at = ceiling;
+        live.configure_at = configure;
+        let mut out = Reply::new();
+        assert!(arm(&live, &mut out).is_ok());
+        assert_eq!(wakes(&out), [want], "{ceiling:?} {configure:?}");
+    }
+}
+
+/// No wake outlives the session or belongs to a session whose time is not its own: an ended session arms
+/// nothing and keeps no checkpoint, its last word asks for no wake, and a sideband (its time is its call's)
+/// is given no checkpoint at all.
+#[test]
+fn no_checkpoint_wake_after_end_or_for_a_sideband() {
+    const T0: u64 = 3_000_000_000;
+    let mut live = accepted_live(Door::Realtime);
+    live.clock.read(T0);
+    live.clock.accept();
+    schedule_checkpoint(&mut live, T0);
+    assert!(live.checkpoint_at.is_some());
+    live.ended = true;
+    let mut out = Reply::new();
+    assert!(arm(&live, &mut out).is_ok());
+    assert!(wakes(&out).is_empty(), "an ended session asks for no wake");
+    schedule_checkpoint(&mut live, T0 + 1);
+    assert_eq!(live.checkpoint_at, None, "and keeps no checkpoint");
+    let mut out = Reply::new();
+    assert!(Streaming::live_final_usage(&mut live, T0 + 20_000_000_000, &mut out).is_ok());
+    assert!(wakes(&out).is_empty(), "the last word asks for no wake");
+
+    let mut sideband = accepted_live(Door::Sideband);
+    schedule_checkpoint(&mut sideband, T0);
+    assert_eq!(sideband.checkpoint_at, None);
+    let mut out = Reply::new();
+    assert!(arm(&sideband, &mut out).is_ok());
+    assert!(wakes(&out).is_empty(), "a sideband's time is its call's");
 }

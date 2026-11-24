@@ -25,6 +25,8 @@ thread_local! {
     pub(crate) static SESSION_ROUTES: Cell<usize> = const { Cell::new(0) };
     /// A brokered caller's row count judged against [`crate::calls::MAX_CALLS_PER_SUBJECT`].
     pub(crate) static CALLER_CAP_CHECKS: Cell<usize> = const { Cell::new(0) };
+    /// Object walks by the raw governed-frame scanner.
+    pub(crate) static GOVERNED_OBJECT_SCANS: Cell<usize> = const { Cell::new(0) };
     /// Copies of a caller frame's bytes made while its governed objects are spliced.
     pub(crate) static SPLICE_COPIES: Cell<usize> = const { Cell::new(0) };
 }

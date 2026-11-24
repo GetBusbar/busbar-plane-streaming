@@ -14,7 +14,7 @@
 //!   dialect added without its rows fails here. The doors that ride another door's rows (the SDP door and the sideband
 //!   door ride the OpenAI rows, until WebRTC is required) are named here and nowhere else;
 //! - a row is served exactly when the door's provider protocol is the member's (`Door::provider`, the check the plane
-//!   makes at `upstream`), and every other row is refused;
+//!   makes at `upstream`) or the pair is one the plane translates (`TRANSLATED`), and every other row is refused;
 //! - each caller's spelling opens its own door; `deploy.yaml` holds a far end, a provider and a member for every
 //!   upstream dialect.
 //!
@@ -43,13 +43,24 @@ const UPSTREAMS: [(&str, &str); 2] = [
     ("gemini_live", "gemini_live"),
 ];
 
-/// What a door answers when no member speaks its provider protocol, as the table states it: the plane declines the
-/// member (`the member does not speak this door's provider protocol`) and core answers the caller before any 101.
-const REFUSAL: (u16, &str, &str) = (
-    502,
-    "server_error",
-    "the member does not speak this door's provider protocol",
-);
+/// The (caller, upstream) pairs the plane translates rather than relays: the two socket doors' cross pairs through
+/// the event bridge (`dialect::translated`), and the telephony carrier for either provider.
+const TRANSLATED: [(&str, &str); 4] = [
+    ("openai_realtime", "gemini_live"),
+    ("gemini_live", "openai_realtime"),
+    ("twilio_media_streams", "openai_realtime"),
+    ("twilio_media_streams", "gemini_live"),
+];
+
+/// What a refused cell of `door` would read: its key is granted only the cell's upstream. Every door now serves both
+/// upstream dialects, so no cell is refused; a refused row is checked against this dialect's own denial.
+fn refusal_for(door: Door) -> (u16, &'static str, &'static str) {
+    let denied = "Your API key does not have permission to access this resource.";
+    match door {
+        Door::Gemini => (403, "PERMISSION_DENIED", denied),
+        _ => (403, "permission_error", denied),
+    }
+}
 
 fn plugin_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -76,11 +87,26 @@ fn the_table_loads_every_document_verified_and_the_case_read() {
         "shapes.tsv reads the three pinned documents: the Realtime schema closure, the Live API reference, the Media \
          Streams messages"
     );
+    // The pinned Gemini reference has no request-wrapper shape. The table's
+    // individual vendor documents still need to cover every shape they declare.
+    for (dialect, kind) in [
+        ("openai_realtime", spec::MessageKind::Request),
+        ("openai_realtime", spec::MessageKind::Event),
+        ("gemini_live", spec::MessageKind::Event),
+        ("twilio_media_streams", spec::MessageKind::Request),
+        ("twilio_media_streams", spec::MessageKind::Event),
+    ] {
+        assert!(
+            table.shapes.has(dialect, "session", kind),
+            "missing {dialect} {kind:?}"
+        );
+    }
     let cases: BTreeSet<&str> = table.cases.keys().map(String::as_str).collect();
     assert_eq!(
         cases,
-        BTreeSet::from(["session"]),
-        "one case, replayed on every pair"
+        BTreeSet::from(["session", "carrier_live", "bridge_realtime", "bridge_live"]),
+        "the carrier/Live case has its own byte-exact audio expectations, and each bridged pair its own case (its caller \
+         reads the frames the bridge writes)"
     );
     let case = &table.cases["session"];
     for (_, caller) in SESSION_DOORS {
@@ -149,12 +175,18 @@ fn every_door_by_every_provider_dialect_is_a_row_and_no_other() {
             "{}: a WebSocket session is a whole row (the runner refuses `stream` for a socket)",
             cell.label()
         );
-        assert_eq!(cell.case, "session", "{}: its case", cell.label());
+        let case = match (cell.caller.as_str(), cell.upstream.as_str()) {
+            ("twilio_media_streams", "gemini_live") => "carrier_live",
+            ("openai_realtime", "gemini_live") => "bridge_realtime",
+            ("gemini_live", "openai_realtime") => "bridge_live",
+            _ => "session",
+        };
+        assert_eq!(cell.case, case, "{}: its case", cell.label());
     }
 }
 
 #[test]
-fn a_row_is_served_exactly_when_the_door_and_the_member_speak_one_provider_protocol() {
+fn the_served_rows_cover_the_native_and_carrier_protocols() {
     let cells = spec::cells(&read(&xdialect().join("cells.tsv"))).expect("cells.tsv reads");
     for (door, caller) in SESSION_DOORS {
         for (upstream, protocol) in UPSTREAMS {
@@ -162,13 +194,14 @@ fn a_row_is_served_exactly_when_the_door_and_the_member_speak_one_provider_proto
                 .iter()
                 .find(|c| c.caller == caller && c.upstream == upstream)
                 .unwrap_or_else(|| panic!("no row for {caller}->{upstream}"));
-            let served = door.provider() == Some(protocol);
+            let served =
+                door.provider() == Some(protocol) || TRANSLATED.contains(&(caller, upstream));
             match (&cell.expect, served) {
                 (Expect::Served, true) => {}
                 (Expect::Refused(refusal), false) => {
                     assert_eq!(
                         (refusal.status, refusal.kind.as_str(), refusal.words.as_str()),
-                        REFUSAL,
+                        refusal_for(door),
                         "{}: what the caller reads when every member is declined",
                         cell.label()
                     );
@@ -186,7 +219,7 @@ fn a_row_is_served_exactly_when_the_door_and_the_member_speak_one_provider_proto
             }
         }
     }
-    // The three served pairs, written out: the two relayed pairs and the one translated pair.
+    // The six served pairs, written out: the two relayed pairs and the four translated pairs.
     let served: BTreeSet<(&str, &str)> = cells
         .iter()
         .filter(|c| c.expect == Expect::Served)
@@ -198,6 +231,9 @@ fn a_row_is_served_exactly_when_the_door_and_the_member_speak_one_provider_proto
             ("openai_realtime", "openai_realtime"),
             ("gemini_live", "gemini_live"),
             ("twilio_media_streams", "openai_realtime"),
+            ("openai_realtime", "gemini_live"),
+            ("twilio_media_streams", "gemini_live"),
+            ("gemini_live", "openai_realtime"),
         ])
     );
 }
@@ -216,13 +252,16 @@ fn each_caller_spelling_opens_its_own_door() {
         let path = spelling["whole"]["path"]
             .as_str()
             .unwrap_or_else(|| panic!("{caller}: no path"));
-        let prefix = door
-            .pattern()
-            .split('{')
-            .next()
-            .expect("a pattern has a first part");
+        let path = path.split_once('?').map_or(path, |(path, _)| path);
+        let pattern = door.pattern();
+        let matches = match pattern.strip_suffix("{call_id}") {
+            Some(prefix) => path
+                .strip_prefix(prefix)
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')),
+            None => path == pattern,
+        };
         assert!(
-            path.starts_with(prefix),
+            matches,
             "{caller}: its path {path} is not on the door {}",
             door.pattern()
         );
@@ -257,46 +296,85 @@ fn the_dropped_facts_of_the_translated_pair_name_a_documentation_line_and_an_aud
     let table = Table::load(&xdialect()).expect("the table loads");
     let case = &table.cases["session"];
     let tool = case
-        .dropped_for("tool_call", "twilio_media_streams", "openai_realtime")
+        .dropped_for("function_call", "twilio_media_streams", "openai_realtime")
         .expect("a tool call on a telephony session is filtered, and the case says so");
     assert_eq!(tool.doc, "docs/voice.md");
-    assert!(!tool.audit.is_empty(), "the filter names its audit action");
-    let relayed = case
-        .dropped
-        .iter()
-        .filter(|d| d.caller != "twilio_media_streams")
-        .count();
-    assert_eq!(relayed, 0, "a relayed pair drops nothing");
-    assert_eq!(
-        case.units
-            .keys()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            "audio_seconds_in",
-            "audio_tokens_in",
-            "audio_tokens_out",
-            "text_tokens_in",
-            "tool_calls",
-        ]),
-        "the one bill every served pair must settle"
+    assert_eq!(tool.audit, "streams.response_unrepresentable");
+    // A relayed pair drops nothing its case sends.
+    assert!(
+        case.dropped
+            .iter()
+            .all(|d| d.caller == "twilio_media_streams"),
+        "a relayed pair drops nothing this case sends"
     );
+    // Each bridged pair drops exactly the tool result: its case answers the call id its own scripted member issues,
+    // which the bridge never asked the caller about (it relays the other dialect's id), so the answer is a loss with
+    // one request row (XD-DEGRADED-CHECK holds the rows to these entries).
+    for (id, caller, upstream) in [
+        ("bridge_realtime", "openai_realtime", "gemini_live"),
+        ("bridge_live", "gemini_live", "openai_realtime"),
+    ] {
+        let bridged: BTreeSet<(&str, &str, &str, &str)> = table.cases[id]
+            .dropped
+            .iter()
+            .map(|d| {
+                (
+                    d.fact.as_str(),
+                    d.caller.as_str(),
+                    d.upstream.as_str(),
+                    d.audit.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            bridged,
+            BTreeSet::from([(
+                "tool_result",
+                caller,
+                upstream,
+                "streams.request_unrepresentable"
+            )]),
+            "{id}: a bridged pair drops only the unanswerable tool result"
+        );
+    }
+    // Every case settles one bill: the provider's usage, the caller's audio, the tool call and the session fee
+    // (`per_session`, the fee unit core counts for a session the far end answered).
+    for (id, case) in &table.cases {
+        assert_eq!(
+            case.units
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([
+                "audio_seconds_in",
+                "audio_tokens_in",
+                "audio_tokens_out",
+                "per_session",
+                "text_tokens_in",
+                "tool_calls",
+            ]),
+            "{id}: the one bill every served pair must settle"
+        );
+    }
 }
 
 #[test]
-fn openai_script_opens_every_tool_call_it_expects_to_meter() {
-    let text = read(&xdialect().join("cases").join("session.json"));
-    let case: serde_json::Value = serde_json::from_str(&text).expect("session.json is JSON");
-    let steps = case["upstream"]["openai_realtime"]["whole"]["session"]
-        .as_array()
-        .expect("OpenAI provider script");
-    let opens = steps
-        .iter()
-        .filter(|step| {
-            let event = &step["send"];
-            event["type"] == "response.output_item.added"
-                && event["item"]["type"] == "function_call"
-        })
-        .count();
-    assert_eq!(Some(opens as u64), case["units"]["tool_calls"].as_u64());
+fn every_served_pair_seals_the_same_class_counts() {
+    let table = Table::load(&xdialect()).expect("the table loads");
+    let case = &table.cases["session"];
+    // Core settles the reserved per_session fee separately from usage.classes.
+    for (upstream, _) in UPSTREAMS {
+        let units = case.units_for(upstream);
+        assert_eq!(units.len(), 6);
+        for (class, expected) in [
+            ("audio_seconds_in", 1),
+            ("audio_tokens_in", 100),
+            ("audio_tokens_out", 80),
+            ("per_session", 1),
+            ("text_tokens_in", 40),
+            ("tool_calls", 1),
+        ] {
+            assert_eq!(units.get(class), Some(&expected), "{upstream} {class}");
+        }
+    }
 }

@@ -10,7 +10,8 @@
 //! - OpenAI Realtime: the client and server event schemas, extracted unchanged from the openai-openapi
 //!   document at commit 91cc0564f0e7ea0c53890061f1847162cf93cea7 (the one plane-llm pins), with the
 //!   extraction recorded in `vendor_spec/openai-realtime-extraction.txt`. Every fixture under
-//!   `fixtures/openai` is validated against the schema of its `type`.
+//!   `fixtures/openai` is validated against its event schema with the documented GA
+//!   conversation enum used for that field's overlapping alternatives.
 //! - Gemini Live: the Live API WebSockets reference (<https://ai.google.dev/api/live>), fetched 19 Nov
 //!   2026. Every fixture's messages are checked against the message and field names it names.
 //! - Twilio Media Streams: the WebSocket messages reference
@@ -66,6 +67,16 @@ struct Case {
     message: Value,
 }
 
+fn transcript_event(record: &Value) -> Result<Option<(&str, &Value)>, &'static str> {
+    match (record["dir"].as_str(), record.get("event")) {
+        (Some("meta"), None) => Ok(None),
+        (Some(dir @ ("client" | "server")), Some(event)) if event.is_object() => {
+            Ok(Some((dir, event)))
+        }
+        _ => Err("expected a meta note or a client/server event"),
+    }
+}
+
 /// Every message of a dialect's fixtures: each single-message file, and each transcript record that
 /// carries an `event`.
 fn cases(dialect: &str) -> Vec<Case> {
@@ -78,11 +89,14 @@ fn cases(dialect: &str) -> Vec<Case> {
                 .enumerate()
             {
                 let record: Value = serde_json::from_str(line).expect("a transcript line is JSON");
-                if let Some(event) = record.get("event") {
+                let at = format!("{dialect}/{name}:{}", n + 1);
+                if let Some((dir, event)) =
+                    transcript_event(&record).unwrap_or_else(|why| panic!("{at}: {why}"))
+                {
                     found.push(Case {
-                        at: format!("{dialect}/{name}:{}", n + 1),
+                        at,
                         file: name.clone(),
-                        dir: record["dir"].as_str().map(str::to_owned),
+                        dir: Some(dir.to_owned()),
                         message: event.clone(),
                     });
                 }
@@ -123,6 +137,18 @@ mod vendor_spec {
     // ---------------------------------------------------------------------------------------------
 
     #[test]
+    fn transcript_events_need_a_recorded_direction() {
+        let event = json!({"type": "input_audio_buffer.append", "audio": "AQID"});
+        for bad in [
+            json!({"event":event}),
+            json!({"dir":1,"event":event}),
+            json!({"dir":"meta","event":event}),
+        ] {
+            assert!(transcript_event(&bad).is_err());
+        }
+    }
+
+    #[test]
     fn every_openai_fixture_is_an_instance_of_its_documented_event() {
         let openai = OpenAi::new();
         let mut failures = Vec::new();
@@ -158,6 +184,88 @@ mod vendor_spec {
         assert_none(&failures);
     }
 
+    #[test]
+    fn openai_response_create_accepts_the_documented_conversation_modes() {
+        let openai = OpenAi::new();
+        let event = |conversation: Value| {
+            json!({
+                "type": "response.create",
+                "response": {"conversation": conversation}
+            })
+        };
+        for mode in ["auto", "none"] {
+            openai
+                .check(Side::Client, &event(json!(mode)))
+                .expect("documented conversation mode");
+        }
+        for invalid in [
+            json!("other"),
+            Value::Null,
+            json!(false),
+            json!(0),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(
+                openai.check(Side::Client, &event(invalid.clone())).is_err(),
+                "invalid conversation mode {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn openai_transcript_enables_input_transcription_before_reporting_it() {
+        fn assert_settings(requested: &Value, effective: &Value, path: &str) {
+            if let Some(fields) = requested.as_object() {
+                for (name, value) in fields {
+                    let child = effective
+                        .get(name)
+                        .unwrap_or_else(|| panic!("missing {path}/{name}"));
+                    assert_settings(value, child, &format!("{path}/{name}"));
+                }
+            } else {
+                assert_eq!(requested, effective, "{path}");
+            }
+        }
+
+        let transcript = cases("openai");
+        let mut requested = None;
+        let mut enabled = false;
+        let mut completions = 0;
+        for case in transcript
+            .iter()
+            .filter(|case| case.file == "transcript.jsonl")
+        {
+            let event = &case.message;
+            match event["type"].as_str() {
+                Some("session.update") => {
+                    requested = Some(&event["session"]);
+                    enabled = false;
+                }
+                Some("session.updated") => {
+                    let settings = requested
+                        .take()
+                        .expect("session.updated must follow its request");
+                    assert_settings(settings, &event["session"], &case.at);
+                    enabled = settings
+                        .pointer("/audio/input/transcription/model")
+                        .and_then(Value::as_str)
+                        .is_some();
+                }
+                Some("conversation.item.input_audio_transcription.completed") => {
+                    assert!(
+                        enabled,
+                        "{}: expected acknowledged input transcription",
+                        case.at
+                    );
+                    completions += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(completions > 0, "expected an input transcription");
+    }
+
     /// The members the beta Realtime API kept flat on a session; GA nests audio under `audio` and
     /// renames `modalities` to `output_modalities` (the vendored GA schema has none of these).
     const BETA_FLAT_SESSION: &[&str] = &[
@@ -171,7 +279,7 @@ mod vendor_spec {
         "max_response_output_tokens",
     ];
 
-    /// The same for the `response` of `response.create`.
+    /// The corresponding retired members of a client or server response object.
     const BETA_FLAT_RESPONSE: &[&str] =
         &["modalities", "voice", "output_audio_format", "temperature"];
 
@@ -190,30 +298,55 @@ mod vendor_spec {
                 }
             }
         }
-        // No flat beta member on a session or a created response.
         for case in cases("openai") {
-            for (key, beta) in [
-                ("session", BETA_FLAT_SESSION),
-                ("response", BETA_FLAT_RESPONSE),
-            ] {
-                let is_session_event = case.message["type"]
-                    .as_str()
-                    .is_some_and(|t| t.starts_with("session."));
-                let is_response_create = case.message["type"].as_str() == Some("response.create");
-                if (key == "session" && !is_session_event)
-                    || (key == "response" && !is_response_create)
-                {
-                    continue;
+            let (key, retired_members) = match case.message["type"].as_str() {
+                Some(t) if t.starts_with("session.") => ("session", BETA_FLAT_SESSION),
+                Some("response.create" | "response.created" | "response.done") => {
+                    ("response", BETA_FLAT_RESPONSE)
                 }
-                for member in beta {
-                    if case.message[key].get(*member).is_some() {
-                        failures.push(format!("{}: flat beta `{key}.{member}`", case.at));
-                    }
+                _ => continue,
+            };
+            for member in retired_members {
+                if case.message[key].get(*member).is_some() {
+                    failures.push(format!("{}: flat beta `{key}.{member}`", case.at));
                 }
             }
         }
         assert_none(&failures);
     }
+
+    #[test]
+    fn openai_append_uses_the_ga_event_id_limit() {
+        let openai = OpenAi::new();
+        let mut append = json!({
+            "type": "input_audio_buffer.append",
+            "audio": "AQID",
+            "event_id": "a".repeat(512),
+        });
+        assert_eq!(
+            openai
+                .check(Side::Client, &append)
+                .expect("512-character event ID"),
+            "RealtimeClientEventInputAudioBufferAppend"
+        );
+        append["event_id"] = json!("a".repeat(513));
+        assert!(openai.check(Side::Client, &append).is_err());
+    }
+
+    #[test]
+    fn the_ga_event_unions_exclude_legacy_transcription_session_events() {
+        let openai = OpenAi::new();
+        for (side, event_type) in [
+            (Side::Client, "transcription_session.update"),
+            (Side::Server, "transcription_session.updated"),
+        ] {
+            assert!(
+                openai.candidates(side, event_type).is_empty(),
+                "{event_type}"
+            );
+        }
+    }
+
     #[test]
     fn the_openai_checker_refuses_what_the_document_does_not_say() {
         let openai = OpenAi::new();
@@ -391,6 +524,20 @@ mod vendor_spec {
             &json!({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": "AQID"}}})
         )
         .is_ok());
+        let usage = json!({"responseTokenCount": 3});
+        assert!(doc
+            .check(Side::Server, &json!({"usageMetadata": usage}))
+            .is_ok());
+        assert!(doc
+            .check(
+                Side::Server,
+                &json!({
+                    "serverContent": {"turnComplete": true},
+                    "usageMetadata": usage,
+                    "voiceActivity": {"audioOffset": "0.25s"},
+                }),
+            )
+            .is_ok());
         for (side, message, why) in [
             (
                 Side::Client,
@@ -416,6 +563,11 @@ mod vendor_spec {
                 Side::Server,
                 json!({"serverContent": {"turnFinished": true}}),
                 "a serverContent member the reference does not name",
+            ),
+            (
+                Side::Server,
+                json!({"serverContent": {"turnComplete": true}, "toolCall": {"functionCalls": []}}),
+                "two server messageType members",
             ),
             (
                 Side::Server,
@@ -456,10 +608,8 @@ mod vendor_spec {
                 document.contains(sentence),
                 "the reference says: {sentence}"
             );
-            let found = path
-                .split('.')
-                .fold(Some(frame), |v, key| v.and_then(|v| v.get(key)));
-            if found.and_then(Value::as_str).is_some_and(|v| v != *value) {
+            let found = path.split('.').try_fold(frame, |v, key| v.get(key));
+            if found.is_some_and(|v| v.as_str() != Some(*value)) {
                 return Err(format!(
                     "{path} is {found:?}; the reference says {sentence}"
                 ));
@@ -470,24 +620,22 @@ mod vendor_spec {
                 ("start.mediaFormat.sampleRate", 8000),
                 ("start.mediaFormat.channels", 1),
             ] {
-                let found = path
-                    .split('.')
-                    .fold(Some(frame), |v, key| v.and_then(|v| v.get(key)));
+                let found = path.split('.').try_fold(frame, |v, key| v.get(key));
                 assert!(
                     document.contains(&format!("Value is always `{number}`")),
                     "the reference says: Value is always `{number}`"
                 );
-                if found.and_then(Value::as_u64).is_some_and(|v| v != number) {
+                if found.is_some_and(|v| v.as_u64() != Some(number)) {
                     return Err(format!("{path} is {found:?}; the reference says {number}"));
                 }
             }
         }
-        if let Some(track) = frame["media"]["track"].as_str() {
+        if let Some(track) = frame["media"].get("track") {
             assert!(
                 document.contains("One of `inbound` or `outbound`"),
                 "the reference says: One of `inbound` or `outbound`"
             );
-            if !matches!(track, "inbound" | "outbound") {
+            if !matches!(track.as_str(), Some("inbound" | "outbound")) {
                 return Err(format!(
                     "media.track is {track}; the reference says inbound or outbound"
                 ));
@@ -569,6 +717,15 @@ mod vendor_spec {
                 "{why}: {frame}"
             );
         }
+        for frame in [
+            json!({"event": "dtmf", "dtmf": {"track": 1}}),
+            json!({"event": "start", "start": {"mediaFormat": {"encoding": null}}}),
+            json!({"event": "start", "start": {"mediaFormat": {"channels": "1"}}}),
+            json!({"event": "start", "start": {"mediaFormat": {"sampleRate": "8000"}}}),
+            json!({"event": "media", "media": {"track": 1}}),
+        ] {
+            assert!(twilio_values(&frame).is_err(), "wrong wire type: {frame}");
+        }
         assert!(
             twilio_values(
                 &json!({"event": "dtmf", "dtmf": {"track": "inbound_track", "digit": "5"}})
@@ -580,5 +737,40 @@ mod vendor_spec {
             &json!({"event": "dtmf", "dtmf": {"track": "inbound", "digit": "5"}})
         )
         .is_ok());
+    }
+}
+
+/// The strict reading names what the document does not (STREAMS-P3-S3-COVERAGE holds every event the
+/// plane synthesizes to it): a documented event passes, and the same event with a member its schema
+/// never names is refused, with that member's pointer.
+#[test]
+fn the_strict_openai_reading_names_every_undocumented_member() {
+    let openai = OpenAi::new();
+    let append = json!({"type": "input_audio_buffer.append", "audio": "AAAA"});
+    if let Err(why) = openai.check_strict(Side::Client, &append) {
+        panic!("a documented append is strict: {why}");
+    }
+    let extra = json!({"type": "input_audio_buffer.append", "audio": "AAAA", "bogus": 1});
+    assert!(
+        openai.check(Side::Client, &extra).is_ok(),
+        "the schema alone admits the extra member"
+    );
+    let why = openai
+        .check_strict(Side::Client, &extra)
+        .expect_err("the strict reading refuses it");
+    assert!(why.contains("/bogus"), "{why}");
+    let nested = json!({"type": "session.update", "session": {"type": "realtime", "bogus": true}});
+    let why = openai
+        .check_strict(Side::Client, &nested)
+        .expect_err("a nested member the session schema never names is refused");
+    assert!(why.contains("/session/bogus"), "{why}");
+    // The plane speaks GA: a GA session (its `type` and `audio`) is read against the GA schema,
+    // never refused for members only the Beta schema lacks.
+    let created = json!({"type": "session.created", "event_id": "evt_1", "session": {
+        "type": "realtime", "id": "sess_1", "object": "realtime.session",
+        "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}}}}});
+    match openai.check_strict(Side::Server, &created) {
+        Ok(schema) => assert_eq!(schema, "RealtimeServerEventSessionCreated"),
+        Err(why) => panic!("a GA session.created is strict: {why}"),
     }
 }

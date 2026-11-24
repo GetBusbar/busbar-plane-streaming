@@ -34,5 +34,11 @@ pub const CLASS_VIDEO_TOKENS_IN: &str = "video_tokens_in";
 /// The class key a tool call is counted under.
 pub const CLASS_TOOL_CALLS: &str = "tool_calls";
 
-/// The class key the per-session fee is counted under: one unit per live session.
-pub const CLASS_SESSION: &str = "session";
+/// The class key a session's duration is counted under: the whole milliseconds from the far end's acceptance,
+/// on the host's monotonic clock, as one running total per session.
+pub const CLASS_SESSION_MS: &str = "session_ms";
+
+/// The class key the per-session fee is counted under: one unit per live session. It is core's fee
+/// unit spelling (`busbar_contract::plane::PER_SESSION`, `fees.per_session`): core prices and counts a
+/// session fee only under that name.
+pub const CLASS_SESSION: &str = busbar_contract::plane::PER_SESSION;

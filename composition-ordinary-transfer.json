@@ -45,7 +45,7 @@
     }
   ],
   "observations": {
-    "file": "plane-streams-plugin/tests/voice_observations.rs",
+    "file": "plane-streaming-plugin/tests/voice_observations.rs",
     "cases": [
       "V1-barge-in-preemption",
       "V2-turn-budget-enforcement",

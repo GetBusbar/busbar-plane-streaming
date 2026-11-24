@@ -9,7 +9,8 @@
 //!
 //! - OpenAI Realtime: the client and server event schemas, extracted unchanged from the openai-openapi
 //!   document plane-llm pins (`openai-realtime-schemas.json`, extraction in `openai-realtime-extraction.txt`).
-//!   An event is valid when it is an instance, under JSON Schema, of a schema documented for its `type`.
+//!   The checker validates each event against its documented schema. For the overlapping
+//!   `response.create` conversation alternatives it uses the enum named by the field's prose.
 //! - Gemini Live: the Live API WebSockets reference (`gemini-live-websockets-api.md`). Its data models
 //!   are tables of field names; a message is valid when every member it carries is a field the
 //!   document names for that message, down through every nested type the document itself defines.
@@ -24,27 +25,25 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 /// openai-openapi `openapi.yaml` at 91cc0564f0e7ea0c53890061f1847162cf93cea7: the Realtime schema closure.
-pub const OPENAI_SCHEMAS: &[u8] = include_bytes!("openai-realtime-schemas.json");
+const OPENAI_SCHEMAS: &[u8] = include_bytes!("openai-realtime-schemas.json");
 /// Its SHA-256 (the extraction's own digest, recorded in `openai-realtime-extraction.txt`).
-pub const OPENAI_SCHEMAS_SHA256: &str =
+const OPENAI_SCHEMAS_SHA256: &str =
     "f6a13a4f10e39d834753563fe50fe506cdc019fce56795cf3c9067d2aec7a27d";
 /// The openai-openapi document the closure was extracted from: the SHA-256 plane-llm pins for it.
-pub const OPENAI_SOURCE_SHA256: &str =
+const OPENAI_SOURCE_SHA256: &str =
     "5f2358ee412d4220e5673068c02fc34c36653cdc60e18f72bddc707caec587ae";
 /// The extraction record kept beside the closure.
-pub const OPENAI_EXTRACTION: &[u8] = include_bytes!("openai-realtime-extraction.txt");
+const OPENAI_EXTRACTION: &[u8] = include_bytes!("openai-realtime-extraction.txt");
 
 /// ai.google.dev/api/live, as served on 19 Nov 2026.
-pub const GEMINI_DOC: &[u8] = include_bytes!("gemini-live-websockets-api.md");
+const GEMINI_DOC: &[u8] = include_bytes!("gemini-live-websockets-api.md");
 /// Its SHA-256, taken when it was fetched.
-pub const GEMINI_DOC_SHA256: &str =
-    "9064b020b88a8aca0e435761ece7ab740bc9a12191570a8033949e62bcce7689";
+const GEMINI_DOC_SHA256: &str = "9064b020b88a8aca0e435761ece7ab740bc9a12191570a8033949e62bcce7689";
 
 /// twilio.com/docs/voice/media-streams/websocket-messages, as served on 19 Nov 2026.
 pub const TWILIO_DOC: &[u8] = include_bytes!("twilio-media-streams-websocket-messages.md");
 /// Its SHA-256, taken when it was fetched.
-pub const TWILIO_DOC_SHA256: &str =
-    "d0a0e79629f3cebd1484558f22e5f872e392dea6a93d05e3587fe897c0e22b2c";
+const TWILIO_DOC_SHA256: &str = "d0a0e79629f3cebd1484558f22e5f872e392dea6a93d05e3587fe897c0e22b2c";
 
 /// The SHA-256 of `bytes`, in lower-case hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -116,9 +115,27 @@ pub struct OpenAi {
 
 impl OpenAi {
     pub fn new() -> Self {
-        let doc: Value = serde_json::from_slice(OPENAI_SCHEMAS).expect("the closure is JSON");
+        let mut doc: Value = serde_json::from_slice(OPENAI_SCHEMAS).expect("the closure is JSON");
+        // At this pin the GA conversation enum overlaps a plain string in oneOf. Both
+        // documented choices match twice, while an unsupported string matches once.
+        // Keep the enumerated branch only when these exact two alternatives are present.
+        let alternatives = doc
+            .pointer_mut(
+                "/components/schemas/RealtimeResponseCreateParams/properties/conversation/oneOf",
+            )
+            .and_then(Value::as_array_mut);
+        if let Some(options) = alternatives {
+            if options.as_slice()
+                == [
+                    serde_json::json!({"type":"string"}),
+                    serde_json::json!({"type":"string","default":"auto","enum":["auto","none"]}),
+                ]
+            {
+                options.remove(0);
+            }
+        }
         Self {
-            components: doc["components"].clone(),
+            components: doc["components"].take(),
             validators: RefCell::new(HashMap::new()),
         }
     }
@@ -129,22 +146,30 @@ impl OpenAi {
             .expect("the closure has components.schemas")
     }
 
-    /// The documented event schemas of `side` whose `type` can be `event_type`. The `Translation`
-    /// events belong to the document's separate translation socket, not this plane's sessions.
+    /// Members of this side's GA event union whose discriminator matches `event_type`.
     pub fn candidates(&self, side: Side, event_type: &str) -> Vec<String> {
-        let marker = match side {
-            Side::Client => "ClientEvent",
-            Side::Server => "ServerEvent",
+        let union = match side {
+            Side::Client => "RealtimeClientEvent",
+            Side::Server => "RealtimeServerEvent",
         };
-        self.schemas()
+        let schemas = self.schemas();
+        schemas[union]["anyOf"]
+            .as_array()
+            .expect("GA event union has anyOf members")
             .iter()
-            .filter(|(name, _)| name.contains(marker) && !name.contains("Translation"))
-            .filter(|(_, schema)| {
-                schema["properties"]["type"]["enum"]
+            .filter_map(|member| {
+                let name = member["$ref"]
+                    .as_str()
+                    .and_then(|reference| reference.strip_prefix("#/components/schemas/"))
+                    .expect("GA event union member references a local schema");
+                let types = schemas[name]["properties"]["type"]["enum"]
                     .as_array()
-                    .is_some_and(|names| names.iter().any(|n| n == event_type))
+                    .expect("GA event schema enumerates its type");
+                types
+                    .iter()
+                    .any(|t| t == event_type)
+                    .then(|| name.to_owned())
             })
-            .map(|(name, _)| name.clone())
             .collect()
     }
 
@@ -202,6 +227,120 @@ impl OpenAi {
             }
         }
         Err(why.join(" | "))
+    }
+
+    /// The strict reading (STREAMS-P3-S3-COVERAGE): `Ok(schema name)` when `event` is an instance of
+    /// a documented GA schema of its `type` on `side` and carries no member that schema does not
+    /// name, at any depth. The plane speaks the GA Realtime interface only (`type: "realtime"`
+    /// sessions, `audio.input`/`audio.output`, `output_audio` content), on its doors and to its
+    /// members, so the frames it synthesizes are held to the GA schemas, never to the document's
+    /// `RealtimeBeta*` ones, whose sessions name neither `type` nor `audio`.
+    pub fn check_strict(&self, side: Side, event: &Value) -> Result<String, String> {
+        let event_type = event["type"]
+            .as_str()
+            .ok_or_else(|| "the event has no string `type`".to_owned())?;
+        let candidates: Vec<String> = self
+            .candidates(side, event_type)
+            .into_iter()
+            .filter(|name| !name.starts_with("RealtimeBeta"))
+            .collect();
+        if candidates.is_empty() {
+            return Err(format!(
+                "the document has no GA {side:?} event with type `{event_type}`"
+            ));
+        }
+        let mut why = Vec::new();
+        for schema in &candidates {
+            if let Err(e) = self.valid_against(schema, event) {
+                why.push(format!("{schema}: {e}"));
+                continue;
+            }
+            let extra = self.undocumented(schema, event);
+            if extra.is_empty() {
+                return Ok(schema.clone());
+            }
+            why.push(format!(
+                "{schema}: members the document does not name {extra:?}"
+            ));
+        }
+        Err(why.join(" | "))
+    }
+
+    /// The members of `event` (JSON pointers) the schema `schema` does not name. An object schema
+    /// with no `properties`, or whose `additionalProperties` admits more, is free-form and names
+    /// every member; the branches of `allOf`, `anyOf` and `oneOf` name the union of theirs.
+    pub fn undocumented(&self, schema: &str, event: &Value) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(root) = self.schemas().get(schema) {
+            self.unnamed(&[root], event, "", &mut out);
+        }
+        out
+    }
+
+    /// `schema` with its references followed and its composed branches flattened.
+    fn branches<'s>(&'s self, schema: &'s Value, into: &mut Vec<&'s Value>) {
+        if let Some(target) = schema["$ref"].as_str() {
+            if let Some(found) = target
+                .strip_prefix("#/components/schemas/")
+                .and_then(|name| self.schemas().get(name))
+            {
+                self.branches(found, into);
+            }
+            return;
+        }
+        into.push(schema);
+        for key in ["allOf", "anyOf", "oneOf"] {
+            if let Some(list) = schema[key].as_array() {
+                for branch in list {
+                    self.branches(branch, into);
+                }
+            }
+        }
+    }
+
+    fn unnamed(&self, schemas: &[&Value], value: &Value, path: &str, out: &mut Vec<String>) {
+        let mut flat = Vec::new();
+        for schema in schemas {
+            self.branches(schema, &mut flat);
+        }
+        match value {
+            Value::Object(members) => {
+                let free = flat.iter().any(|b| {
+                    let more = &b["additionalProperties"];
+                    let composed = ["allOf", "anyOf", "oneOf"]
+                        .iter()
+                        .any(|key| b.get(*key).is_some());
+                    (!more.is_null() && *more != Value::Bool(false))
+                        || (b["type"] == "object" && b.get("properties").is_none() && !composed)
+                });
+                let named: Vec<&serde_json::Map<String, Value>> = flat
+                    .iter()
+                    .filter_map(|b| b["properties"].as_object())
+                    .collect();
+                if free || named.is_empty() {
+                    return;
+                }
+                for (key, member) in members {
+                    let at = format!("{path}/{key}");
+                    let subs: Vec<&Value> = named.iter().filter_map(|p| p.get(key)).collect();
+                    if subs.is_empty() {
+                        out.push(at);
+                    } else {
+                        self.unnamed(&subs, member, &at, out);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                let subs: Vec<&Value> = flat.iter().filter_map(|b| b.get("items")).collect();
+                if subs.is_empty() {
+                    return;
+                }
+                for (i, item) in items.iter().enumerate() {
+                    self.unnamed(&subs, item, &format!("{path}/{i}"), out);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -352,8 +491,7 @@ impl GeminiDoc {
         }
     }
 
-    /// `Ok` when `message` is a Live API client or server message every member of which the document
-    /// names; `side` is the side it is sent from.
+    /// Check the documented fields and message union for the side sending the message.
     pub fn check(&self, side: Side, message: &Value) -> Result<(), String> {
         let Some(top) = message.as_object() else {
             return Err("a message is a JSON object".to_owned());
@@ -376,6 +514,17 @@ impl GeminiDoc {
             }
             Side::Server => {
                 let known = self.server_messages();
+                // The reference lists usageMetadata and voiceActivity outside messageType.
+                let message_types = top
+                    .keys()
+                    .filter(|key| {
+                        !matches!(key.as_str(), "usageMetadata" | "voiceActivity")
+                            && known.contains_key(*key)
+                    })
+                    .count();
+                if message_types > 1 {
+                    return Err("a server message carries at most one messageType member".into());
+                }
                 for (key, value) in top {
                     match known.get(key) {
                         Some(Some(id)) => self.undocumented(id, value, key, &mut out),

@@ -3,7 +3,7 @@
 
 //! The meter's frame reads answer as the whole-frame reads they stand in for: the base64 length is
 
-use super::peek::{base64_len, head_of, member, Head, Lite, MAX_LITE_NODES};
+use super::peek::{base64_len, head_of, Head, Lite, Spelled, MAX_LITE_NODES};
 use serde_json::Value;
 
 /// The string member `key` of `v`, as a whole-frame read answers it; empty where there is none.
@@ -232,20 +232,45 @@ fn the_lean_head_reads_answer_the_type_the_head_read_answers() {
 }
 
 #[test]
-fn the_member_read_answers_what_a_whole_frame_read_answers_for_that_member() {
-    for frame in lean_read_frames() {
-        let shown = String::from_utf8_lossy(&frame[..frame.len().min(80)]).into_owned();
-        let whole = Lite::read(&frame);
-        for key in ["delta", "type", "x", "absent"] {
-            let lean = member(&frame, key);
-            assert_eq!(lean.is_some(), whole.is_some(), "{shown} / {key}");
-            if let (Some(lean), Some(whole)) = (&lean, &whole) {
-                assert_eq!(
-                    format!("{lean:?}"),
-                    format!("{:?}", whole.get(key)),
-                    "{shown} / {key}"
-                );
-            }
+fn a_decimal_has_no_synthetic_object_members() {
+    let arena = bumpalo::Bump::new();
+    let decimal = Lite::read_in(b"1.25", &arena).unwrap();
+    assert!(decimal.as_number().is_some());
+    assert!(decimal.get("$serde_json::private::Number").is_none());
+}
+
+#[test]
+fn bounded_spelling_preserves_compact_json_prefixes() {
+    for json in [
+        serde_json::json!(["é😀", "more", {"stop": true}]),
+        serde_json::json!({"z": null, "b": "é\n\t😀\u{1f}\\\"", "a": [1, 2]}),
+    ] {
+        let full = serde_json::to_string(&json).expect("compact JSON");
+        let arena = bumpalo::Bump::new();
+        let value = Lite::read_in(full.as_bytes(), &arena).expect("read compact JSON");
+        for limit in 0..=full.chars().count() + 1 {
+            let prefix: String = full.chars().take(limit).collect();
+            assert_eq!(Spelled(&value, limit).to_string(), prefix, "limit {limit}");
         }
     }
+}
+
+#[test]
+fn only_the_parser_can_supply_exact_number_digits() {
+    use super::peek::Num;
+
+    let source = serde_json::to_vec(&std::collections::BTreeMap::from([(
+        super::peek::NUMBER_TOKEN,
+        "17",
+    )]))
+    .unwrap();
+    let object = Lite::read(&source).unwrap();
+    assert!(matches!(object, Lite::Obj(_)));
+    assert!(object.as_number().is_none());
+    assert!(crate::codec::ir::usage::read_count_u64(&object).is_none());
+    assert_eq!(object.str_at(super::peek::NUMBER_TOKEN), "17");
+
+    let number = Lite::read(b"17.00").unwrap();
+    assert!(matches!(number, Lite::Num(Num::Decimal("17.00"))));
+    assert_eq!(crate::codec::ir::usage::read_count_u64(&number), Some(17));
 }

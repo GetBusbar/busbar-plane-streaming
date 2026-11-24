@@ -16,6 +16,25 @@ fn floored(ir: &[Metered], src: &Value) -> bool {
 }
 
 #[test]
+fn openai_done_requires_a_response_object_with_optional_usage() {
+    for src in [
+        json!({"type":"response.done"}),
+        json!({"type":"response.done","response":null}),
+        json!({"type":"response.done","response":42}),
+        json!({"type":"response.done","response":[]}),
+    ] {
+        assert!(floored(&OpenAiRealtimeCodec.meter_down(&wire(&src)), &src));
+    }
+    for response in [json!({}), json!({"usage":null})] {
+        let src = json!({"type":"response.done","response":response});
+        assert_eq!(
+            OpenAiRealtimeCodec.meter_down(&wire(&src)),
+            vec![Metered::Usage(IrDuplexUsage::default())]
+        );
+    }
+}
+
+#[test]
 fn openai_realtime_bills_the_floor_for_a_stringified_count() {
     for usage in [
         json!({"input_tokens": "1500", "output_tokens": 9}),
@@ -32,18 +51,6 @@ fn openai_realtime_bills_the_floor_for_a_stringified_count() {
 }
 
 #[test]
-fn openai_realtime_bills_the_floor_for_malformed_detail_objects() {
-    for key in ["input_token_details", "output_token_details"] {
-        for invalid in [json!([]), json!(false), json!(3), json!("unknown")] {
-            let mut usage = json!({"input_tokens": 12});
-            usage[key] = invalid;
-            let src = json!({"type": "response.done", "response": {"usage": usage}});
-            assert!(floored(&OpenAiRealtimeCodec.meter_down(&wire(&src)), &src));
-        }
-    }
-}
-
-#[test]
 fn openai_realtime_absent_counts_still_read_as_zero() {
     let src = json!({"type": "response.done", "response": {"usage": {"output_tokens": 9}}});
     let ir = OpenAiRealtimeCodec.meter_down(&wire(&src));
@@ -51,6 +58,17 @@ fn openai_realtime_absent_counts_still_read_as_zero() {
         panic!("expected Usage, got {ir:?}")
     };
     assert_eq!((u.text_in, u.text_out, u.cached), (0, 9, 0));
+}
+
+#[test]
+fn openai_realtime_floors_an_unreadable_aggregate_even_with_valid_directional_counts() {
+    for total in [json!(-1), json!(2.5), json!("19")] {
+        let src = json!({
+            "type": "response.done",
+            "response": {"usage": {"total_tokens": total, "input_tokens": 10, "output_tokens": 9}}
+        });
+        assert!(floored(&OpenAiRealtimeCodec.meter_down(&wire(&src)), &src));
+    }
 }
 
 #[test]
@@ -77,6 +95,30 @@ fn gemini_live_absent_counts_still_read_as_zero() {
         panic!("expected Usage, got {ir:?}")
     };
     assert_eq!((u.text_in, u.text_out, u.cached), (0, 50, 0));
+}
+
+#[test]
+fn openai_realtime_checks_the_consumed_usage_detail_objects() {
+    for member in ["input_token_details", "output_token_details"] {
+        for details in [json!(42), json!("unknown"), json!([]), json!(false)] {
+            let src = json!({
+                "type": "response.done",
+                "response": {"usage": {"input_tokens": 10, "output_tokens": 9, (member): details}}
+            });
+            assert!(floored(&OpenAiRealtimeCodec.meter_down(&wire(&src)), &src));
+        }
+    }
+
+    let src = json!({
+        "type": "response.done",
+        "response": {"usage": {
+            "input_tokens": 10,
+            "input_token_details": {"audio_tokens": null, "cached_tokens_details": "opaque"},
+            "output_token_details": null
+        }}
+    });
+    let ir = OpenAiRealtimeCodec.meter_down(&wire(&src));
+    assert!(matches!(ir.as_slice(), [Metered::Usage(u)] if !u.floor && u.text_in == 10));
 }
 
 /// Present usage that is not an object bills the floor in both dialects.
@@ -108,4 +150,31 @@ fn a_present_usage_that_is_not_an_object_bills_the_floor_in_both_dialects() {
             .all(|m| matches!(m, Metered::Usage(u) if !u.floor)),
         "a null Gemini usageMetadata bills no floor: {ir:?}"
     );
+}
+
+#[test]
+fn openai_bills_only_exact_decimal_counts() {
+    for (raw, expected) in [
+        ("64.0", Some(64)),
+        ("12000e-3", Some(12)),
+        ("0.12e2", Some(12)),
+        ("-0.00e54", Some(0)),
+        ("1.00000000000000000001", None),
+        ("1e-999999999999999999999", None),
+        ("-1e-9999", None),
+        ("9007199254740991.0", Some(9_007_199_254_740_991)),
+        ("9007199254740992.0", None),
+        ("9007199254740992", Some(9_007_199_254_740_992)),
+        ("18446744073709551615", Some(u64::MAX)),
+        ("18446744073709551616", None),
+    ] {
+        let frame = format!(
+            r#"{{"type":"response.done","response":{{"usage":{{"output_tokens":{raw}}}}}}}"#
+        );
+        let result = OpenAiRealtimeCodec.meter_down(frame.as_bytes());
+        let [Metered::Usage(usage)] = result.as_slice() else {
+            panic!("{raw}: {result:?}")
+        };
+        assert_eq!((!usage.floor).then_some(usage.text_out), expected, "{raw}");
+    }
 }

@@ -3,6 +3,7 @@
 
 //! Flat, dialect-neutral session configuration, translated to GA wire objects by `ga_session`.
 
+use crate::codec::ir::codec::peek::decimal::Decimal;
 use crate::codec::ir::media::AudioFormat;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -24,6 +25,9 @@ pub enum MaxOutputTokens {
     Inf,
 }
 
+/// The smallest explicit output-token limit OpenAI Realtime accepts.
+const REALTIME_MIN_OUTPUT_TOKENS: u32 = 1;
+
 /// The most output tokens OpenAI Realtime's GA socket takes for one response (`1` to `4096`, or
 /// `"inf"`): a higher figure is refused there, with every other key of the update it rides in.
 pub(crate) const REALTIME_MAX_OUTPUT_TOKENS: u32 = 4096;
@@ -34,9 +38,9 @@ impl MaxOutputTokens {
     #[must_use]
     pub fn realtime(self) -> Self {
         match self {
-            MaxOutputTokens::Limit(n) => {
-                MaxOutputTokens::Limit(n.clamp(1, REALTIME_MAX_OUTPUT_TOKENS))
-            }
+            MaxOutputTokens::Limit(n) => MaxOutputTokens::Limit(
+                n.clamp(REALTIME_MIN_OUTPUT_TOKENS, REALTIME_MAX_OUTPUT_TOKENS),
+            ),
             MaxOutputTokens::Inf => MaxOutputTokens::Inf,
         }
     }
@@ -65,6 +69,41 @@ impl<'de> Deserialize<'de> for MaxOutputTokens {
                 "max_output_tokens must be a u32 or \"inf\", got {other}"
             ))),
         }
+    }
+}
+
+/// A synthesis voice as OpenAI Realtime names it: a bare name or a custom voice id object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Voice {
+    /// A bare synthesis voice name, such as "marin".
+    Name(String),
+    /// A custom synthesis voice, identified by id.
+    Custom {
+        /// The provider's custom voice id.
+        id: String,
+    },
+}
+
+impl Voice {
+    /// The underlying name or id for providers that take a string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Name(name) | Self::Custom { id: name } => name,
+        }
+    }
+}
+
+impl From<String> for Voice {
+    fn from(name: String) -> Self {
+        Self::Name(name)
+    }
+}
+
+impl From<&str> for Voice {
+    fn from(name: &str) -> Self {
+        Self::Name(name.to_owned())
     }
 }
 
@@ -97,18 +136,19 @@ mod opt_audio_fmt {
     }
 }
 
-/// Flat session configuration IR. Every field is optional (a partial
-/// `session.update` patches only what it names), so absent keys decode to `None`/empty and are
-/// omitted on re-encode — keeping a partial patch JSON-stable. `turn_detection` is the ONE field with
-/// THREE wire states rather than two, because GA gives `null` its own meaning: see the field.
+/// Flat operator session settings. Absent top-level members retain their defaults.
+/// A supplied VAD object receives defaults for its omitted members. An explicit
+/// null turn detector disables detection, while omission leaves it unspecified.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SessionConfig {
-    /// The upstream model id the session targets. OpenAI Realtime carries this SERVER-SIDE (it appears
-    /// on `session.created`, not the writable `session.update` patch), so it stays `None` for the
-    /// OpenAI dialect; Gemini Live carries it as `setup.model`. Modeled here as the genuinely-shared
-    /// field the second dialect (Gemini) earns into the superset IR. Optional — an OpenAI
-    /// `session.update` omits it (decodes to `None`, skipped on re-encode, so the OpenAI round-trip is
-    /// unaffected).
+    /// Session keys explicitly locked by the operator.
+    #[serde(skip)]
+    pub written: Vec<&'static str>,
+    /// Operator-authored VAD members; absent for a programmatically constructed IR.
+    #[serde(skip)]
+    pub authored_vad: Option<Vec<&'static str>>,
+    /// The resolved provider model travels in an OpenAI mint or SDP placement
+    /// and in Gemini setup. A live OpenAI socket selects it in the handshake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The requested output modality, one of `["audio"]` or `["text"]` (a realtime session answers
@@ -118,9 +158,9 @@ pub struct SessionConfig {
     /// System instructions the plane locks (the browser cannot override them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
-    /// The synthesis voice (e.g. `alloy`, `marin`).
+    /// The synthesis voice, preserving the configured name or custom object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub voice: Option<String>,
+    pub voice: Option<Voice>,
     /// Negotiated INPUT (uplink) audio format.
     #[serde(
         default,
@@ -167,52 +207,75 @@ pub struct SessionConfig {
     /// Per-response output-token ceiling, or `"inf"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<MaxOutputTokens>,
-    /// The context-window ceiling the plane imposes on a live session (`streams.context_window_tokens`),
-    /// in tokens. Never read from or written to a wire `session` object under this name: it is the
-    /// plane's own ceiling, which each dialect states in its own key when the session is locked (the
-    /// OpenAI Realtime `truncation` limit, the Gemini Live `contextWindowCompression` trigger).
+    /// The configured basis for a provider's history management threshold, in tokens.
+    /// Dialects project it after reserving output tokens into OpenAI Realtime's post-instructions
+    /// truncation threshold or Gemini Live's pre-turn compression trigger.
     #[serde(skip)]
     pub context_window_tokens: Option<u32>,
+    /// Core attached an output gate to this request. This is runtime authority, never a
+    /// caller session key or a ticket claim. OpenAI audio responses always carry transcripts;
+    /// Gemini requires the explicit setup member emitted below.
+    #[serde(skip)]
+    pub output_transcription: bool,
 }
 
 impl SessionConfig {
-    /// Validate Gemini admission and name VAD policies its setup cannot express.
-    /// Keep established VAD fallback behavior, with one bounded operator warning per admission.
+    /// Refuse policies Gemini Live cannot express rather than silently dropping the lock.
+    /// PCM16 input is checked on each consumed blob. Native output passes through, and the
+    /// provider's AUDIO_L16 setting does not establish the lock's little-endian mono layout.
     pub fn validate_gemini(&self) -> Result<(), &'static str> {
         if self.tool_choice.is_some() {
             return Err("streams.session.tool_choice is not supported by Gemini Live; omit it");
+        } else if self
+            .input_audio_format
+            .is_some_and(|format| format != AudioFormat::Pcm16)
+        {
+            return Err(
+                "streams.session.input_audio_format must be pcm16 or omitted for Gemini Live",
+            );
+        } else if self.output_audio_format.is_some() {
+            return Err("streams.session.output_audio_format cannot be locked for native Gemini Live output; omit it");
         }
-        let mut dropped = Vec::new();
-        match &self.turn_detection {
-            Some(Some(IrVad::ServerVad {
-                threshold,
-                create_response,
-                ..
-            })) => {
-                if *threshold != default_threshold() {
-                    dropped.push("threshold");
-                }
-                if !*create_response {
-                    dropped.push("create_response");
-                }
-            }
-            Some(Some(IrVad::SemanticVad { eagerness })) => {
-                // Automatic activity detection does not promise OpenAI semantic turn detection.
-                dropped.push("semantic_vad");
-                if *eagerness != default_eagerness() {
-                    dropped.push("eagerness");
-                }
-            }
-            _ => {}
+        if matches!(self.max_output_tokens, Some(MaxOutputTokens::Limit(n)) if i32::try_from(n).is_err())
+        {
+            return Err("streams.session.max_output_tokens must fit int32 for Gemini Live");
         }
-        if !dropped.is_empty() {
-            tracing::warn!(unsupported_vad = ?dropped,
-                "Gemini Live cannot express these locked VAD settings; using automatic activity detection");
+        if let Some(Some(IrVad::ServerVad {
+            prefix_padding_ms,
+            silence_duration_ms,
+            ..
+        })) = &self.turn_detection
+        {
+            if i32::try_from(*prefix_padding_ms).is_err() {
+                return Err("streams.session.turn_detection.prefix_padding_ms must fit int32 for Gemini Live");
+            }
+            if i32::try_from(*silence_duration_ms).is_err() {
+                return Err("streams.session.turn_detection.silence_duration_ms must fit int32 for Gemini Live");
+            }
         }
         Ok(())
     }
 
-    /// The locked session in the GA `session` shape, the shape the GA `/v1/realtime` socket reads on session updates.
+    /// Validate the turn detector the operator locked for OpenAI Realtime.
+    pub(crate) fn validate_openai(&self) -> Result<(), &'static str> {
+        match self.turn_detection.as_ref().and_then(Option::as_ref) {
+            Some(IrVad::ServerVad { threshold, .. }) if !Decimal::parse(threshold.as_str()).is_some_and(|n| n.in_unit_interval()) => {
+                Err("streams.session.turn_detection.threshold must be between 0.0 and 1.0 for OpenAI Realtime")
+            }
+            Some(IrVad::ServerVad { idle_timeout_ms: Some(timeout), .. })
+                if !(5_000..=30_000).contains(timeout) =>
+            {
+                Err("streams.session.turn_detection.idle_timeout_ms must be between 5000 and 30000 for OpenAI Realtime")
+            }
+            Some(IrVad::SemanticVad { idle_timeout_ms: Some(_), .. }) => {
+                Err("streams.session.turn_detection.idle_timeout_ms requires server_vad on OpenAI Realtime; omit it with semantic_vad")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The GA session settings for mint and call creation, including the wire model.
+    /// WebSocket session updates omit the model selected at connection time.
     #[must_use]
     pub fn ga_session(&self) -> serde_json::Map<String, serde_json::Value> {
         use serde_json::{json, Map, Value};
@@ -232,10 +295,11 @@ impl SessionConfig {
             input.insert("format".into(), format.ga_format());
         }
         if let Some(vad) = &self.turn_detection {
-            input.insert(
-                "turn_detection".into(),
-                serde_json::to_value(vad).unwrap_or(Value::Null),
-            );
+            let mut wire = serde_json::to_value(vad).unwrap_or(Value::Null);
+            if let (Some(IrVad::SemanticVad { .. }), Value::Object(fields)) = (vad, &mut wire) {
+                fields.remove("idle_timeout_ms");
+            }
+            input.insert("turn_detection".into(), wire);
         }
         let mut output = Map::new();
         if let Some(format) = self.output_audio_format {
@@ -300,8 +364,8 @@ pub enum Eagerness {
     Auto,
 }
 
-fn default_threshold() -> f32 {
-    0.5
+pub(crate) fn default_threshold() -> serde_json::Number {
+    serde_json::Number::from_f64(0.5).expect("0.5 is finite")
 }
 fn default_prefix_padding_ms() -> u32 {
     300
@@ -318,10 +382,21 @@ fn default_eagerness() -> Eagerness {
     Eagerness::Auto
 }
 
-/// VOICE-ACTIVITY-DETECTION config — the plane's neutral VAD surface. Its serde shape IS the GA
-/// `turn_detection` object (tagged on `type`): `server_vad` with the threshold/padding/silence knobs,
-/// or `semantic_vad` with an eagerness. VAD DISABLED is not a variant here — it is the ABSENCE of a
-/// `turn_detection` (a `null` on the wire, `None` at [`SessionConfig::turn_detection`]).
+impl Default for IrVad {
+    fn default() -> Self {
+        Self::ServerVad {
+            threshold: default_threshold(),
+            prefix_padding_ms: default_prefix_padding_ms(),
+            silence_duration_ms: default_silence_duration_ms(),
+            create_response: default_true(),
+            interrupt_response: default_true(),
+            idle_timeout_ms: None,
+        }
+    }
+}
+
+/// The server or semantic detector settings. The enclosing session represents
+/// explicit disablement as `Some(None)` and omission as `None`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IrVad {
@@ -329,7 +404,7 @@ pub enum IrVad {
     ServerVad {
         /// Activation threshold (0.0–1.0).
         #[serde(default = "default_threshold")]
-        threshold: f32,
+        threshold: serde_json::Number,
         /// Audio (ms) retained BEFORE detected speech, folded into the turn.
         #[serde(default = "default_prefix_padding_ms")]
         prefix_padding_ms: u32,
@@ -342,40 +417,92 @@ pub enum IrVad {
         /// Whether a new detected turn interrupts an in-flight response (barge-in).
         #[serde(default = "default_true")]
         interrupt_response: bool,
+        /// Idle time (ms) after which the server prompts the model; absent = never.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_timeout_ms: Option<u32>,
     },
     /// Semantic (model-judged) end-of-turn detection with an eagerness knob.
     SemanticVad {
         /// How eagerly the model closes a turn; GA's default, `auto`, where none is written.
         #[serde(default = "default_eagerness")]
         eagerness: Eagerness,
+        /// Whether the server auto-issues `response.create` at end-of-turn.
+        #[serde(default = "default_true")]
+        create_response: bool,
+        /// Whether a new detected turn interrupts an in-flight response (barge-in).
+        #[serde(default = "default_true")]
+        interrupt_response: bool,
+        /// Idle time (ms) after which the server prompts the model; absent = never.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idle_timeout_ms: Option<u32>,
     },
 }
 
-/// The session config a ticket's record locks.
-pub fn locked_by(record: &[u8]) -> Result<SessionConfig, &'static str> {
-    // Decode through Value, as the lifecycle reader does. With the host's arbitrary_precision
-    // feature, direct decoding buffers an internally tagged VAD's floating threshold as a
-    // private number map, which serde cannot deserialize as f32.
-    serde_json::from_slice::<serde_json::Value>(record)
-        .and_then(serde_json::from_value)
-        .map_err(|_| "the ticket's record is not a session config")
+/// The `setup` members a session locked to `cfg` states, as the governed splice puts them over a caller setup.
+#[must_use]
+pub(crate) fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::Value;
+    match setup_from_session_config(cfg) {
+        Value::Object(mut m) => match m.remove(GEMINI_SETUP) {
+            Some(Value::Object(setup)) => setup,
+            _ => serde_json::Map::new(),
+        },
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// The VAD knobs a Gemini Live `setup` cannot carry, which the locked session sets away from their
+/// defaults: each is told to no one by [`setup_from_session_config`], so the caller of this names
+/// them where it can be heard (a warning, an audit row) rather than dropping them silently.
+#[must_use]
+pub(crate) fn gemini_dropped_vad(cfg: &SessionConfig) -> Vec<&'static str> {
+    if let Some(authored) = &cfg.authored_vad {
+        return authored.clone();
+    }
+    let mut dropped = Vec::new();
+    match &cfg.turn_detection {
+        Some(Some(IrVad::ServerVad {
+            threshold,
+            create_response,
+            idle_timeout_ms,
+            ..
+        })) => {
+            if !Decimal::equivalent(threshold, &default_threshold()) {
+                dropped.push("threshold");
+            }
+            if !*create_response {
+                dropped.push("create_response");
+            }
+            if idle_timeout_ms.is_some() {
+                dropped.push("idle_timeout_ms");
+            }
+        }
+        Some(Some(IrVad::SemanticVad {
+            eagerness,
+            create_response,
+            idle_timeout_ms,
+            ..
+        })) => {
+            if *eagerness != default_eagerness() {
+                dropped.push("eagerness");
+            }
+            if !*create_response {
+                dropped.push("create_response");
+            }
+            if idle_timeout_ms.is_some() {
+                dropped.push("idle_timeout_ms");
+            }
+        }
+        _ => {}
+    }
+    dropped
 }
 
 /// The Gemini Live message member the locked setup is told in.
 const GEMINI_SETUP: &str = "setup";
 
-/// The Gemini Live setup frame carrying the locked session.
+/// THE `setup` FRAME a session locked to `cfg` is told, with the locked session's members in Gemini's wire shape.
 pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> serde_json::Value {
-    let mut frame = serde_json::Map::new();
-    frame.insert(
-        GEMINI_SETUP.into(),
-        serde_json::Value::Object(setup_locked(cfg)),
-    );
-    serde_json::Value::Object(frame)
-}
-
-/// The setup members used both for the locked frame and the governed splice.
-fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, serde_json::Value> {
     use serde_json::{json, Value};
     let mut setup = serde_json::Map::new();
     if let Some(model) = &cfg.model {
@@ -384,28 +511,32 @@ fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, serde_json::Valu
         } else {
             format!("models/{model}")
         };
-        setup.insert("model".into(), Value::String(model));
+        setup.insert("model".into(), json!(model));
+    }
+    if cfg.output_transcription {
+        setup.insert("outputAudioTranscription".into(), json!({}));
     }
     let mut gc = serde_json::Map::new();
     if !cfg.modalities.is_empty() {
         let mods: Vec<Value> = cfg
             .modalities
             .iter()
-            .map(|m| Value::String(m.to_ascii_uppercase()))
+            .map(|m| json!(m.to_ascii_uppercase()))
             .collect();
         gc.insert("responseModalities".into(), Value::Array(mods));
     }
     if let Some(voice) = &cfg.voice {
-        gc.insert(
-            "speechConfig".into(),
-            json!({ "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice } } }),
-        );
+        let config = match voice {
+            Voice::Name(name) => json!({"prebuiltVoiceConfig": {"voiceName": name}}),
+            Voice::Custom { id } => json!({"voice": id}),
+        };
+        gc.insert("speechConfig".into(), json!({"voiceConfig": config}));
     }
     if let Some(MaxOutputTokens::Limit(n)) = cfg.max_output_tokens {
-        gc.insert(MAX_OUTPUT_TOKENS_LIVE.into(), json!(n));
+        gc.insert("maxOutputTokens".into(), json!(n));
     }
     if !gc.is_empty() {
-        setup.insert(GENERATION_CONFIG.into(), Value::Object(gc));
+        setup.insert("generationConfig".into(), Value::Object(gc));
     }
     if let Some(instr) = &cfg.instructions {
         setup.insert(
@@ -417,9 +548,8 @@ fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, serde_json::Valu
         setup.insert("tools".into(), Value::Array(cfg.tools.clone()));
     }
     if let Some(window) = cfg.context_window_tokens {
-        // The context left once the response's own output is room, as the OpenAI dialect's
-        // truncation limit reserves it: a full answer on a context at the trigger stays within
-        // the window.
+        // Gemini checks the sliding-window compression trigger before a turn. Subtract the
+        // configured output reserve when projecting the trigger.
         let trigger = match cfg.max_output_tokens {
             Some(MaxOutputTokens::Limit(n)) => window.saturating_sub(n),
             _ => window,
@@ -458,14 +588,23 @@ fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, serde_json::Valu
             });
             setup.insert("realtimeInputConfig".into(), config);
         }
-        Some(Some(IrVad::SemanticVad { .. })) => {
+        Some(Some(IrVad::SemanticVad {
+            interrupt_response, ..
+        })) => {
             setup.insert(
                 "realtimeInputConfig".into(),
-                json!({ "automaticActivityDetection": { "disabled": false } }),
+                json!({
+                    "automaticActivityDetection": { "disabled": false },
+                    "activityHandling": if *interrupt_response {
+                        "START_OF_ACTIVITY_INTERRUPTS"
+                    } else {
+                        "NO_INTERRUPTION"
+                    },
+                }),
             );
         }
     }
-    setup
+    json!({ GEMINI_SETUP: Value::Object(setup) })
 }
 
 impl AudioFormat {
@@ -475,6 +614,7 @@ impl AudioFormat {
         match self {
             AudioFormat::Pcm16 => serde_json::json!({ "type": "audio/pcm", "rate": 24_000 }),
             AudioFormat::G711Ulaw => serde_json::json!({ "type": "audio/pcmu" }),
+            AudioFormat::G711Alaw => serde_json::json!({ "type": "audio/pcma" }),
             AudioFormat::Pcm16At16k => serde_json::json!({ "type": "audio/pcm", "rate": 16_000 }),
         }
     }
@@ -507,11 +647,11 @@ const REALTIME_CUT: &[&str] = &["instructions", "tools", "prompt"];
 const TRANSCRIPTION_PATH: &[&str] = &["audio", "input", "transcription"];
 /// The pre-GA spelling of the input transcription.
 const LEGACY_TRANSCRIPTION: &str = "input_audio_transcription";
-/// The members the lock writes whole: a tagged union (`turn_detection`) merged member by member
-/// would mix two variants' members.
-const WHOLE: &[&str] = &["turn_detection"];
-/// Gemini Live: `setup`'s system instruction and tools.
-const LIVE_CUT: &[&str] = &["systemInstruction", "tools"];
+/// The members the lock writes whole. A partial merge can mix VAD variants or preserve
+/// undeclared properties on a custom voice or opaque tool choice.
+const WHOLE: &[&str] = &["turn_detection", "voice", "tool_choice", "voiceConfig"];
+/// Gemini Live: the `setup` members the caller cannot author.
+const LIVE_CUT: &[&str] = &["systemInstruction", "tools", "inputAudioTranscription"];
 
 /// The output ceiling `locked` states, as a whole number; `None` for none (or `"inf"`).
 fn output_ceiling(locked: &SessionConfig) -> Option<u64> {
@@ -661,6 +801,7 @@ fn level(
         node.caps.push(CapMember {
             key: c.key,
             head: head(c.key),
+            floor: c.floor,
             ceiling: c.ceiling,
             when_absent: c.when_absent,
         });
@@ -718,12 +859,14 @@ pub(crate) fn realtime_configure_rule(locked: &SessionConfig) -> Rule {
                 Cap {
                     path: &[],
                     key: MAX_OUTPUT_TOKENS,
+                    floor: u64::from(REALTIME_MIN_OUTPUT_TOKENS),
                     ceiling,
                     when_absent: true,
                 },
                 Cap {
                     path: &[],
                     key: MAX_RESPONSE_OUTPUT_TOKENS,
+                    floor: u64::from(REALTIME_MIN_OUTPUT_TOKENS),
                     ceiling,
                     when_absent: false,
                 },
@@ -749,7 +892,7 @@ pub(crate) fn realtime_response_rule(locked: &SessionConfig) -> Rule {
     let mut output = Map::new();
     if let Some(voice) = &locked.voice {
         cut.push("voice");
-        output.insert("voice".into(), Value::from(voice.as_str()));
+        output.insert("voice".into(), serde_json::json!(voice));
     }
     if let Some(format) = locked.output_audio_format {
         cut.push("output_audio_format");
@@ -781,6 +924,7 @@ pub(crate) fn realtime_response_rule(locked: &SessionConfig) -> Rule {
             .map(|ceiling| Cap {
                 path: &[],
                 key: MAX_OUTPUT_TOKENS,
+                floor: u64::from(REALTIME_MIN_OUTPUT_TOKENS),
                 ceiling,
                 when_absent: true,
             })
@@ -797,10 +941,14 @@ pub(crate) fn realtime_locked_frame_into(
 ) -> Option<()> {
     let mut session = locked.ga_session();
     session.remove("model");
-    let mut frame = serde_json::Map::new();
-    frame.insert("type".into(), serde_json::Value::from("session.update"));
-    frame.insert("session".into(), serde_json::Value::Object(session));
-    serde_json::to_writer(out, &frame).ok()
+    serde_json::to_writer(
+        out,
+        &serde_json::json!({
+            "type": "session.update",
+            "session": serde_json::Value::Object(session),
+        }),
+    )
+    .ok()
 }
 
 /// Gemini Live's `setup` rule, locked to `locked`.
@@ -817,15 +965,20 @@ pub(crate) fn gemini_configure_rule(locked: &SessionConfig) -> Rule {
         set.remove(GENERATION_CONFIG);
     }
     RuleSpec {
-        at: GEMINI_SETUP,
+        at: "setup",
         cut: LIVE_CUT.to_vec(),
-        cut_under: Vec::new(),
+        cut_under: if locked.voice.is_some() {
+            vec![&[GENERATION_CONFIG, "speechConfig", "multiSpeakerVoiceConfig"]]
+        } else {
+            Vec::new()
+        },
         set,
         proto_names: true,
         caps: output_ceiling(locked)
             .map(|ceiling| Cap {
                 path: GENERATION_CONFIG_PATH,
                 key: MAX_OUTPUT_TOKENS_LIVE,
+                floor: 0,
                 ceiling,
                 when_absent: true,
             })

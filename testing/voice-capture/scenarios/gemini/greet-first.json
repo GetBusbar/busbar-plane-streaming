@@ -1,0 +1,8 @@
+{"scenario":"greet-first","dialect":"gemini","about":"Settles design s3 item 3: a bare clientContent{turnComplete:true} after setup, with no user input, starts a model turn?",
+"setup":{"generationConfig":{"responseModalities":["AUDIO"]},"systemInstruction":{"parts":[{"text":"You are a concise voice assistant."}]},"inputAudioTranscription":{},"outputAudioTranscription":{}},
+"steps":[
+{"wait_for":"setupComplete","timeout_ms":10000},
+{"send":{"clientContent":{"turnComplete":true}}},
+{"wait_for":"serverContent.modelTurn","timeout_ms":15000},
+{"wait_for":"serverContent.turnComplete","timeout_ms":30000}
+]}

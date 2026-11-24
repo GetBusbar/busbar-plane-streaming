@@ -14,8 +14,7 @@
 
 use busbar_plane_streams::door::Door;
 use busbar_plane_streams::PLUGIN;
-use busbar_plugin_abi::plane::tag::{D_DIALECT, D_PROVIDER_SCHEMA, D_UPSTREAM_PATH};
-use busbar_plugin_abi::records::core_cfg::ROUTE_MEDIA;
+use busbar_plugin_abi::plane::tag::{D_PROVIDER_PROTOCOL, D_PROVIDER_SCHEMA, D_UPSTREAM_PATH};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_plugin_test::suites::{self, MigrateExpect, PlaneCase, PlaneIn};
@@ -23,8 +22,8 @@ use busbar_plugin_test::FakeNeeds;
 
 /// The operator's settings: core's `public_url` is written at `/public_url` before `check` and `open`.
 const SETTINGS: &[u8] =
-    br#"{"public_url":"https://gw.example","models":{"realtime":{"provider":"rt"}},
-    "session":{"model":"realtime"}}"#;
+    br#"{"public_url":"https://gw.example","models":{"realtime":{"provider":"rt"},"live":{"provider":"g","upstream_model":"gemini-live"}},
+    "doors":{"realtime":"realtime","twilio":"realtime","sdp":"realtime","gemini":"live"}}"#;
 
 /// The verified subject of a request, as core's auth answer states it: one `ID_SUBJECT` record.
 const SUBJECT: &[u8] = &[
@@ -42,7 +41,7 @@ fn case<'a>(
         req: PlaneIn {
             route: door.route(),
             flags: 0,
-            auth: 1,
+            auth: busbar_plugin_abi::plane::CALLER_HOLDER,
             method: if door.methods() == busbar_plane_streams::door::POST {
                 "POST"
             } else {
@@ -71,19 +70,515 @@ fn line<'a>(name: &'a str, value: &'a str) -> Pair<'a> {
     }
 }
 
+/// An output-gated SDP call must fail before any rendezvous or upstream intent: its media
+/// path cannot yet state screened output. RQ_OUTPUT is the engine's additive flag (8), also
+/// tested with each older request flag so projection cannot mask the refusal.
 #[test]
-fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
+fn output_gated_sdp_is_refused_before_media_or_upstream_intents() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit the streaming plane");
+    let port = harness
+        .open_plane("output-gated-sdp", SETTINGS)
+        .expect("open the plane");
+    for flags in [8, 9, 10, 12, 15] {
+        for ticket in [&b""[..], &b"unread ticket"[..]] {
+            let mut call = case(Door::Sdp, "/v1/realtime/calls", &[], 403);
+            call.req.flags = flags;
+            call.req.ticket_record = ticket;
+            let mut intents = 0;
+            let result = port.request(&call.req, b"v=0\r\n", &mut |_| intents += 1);
+            match result {
+                Err(busbar_plugin_test::PortError::Refused { code, text, .. }) => {
+                    assert_eq!(code, busbar_plugin_abi::fail::refused::R_POLICY);
+                    assert_eq!(text.as_ref(), "streams.output_gate_sdp_unsupported: output screening is unavailable for SDP media calls");
+                }
+                _ => panic!("an output-gated SDP call must be refused by policy"),
+            }
+            assert_eq!(intents, 0, "refusal precedes media and upstream setup");
+        }
+    }
+    let mut call = case(Door::Sdp, "/v1/realtime/calls", &[], 403);
+    call.req.flags = 8;
+    call.body = b"v=0\r\n";
+    suites::plane(&PLUGIN, SETTINGS, FakeNeeds::new(), &[call]);
+}
+
+fn grant_answer() -> busbar_plugin_abi::records::Reply {
+    use busbar_plugin_abi::{
+        plane as p,
+        records::{Reply, Writer},
+    };
+    let mut answer = Reply::new();
+    answer
+        .put_pod(
+            p::tag::ENTITLE_ANS,
+            &p::EntitleAns {
+                check: 1,
+                granted: 1,
+            },
+        )
+        .expect("grant answer");
+    answer
+}
+
+/// Complete the named member check and verify that only now does the plane accept the offer.
+macro_rules! approve_sdp {
+    ($port:expr, $session:expr) => {{
+        use busbar_plugin_abi::{
+            plane as wire,
+            records::{Reply, Writer},
+        };
+        let mut granted = Reply::new();
+        granted
+            .put_pod(
+                wire::tag::ENTITLE_ANS,
+                &wire::EntitleAns {
+                    check: 1,
+                    granted: 1,
+                },
+            )
+            .unwrap();
+        let mut accepts = 0;
+        $port
+            .piece(
+                &mut $session,
+                wire::FROM_CORE,
+                0,
+                wire::P_ENTITLE,
+                granted.as_bytes(),
+                &mut |out| match out {
+                    busbar_plugin_test::PlaneOut::Rendezvous {
+                        flags: wire::RV_ACCEPT,
+                        description,
+                        ..
+                    } => {
+                        assert_eq!(description, "v=0\r\n");
+                        accepts += 1;
+                    }
+                    _ => panic!("expected the browser rendezvous"),
+                },
+            )
+            .unwrap();
+        assert_eq!(accepts, 1);
+    }};
+}
+
+/// Older flags alone must keep the existing SDP rendezvous path available.
+#[test]
+fn sdp_without_an_output_gate_still_opens_media() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit the streaming plane");
+    let port = harness
+        .open_plane("ungated-sdp", SETTINGS)
+        .expect("open the plane");
+    for flags in [0, 1, 2, 4, 7] {
+        let mut call = case(Door::Sdp, "/v1/realtime/calls", &[], 200);
+        call.req.flags = flags;
+        let mut grants = 0;
+        let mut session = port
+            .request(&call.req, b"v=0\r\n", &mut |out| match out {
+                busbar_plugin_test::PlaneOut::Entitle {
+                    check: 1,
+                    grant: "streams:realtime",
+                } => grants += 1,
+                _ => panic!("expected only the member grant check"),
+            })
+            .expect("an ungated call asks for its member");
+        assert_eq!(grants, 1);
+        approve_sdp!(port, session);
+        drop(session);
+    }
+}
+
+#[test]
+fn pending_and_denied_member_checks_use_no_call_capacity() {
+    use busbar_plane_streams::calls::MAX_CALLS_PER_SUBJECT;
+    use busbar_plugin_abi::{
+        fail::refused,
+        plane as p,
+        records::{Reply, Writer},
+    };
+    use busbar_plugin_test::PortError;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).unwrap();
+    let port = harness.open_plane("named-grant", SETTINGS).unwrap();
+    let input = case(Door::Sdp, "/v1/realtime/calls", &[], 201);
+    let mut pending = Vec::new();
+    for _ in 0..=MAX_CALLS_PER_SUBJECT {
+        pending.push(
+            port.request(&input.req, b"v=0\r\n", &mut |out| {
+                assert!(matches!(
+                    out,
+                    busbar_plugin_test::PlaneOut::Entitle {
+                        grant: "streams:realtime",
+                        ..
+                    }
+                ));
+            })
+            .unwrap(),
+        );
+    }
+    let mut approved = pending.pop().unwrap();
+    approve_sdp!(port, approved);
+    for mut denied in pending {
+        let mut answer = Reply::new();
+        answer
+            .put_pod(
+                p::tag::ENTITLE_ANS,
+                &p::EntitleAns {
+                    check: 1,
+                    granted: 0,
+                },
+            )
+            .unwrap();
+        let result = port.piece(
+            &mut denied,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            answer.as_bytes(),
+            &mut |_| panic!("denied session emitted an intent"),
+        );
+        assert!(matches!(
+            result,
+            Err(PortError::Refused {
+                code: refused::R_DENIED,
+                ..
+            })
+        ));
+    }
+    port.end(approved, &mut |_| {}).unwrap();
+}
+
+const INVALID_OPENAI_VAD_SETTINGS: &[u8] = br#"{"models":{"realtime":{"provider":"rt","upstream_model":"gpt-realtime"},"live":{"provider":"g","upstream_model":"gemini-live"}},
+    "doors":{"realtime":"realtime","twilio":"realtime","sdp":"realtime","gemini":"live"},
+    "session":{"turn_detection":{"type":"semantic_vad","idle_timeout_ms":5000}}}"#;
+
+#[test]
+fn invalid_openai_vad_is_refused_at_admission() {
+    use busbar_plugin_abi::fail::refused::R_CONFIG;
+    use busbar_plugin_test::PortError;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit the streaming plane");
+    let port = harness
+        .open_plane("vad", INVALID_OPENAI_VAD_SETTINGS)
+        .expect("read neutral settings");
+    for (door, path) in [
+        (Door::Mint, "/v1/realtime/client_secrets"),
+        (Door::Sdp, "/v1/realtime/calls"),
+        (Door::Twilio, "/twilio/rtc_a"),
+        (Door::Realtime, "/v1/realtime"),
+    ] {
+        let input = case(door, path, &[], 400);
+        let mut intents = 0;
+        match port.request(&input.req, b"", &mut |_| intents += 1) {
+            Err(PortError::Refused { code, text, .. }) => {
+                assert_eq!(code, R_CONFIG);
+                assert!(text.contains("streams.session.turn_detection.idle_timeout_ms"));
+            }
+            _ => panic!("{door:?} must refuse the unsupported timeout"),
+        }
+        assert_eq!(intents, 0, "{door:?}");
+    }
+
+    let input = case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101);
+    let session = port
+        .request(&input.req, b"", &mut |_| {})
+        .expect("Gemini admission still accepts the neutral settings");
+    port.end(session, &mut |_| {}).expect("end Gemini session");
+}
+
+#[test]
+fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin() {
+    use busbar_plugin_abi::fail::refused::R_NOT_FOUND;
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, PortError, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit the streaming plane");
+    let port = harness
+        .open_plane("sideband-vad", INVALID_OPENAI_VAD_SETTINGS)
+        .expect("read neutral settings");
+
+    // Place an owned call with valid settings recovered from a ticket.
+    let record = serde_json::to_vec(&serde_json::json!({
+        "version": 2,
+        "locked": {"turn_detection": {"type": "server_vad"}, "model": "gpt-realtime", "max_output_tokens": 90},
+        "entry": "realtime",
+        "provider_secret": "ek_fixture",
+        "expires_at": u64::MAX,
+        "target": {"provider": "rt", "upstream": "rt-upstream", "base_path": ""}
+    }))
+    .unwrap();
+    let mut identity = Reply::new();
+    identity.put_text(gt::ID_SUBJECT, "alice").unwrap();
+    identity
+        .put_pair(gt::ID_CLAIM, "scope", b"streams:realtime")
+        .unwrap();
+    let mut input = case(Door::Sdp, "/v1/realtime/calls", &[], 201);
+    input.req.identity = identity.as_bytes();
+    input.req.ticket_record = &record;
+    let mut call = port
+        .request(&input.req, b"v=0\r\n", &mut |_| {})
+        .expect("place the call using the ticket lock");
+    // The browser is answered at core's answer to its offer: `Location` names busbar's call.
+    let mut location = String::new();
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        1,
+        p::P_RENDEZVOUS,
+        b"v=0\r\n",
+        &mut |out| {
+            if let PlaneOut::Header("location", value) = out {
+                location = std::str::from_utf8(value).unwrap().to_owned();
+            }
+        },
+    )
+    .expect("client leg");
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        protocol: "openai_realtime",
+        member: "gpt-realtime",
+        base_path: "",
+        upstream: "rt-upstream",
+        provider: "rt",
+        params: &[],
+        admission: &[],
+    };
+    port.upstream(&mut call, &target, &mut |_| {})
+        .expect("provider leg");
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        0,
+        p::P_RENDEZVOUS,
+        b"v=0\r\n",
+        &mut |_| {},
+    )
+    .expect("provider offer");
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
+        .unwrap();
+    head.put_pair(gt::PAIR, "location", b"/v1/realtime/calls/rtc_provider")
+        .unwrap();
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        1,
+        p::P_HEAD,
+        head.as_bytes(),
+        &mut |_| {},
+    )
+    .expect("provider answer head");
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        1,
+        p::P_BODY,
+        b"v=0\r\n",
+        &mut |_| {},
+    )
+    .expect("provider SDP answer");
+    port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, &[], &mut |_| {})
+        .expect("provider call accepted");
+    let call_id = location
+        .strip_prefix("/v1/realtime/calls/")
+        .expect("local call id");
+    let known = format!("/v1/realtime/sideband/{call_id}");
+    let mut other = Reply::new();
+    other.put_text(gt::ID_SUBJECT, "bob").unwrap();
+
+    for (path, identity) in [
+        ("/v1/realtime/sideband/rtc_unknown", SUBJECT),
+        (known.as_str(), other.as_bytes()),
+    ] {
+        let mut input = case(Door::Sideband, path, &[], 404);
+        input.req.identity = identity;
+        let mut intents = 0;
+        match port.request(&input.req, b"", &mut |_| intents += 1) {
+            Err(PortError::Refused { code, text, .. }) => {
+                assert_eq!(code, R_NOT_FOUND);
+                assert_eq!(text.as_ref(), "no such realtime call for this caller");
+            }
+            _ => panic!("sideband request must be refused"),
+        }
+        assert_eq!(intents, 0);
+    }
+
+    // The provider's RTC data channel reports a negotiable format before attachment.
+    // Core names the provider leg's event channel before its first message (STREAM_KIND).
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        0,
+        p::P_HEAD,
+        &stream_head(9, p::SK_CHANNEL, 0, "oai-events", &[]),
+        &mut |_| {},
+    )
+    .expect("the provider's channel opens");
+    let observed = [
+        9_u64.to_le_bytes().as_slice(),
+        br#"{"type":"session.created","session":{"input_audio_format":"g711_ulaw"}}"#,
+    ]
+    .concat();
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        0,
+        p::P_TEXT | p::P_FIN,
+        &observed,
+        &mut |_| {},
+    )
+    .expect("observe the primary call's input format");
+
+    let input = case(Door::Sideband, &known, &[], 101);
+    let mut member = None;
+    let mut sideband = port
+        .request(&input.req, b"", &mut |out| {
+            if let PlaneOut::Want(p::W_MEMBER, value) = out {
+                // The test SDK re-exports the intent but keeps its FactRef type private.
+                member = Some(format!("{value:?}"));
+            }
+        })
+        .expect("owner inherits valid VAD despite invalid current settings");
+    assert_eq!(member.as_deref(), Some(r#"Text("realtime")"#));
+
+    for candidate in [
+        TargetIn {
+            upstream: "other-upstream",
+            ..target
+        },
+        TargetIn {
+            provider: "other-provider",
+            ..target
+        },
+        TargetIn {
+            base_path: "/other",
+            ..target
+        },
+    ] {
+        let mut declines = 0;
+        port.upstream(&mut sideband, &candidate, &mut |out| match out {
+            PlaneOut::Attempt {
+                verdict: p::ATT_DECLINE,
+                ..
+            } => declines += 1,
+            _ => panic!("declined attempt must emit only its verdict"),
+        })
+        .expect("continue the walk");
+        assert_eq!(declines, 1);
+    }
+    let mut dialled = false;
+    port.upstream(&mut sideband, &target, &mut |out| {
+        if let PlaneOut::UpPath(path) = out {
+            assert_eq!(path, "/v1/realtime?call_id=rtc_provider");
+            dialled = true;
+        }
+    })
+    .expect("attach at the original provider");
+    assert!(dialled);
+    let mut upgrade = Reply::new();
+    upgrade
+        .put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
+    port.piece(
+        &mut sideband,
+        p::FROM_UPSTREAM,
+        0,
+        p::P_HEAD,
+        upgrade.as_bytes(),
+        &mut |_| {},
+    )
+    .expect("provider accepted the attachment");
+    let mut outputs = Vec::new();
+    port.piece(
+        &mut sideband,
+        p::FROM_CLIENT,
+        0,
+        p::P_TEXT | p::P_FIN,
+        br#"{"type":"response.create","response":{"max_output_tokens":500}}"#,
+        &mut |out| {
+            if let PlaneOut::UpMsg { bytes, .. } = out {
+                outputs.push(serde_json::from_slice::<serde_json::Value>(bytes).unwrap());
+            }
+        },
+    )
+    .expect("forward a governed response request");
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0]["response"]["max_output_tokens"], 90);
+    // 24,000 decoded bytes at the observed 8 kHz G.711 rate.
+    let audio = serde_json::to_vec(&serde_json::json!({
+        "type": "input_audio_buffer.append",
+        "audio": "A".repeat(32_000)
+    }))
+    .unwrap();
+    let mut seconds = Vec::new();
+    port.piece(
+        &mut sideband,
+        p::FROM_CLIENT,
+        0,
+        p::P_TEXT | p::P_FIN,
+        &audio,
+        &mut |out| {
+            if let PlaneOut::Usage {
+                class: "audio_seconds_in",
+                amount,
+                ..
+            } = out
+            {
+                seconds.push(amount);
+            }
+        },
+    )
+    .expect("meter the sideband's own audio");
+    assert_eq!(seconds, [3]);
+
+    port.end(sideband, &mut |_| {}).expect("end the sideband");
+
+    let mut gated = case(Door::Sideband, &known, &[], 101);
+    gated.req.flags = 8;
+    let mut reattached = port
+        .request(&gated.req, b"", &mut |_| {})
+        .expect("reattach with a gate");
+    let unspecified = TargetIn {
+        protocol: "",
+        ..target
+    };
+    let mut declines = 0;
+    port.upstream(&mut reattached, &unspecified, &mut |out| match out {
+        PlaneOut::Attempt {
+            verdict: p::ATT_DECLINE,
+            ..
+        } => declines += 1,
+        _ => panic!("an unavailable gated dialect must emit only its decline"),
+    })
+    .expect("continue to a candidate with a declared dialect");
+    assert_eq!(declines, 1);
+    port.end(reattached, &mut |_| {})
+        .expect("end gated attachment");
+    port.end(call, &mut |_| {}).expect("end the SDP call");
+}
+
+#[test]
+fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
     use busbar_plugin_abi::plane as p;
     use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
     use busbar_plugin_test::PlaneOut;
 
     const SETTINGS_WITH_DEADLINE: &[u8] =
         br#"{"public_url":"https://gw.example","models":{"realtime":{"provider":"rt"}},
-        "session":{"model":"realtime"},"session_max_secs":3}"#;
+        "doors":{"sdp":"realtime"},"session_max_secs":3}"#;
     const CLIENT_EXCHANGE: u32 = 1;
     const PROVIDER_HTTP_EXCHANGE: u32 = 1;
 
-    for stream in [None, Some(7u64)] {
+    for (end_flag, exchange, stream, first_source) in [
+        (p::P_TIMER, 0, None, p::FROM_CLIENT),
+        (p::P_TIMER, 0, Some(7u64), p::FROM_CLIENT),
+        (p::P_TIMER, 0, Some(9u64), p::FROM_UPSTREAM),
+        (p::P_RV_FAILED, 0, Some(7u64), p::FROM_CLIENT),
+        (p::P_ERROR, CLIENT_EXCHANGE, Some(7u64), p::FROM_CLIENT),
+        (p::P_ERROR, 0, Some(7u64), p::FROM_UPSTREAM),
+    ] {
         let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
         let plane = harness
             .open_plane("sdp-deadline", SETTINGS_WITH_DEADLINE)
@@ -92,6 +587,7 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
         let mut session = plane
             .request(&input.req, b"v=0\r\n", &mut |_| {})
             .expect("open call");
+        approve_sdp!(plane, session);
         let mut early_outputs = 0;
         plane
             .piece(&mut session, p::FROM_CORE, 0, p::P_TIMER, &[], &mut |_| {
@@ -99,6 +595,27 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
             })
             .expect("timer before placement");
         assert_eq!(early_outputs, 0);
+        // The browser is answered as soon as core's answer to its offer arrives (201, busbar's
+        // call in `Location`), before the provider is dialled.
+        let mut answered = Vec::new();
+        let mut location = String::new();
+        plane
+            .piece(
+                &mut session,
+                p::FROM_CORE,
+                CLIENT_EXCHANGE,
+                p::P_RENDEZVOUS,
+                b"v=0\r\n",
+                &mut |out| match out {
+                    PlaneOut::Respond { status } => answered.push(status),
+                    PlaneOut::Header("location", value) => {
+                        location = std::str::from_utf8(value).unwrap().to_owned()
+                    }
+                    _ => {}
+                },
+            )
+            .expect("browser SDP answer");
+        assert_eq!(answered, [201]);
 
         let mut head = Reply::new();
         head.put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
@@ -106,19 +623,27 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
         let mut wakes = Vec::new();
         let mut replies = Vec::new();
         let mut fees = Vec::new();
-        for flags in [p::P_HEAD | p::P_END, p::P_END] {
+        for (flags, data) in [
+            (p::P_HEAD, head.as_bytes()),
+            (p::P_BODY, b"v=0\r\n".as_slice()),
+            (p::P_END, b"".as_slice()),
+            (p::P_END, b"".as_slice()),
+        ] {
             plane
                 .piece(
                     &mut session,
                     p::FROM_UPSTREAM,
                     PROVIDER_HTTP_EXCHANGE,
                     flags,
-                    head.as_bytes(),
+                    data,
                     &mut |out| match out {
                         PlaneOut::WakeAt(at) => wakes.push(at),
                         PlaneOut::Respond { status } => replies.push(status),
+                        PlaneOut::Header("location", _) => {
+                            panic!("a media-only call has no sideband")
+                        }
                         PlaneOut::Usage {
-                            class: "session",
+                            class: busbar_plane_streams::plane::PER_SESSION,
                             amount,
                             ..
                         } => fees.push(amount),
@@ -127,27 +652,90 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
                 )
                 .expect("place call");
         }
-        assert_eq!(replies, [201]);
+        assert!(replies.is_empty(), "the browser was answered once, already");
         assert_eq!(fees, [1]);
         assert_eq!(wakes.len(), 1);
         assert!(wakes[0] >= 3_000_000_000);
+        // A media-only call (the provider named no call of its own) publishes no sideband: the
+        // call the browser's `Location` names has nothing to attach to.
+        let call_id = location.rsplit('/').next().expect("busbar's call id");
+        let sideband_path = format!("/v1/realtime/sideband/{call_id}");
+        let attach = case(Door::Sideband, &sideband_path, &[], 404);
+        assert!(
+            matches!(
+                plane.request(&attach.req, b"", &mut |_| {}),
+                Err(busbar_plugin_test::PortError::Refused {
+                    code: busbar_plugin_abi::fail::refused::R_NOT_FOUND,
+                    ..
+                })
+            ),
+            "a media-only call has no sideband"
+        );
 
         if let Some(stream) = stream {
-            let frame = [
-                stream.to_le_bytes().as_slice(),
-                br#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#,
-            ]
-            .concat();
-            plane
-                .piece(
-                    &mut session,
-                    p::FROM_CLIENT,
-                    CLIENT_EXCHANGE,
-                    p::P_TEXT,
-                    &frame,
-                    &mut |_| {},
-                )
-                .expect("browser data channel");
+            // Core names each leg's channels before their first message (STREAM_KIND); the
+            // dialled leg mirrors the browser's, so channel `stream` is line 0 and `stream + 1`
+            // line 1 on both legs.
+            for (source, exchange) in [(p::FROM_CLIENT, CLIENT_EXCHANGE), (p::FROM_UPSTREAM, 0)] {
+                for (line, channel) in [(0, stream), (1, stream + 1)] {
+                    plane
+                        .piece(
+                            &mut session,
+                            source,
+                            exchange,
+                            p::P_HEAD,
+                            &stream_head(channel, p::SK_CHANNEL, line, "oai-events", &[]),
+                            &mut |_| {},
+                        )
+                        .expect("a channel opens");
+                }
+            }
+            let send = |session: &mut _, source, channel: u64| {
+                let (exchange, destination, body) = if source == p::FROM_CLIENT {
+                    (
+                        CLIENT_EXCHANGE,
+                        0,
+                        br#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#.as_slice(),
+                    )
+                } else {
+                    (
+                        0,
+                        CLIENT_EXCHANGE,
+                        br#"{"type":"response.created","response":{"id":"r"}}"#.as_slice(),
+                    )
+                };
+                let frame = [channel.to_le_bytes().as_slice(), body].concat();
+                let mut forwarded = Vec::new();
+                plane
+                    .piece(
+                        session,
+                        source,
+                        exchange,
+                        p::P_TEXT | p::P_FIN,
+                        &frame,
+                        &mut |out| {
+                            if let PlaneOut::ExMsg {
+                                exchange,
+                                stream,
+                                bytes,
+                                ..
+                            } = out
+                            {
+                                if exchange == destination && bytes == body {
+                                    forwarded.push(stream);
+                                }
+                            }
+                        },
+                    )
+                    .expect("relay data channel");
+                assert_eq!(forwarded, [channel]);
+            };
+            send(&mut session, first_source, stream);
+            if first_source == p::FROM_CLIENT {
+                send(&mut session, p::FROM_UPSTREAM, stream);
+                send(&mut session, p::FROM_CLIENT, stream + 1);
+                send(&mut session, p::FROM_UPSTREAM, stream + 1);
+            }
         }
         let mut controls = Vec::new();
         let mut finishes = 0;
@@ -156,8 +744,8 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
                 .piece(
                     &mut session,
                     p::FROM_CORE,
-                    0,
-                    p::P_TIMER,
+                    exchange,
+                    end_flag,
                     &[],
                     &mut |out| match out {
                         PlaneOut::ExMsg {
@@ -172,16 +760,17 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
                         }
                         PlaneOut::Finish => finishes += 1,
                         PlaneOut::Respond { .. } | PlaneOut::End => {
-                            panic!("call expiry follows the completed HTTP response");
+                            panic!("the call had already answered the browser");
                         }
                         _ => {}
                     },
                 )
-                .expect("deadline");
+                .expect("finish the call");
         }
         assert_eq!(finishes, 1);
-        assert_eq!(controls.len(), usize::from(stream.is_some()));
-        if let Some(stream) = stream {
+        let expects_control = end_flag == p::P_TIMER && stream.is_some();
+        assert_eq!(controls.len(), usize::from(expects_control));
+        if let Some(stream) = stream.filter(|_| expects_control) {
             let (exchange, channel, control) = &controls[0];
             assert_eq!((*exchange, *channel), (CLIENT_EXCHANGE, stream));
             assert_eq!(control["error"]["code"], "session_expired");
@@ -190,53 +779,42 @@ fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
                 .unwrap()
                 .contains("3 s"));
         }
-        plane.end(session, &mut |_| {}).expect("release session");
+        let mut final_fees = Vec::new();
+        plane
+            .end(session, &mut |out| {
+                if let PlaneOut::Usage {
+                    class: busbar_plane_streams::plane::PER_SESSION,
+                    amount,
+                    ..
+                } = out
+                {
+                    final_fees.push(amount);
+                }
+            })
+            .expect("release session");
+        assert_eq!(final_fees, [1], "the final totals retain the accepted fee");
     }
 }
 
-/// The doors the plane declares answer as they did: the three socket doors that need no brokered call
-/// go on to a member and commit their upgrade (101) as it accepts, the telephony door among them with
-/// its signature line present; a sideband for a call no offer placed is refused, and a request for a
-/// route the plane never declared is refused too.
+/// The generic SDK suite exercises refusal routes without manufacturing a provider
+/// model. The published-config test below opens each served door on its actual target.
 #[test]
 fn the_doors_answer_as_declared() {
-    let twilio = [line("x-twilio-signature", "c2lnbmF0dXJl")];
     suites::plane(
         &PLUGIN,
-        SETTINGS,
+        br#"{"doors":{"sdp":"voice"},"models":{"voice":{"provider":"rt"}}}"#,
         FakeNeeds::new(),
         &[
-            case(Door::Realtime, "/v1/realtime", &[], 101),
-            case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101),
-            case(Door::Twilio, "/twilio/rtc_a", &twilio, 101),
+            case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 404),
             case(
                 Door::Sideband,
                 "/v1/realtime/sideband/rtc_unknown",
                 &[],
                 404,
             ),
+            case(Door::Realtime, "/v1/realtime", &[], 404),
+            case(Door::Twilio, "/twilio/rtc_a", &[], 404),
         ],
-    );
-}
-
-/// An older settings bag is converted by `open` on every load path: the 1.5 wrapper is lifted to the
-/// bare section, `models` and `providers` (core's own) are dropped, and the media listener leaves the
-/// bag as the SDP door's route media (CORE_CFG), once. The converted bag is a fixed point and a bag
-/// stamped newer than this plugin knows is refused R_VERSION by the suite's last arm.
-#[test]
-fn the_wrapper_and_the_media_listener_are_converted_by_open() {
-    suites::migrate(
-        &PLUGIN,
-        br#"{"streams":{"models":{"realtime":{"provider":"rt"}},"session":{"model":"realtime"},
-            "media":{"listen":"203.0.113.5:4000"}},
-            "models":{"lane":{"provider":"openai"}},"providers":{"openai":{}}}"#,
-        FakeNeeds::new(),
-        MigrateExpect::Settled {
-            config: Some(
-                br#"{"models":{"realtime":{"provider":"rt"}},"session":{"model":"realtime"}}"#,
-            ),
-            core_cfg: &[(ROUTE_MEDIA, "2", br#"{"listen":"203.0.113.5:4000"}"#)],
-        },
     );
 }
 
@@ -271,7 +849,7 @@ fn the_admitted_images_describe_states_its_provider_schema_and_a_realtime_model_
         .described(identity)
         .expect("the admitted image has a describe");
     assert_eq!(described.paths(D_PROVIDER_SCHEMA).count(), 1);
-    let dialects: Vec<&str> = described.paths(D_DIALECT).collect();
+    let dialects: Vec<&str> = described.paths(D_PROVIDER_PROTOCOL).collect();
     assert_eq!(
         dialects,
         ["openai_realtime", "gemini_live"],
@@ -319,42 +897,773 @@ fn the_plane_states_its_members_at_models_and_a_section_holding_them_opens() {
     );
 }
 
-/// A 1.5.5 keyed provider whose `protocol` this plane declares and that states no `auth:` is migrated,
-/// never refused: core picks its outbound presentation from the admitted image's D_DIALECT_AUTH row
-/// for that dialect (core's auth bindings), so the image states one row per far-end dialect: OpenAI
-/// Realtime presents the key as `Authorization: Bearer` (no key header), Gemini Live in
-/// `x-goog-api-key`. The telephony dialect dials no keyed provider and states none.
+/// E01 phase 2: the admitted describe states no retired route mask. Every D_ROUTE's `RouteRec.auth`
+/// word is 0 and every route states exactly one D_ROUTE_CALLER: the class is the only statement of
+/// who calls a door (the SDP door's ticket holders included: a credential core issued for the mint
+/// door is a holder's), so the image loads unchanged once 1.6.0 refuses a non-zero mask.
 #[test]
-fn the_admitted_image_states_the_outbound_presentation_of_each_far_end_dialect() {
+fn the_admitted_describe_states_every_route_by_its_class_and_no_auth_mask() {
+    use busbar_plugin_abi::plane::tag::{D_ROUTE, D_ROUTE_CALLER};
     let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
         Ok(harness) => harness,
         Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
     };
-    let identity = harness.identity();
-    let rows: Vec<(String, String)> = harness
+    let described = harness
         .registry()
-        .dialect_auth()
-        .into_iter()
-        .filter(|(image, _)| *image == identity)
-        .flat_map(|(_, rows)| rows)
-        .map(|row| (row.dialect.to_string(), format!("{:?}", row.present)))
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let word = |body: &[u8], at: usize| {
+        u32::from_le_bytes(body[at..at + 4].try_into().expect("a four-byte word"))
+    };
+    let routes: Vec<(u32, u32)> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == D_ROUTE)
+        .map(|(_, body)| (word(body, 0), word(body, 12)))
         .collect();
-    let mut dialects: Vec<&str> = rows.iter().map(|(dialect, _)| dialect.as_str()).collect();
-    dialects.sort_unstable();
-    assert_eq!(
-        dialects,
-        ["gemini_live", "openai_realtime"],
-        "one row per far-end dialect, none for the telephony dialect"
-    );
-    for (dialect, present) in &rows {
-        assert!(present.starts_with("Header"), "{dialect}: {present}");
-        let key_header = if dialect.starts_with("gemini") {
-            "key_header: Some(\"x-goog-api-key\")"
-        } else {
-            "key_header: None"
-        };
-        assert!(present.contains(key_header), "{dialect}: {present}");
+    let callers: Vec<u32> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == D_ROUTE_CALLER)
+        .map(|(_, body)| word(body, 0))
+        .collect();
+    assert_eq!(routes.len(), Door::ALL.len());
+    for door in Door::ALL {
+        let auth = routes
+            .iter()
+            .find(|(route, _)| *route == door.route())
+            .map(|(_, auth)| *auth);
+        assert_eq!(auth, Some(0), "{door:?}: RouteRec.auth");
+        assert_eq!(
+            callers
+                .iter()
+                .filter(|route| **route == door.route())
+                .count(),
+            1,
+            "{door:?}: one D_ROUTE_CALLER"
+        );
     }
+}
+
+/// A keyed provider whose `protocol` this plane declares and that states no `auth:` is bound, never
+/// refused: core binds it with the admitted image's D_PROTOCOL_AUTH row for that word (the
+/// style and settings, opaque to core), so the image states one row per far-end protocol, byte for
+/// byte: OpenAI Realtime the bearer style, Gemini Live the api-key style in `x-goog-api-key`. The
+/// telephony dialect dials no keyed provider and states none.
+#[test]
+fn the_admitted_image_states_the_outbound_binding_of_each_far_end_protocol() {
+    use busbar_plugin_abi::plane::tag::D_PROTOCOL_AUTH;
+    use busbar_plugin_abi::records::{tag as gt, Reply, Writer};
+    let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
+        Ok(harness) => harness,
+        Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
+    };
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let rows: Vec<&[u8]> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == D_PROTOCOL_AUTH)
+        .map(|(_, body)| body.as_slice())
+        .collect();
+    let expected: Vec<Vec<u8>> = [
+        (
+            "openai_realtime",
+            "bearer",
+            r#"{"own":{},"passthrough":{},"families":[],"protocol":"openai_realtime"}"#,
+        ),
+        (
+            "gemini_live",
+            "api-key",
+            r#"{"header":"x-goog-api-key","own":{},"passthrough":{},"families":[],"protocol":"gemini_live"}"#,
+        ),
+    ]
+    .iter()
+    .map(|(word, style, settings)| {
+        let mut row = Reply::new();
+        row.put_text(gt::TEXT, word).expect("word");
+        row.put_text(gt::TEXT, style).expect("style");
+        row.put_text(gt::TEXT, settings).expect("settings");
+        row.as_bytes().to_vec()
+    })
+    .collect();
+    assert_eq!(
+        rows,
+        expected.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        "one row per far-end protocol, none for the telephony dialect"
+    );
+}
+
+/// E01 phase 2: the admitted describe states no retired plane tag (D_DIALECT, D_DIALECT_AUTH, DA_*,
+/// D_ROUTE_CRED_HEADER, D_ROUTE_CHALLENGE, MINT, CONNECT, ...): 1.6.0 refuses an image stating one.
+#[test]
+fn the_admitted_describe_states_no_retired_plane_tag() {
+    let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
+        Ok(harness) => harness,
+        Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
+    };
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let retired: Vec<u16> = described
+        .items
+        .iter()
+        .map(|(tag, _)| *tag)
+        .filter(|tag| busbar_plugin_abi::plane::RETIRED_TAGS.contains(tag))
+        .collect();
+    assert!(retired.is_empty(), "retired tags stated: {retired:x?}");
+    assert!(
+        described
+            .items
+            .iter()
+            .any(|(tag, _)| *tag == D_PROVIDER_PROTOCOL),
+        "the protocol words are stated under D_PROVIDER_PROTOCOL"
+    );
+}
+
+/// D-MEDIA-GENERIC-PATH: media sessions are a declared plane capability. The admitted describe states
+/// exactly one D_ROUTE_MEDIA (0x01C9), for the SDP door: one RV_ACCEPT per session (`accepts` 1), the
+/// dialled leg may take RV_REMOTE (MS_REMOTE) and opens by `mirror` only (MS_MIRROR_ONLY), `_r` 0. No
+/// other door states one, so no other route may state RENDEZVOUS.
+#[test]
+fn the_admitted_describe_declares_media_sessions_on_the_sdp_door_alone() {
+    use busbar_plugin_abi::plane::tag::{D_ROUTE, D_ROUTE_MEDIA};
+    use busbar_plugin_abi::plane::{MS_MIRROR_ONLY, MS_REMOTE};
+    assert_eq!(D_ROUTE_MEDIA, 0x01C9);
+    let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
+        Ok(harness) => harness,
+        Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
+    };
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let words = |body: &[u8]| -> Vec<u32> {
+        body.chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().expect("a four-byte word")))
+            .collect()
+    };
+    let media: Vec<&[u8]> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == D_ROUTE_MEDIA)
+        .map(|(_, body)| body.as_slice())
+        .collect();
+    assert_eq!(media.len(), 1, "one D_ROUTE_MEDIA item");
+    assert_eq!(media[0].len(), 16, "a RouteMediaRec, no tail");
+    assert_eq!(
+        words(media[0]),
+        [Door::Sdp.route(), 1, MS_REMOTE | MS_MIRROR_ONLY, 0],
+        "route, accepts, flags, _r"
+    );
+    assert!(
+        described
+            .items
+            .iter()
+            .any(|(tag, body)| *tag == D_ROUTE && words(&body[..4])[0] == Door::Sdp.route()),
+        "the media route is a declared D_ROUTE"
+    );
+}
+
+/// The bytes of a core-written stream head on a rendezvous exchange: the stream id (8 bytes LE), then
+/// STREAM_KIND (StreamKindRec + the opening's word), then the transport's own head pairs unchanged.
+fn stream_head(stream: u64, kind: u32, line: u32, word: &str, pairs: &[(&str, &str)]) -> Vec<u8> {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, Writer};
+    let mut records = Reply::new();
+    records
+        .put_pod_tail(
+            p::tag::STREAM_KIND,
+            &p::StreamKindRec { kind, line },
+            word.as_bytes(),
+        )
+        .expect("stream kind");
+    for (name, value) in pairs {
+        records
+            .put_pair(gt::PAIR, name, value.as_bytes())
+            .expect("transport pair");
+    }
+    [stream.to_le_bytes().as_slice(), records.as_bytes()].concat()
+}
+
+/// An SDP call tells a media line from its event channel by the core-written STREAM_KIND record alone
+/// (the first record after the stream id in the stream's one P_HEAD), never by which stream spoke first
+/// or by the transport's own head pairs. The browser's offer is accepted on the client exchange
+/// (RV_ACCEPT), the dialled leg opens by `mirror` = the client exchange only and takes RV_REMOTE on
+/// exchange 0. A frame on a media line is never read as an event (it crosses to the other leg's same line); the far end's
+/// channel events reach the browser's channel, and the browser's reach the far end's.
+#[test]
+fn an_sdp_call_routes_its_streams_by_the_core_written_stream_kind() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("stream-kind", SETTINGS).expect("open");
+    let offer = case(Door::Sdp, Door::Sdp.pattern(), &[], 201);
+    let mut call = port
+        .request(&offer.req, b"v=0\r\n", &mut |_| {})
+        .expect("request");
+    let mut rendezvous: Vec<(u32, u32)> = Vec::new();
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        0,
+        p::P_ENTITLE,
+        grant_answer().as_bytes(),
+        &mut |o| {
+            if let PlaneOut::Rendezvous {
+                exchange, flags, ..
+            } = o
+            {
+                rendezvous.push((exchange, flags));
+            }
+        },
+    )
+    .expect("admit offer");
+    assert_eq!(
+        rendezvous,
+        [(1, p::RV_ACCEPT)],
+        "the browser's offer is accepted on the client exchange"
+    );
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        1,
+        p::P_RENDEZVOUS,
+        b"busbar answer",
+        &mut |_| {},
+    )
+    .expect("client rendezvous");
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        protocol: "openai_realtime",
+        member: "realtime",
+        base_path: "",
+        upstream: "rt",
+        provider: "rt",
+        params: &[],
+        admission: &[],
+    };
+    let mut carriers = Vec::new();
+    let mut pairs: Vec<(String, Vec<u8>)> = Vec::new();
+    port.upstream(&mut call, &target, &mut |o| match o {
+        PlaneOut::UpCarrier { carrier, .. } => carriers.push(carrier),
+        PlaneOut::Header(name, value) => pairs.push((name.to_owned(), value.to_vec())),
+        _ => {}
+    })
+    .expect("dial the leg");
+    assert_eq!(carriers, [p::CARRIER_DATAGRAM]);
+    assert_eq!(
+        pairs,
+        [("mirror".to_owned(), b"1".to_vec())],
+        "the leg opens by mirror = the client exchange alone"
+    );
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        0,
+        p::P_RENDEZVOUS,
+        b"local offer",
+        &mut |_| {},
+    )
+    .expect("the leg's local offer");
+    let mut placed = Reply::new();
+    placed
+        .put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
+        .expect("status");
+    placed
+        .put_pair(gt::PAIR, "location", b"/v1/realtime/calls/rtc_provider")
+        .expect("location");
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        1,
+        p::P_HEAD,
+        placed.as_bytes(),
+        &mut |_| {},
+    )
+    .expect("the provider placed the call");
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        1,
+        p::P_BODY,
+        b"provider answer",
+        &mut |_| {},
+    )
+    .expect("remote description");
+    let mut remote = Vec::new();
+    port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, b"", &mut |o| {
+        if let PlaneOut::Rendezvous {
+            exchange,
+            flags,
+            description,
+        } = o
+        {
+            remote.push((exchange, flags, description.to_owned()));
+        }
+    })
+    .expect("answer the browser");
+    assert_eq!(
+        remote,
+        [(0, p::RV_REMOTE, "provider answer".to_owned())],
+        "RV_REMOTE on exchange 0 alone"
+    );
+
+    // The streams' heads, as core writes them: a media line first on each leg, then the channel. The
+    // transport's own pairs ride after STREAM_KIND and say nothing the plane routes by.
+    let heads = [
+        (
+            p::FROM_CLIENT,
+            1,
+            stream_head(2, p::SK_MEDIA, 0, "audio", &[("label", "oai-events")]),
+        ),
+        (
+            p::FROM_CLIENT,
+            1,
+            stream_head(5, p::SK_CHANNEL, 1, "oai-events", &[]),
+        ),
+        (
+            p::FROM_UPSTREAM,
+            0,
+            stream_head(4, p::SK_MEDIA, 0, "audio", &[]),
+        ),
+        (
+            p::FROM_UPSTREAM,
+            0,
+            stream_head(9, p::SK_CHANNEL, 1, "oai-events", &[]),
+        ),
+    ];
+    for (from, exchange, head) in &heads {
+        let mut said = 0;
+        port.piece(&mut call, *from, *exchange, p::P_HEAD, head, &mut |o| {
+            if matches!(o, PlaneOut::ExMsg { .. } | PlaneOut::Msg { .. }) {
+                said += 1;
+            }
+        })
+        .expect("a stream head");
+        assert_eq!(said, 0, "a head is no message");
+    }
+
+    let append = br#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#;
+    let on = |stream: u64, frame: &[u8]| [stream.to_le_bytes().as_slice(), frame].concat();
+    let mut sent = |from: u32, exchange: u32, flags: u32, bytes: &[u8]| {
+        let mut messages: Vec<(u32, u64)> = Vec::new();
+        port.piece(&mut call, from, exchange, flags, bytes, &mut |o| {
+            if let PlaneOut::ExMsg {
+                exchange, stream, ..
+            } = o
+            {
+                messages.push((exchange, stream));
+            }
+        })
+        .expect("a message");
+        messages
+    };
+    // A media line's frame is no channel event, even when its bytes read as one: it reaches the
+    // other leg's media line of the same index and no channel.
+    assert_eq!(
+        sent(p::FROM_CLIENT, 1, p::P_BINARY, &on(2, append)),
+        [(0, 4)],
+        "the browser's media line reaches the far end's line 0 alone"
+    );
+    assert_eq!(
+        sent(p::FROM_UPSTREAM, 0, p::P_BINARY, &on(4, append)),
+        [(1, 2)],
+        "the far end's media line reaches the browser's line 0 alone"
+    );
+    let created = br#"{"type":"session.created","event_id":"e1","session":{}}"#;
+    assert_eq!(
+        sent(p::FROM_UPSTREAM, 0, p::P_TEXT, &on(9, created)),
+        [(1, 5)],
+        "the far end's event reaches the browser's channel"
+    );
+    assert_eq!(
+        sent(p::FROM_CLIENT, 1, p::P_TEXT, &on(5, append)),
+        [(0, 9)],
+        "the browser's event reaches the far end's channel"
+    );
+    port.end(call, &mut |_| {}).expect("end");
+}
+
+/// What one SDP-call step wrote, as readable labels in order.
+fn call_labels(out: busbar_plugin_test::PlaneOut<'_>, seen: &mut Vec<String>) {
+    use busbar_plugin_test::PlaneOut;
+    match out {
+        PlaneOut::Respond { status } => seen.push(format!("respond {status}")),
+        PlaneOut::Header(name, value) => {
+            seen.push(format!("{name}: {}", String::from_utf8_lossy(value)))
+        }
+        PlaneOut::Body(body) => seen.push(format!("body {}", String::from_utf8_lossy(body))),
+        PlaneOut::End => seen.push("end".into()),
+        PlaneOut::Forward { .. } => seen.push("forward".into()),
+        PlaneOut::UpCarrier { carrier, .. } => seen.push(format!("open exchange 0 by {carrier}")),
+        PlaneOut::UpNew { exchange, .. } => seen.push(format!("dial exchange {exchange}")),
+        PlaneOut::Rendezvous {
+            exchange, flags, ..
+        } => seen.push(format!("rendezvous {exchange} {flags}")),
+        PlaneOut::Finish => seen.push("finish".into()),
+        PlaneOut::Usage {
+            class: busbar_plane_streams::plane::PER_SESSION,
+            amount,
+            ..
+        } => seen.push(format!("session fee {amount}")),
+        _ => {}
+    }
+}
+
+/// Core dials the mirrored leg only once the browser's lines settle, and the browser opens them only
+/// once it has busbar's answer: so the browser is answered (201 `application/sdp`, busbar's answer,
+/// `location` = busbar's call) as soon as core's RV_ACCEPT answer arrives, before exchange 0 opens
+/// and before any provider dial, and the session stays held. The provider's answer then rides
+/// RV_REMOTE on exchange 0 and nothing more is said to the browser; a provider that refuses the call
+/// ends the session in-session (FINISH, no second response), its fee never incurred.
+#[test]
+fn an_sdp_call_answers_the_browser_before_any_provider_dial() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("answer-first", SETTINGS).expect("open");
+    for provider_status in [201, 500] {
+        let offer = case(Door::Sdp, Door::Sdp.pattern(), &[], 201);
+        let mut call = port
+            .request(&offer.req, b"v=0\r\n", &mut |_| {})
+            .expect("request");
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            grant_answer().as_bytes(),
+            &mut |_| {},
+        )
+        .expect("admit offer");
+        let mut answered = Vec::new();
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            1,
+            p::P_RENDEZVOUS,
+            b"busbar answer",
+            &mut |o| call_labels(o, &mut answered),
+        )
+        .expect("core's answer to the browser's offer");
+        let location = answered
+            .iter()
+            .find_map(|l| l.strip_prefix("location: "))
+            .expect("the browser is told busbar's call")
+            .to_owned();
+        assert!(
+            location.starts_with("/v1/realtime/calls/rtc_"),
+            "{location}"
+        );
+        assert_eq!(
+            answered,
+            [
+                "respond 201".to_owned(),
+                "content-type: application/sdp".to_owned(),
+                format!("location: {location}"),
+                "body busbar answer".to_owned(),
+                "end".to_owned(),
+                "forward".to_owned(),
+            ],
+            "the browser is answered at once, then the member is selected"
+        );
+        let target = busbar_plugin_test::TargetIn {
+            attempt: 0,
+            flags: 0,
+            protocol: "openai_realtime",
+            member: "realtime",
+            base_path: "",
+            upstream: "rt",
+            provider: "rt",
+            params: &[],
+            admission: &[],
+        };
+        let mut dialled = Vec::new();
+        port.upstream(&mut call, &target, &mut |o| call_labels(o, &mut dialled))
+            .expect("dial the leg");
+        assert_eq!(
+            dialled,
+            [
+                format!("open exchange 0 by {}", p::CARRIER_DATAGRAM),
+                "mirror: 1".to_owned()
+            ]
+        );
+        let mut placing = Vec::new();
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            0,
+            p::P_RENDEZVOUS,
+            b"local offer",
+            &mut |o| call_labels(o, &mut placing),
+        )
+        .expect("the leg's local offer");
+        assert_eq!(placing.first().map(String::as_str), Some("dial exchange 1"));
+        assert!(!placing.iter().any(|l| l.starts_with("respond")));
+        let mut placed = Reply::new();
+        placed
+            .put_pod(
+                gt::H_STATUS,
+                &U32Rec {
+                    value: provider_status,
+                    _r: 0,
+                },
+            )
+            .expect("status");
+        let mut after = Vec::new();
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_HEAD,
+            placed.as_bytes(),
+            &mut |o| call_labels(o, &mut after),
+        )
+        .expect("the provider's head");
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_BODY,
+            b"provider answer",
+            &mut |o| call_labels(o, &mut after),
+        )
+        .expect("the provider's body");
+        port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, b"", &mut |o| {
+            call_labels(o, &mut after)
+        })
+        .expect("the provider's answer is whole");
+        assert!(
+            !after.iter().any(|l| l.starts_with("respond") || l == "end"),
+            "{provider_status}: the browser was answered once, already: {after:?}"
+        );
+        if provider_status == 201 {
+            assert_eq!(
+                after.first().map(String::as_str),
+                Some(format!("rendezvous 0 {}", p::RV_REMOTE).as_str())
+            );
+            assert!(!after.contains(&"finish".to_owned()), "the call goes on");
+        } else {
+            assert!(after.contains(&"finish".to_owned()), "{after:?}");
+            assert!(!after.iter().any(|l| l.starts_with("rendezvous")));
+            assert!(!after.contains(&"session fee 1".to_owned()), "{after:?}");
+        }
+        port.end(call, &mut |_| {}).expect("end");
+    }
+}
+
+/// An SDP call on `$port` taken to the point the provider placed it and the browser was answered:
+/// the offer accepted, the leg dialled by `mirror`, the provider's answer handed on as RV_REMOTE.
+macro_rules! answered_sdp_call {
+    ($port:expr) => {{
+        use busbar_plugin_abi::plane as p;
+        use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+        let port = $port;
+        let offer = case(Door::Sdp, Door::Sdp.pattern(), &[], 201);
+        let mut call = port
+            .request(&offer.req, b"v=0\r\n", &mut |_| {})
+            .expect("request");
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            grant_answer().as_bytes(),
+            &mut |_| {},
+        )
+        .expect("admit offer");
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            1,
+            p::P_RENDEZVOUS,
+            b"busbar answer",
+            &mut |_| {},
+        )
+        .expect("client rendezvous");
+        let target = busbar_plugin_test::TargetIn {
+            attempt: 0,
+            flags: 0,
+            protocol: "openai_realtime",
+            member: "realtime",
+            base_path: "",
+            upstream: "rt",
+            provider: "rt",
+            params: &[],
+            admission: &[],
+        };
+        port.upstream(&mut call, &target, &mut |_| {})
+            .expect("dial the leg");
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            0,
+            p::P_RENDEZVOUS,
+            b"local offer",
+            &mut |_| {},
+        )
+        .expect("the leg's local offer");
+        let mut placed = Reply::new();
+        placed
+            .put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
+            .expect("status");
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_HEAD,
+            placed.as_bytes(),
+            &mut |_| {},
+        )
+        .expect("the provider placed the call");
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_BODY,
+            b"provider answer",
+            &mut |_| {},
+        )
+        .expect("remote description");
+        port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, b"", &mut |_| {})
+            .expect("answer the browser");
+        call
+    }};
+}
+
+/// The EX_MSGs one piece answered: (exchange, flags, stream, payload).
+type Sent = Vec<(u32, u32, u64, Vec<u8>)>;
+
+/// A placed call carries its audio: each media line of one leg is relayed to the other leg's media
+/// line of the same STREAM_KIND line index (the browser's line 0 to the provider's line 0 on exchange
+/// 0, and back on exchange 1), its message flags as the piece said. Nothing crosses before both
+/// lines' heads have arrived, a line with no peer reaches nothing, and a media frame is never sent on
+/// a stream without a head.
+#[test]
+fn an_sdp_call_relays_each_media_line_to_the_other_legs_same_line() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_test::PlaneOut;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("media-relay", SETTINGS).expect("open");
+    let mut call = answered_sdp_call!(&port);
+    let mut piece = |from: u32, exchange: u32, flags: u32, bytes: &[u8]| -> Sent {
+        let mut sent = Sent::new();
+        port.piece(&mut call, from, exchange, flags, bytes, &mut |o| {
+            if let PlaneOut::ExMsg {
+                exchange,
+                flags,
+                stream,
+                bytes,
+            } = o
+            {
+                sent.push((exchange, flags, stream, bytes.to_vec()));
+            }
+        })
+        .expect("a piece");
+        sent
+    };
+    let on = |stream: u64, frame: &[u8]| [stream.to_le_bytes().as_slice(), frame].concat();
+    let rtp_in: &[u8] = b"\x80\x6f\x00\x01caller audio";
+    let rtp_out: &[u8] = b"\x80\x6f\x00\x01provider audio";
+
+    // The provider's line 0 is named first: its audio has no peer on the browser's leg yet.
+    let far_line = stream_head(4, p::SK_MEDIA, 0, "audio", &[]);
+    assert!(piece(p::FROM_UPSTREAM, 0, p::P_HEAD, &far_line).is_empty());
+    assert!(
+        piece(p::FROM_UPSTREAM, 0, p::P_BINARY | p::P_FIN, &on(4, rtp_out)).is_empty(),
+        "nothing crosses before both heads"
+    );
+    // A browser frame on a stream with no head yet crosses nowhere.
+    assert!(
+        piece(p::FROM_CLIENT, 1, p::P_BINARY | p::P_FIN, &on(2, rtp_in)).is_empty(),
+        "no frame on a stream without a head"
+    );
+    for head in [
+        stream_head(2, p::SK_MEDIA, 0, "audio", &[]),
+        stream_head(5, p::SK_CHANNEL, 1, "oai-events", &[]),
+        stream_head(7, p::SK_MEDIA, 2, "video", &[]),
+    ] {
+        assert!(piece(p::FROM_CLIENT, 1, p::P_HEAD, &head).is_empty());
+    }
+    assert_eq!(
+        piece(p::FROM_CLIENT, 1, p::P_BINARY | p::P_FIN, &on(2, rtp_in)),
+        [(0, p::MSG_BINARY | p::MSG_FIN, 4, rtp_in.to_vec())],
+        "the browser's line 0 reaches the provider's line 0"
+    );
+    assert_eq!(
+        piece(p::FROM_UPSTREAM, 0, p::P_BINARY, &on(4, rtp_out)),
+        [(1, p::MSG_BINARY, 2, rtp_out.to_vec())],
+        "the provider's line 0 reaches the browser's line 0, flags as the piece said"
+    );
+    assert!(
+        piece(p::FROM_CLIENT, 1, p::P_BINARY | p::P_FIN, &on(7, rtp_in)).is_empty(),
+        "a line with no peer on the other leg reaches nothing"
+    );
+    port.end(call, &mut |_| {}).expect("end");
+}
+
+/// An event is never sent to a leg on a stream that leg's STREAM_KIND did not name its channel: one
+/// that arrives before the channel's head is held (at most eight, oldest first) and sent on the
+/// channel once its head arrives; the ninth and later are dropped.
+#[test]
+fn an_sdp_call_holds_events_until_the_other_legs_channel_is_named() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_test::PlaneOut;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("held-events", SETTINGS).expect("open");
+    let mut call = answered_sdp_call!(&port);
+    let mut piece = |from: u32, exchange: u32, flags: u32, bytes: &[u8]| -> Sent {
+        let mut sent = Sent::new();
+        port.piece(&mut call, from, exchange, flags, bytes, &mut |o| {
+            if let PlaneOut::ExMsg {
+                exchange,
+                flags,
+                stream,
+                bytes,
+            } = o
+            {
+                sent.push((exchange, flags, stream, bytes.to_vec()));
+            }
+        })
+        .expect("a piece");
+        sent
+    };
+    let on = |stream: u64, frame: &[u8]| [stream.to_le_bytes().as_slice(), frame].concat();
+    let append = |n: usize| {
+        format!(r#"{{"type":"input_audio_buffer.append","event_id":"e{n}","audio":"AAAA"}}"#)
+    };
+
+    let channel = stream_head(5, p::SK_CHANNEL, 1, "oai-events", &[]);
+    assert!(piece(p::FROM_CLIENT, 1, p::P_HEAD, &channel).is_empty());
+    for n in 0..10 {
+        assert!(
+            piece(p::FROM_CLIENT, 1, p::P_TEXT, &on(5, append(n).as_bytes())).is_empty(),
+            "event {n}: the provider's channel has no head yet"
+        );
+    }
+    let released = piece(
+        p::FROM_UPSTREAM,
+        0,
+        p::P_HEAD,
+        &stream_head(9, p::SK_CHANNEL, 1, "oai-events", &[]),
+    );
+    assert_eq!(released.len(), 8, "at most eight events are held");
+    for (n, (exchange, _, stream, bytes)) in released.iter().enumerate() {
+        assert_eq!((*exchange, *stream), (0, 9), "event {n}");
+        let event: serde_json::Value = serde_json::from_slice(bytes).expect("an event");
+        assert_eq!(event["event_id"], format!("e{n}"), "oldest first");
+    }
+    port.end(call, &mut |_| {}).expect("end");
 }
 
 /// A canonical bag is read as it is and written nowhere: no CONFIG, no CORE_CFG.
@@ -371,184 +1680,2380 @@ fn a_canonical_bag_converts_nothing() {
     );
 }
 
-/// A same-owner sideband inherits the accepted call's route and ticket policy.
-#[test]
-fn a_sideband_inherits_its_accepted_calls_route_and_policy() {
+/// Exercise the real request, attempt and caller-update path through the admitted image.
+fn gemini_frames(settings: &[u8], flags: u32, messages: &[&[u8]]) -> Vec<serde_json::Value> {
     use busbar_plugin_abi::plane as p;
-    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
-    use busbar_plugin_test::{PlaneOut, TargetIn};
-
-    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admitted image");
-    let port = harness
-        .open_plane("streams", SETTINGS)
-        .expect("opened plane");
-    let mut offer = case(Door::Sdp, "/v1/realtime/calls", &[], 201);
-    offer.req.ticket_record =
-        br#"{"model":"ticket-route","instructions":"Keep the accepted policy","voice":"cedar"}"#;
-    let mut call = port
-        .request(&offer.req, b"browser offer", &mut |_| {})
-        .expect("owned offer");
-    port.piece(
-        &mut call,
-        p::FROM_CORE,
-        1,
-        p::P_RENDEZVOUS,
-        b"browser answer",
-        &mut |_| {},
+    gemini_messages(
+        settings,
+        flags,
+        messages
+            .iter()
+            .map(|frame| (p::FROM_CLIENT, p::P_TEXT | p::P_FIN, *frame)),
     )
-    .expect("answer");
+}
+
+fn gemini_messages<'a>(
+    settings: &[u8],
+    flags: u32,
+    messages: impl IntoIterator<Item = (u32, u32, &'a [u8])>,
+) -> Vec<serde_json::Value> {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let port = harness
+        .open_plane("voice-gate", settings)
+        .expect("open streaming");
+    let mut input = case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101);
+    input.req.flags = flags;
+    let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
     let target = TargetIn {
         attempt: 0,
         flags: 0,
-        dialect: "",
-        model: "wire-model",
-        base_path: "/voice",
-        upstream: "voice-primary",
-        provider: "rt",
+        protocol: "gemini_live",
+        member: "gemini-live",
+        base_path: "",
+        upstream: "voice",
+        provider: "{}",
         params: &[],
         admission: &[],
     };
-    port.upstream(&mut call, &target, &mut |_| {})
-        .expect("selected call target");
-    port.piece(
-        &mut call,
-        p::FROM_CORE,
-        0,
-        p::P_RENDEZVOUS,
-        b"provider offer",
-        &mut |_| {},
-    )
-    .expect("provider offer");
+    port.upstream(&mut session, &target, &mut |_| {})
+        .expect("attempt");
+    // Accept the socket so the real unit owes its initial locked setup.
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
     let mut head = Reply::new();
-    head.put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
         .expect("status");
-    head.put_pair(gt::PAIR, "location", b"/v1/realtime/calls/rtc_provider")
-        .expect("location");
     port.piece(
-        &mut call,
+        &mut session,
         p::FROM_UPSTREAM,
-        1,
+        0,
         p::P_HEAD,
         head.as_bytes(),
         &mut |_| {},
     )
-    .expect("provider head");
-    let mut location = String::new();
-    port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, b"", &mut |out| {
-        if let PlaneOut::Header(name, value) = out {
-            if name == "location" {
-                location = String::from_utf8(value.to_vec()).expect("call location");
-            }
-        }
-    })
-    .expect("accepted call");
-    let observed = [
-        9_u64.to_le_bytes().as_slice(),
-        br#"{"type":"session.created","session":{"audio":{"input":{"format":{"type":"audio/pcmu"}}}}}"#,
-    ]
-    .concat();
-    port.piece(
-        &mut call,
-        p::FROM_UPSTREAM,
-        0,
-        p::P_TEXT,
-        &observed,
-        &mut |_| {},
-    )
-    .expect("primary negotiates before attachment");
-    let id = location.rsplit('/').next().expect("call id");
-    let path = format!("/v1/realtime/sideband/{id}");
-    let sideband = case(Door::Sideband, &path, &[], 101);
-    let mut route = String::new();
-    let mut attached = port
-        .request(&sideband.req, b"", &mut |out| {
-            if let PlaneOut::Want(key, value) = out {
-                if key == p::W_MODEL {
-                    route = format!("{value:?}");
+    .expect("accepted socket");
+
+    let mut frames = Vec::new();
+    for (from, flags, message) in messages {
+        port.piece(&mut session, from, 0, flags, message, &mut |out| {
+            assert_ne!(flags & p::P_FIN, 0, "an unfinished message produced output");
+            match out {
+                PlaneOut::UpMsg { flags, bytes } if from == p::FROM_CLIENT => {
+                    assert_eq!(flags, p::MSG_TEXT | p::MSG_FIN);
+                    frames.push(serde_json::from_slice(bytes).expect("upstream JSON"));
                 }
+                PlaneOut::Msg { flags, bytes } if from == p::FROM_UPSTREAM => {
+                    assert_eq!(flags, p::MSG_TEXT | p::MSG_FIN);
+                    frames.push(serde_json::from_slice(bytes).expect("caller JSON"));
+                }
+                _ => {}
             }
         })
-        .expect("same-owner sideband");
-    assert!(
-        route.contains("ticket-route"),
-        "saved catalog member: {route}"
+        .expect("session frame");
+    }
+    port.end(session, &mut |_| {}).expect("release session");
+    frames
+}
+
+#[test]
+fn gemini_reassembles_both_directions_before_relaying_text_or_binary_json() {
+    use busbar_plugin_abi::plane as p;
+    let provider = r#"{"usageMetadata":{"promptTokenCount":3},"label":"café"}"#.as_bytes();
+    let caller = r#"{"setup":{"model":"models/café"}}"#.as_bytes();
+    let split = |frame: &[u8]| frame.iter().position(|byte| *byte == 0xc3).unwrap() + 1;
+    let (provider_start, provider_end) = provider.split_at(split(provider));
+    let (caller_start, caller_end) = caller.split_at(split(caller));
+    let frames = gemini_messages(
+        SETTINGS,
+        0,
+        [
+            (p::FROM_UPSTREAM, p::P_BINARY, provider_start),
+            (p::FROM_CLIENT, p::P_TEXT, caller_start),
+            (p::FROM_UPSTREAM, p::P_BINARY | p::P_FIN, provider_end),
+            (p::FROM_CLIENT, p::P_TEXT | p::P_FIN, caller_end),
+            (p::FROM_UPSTREAM, p::P_BINARY, b"{".as_slice()),
+            (p::FROM_UPSTREAM, p::P_BINARY | p::P_FIN, &[0xff][..]),
+            (p::FROM_UPSTREAM, p::P_TEXT | p::P_FIN, provider),
+            (p::FROM_UPSTREAM, p::P_BINARY | p::P_FIN, provider),
+        ],
     );
-    port.upstream(&mut attached, &target, &mut |_| {})
-        .expect("original target");
-    // Three seconds of G.711, then one second of PCM after the primary changes format.
-    for (format, encoded_bytes) in [(None, 32_000), (Some("pcm16"), 64_000)] {
-        if format.is_some() {
-            let event = serde_json::to_vec(&serde_json::json!({
-                "type": "session.updated", "session": {"audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}}}}
-            }))
-            .unwrap();
-            let observed = [9_u64.to_le_bytes().as_slice(), &event].concat();
-            port.piece(
-                &mut call,
+    let expected: serde_json::Value = serde_json::from_slice(provider).unwrap();
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[0], expected);
+    assert_eq!(frames[1]["setup"]["model"], "models/gemini-live");
+    assert_eq!(frames[2], expected);
+    assert_eq!(frames[3], expected);
+}
+
+#[test]
+fn gemini_setup_uses_the_wire_model_when_the_section_has_no_default() {
+    let settings = br#"{"models":{"voice":{"provider":"g","upstream_model":"gemini-live"}},"doors":{"gemini":"voice"}}"#;
+    let frames = gemini_frames(
+        settings,
+        0,
+        &[
+            br#"{"clientContent":{"turns":[{"role":"user","parts":[{"text":"hello"}]}],"turnComplete":true}}"#,
+            br#"{"setup":{"model":"models/client-model"}}"#,
+        ],
+    );
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["setup"]["model"], "models/gemini-live");
+    assert_eq!(frames[1]["clientContent"]["turnComplete"], true);
+}
+
+#[test]
+fn gated_voice_forces_output_transcription_on_every_setup() {
+    // RQ_OUTPUT = 8, engine's additive output-gate ABI flag (kinds/plane.rs).
+    for setup in [
+        br#"{"setup":{"model":"models/gemini-live"}}"#.as_slice(),
+        br#"{"setup":{"outputAudioTranscription":null}}"#,
+        br#"{"setup":{"output_audio_transcription":null}}"#,
+        br#"{"setup":{"outputAudioTranscription":null,"output_audio_transcription":null}}"#,
+    ] {
+        let frames = gemini_frames(SETTINGS, 8, &[setup]);
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
+        assert_eq!(
+            frame["setup"]["outputAudioTranscription"],
+            serde_json::json!({})
+        );
+        assert_eq!(frame["setup"].get("output_audio_transcription"), None);
+    }
+}
+
+#[test]
+fn ungated_voice_keeps_the_callers_transcription_setting() {
+    for (setup, expected) in [
+        (
+            br#"{"setup":{"model":"models/gemini-live"}}"#.as_slice(),
+            None,
+        ),
+        (
+            br#"{"setup":{"outputAudioTranscription":null}}"#,
+            Some(serde_json::Value::Null),
+        ),
+    ] {
+        let frames = gemini_frames(SETTINGS, 0, &[setup]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames[0]["setup"].get("outputAudioTranscription"),
+            expected.as_ref()
+        );
+    }
+}
+
+#[test]
+fn gated_voice_authors_transcription_in_the_initial_setup() {
+    let frames = gemini_frames(SETTINGS, 8, &[
+        br#"{"clientContent":{"turns":[{"role":"user","parts":[{"text":"hello"}]}],"turnComplete":true}}"#,
+    ]);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        frames[0]["setup"]["outputAudioTranscription"],
+        serde_json::json!({})
+    );
+    assert_eq!(frames[1]["clientContent"]["turnComplete"], true);
+}
+
+#[test]
+fn gated_voice_declines_incompatible_candidates_without_aborting_the_walk() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+    for dialect in ["", "unknown_voice", "openai_realtime"] {
+        let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+        let port = harness
+            .open_plane("voice-gate", SETTINGS)
+            .expect("open streaming");
+        let mut input = case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101);
+        input.req.flags = 8; // Engine RQ_OUTPUT.
+        let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            protocol: dialect,
+            member: "gemini-live",
+            base_path: "",
+            upstream: "voice",
+            provider: "{}",
+            params: &[],
+            admission: &[],
+        };
+        let mut declined = false;
+        port.upstream(&mut session, &target, &mut |out| match out {
+            PlaneOut::Attempt { verdict, .. } => declined = verdict == p::ATT_DECLINE,
+            _ => panic!("unexpected dial for an incompatible candidate"),
+        })
+        .unwrap();
+        assert!(declined);
+        let mut eligible = target;
+        eligible.protocol = "gemini_live";
+        let mut dialled = false;
+        port.upstream(&mut session, &eligible, &mut |out| {
+            if let PlaneOut::UpPath(_) = out {
+                dialled = true;
+            }
+        })
+        .unwrap();
+        assert!(dialled);
+    }
+}
+
+#[test]
+fn core_ending_is_declared_by_the_admitted_streaming_plane() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let plane = harness
+        .open_plane("ending", SETTINGS)
+        .expect("open streaming");
+    assert!(plane.ending());
+}
+
+#[test]
+fn a_committed_session_ends_its_output_before_finishing_a_requested_close() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let port = harness
+        .open_plane("ending", SETTINGS)
+        .expect("open streaming");
+    for (reason, code) in [
+        (p::END_DRAINING, "server_draining"),
+        (p::END_REVOKED, "credential_revoked"),
+    ] {
+        let input = case(Door::Realtime, "/v1/realtime", &[], 101);
+        let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            protocol: "openai_realtime",
+            member: "realtime",
+            base_path: "",
+            upstream: "voice",
+            provider: "{}",
+            params: &[],
+            admission: &[],
+        };
+        port.upstream(&mut session, &target, &mut |_| {})
+            .expect("attempt");
+        let mut head = Reply::new();
+        head.put_pod(tag::H_STATUS, &U32Rec { value: 101, _r: 0 })
+            .expect("status");
+        port.piece(
+            &mut session,
+            p::FROM_UPSTREAM,
+            0,
+            p::P_HEAD,
+            head.as_bytes(),
+            &mut |_| {},
+        )
+        .expect("committed upgrade");
+
+        let mut order = Vec::new();
+        let record = [reason.to_le_bytes(), 0u32.to_le_bytes()].concat();
+        port.piece(
+            &mut session,
+            p::FROM_CORE,
+            0,
+            p::P_ENDING,
+            &record,
+            &mut |item| match item {
+                PlaneOut::Msg { bytes, .. } => {
+                    let event: serde_json::Value =
+                        serde_json::from_slice(bytes).expect("Realtime event");
+                    assert_eq!(event["error"]["code"], code);
+                    order.push("error");
+                }
+                PlaneOut::End => order.push("end"),
+                PlaneOut::Finish => order.push("finish"),
+                _ => {}
+            },
+        )
+        .expect("session ending");
+        assert_eq!(order, ["error", "end", "finish"]);
+    }
+}
+
+#[test]
+fn a_socket_deadline_logs_once_when_it_renders_the_caller_frame() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+
+    for door in [Door::Realtime, Door::Twilio] {
+        let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+        let plane = harness
+            .open_plane(
+                "socket-deadline",
+                br#"{"models":{"voice":{"provider":"rt","upstream_model":"gpt-realtime"}},"doors":{"realtime":"voice","twilio":"voice"},"session_max_secs":3}"#,
+            )
+            .expect("open streaming");
+        let path = door.pattern().replace("{call_id}", "rtc_timer");
+        let input = case(door, &path, &[], 101);
+        let mut session = plane
+            .request(&input.req, b"", &mut |_| {})
+            .expect("request");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            protocol: "openai_realtime",
+            member: "gpt-realtime",
+            base_path: "",
+            upstream: "voice",
+            provider: "rt",
+            params: &[],
+            admission: &[],
+        };
+        plane
+            .upstream(&mut session, &target, &mut |_| {})
+            .expect("attempt");
+        let mut head = Reply::new();
+        head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+            .expect("status");
+        plane
+            .piece(
+                &mut session,
                 p::FROM_UPSTREAM,
                 0,
-                p::P_TEXT,
-                &observed,
+                p::P_HEAD,
+                head.as_bytes(),
                 &mut |_| {},
             )
-            .expect("primary negotiates after attachment");
+            .expect("upgrade");
+
+        let mut finishes = 0;
+        for _ in 0..2 {
+            plane
+                .piece(&mut session, p::FROM_CORE, 0, p::P_TIMER, &[], &mut |out| {
+                    finishes += usize::from(matches!(out, PlaneOut::Finish));
+                })
+                .expect("deadline");
         }
-        let audio = serde_json::to_vec(&serde_json::json!({
-            "type": "input_audio_buffer.append", "audio": "A".repeat(encoded_bytes)
-        }))
+        assert_eq!(finishes, 1);
+        let cuts = harness
+            .logs()
+            .iter()
+            .filter(|line| line.code.ends_with("-7113"))
+            .count();
+        assert_eq!(cuts, usize::from(door == Door::Realtime), "{door:?}");
+        plane.end(session, &mut |_| {}).expect("release session");
+    }
+}
+
+#[test]
+fn rejected_initial_media_offer_keeps_the_host_status() {
+    use busbar_plugin_abi::{
+        fail::refused,
+        plane as p,
+        records::{Reply, Writer},
+    };
+    use busbar_plugin_test::PlaneOut;
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).unwrap();
+    let plane = harness.open_plane("sdp-refused", SETTINGS).unwrap();
+    let input = case(Door::Sdp, "/v1/realtime/calls", &[], 400);
+    let mut session = plane.request(&input.req, b"v=0\r\n", &mut |_| {}).unwrap();
+    approve_sdp!(plane, session);
+    let mut refusal = Reply::new();
+    refusal
+        .put_pod_tail(
+            p::tag::REFUSAL,
+            &p::RefusalRec {
+                status: 400,
+                code: refused::R_INVALID,
+            },
+            b"the media session description was refused",
+        )
         .unwrap();
-        let mut seconds = Vec::new();
-        port.piece(
-            &mut attached,
-            p::FROM_CLIENT,
-            0,
-            p::P_TEXT,
-            &audio,
+    let mut status = None;
+    plane
+        .piece(
+            &mut session,
+            p::FROM_CORE,
+            1,
+            p::P_RV_FAILED,
+            refusal.as_bytes(),
             &mut |out| {
-                if let PlaneOut::Usage {
-                    class: "audio_seconds_in",
-                    amount,
-                    ..
-                } = out
-                {
-                    seconds.push(amount);
+                if let PlaneOut::Respond { status: code } = out {
+                    status = Some(code);
                 }
             },
         )
-        .expect("meter sideband audio in the accepted primary format");
-        assert_eq!(seconds, [if format.is_none() { 3 } else { 4 }]);
+        .unwrap();
+    assert_eq!(status, Some(400));
+}
+
+#[test]
+fn exhausted_socket_and_sdp_walks_return_the_dialect_quota_status() {
+    use busbar_plugin_abi::{
+        fail::refused,
+        plane as p,
+        records::{Reply, Writer},
+    };
+    use busbar_plugin_test::PlaneOut;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let plane = harness
+        .open_plane("socket-budget", SETTINGS)
+        .expect("open streaming");
+    let mut refusal = Reply::new();
+    refusal
+        .put_pod_tail(
+            p::tag::REFUSAL,
+            &p::RefusalRec {
+                status: 402,
+                code: refused::R_BUDGET,
+            },
+            b"spent",
+        )
+        .expect("refusal");
+
+    // An SDP call whose browser already has its answer (core's RV_ACCEPT answer, sent at once)
+    // ends in-session instead: no second response, one FINISH.
+    for (door, path, answered) in [
+        (Door::Realtime, "/v1/realtime", false),
+        (Door::Sdp, "/v1/realtime/calls", false),
+        (Door::Sdp, "/v1/realtime/calls", true),
+    ] {
+        let input = case(door, path, &[], 429);
+        let mut session = plane
+            .request(&input.req, b"v=0\r\n", &mut |_| {})
+            .expect("request");
+        if door == Door::Sdp {
+            approve_sdp!(plane, session);
+        }
+        if answered {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CORE,
+                    1,
+                    p::P_RENDEZVOUS,
+                    b"v=0\r\n",
+                    &mut |_| {},
+                )
+                .expect("local answer");
+        }
+        let mut status = None;
+        let mut body = Vec::new();
+        let mut finishes = 0;
+        plane
+            .piece(
+                &mut session,
+                p::FROM_CORE,
+                0,
+                p::P_EXHAUSTED,
+                refusal.as_bytes(),
+                &mut |out| match out {
+                    PlaneOut::Respond { status: code } => status = Some(code),
+                    PlaneOut::Body(bytes) => body.extend_from_slice(bytes),
+                    PlaneOut::Finish => finishes += 1,
+                    _ => {}
+                },
+            )
+            .expect("exhausted walk");
+        if answered {
+            assert_eq!(status, None, "the browser was answered once, already");
+            assert!(body.is_empty(), "{body:?}");
+        } else {
+            assert_eq!(status, Some(429));
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("quota response");
+            assert_eq!(body["error"]["code"], "insufficient_quota");
+        }
+        assert_eq!(finishes, 1);
+        plane.end(session, &mut |_| {}).expect("release session");
     }
-    let mut updates = Vec::new();
-    port.piece(
-        &mut attached,
-        p::FROM_CLIENT,
-        0,
-        p::P_TEXT,
-        br#"{"type":"session.update","session":{"instructions":"A normal later update"}}"#,
-        &mut |out| {
-            if let PlaneOut::UpMsg { bytes, .. } = out {
-                updates.extend_from_slice(bytes);
+}
+
+/// Monetary notices are core observations, never synthetic vendor rate limits or turn ends.
+#[test]
+fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_once() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_test::PlaneOut;
+    use serde_json::json;
+
+    for door in [Door::Realtime, Door::Gemini, Door::Twilio, Door::Sdp] {
+        let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+        let plane = harness
+            .open_plane("notice", SETTINGS)
+            .expect("open streaming");
+        let headers = [line("x-twilio-signature", "c2lnbmF0dXJl")];
+        let path = door.pattern().replace("{call_id}", "rtc_notice");
+        let input = case(door, &path, &headers, 101);
+        let mut session = plane
+            .request(&input.req, b"v=0\r\n", &mut |_| {})
+            .expect("session");
+        use busbar_plugin_abi::records::{tag, Reply, U32Rec, Writer};
+        let is_call = door == Door::Sdp;
+        let exchange = u32::from(is_call);
+        if is_call {
+            approve_sdp!(plane, session);
+        }
+        let target = busbar_plugin_test::TargetIn {
+            attempt: 0,
+            flags: 0,
+            protocol: door.provider().expect("provider dialect"),
+            member: if door == Door::Gemini {
+                "gemini-live"
+            } else {
+                "realtime"
+            },
+            base_path: "",
+            upstream: "rt",
+            provider: "rt",
+            params: &[],
+            admission: &[],
+        };
+        if is_call {
+            // The browser is answered as soon as core's answer to its offer arrives.
+            let mut answered = None;
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CORE,
+                    exchange,
+                    p::P_RENDEZVOUS,
+                    b"client answer",
+                    &mut |out| {
+                        if let PlaneOut::Respond { status: code } = out {
+                            answered = Some(code);
+                        }
+                    },
+                )
+                .expect("client rendezvous");
+            assert_eq!(answered, Some(201));
+        }
+        plane
+            .upstream(&mut session, &target, &mut |_| {})
+            .expect("select provider");
+        if is_call {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CORE,
+                    0,
+                    p::P_RENDEZVOUS,
+                    b"provider offer",
+                    &mut |_| {},
+                )
+                .expect("provider rendezvous");
+        }
+        let mut head = Reply::new();
+        head.put_pod(
+            tag::H_STATUS,
+            &U32Rec {
+                value: if is_call { 201 } else { 101 },
+                _r: 0,
+            },
+        )
+        .expect("status");
+        plane
+            .piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                exchange,
+                p::P_HEAD,
+                head.as_bytes(),
+                &mut |_| {},
+            )
+            .expect("provider accepts the session");
+        if is_call {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_UPSTREAM,
+                    exchange,
+                    p::P_BODY,
+                    b"provider answer",
+                    &mut |_| {},
+                )
+                .expect("remote description");
+            let mut status = None;
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_UPSTREAM,
+                    exchange,
+                    p::P_END,
+                    &[],
+                    &mut |out| {
+                        if let PlaneOut::Respond { status: code } = out {
+                            status = Some(code);
+                        }
+                    },
+                )
+                .expect("the provider placed the call");
+            assert_eq!(status, None, "the browser was answered already");
+        }
+        // 375 ms per frame in each door's wire format. Two open-turn frames bill one
+        // second, then one more frame crosses the next billing boundary.
+        let audio = match door {
+            Door::Gemini => json!({"realtimeInput":{"audio":{
+                "mimeType":"audio/pcm;rate=16000","data":"AAAA".repeat(4000)
+            }}}),
+            Door::Twilio => json!({
+                "event":"media","streamSid":"MZ1","media":{"payload":"////".repeat(1000)}
+            }),
+            _ => json!({"type":"input_audio_buffer.append","audio":"AAAA".repeat(6000)}),
+        };
+        let audio = serde_json::to_vec(&audio).expect("audio frame");
+        let frame = if door == Door::Sdp {
+            [1u64.to_le_bytes().as_slice(), audio.as_slice()].concat()
+        } else {
+            audio
+        };
+        if door == Door::Twilio {
+            let start = br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#;
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CLIENT,
+                    0,
+                    p::P_TEXT | p::P_FIN,
+                    start,
+                    &mut |_| {},
+                )
+                .expect("start carrier");
+            let mut losses = Vec::new();
+            for _ in 0..2 {
+                for frame in [
+                    br#"{"event":"mark","streamSid":"MZ1","mark":{"name":"caller-mark"}}"#
+                        .as_slice(),
+                    br#"{"event":"dtmf","streamSid":"MZ1","dtmf":{"digit":"5"}}"#.as_slice(),
+                ] {
+                    plane
+                        .piece(
+                            &mut session,
+                            p::FROM_CLIENT,
+                            0,
+                            p::P_TEXT | p::P_FIN,
+                            frame,
+                            &mut |out| {
+                                if let PlaneOut::Audit {
+                                    verdict,
+                                    action,
+                                    resource,
+                                } = out
+                                {
+                                    assert_eq!(verdict, p::AUDIT_DEGRADED);
+                                    assert_eq!(action, "streams.request_unrepresentable");
+                                    losses.push(resource.to_owned());
+                                }
+                            },
+                        )
+                        .expect("translate carrier event");
+                }
             }
-        },
+            assert_eq!(
+                losses,
+                ["mark on openai_realtime", "dtmf on openai_realtime"]
+            );
+        }
+        if is_call {
+            // Core states each rendezvous stream's kind before its first message (STREAM_KIND).
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CLIENT,
+                    exchange,
+                    p::P_HEAD,
+                    &stream_head(1, p::SK_CHANNEL, 0, "oai-events", &[]),
+                    &mut |_| {},
+                )
+                .expect("the browser's channel opens");
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_UPSTREAM,
+                    0,
+                    p::P_HEAD,
+                    &stream_head(1, p::SK_CHANNEL, 0, "oai-events", &[]),
+                    &mut |_| {},
+                )
+                .expect("the provider's channel opens");
+        }
+
+        let mut open_seconds = Vec::new();
+        for _ in 0..2 {
+            let tail = if door == Door::Sdp {
+                // Each RTC data-channel delivery from this transport is a whole message.
+                frame.as_slice()
+            } else {
+                let (prefix, tail) = frame.split_at(frame.len() / 2);
+                plane
+                    .piece(
+                        &mut session,
+                        p::FROM_CLIENT,
+                        exchange,
+                        p::P_TEXT,
+                        prefix,
+                        &mut |_| panic!("unfinished audio produced an output"),
+                    )
+                    .expect("first half of audio");
+                tail
+            };
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CLIENT,
+                    exchange,
+                    p::P_TEXT | p::P_FIN,
+                    tail,
+                    &mut |out| {
+                        if let PlaneOut::Usage {
+                            class: "audio_seconds_in",
+                            amount,
+                            ..
+                        } = out
+                        {
+                            open_seconds.push(amount);
+                        }
+                    },
+                )
+                .expect("open turn");
+        }
+        assert_eq!(open_seconds, [1], "{door:?}: open turn has billable audio");
+
+        if door == Door::Gemini {
+            // Gemini can report usage before turnComplete. This report is still pending.
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_UPSTREAM,
+                    0,
+                    p::P_TEXT | p::P_FIN,
+                    br#"{"usageMetadata":{"responseTokenCount":7,"totalTokenCount":7}}"#,
+                    &mut |out| assert!(!matches!(out, PlaneOut::Usage { .. })),
+                )
+                .expect("pending Gemini usage");
+        }
+        let notice = [
+            100u64.to_le_bytes().as_slice(),
+            20u64.to_le_bytes().as_slice(),
+            20u32.to_le_bytes().as_slice(),
+            0u32.to_le_bytes().as_slice(),
+        ]
+        .concat();
+        for _ in 0..2 {
+            let mut outputs = 0;
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CORE,
+                    0,
+                    p::P_LOW_BALANCE,
+                    &notice,
+                    &mut |_| outputs += 1,
+                )
+                .expect("notice");
+            assert_eq!(
+                outputs, 0,
+                "{door:?}: no frame, settlement, audit, metric or export duplicated by the plane"
+            );
+        }
+        let mut relayed = 0;
+        let mut continued_seconds = Vec::new();
+        plane
+            .piece(
+                &mut session,
+                p::FROM_CLIENT,
+                exchange,
+                p::P_TEXT | p::P_FIN,
+                &frame,
+                &mut |out| match out {
+                    PlaneOut::UpMsg { .. } | PlaneOut::ExMsg { .. } => relayed += 1,
+                    PlaneOut::Usage {
+                        class: "audio_seconds_in",
+                        amount,
+                        ..
+                    } => {
+                        continued_seconds.push(amount);
+                    }
+                    PlaneOut::Usage {
+                        class: "text_tokens_out",
+                        ..
+                    } => {
+                        panic!("{door:?}: provider usage must stay pending until settlement");
+                    }
+                    _ => {}
+                },
+            )
+            .expect("turn continues");
+        assert!(relayed > 0, "{door:?}: warning preserves the open turn");
+        assert_eq!(
+            continued_seconds,
+            [2],
+            "{door:?}: usage still includes the audio admitted before the warning"
+        );
+        let mut ending = [0; std::mem::size_of::<p::EndingRec>()];
+        ending[..4].copy_from_slice(&p::END_BUDGET_EXHAUSTED.to_le_bytes());
+        let mut finishes = 0;
+        let mut settled_seconds = Vec::new();
+        let mut settled_tokens = Vec::new();
+        plane
+            .piece(
+                &mut session,
+                p::FROM_CORE,
+                0,
+                p::P_ENDING,
+                &ending,
+                &mut |out| match out {
+                    PlaneOut::Finish => finishes += 1,
+                    PlaneOut::Usage {
+                        class: "audio_seconds_in",
+                        amount,
+                        ..
+                    } => {
+                        settled_seconds.push(amount);
+                    }
+                    PlaneOut::Usage {
+                        class: "text_tokens_out",
+                        amount,
+                        ..
+                    } => {
+                        settled_tokens.push(amount);
+                    }
+                    _ => {}
+                },
+            )
+            .expect("budget cut");
+        assert_eq!(finishes, 1);
+        if door == Door::Gemini {
+            assert_eq!(settled_seconds, [2], "settlement retains cumulative audio");
+            assert_eq!(settled_tokens, [7], "settlement includes pending usage");
+        } else {
+            assert!(settled_seconds.is_empty() && settled_tokens.is_empty());
+        }
+        let mut repeated = 0;
+        plane
+            .piece(
+                &mut session,
+                p::FROM_CORE,
+                0,
+                p::P_ENDING,
+                &ending,
+                &mut |_| repeated += 1,
+            )
+            .expect("repeat cut");
+        assert_eq!(repeated, 0, "ending settles once");
+        let logs = harness.logs();
+        let cuts: Vec<_> = logs
+            .iter()
+            .filter(|line| line.code.ends_with("-7113"))
+            .collect();
+        assert_eq!(
+            cuts.len(),
+            usize::from(door != Door::Twilio),
+            "{door:?}: one diagnostic per rendered cut"
+        );
+        assert!(
+            harness.undeclared().is_empty(),
+            "7113 is declared in the plugin namespace"
+        );
+        let mut totals = std::collections::BTreeMap::new();
+        plane
+            .end(session, &mut |out| {
+                if let PlaneOut::Usage { class, amount, .. } = out {
+                    assert!(totals.insert(class.to_owned(), amount).is_none());
+                }
+            })
+            .expect("release session");
+        assert_eq!(totals.get("audio_seconds_in"), Some(&1), "{door:?}");
+        assert_eq!(
+            totals.get(busbar_plane_streams::plane::PER_SESSION),
+            Some(&1),
+            "{door:?}"
+        );
+    }
+}
+
+#[derive(Default)]
+struct Delivery {
+    messages: Vec<Vec<u8>>,
+    output: Vec<u8>,
+    unread: bool,
+    finish: bool,
+}
+
+fn socket_pieces(door: Door, flags: u32, pieces: &[(u32, u32, &[u8])]) -> Vec<Delivery> {
+    socket_pieces_to(door, door.provider().unwrap(), flags, pieces)
+}
+
+/// `pieces` on a session of `door` whose attempt dials the `far` dialect.
+fn socket_pieces_to(
+    door: Door,
+    far: &'static str,
+    flags: u32,
+    pieces: &[(u32, u32, &[u8])],
+) -> Vec<Delivery> {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+
+    let live = far == "gemini_live";
+    let mut settings: serde_json::Value = serde_json::from_slice(SETTINGS).unwrap();
+    if live && door == Door::Twilio {
+        settings["doors"]["twilio"] = "live".into();
+    }
+    let settings = serde_json::to_vec(&settings).unwrap();
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness
+        .open_plane("socket-output", &settings)
+        .expect("open");
+    assert_eq!(port.output_content_type(), Some("streams.output+json-seq"));
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        protocol: far,
+        member: if live { "gemini-live" } else { "realtime" },
+        base_path: "",
+        upstream: "voice",
+        provider: "{}",
+        params: &[],
+        admission: &[],
+    };
+    let mut path = door.pattern().replace("{call_id}", "rtc_one");
+    let mut brokered = None;
+    if door == Door::Sideband {
+        let offer = case(Door::Sdp, Door::Sdp.pattern(), &[], 201);
+        let mut call = port.request(&offer.req, b"v=0\r\n", &mut |_| {}).unwrap();
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            grant_answer().as_bytes(),
+            &mut |_| {},
+        )
+        .expect("admit offer");
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            1,
+            p::P_RENDEZVOUS,
+            b"browser answer",
+            // The browser is answered here, before the call is placed: `Location` names busbar's call.
+            &mut |out| {
+                if let PlaneOut::Header("location", value) = out {
+                    let id = std::str::from_utf8(value)
+                        .unwrap()
+                        .rsplit('/')
+                        .next()
+                        .unwrap();
+                    path = door.pattern().replace("{call_id}", id);
+                }
+            },
+        )
+        .unwrap();
+        port.upstream(&mut call, &target, &mut |_| {}).unwrap();
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            0,
+            p::P_RENDEZVOUS,
+            b"far offer",
+            &mut |_| {},
+        )
+        .unwrap();
+        let mut placed = Reply::new();
+        placed
+            .put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
+            .unwrap();
+        placed
+            .put_pair(gt::PAIR, "location", b"/v1/realtime/calls/rtc_provider")
+            .unwrap();
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_HEAD,
+            placed.as_bytes(),
+            &mut |_| {},
+        )
+        .unwrap();
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_BODY,
+            b"far answer",
+            &mut |_| {},
+        )
+        .unwrap();
+        port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, b"", &mut |_| {})
+            .unwrap();
+        brokered = Some(call);
+    }
+    let headers = [line("x-twilio-signature", "c2lnbmF0dXJl")];
+    let mut input = case(door, &path, &headers, 101);
+    input.req.flags = flags;
+    let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+    port.upstream(&mut session, &target, &mut |_| {})
+        .expect("dial");
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
+    port.piece(
+        &mut session,
+        p::FROM_UPSTREAM,
+        0,
+        p::P_HEAD,
+        head.as_bytes(),
+        &mut |_| {},
     )
-    .expect("session update");
-    assert!(
-        updates.is_empty(),
-        "the sideband consumes session configuration locally"
+    .expect("upgrade");
+    let deliveries = pieces
+        .iter()
+        .map(|&(from, flags, bytes)| {
+            let mut delivery = Delivery::default();
+            port.piece(
+                &mut session,
+                from,
+                0,
+                flags,
+                bytes,
+                &mut |record| match record {
+                    PlaneOut::Msg { bytes, .. } => delivery.messages.push(bytes.to_vec()),
+                    PlaneOut::Output { bytes, .. } => delivery.output.extend_from_slice(bytes),
+                    PlaneOut::OutputUnread => delivery.unread = true,
+                    PlaneOut::Finish => delivery.finish = true,
+                    _ => {}
+                },
+            )
+            .expect("piece");
+            delivery
+        })
+        .collect();
+    port.end(session, &mut |_| {}).unwrap();
+    if let Some(call) = brokered {
+        port.end(call, &mut |_| {}).unwrap();
+    }
+    deliveries
+}
+
+#[test]
+fn socket_holds_function_frames_until_the_whole_call_can_be_screened() {
+    use busbar_plugin_abi::plane as p;
+    let frames: &[&[u8]] = &[
+        br#"{"type":"response.output_item.added","item":{"id":"i","type":"function_call","call_id":"c","name":"lookup","arguments":""}}"#,
+        br#"{"type":"response.function_call_arguments.delta","item_id":"i","call_id":"c","delta":"{\"city\":"}"#,
+        br#"{"type":"response.function_call_arguments.delta","item_id":"i","call_id":"c","delta":"\"Paris\"}"}"#,
+        br#"{"type":"response.output_item.done","item":{"id":"i","type":"function_call","call_id":"c","name":"lookup","arguments":"{\"city\":\"Paris\"}"}}"#,
+    ];
+    let pieces: Vec<_> = frames
+        .iter()
+        .map(|f| (p::FROM_UPSTREAM, p::P_TEXT | p::P_FIN, *f))
+        .collect();
+    let gated = socket_pieces(Door::Realtime, p::RQ_OUTPUT, &pieces);
+    assert!(gated[..3]
+        .iter()
+        .all(|d| d.messages.is_empty() && d.output.is_empty()));
+    assert!(gated[3]
+        .messages
+        .iter()
+        .map(Vec::as_slice)
+        .eq(frames.iter().copied()));
+    let facts = std::str::from_utf8(&gated[3].output).unwrap();
+    assert!(facts.contains("lookup") && facts.contains("Paris"));
+    assert!(!gated[3].unread);
+    let plain = socket_pieces(Door::Realtime, 0, &pieces);
+    for (actual, frame) in plain.iter().zip(frames) {
+        assert_eq!(actual.messages.len(), 1);
+        assert_eq!(actual.messages[0].as_slice(), *frame);
+        assert!(actual.output.is_empty() && !actual.unread);
+    }
+}
+
+#[test]
+fn socket_hidden_transcript_is_screened_with_turn_completion() {
+    use busbar_plugin_abi::plane as p;
+    let server = p::FROM_UPSTREAM;
+    let text = p::P_TEXT | p::P_FIN;
+    let deliveries = socket_pieces(Door::Gemini, p::RQ_OUTPUT, &[
+        (server, text, br#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAA="}}]}}}"#),
+        (server, text, br#"{"serverContent":{"outputTranscription":{"text":"sec"}}}"#),
+        (server, text, br#"{"serverContent":{"outputTranscription":{"text":"ret"},"turnComplete":true}}"#),
+    ]);
+    assert!(deliveries[0].unread);
+    assert_eq!(deliveries[0].messages.len(), 1);
+    assert!(deliveries[1].messages.is_empty());
+    assert!(std::str::from_utf8(&deliveries[2].output)
+        .unwrap()
+        .contains("secret"));
+    assert_eq!(deliveries[2].messages.len(), 1);
+    let visible: serde_json::Value = serde_json::from_slice(&deliveries[2].messages[0]).unwrap();
+    assert_eq!(
+        visible,
+        serde_json::json!({"serverContent":{"turnComplete":true}})
     );
-    port.piece(
-        &mut attached,
+}
+
+#[test]
+fn mirrored_and_native_sockets_only_deliver_matching_complete_text() {
+    use busbar_plugin_abi::plane as p;
+    let up = p::FROM_UPSTREAM;
+    let fin = p::P_TEXT | p::P_FIN;
+    for door in [Door::Realtime, Door::Sideband] {
+        let first = br#"{"type":"response.output_text.delta","item_id":"i","delta":"secret"}"#;
+        let done = br#"{"type":"response.output_item.done","item":{"type":"message","id":"i","role":"assistant","content":[{"type":"output_text","text":"secret"}]}}"#;
+        let delivery = socket_pieces(
+            door,
+            p::RQ_OUTPUT,
+            &[
+                (up, p::P_TEXT, &first[..19]),
+                (up, fin, &first[19..]),
+                (up, fin, done),
+            ],
+        );
+        assert!(delivery[..2]
+            .iter()
+            .all(|d| d.messages.is_empty() && d.output.is_empty()));
+        assert_eq!(delivery[2].messages, vec![first.to_vec(), done.to_vec()]);
+        assert!(std::str::from_utf8(&delivery[2].output)
+            .unwrap()
+            .contains("secret"));
+        let blocked = socket_pieces(
+            door,
+            p::RQ_OUTPUT,
+            &[
+                (
+                    up,
+                    fin,
+                    br#"{"type":"response.output_text.delta","item_id":"i","delta":"undisclosed"}"#,
+                ),
+                (up, fin, done),
+                (up, fin, done),
+            ],
+        );
+        assert!(blocked[0].messages.is_empty());
+        assert!(blocked[1].finish);
+        assert!(!std::str::from_utf8(&blocked[1].messages.concat())
+            .unwrap()
+            .contains("undisclosed"));
+        assert!(blocked[2].messages.is_empty());
+    }
+}
+
+#[test]
+fn carrier_screens_the_transcript_at_a_playback_checkpoint() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    let deliveries = socket_pieces(Door::Twilio,p::RQ_OUTPUT,&[
+        (p::FROM_UPSTREAM,fin,br#"{"type":"session.created","session":{"id":"s"}}"#),
+        (p::FROM_CLIENT,fin,br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#),
+        (p::FROM_UPSTREAM,fin,br#"{"type":"response.output_audio.delta","item_id":"i","delta":"AAA="}"#),
+        (p::FROM_UPSTREAM,fin,br#"{"type":"response.output_item.done","item":{"id":"i","type":"message","content":[{"type":"audio","transcript":"sensitive"}]}}"#),
+    ]);
+    assert!(deliveries[0].messages.is_empty() && !deliveries[0].finish);
+    assert!(deliveries[2].unread);
+    assert!(deliveries[2]
+        .messages
+        .iter()
+        .any(|m| serde_json::from_slice::<serde_json::Value>(m).unwrap()["event"] == "media"));
+    assert!(std::str::from_utf8(&deliveries[3].output)
+        .unwrap()
+        .contains("sensitive"));
+    let checkpoint: serde_json::Value = serde_json::from_slice(&deliveries[3].messages[0]).unwrap();
+    assert_eq!(
+        checkpoint,
+        serde_json::json!({"event":"mark","streamSid":"MZ1","mark":{"name":"1:2"}})
+    );
+}
+
+/// A gated call carried to Gemini Live is screened in the far end's dialect: its audio reaches the
+/// carrier as media, and the turn's transcript is stated at a playback checkpoint the carrier echoes.
+#[test]
+fn carrier_bridged_to_live_screens_the_turn_transcript_at_a_playback_checkpoint() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    // 100 ms of 24 kHz PCM silence, enough to leave the downlink filter as 8 kHz media.
+    let audio = format!(
+        r#"{{"serverContent":{{"modelTurn":{{"parts":[{{"inlineData":{{"mimeType":"audio/pcm;rate=24000","data":"{}"}}}}]}}}}}}"#,
+        "A".repeat(6400)
+    );
+    let deliveries = socket_pieces_to(Door::Twilio, "gemini_live", p::RQ_OUTPUT, &[
+        (p::FROM_CLIENT, fin, br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#),
+        (p::FROM_UPSTREAM, fin, br#"{"setupComplete":{}}"#),
+        (p::FROM_UPSTREAM, fin, audio.as_bytes()),
+        (p::FROM_UPSTREAM, fin, br#"{"serverContent":{"outputTranscription":{"text":"sensitive"},"turnComplete":true}}"#),
+    ]);
+    assert!(deliveries.iter().all(|d| !d.finish));
+    let events = |d: &Delivery| -> Vec<serde_json::Value> {
+        d.messages
+            .iter()
+            .map(|m| serde_json::from_slice(m).unwrap())
+            .collect()
+    };
+    assert!(deliveries[..2].iter().all(|d| d.messages.is_empty()));
+    assert!(deliveries[2].unread);
+    assert!(events(&deliveries[2])
+        .iter()
+        .any(|e| e["event"] == "media" && e["streamSid"] == "MZ1"));
+    assert!(std::str::from_utf8(&deliveries[3].output)
+        .unwrap()
+        .contains("sensitive"));
+    let checkpoint = events(&deliveries[3]);
+    assert_eq!(checkpoint.len(), 1, "{checkpoint:?}");
+    assert_eq!(checkpoint[0]["event"], "mark");
+    assert_eq!(checkpoint[0]["streamSid"], "MZ1");
+}
+
+#[test]
+fn socket_blocks_a_missing_transcript_and_unreadable_output() {
+    use busbar_plugin_abi::plane as p;
+    let up = p::FROM_UPSTREAM;
+    let fin = p::P_TEXT | p::P_FIN;
+    let audio = br#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAA="}}]}}}"#;
+    let end = br#"{"serverContent":{"turnComplete":true}}"#;
+    for boundary in [(up, fin, end.as_slice()), (up, p::P_END, b"".as_slice())] {
+        let d = socket_pieces(
+            Door::Gemini,
+            p::RQ_OUTPUT,
+            &[(up, fin, audio), boundary, (up, fin, audio)],
+        );
+        assert!(d[0].unread && !d[0].messages.is_empty());
+        assert!(d[1].finish);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&d[1].messages[0]).unwrap(),
+            serde_json::json!({"goAway":{"timeLeft":"0s"}})
+        );
+        assert!(d[2].messages.is_empty());
+    }
+    for bytes in [
+        br#"{"serverContent":{"modelTurn":{"parts":[{"text":"read","future":"unread"}]}}}"#
+            .as_slice(),
+        br#"{"toolCall":{"functionCalls":[{"id":"a","name":"one","name":"two","args":{}}]}}"#,
+        br#"{"serverContent":{"outputTranscription":{"text":false}}}"#,
+    ] {
+        let d = socket_pieces(Door::Gemini, p::RQ_OUTPUT, &[(up, fin, bytes)]);
+        assert!(d[0].finish && !d[0].unread);
+        assert!(!d[0].messages.iter().any(|m| m == bytes));
+    }
+}
+
+#[test]
+fn requested_transcripts_wait_for_the_gate_and_policy_ending_drops_pending_items() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    let up = p::FROM_UPSTREAM;
+    let d = socket_pieces(
+        Door::Gemini,
+        p::RQ_OUTPUT,
+        &[
+            (p::FROM_CLIENT, p::P_TEXT, br#"{"setup":{"outputAudio"#),
+            (p::FROM_CLIENT, fin, br#"Transcription":{}}}"#),
+            (
+                up,
+                fin,
+                br#"{"serverContent":{"outputTranscription":{"text":"blue "}}}"#,
+            ),
+            (
+                up,
+                fin,
+                br#"{"serverContent":{"outputTranscription":{"text":"sky"},"turnComplete":true}}"#,
+            ),
+        ],
+    );
+    assert!(d[..3].iter().all(|d| d.messages.is_empty()));
+    assert!(std::str::from_utf8(&d[3].output)
+        .unwrap()
+        .contains("blue sky"));
+    assert_eq!(d[3].messages.len(), 3);
+    let ending = [p::END_POLICY_BLOCKED.to_le_bytes(), 0u32.to_le_bytes()].concat();
+    let delta = br#"{"type":"response.output_text.delta","item_id":"i","delta":"private"}"#;
+    let d = socket_pieces(
+        Door::Realtime,
+        p::RQ_OUTPUT,
+        &[
+            (up, fin, delta),
+            (p::FROM_CORE, p::P_ENDING, &ending),
+            (up, fin, delta),
+            (p::FROM_CORE, p::P_ENDING, &ending),
+        ],
+    );
+    assert!(d[0].messages.is_empty() && d[1].finish);
+    let error: serde_json::Value = serde_json::from_slice(&d[1].messages[0]).unwrap();
+    assert_eq!(error["error"]["code"], "policy_blocked");
+    let facts = std::str::from_utf8(&d[1].output).unwrap();
+    assert!(facts.contains("policy_blocked") && !facts.contains("private"));
+    assert!(d[2..]
+        .iter()
+        .all(|d| d.messages.is_empty() && !d.finish && d.output.is_empty()));
+}
+
+#[test]
+fn conversation_echoes_and_input_transcriptions_have_separate_boundaries() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    let up = p::FROM_UPSTREAM;
+    let echo = br#"{"type":"conversation.item.created","item":{"id":"user","type":"message","role":"user","content":[{"type":"input_audio","transcript":null}]}}"#;
+    let result = br#"{"type":"conversation.item.created","item":{"id":"r","type":"function_call_output","call_id":"c","output":"forecast"}}"#;
+    let delta = br#"{"type":"conversation.item.input_audio_transcription.delta","item_id":"user","delta":"rain"}"#;
+    let done = br#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"user","transcript":"rain today"}"#;
+    let d = socket_pieces(
+        Door::Realtime,
+        p::RQ_OUTPUT,
+        &[
+            (up, fin, echo.as_slice()),
+            (up, fin, result),
+            (up, fin, delta),
+            (up, fin, done),
+        ],
+    );
+    assert_eq!(d[0].messages, [echo.to_vec()]);
+    assert_eq!(d[1].messages, [result.to_vec()]);
+    assert!(std::str::from_utf8(&d[1].output)
+        .unwrap()
+        .contains("forecast"));
+    assert!(d[2].messages.is_empty() && d[2].output.is_empty());
+    assert_eq!(d[3].messages, [delta.to_vec(), done.to_vec()]);
+    assert!(std::str::from_utf8(&d[3].output)
+        .unwrap()
+        .contains("rain today"));
+}
+
+#[test]
+fn a_coalesced_live_turn_screens_complete_parts_and_structured_arguments() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    let up = p::FROM_UPSTREAM;
+    let d = socket_pieces(Door::Gemini, p::RQ_OUTPUT, &[
+        (up, fin, br#"{"serverContent":{"modelTurn":{"parts":[{"thought":true,"text":"plan"},{"text":"hel"}]}}}"#),
+        (up, fin, br#"{"serverContent":{"turnComplete":true,"modelTurn":{"parts":[{"text":"lo"}]},"interrupted":true},"toolCall":{"functionCalls":[{"name":"lookup","args":{"nested":{"key":"\u0063ity"},"count":123456789012345678901234}}]}}"#),
+    ]);
+    assert!(d[0].messages.is_empty() && d[0].output.is_empty());
+    assert!(!d[1].finish);
+    let records: Vec<serde_json::Value> = d[1]
+        .output
+        .split(|b| *b == 0x1e)
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice(line).unwrap())
+        .collect();
+    let function = records
+        .iter()
+        .find(|v| v["kind"] == "function_call")
+        .unwrap();
+    assert_eq!(function["arguments"]["nested"]["key"], "city");
+    assert_eq!(
+        function["arguments"]["count"].to_string(),
+        "123456789012345678901234"
+    );
+    for word in ["plan", "hello", "city"] {
+        assert!(records.iter().any(|v| v["text"] == word));
+    }
+    assert_eq!(d[1].messages.len(), 6);
+}
+
+#[test]
+fn an_unknown_sibling_on_an_otherwise_recognized_event_closes_the_socket() {
+    use busbar_plugin_abi::plane as p;
+    for frame in [
+        br#"{"type":"session.updated","session":{},"unexpected":{"name":"unread"}}"#.as_slice(),
+        br#"{"type":"response.created","response":{"output":[{"id":"i","type":"message","content":[{"type":"output_text","text":"unread"}]}]}}"#,
+    ] {
+        let d = socket_pieces(Door::Realtime, p::RQ_OUTPUT, &[(p::FROM_UPSTREAM, p::P_TEXT | p::P_FIN, frame)]);
+        assert!(d[0].finish);
+        assert!(!std::str::from_utf8(&d[0].messages.concat()).unwrap().contains("unread"));
+    }
+}
+
+#[test]
+fn complete_arguments_release_the_named_call_and_malformed_arguments_refuse_it() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    let up = p::FROM_UPSTREAM;
+    let delta = br#"{"type":"response.function_call_arguments.delta","item_id":"i","call_id":"c","delta":"{"}"#;
+    for (args, expected) in [("{}", true), ("{unfinished", false)] {
+        let done = serde_json::to_vec(&serde_json::json!({
+            "type":"response.function_call_arguments.done","item_id":"i","call_id":"c","name":"lookup","arguments":args
+        })).unwrap();
+        let d = socket_pieces(
+            Door::Realtime,
+            p::RQ_OUTPUT,
+            &[(up, fin, delta), (up, fin, done.as_slice())],
+        );
+        assert!(d[0].messages.is_empty() && d[0].output.is_empty());
+        if expected {
+            assert_eq!(d[1].messages, [delta.to_vec(), done]);
+            let fact: serde_json::Value = serde_json::from_slice(&d[1].output[1..]).unwrap();
+            assert_eq!(
+                fact,
+                serde_json::json!({"kind":"function_call","name":"lookup","arguments":{}})
+            );
+        } else {
+            assert!(d[1].finish);
+            assert!(!std::str::from_utf8(&d[1].messages.concat())
+                .unwrap()
+                .contains("unfinished"));
+        }
+    }
+}
+
+#[test]
+fn completing_one_response_keeps_another_responses_partial_item_private() {
+    use busbar_plugin_abi::plane as p;
+    let fin = p::P_TEXT | p::P_FIN;
+    let up = p::FROM_UPSTREAM;
+    let delta = br#"{"type":"response.output_text.delta","response_id":"b","item_id":"i","delta":"private"}"#;
+    let a = br#"{"type":"response.done","response":{"id":"a","output":[]}}"#;
+    let b = br#"{"type":"response.done","response":{"id":"b","output":[{"type":"message","id":"i","content":[{"type":"output_text","text":"private answer"}]}]}}"#;
+    let d = socket_pieces(
+        Door::Realtime,
+        p::RQ_OUTPUT,
+        &[(up, fin, delta), (up, fin, a), (up, fin, b)],
+    );
+    assert!(d[0].messages.is_empty());
+    assert_eq!(d[1].messages, [a.to_vec()]);
+    assert!(!std::str::from_utf8(&d[1].output)
+        .unwrap()
+        .contains("private"));
+    assert_eq!(d[2].messages, [delta.to_vec(), b.to_vec()]);
+    assert!(std::str::from_utf8(&d[2].output)
+        .unwrap()
+        .contains("private answer"));
+}
+
+#[test]
+fn live_setup_must_name_the_admitted_entry_or_the_session_is_refused_before_the_first_fee() {
+    use busbar_plugin_abi::{
+        fail::refused,
+        plane as p,
+        records::{tag as gt, Reply, U32Rec, Writer},
+    };
+    use busbar_plugin_test::{PlaneOut, PortError, TargetIn};
+    let h = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = h.open_plane("selection", br#"{"doors":{"gemini":"local"},"models":{"local":{"provider":"g","upstream_model":"wire"},"another":{"provider":"g"}}}"#).expect("open");
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        protocol: "gemini_live",
+        member: "wire",
+        base_path: "",
+        upstream: "local",
+        provider: "{}",
+        params: &[],
+        admission: &[],
+    };
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
+    let named =
+        |name: &str| serde_json::to_vec(&serde_json::json!({"setup":{"model":name}})).unwrap();
+    // `None` opens the admitted model; a rejected setup is the session's REFUSED answer, so core
+    // ends the committed session refused in its words (close 1008 with the reason), not 1011.
+    let cases: [(Vec<u8>, Option<u32>); 6] = [
+        (named("local"), None),
+        (named("models/wire"), None),
+        (named("unknown"), Some(refused::R_NOT_FOUND)),
+        (named("models/another"), Some(refused::R_DENIED)),
+        (named(""), Some(refused::R_INVALID)),
+        (b"not a Live message".to_vec(), Some(refused::R_INVALID)),
+    ];
+    for flags in [0, p::RQ_OUTPUT] {
+        for (frame, refusal) in &cases {
+            let valid = refusal.is_none();
+            let mut req = case(Door::Gemini, "/v1/realtime/gemini/rtc_s", &[], 101);
+            req.req.flags = flags;
+            let mut session = port.request(&req.req, b"", &mut |_| {}).expect("request");
+            port.upstream(&mut session, &target, &mut |_| {})
+                .expect("attempt");
+            let mut upgraded = false;
+            port.piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_HEAD,
+                head.as_bytes(),
+                &mut |o| match o {
+                    PlaneOut::Respond { status: 101 } => upgraded = true,
+                    PlaneOut::Usage {
+                        class: busbar_plane_streams::plane::PER_SESSION,
+                        amount,
+                        ..
+                    } => assert_eq!(amount, 0),
+                    _ => {}
+                },
+            )
+            .expect("accepted far end");
+            assert!(upgraded);
+            let mut fee = 0;
+            let mut finished = false;
+            let mut frames = Vec::new();
+            let mut to_caller = 0;
+            let result = port.piece(
+                &mut session,
+                p::FROM_CLIENT,
+                0,
+                p::P_TEXT | p::P_FIN,
+                frame,
+                &mut |o| match o {
+                    PlaneOut::Usage {
+                        class: busbar_plane_streams::plane::PER_SESSION,
+                        amount,
+                        ..
+                    } => fee += amount,
+                    PlaneOut::UpMsg { bytes, .. } => {
+                        frames.push(serde_json::from_slice::<serde_json::Value>(bytes).unwrap())
+                    }
+                    PlaneOut::Msg { .. } => to_caller += 1,
+                    PlaneOut::Finish => finished = true,
+                    _ => {}
+                },
+            );
+            match refusal {
+                None => {
+                    result.expect("setup opens the admitted model");
+                    assert_eq!(frames.len(), 1);
+                    assert_eq!(frames[0]["setup"]["model"], "models/wire");
+                }
+                Some(expected) => {
+                    assert!(
+                        matches!(&result, Err(PortError::Refused { code, .. }) if code == expected),
+                        "flags {flags}: a rejected setup is REFUSED with {expected}, got {result:?}"
+                    );
+                    assert!(frames.is_empty(), "nothing reaches the far end");
+                    assert_eq!(to_caller, 0, "no goAway: core writes the close");
+                    assert!(!finished, "core ends the refused session, not the plane");
+                }
+            }
+            assert_eq!(fee, u64::from(valid));
+            // A refused session is over: a later frame reaches neither end.
+            if !valid {
+                let mut later = 0;
+                port.piece(
+                    &mut session,
+                    p::FROM_CLIENT,
+                    0,
+                    p::P_TEXT | p::P_FIN,
+                    &named("local"),
+                    &mut |o| {
+                        if matches!(o, PlaneOut::UpMsg { .. } | PlaneOut::Msg { .. }) {
+                            later += 1;
+                        }
+                    },
+                )
+                .expect("ended session ignores the caller");
+                assert_eq!(later, 0);
+            }
+            port.end(session, &mut |o| {
+                if let PlaneOut::Usage {
+                    class: busbar_plane_streams::plane::PER_SESSION,
+                    amount,
+                    ..
+                } = o
+                {
+                    assert_eq!(amount, u64::from(valid));
+                }
+            })
+            .expect("settle");
+        }
+    }
+}
+
+#[test]
+fn published_models_and_doors_open_together() {
+    let h = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let settings =
+        include_bytes!("../../plane-streams/tests/fixtures/streams-model-selection.json");
+    let port = h
+        .open_plane("streams", settings)
+        .expect("open the canonical example with both providers");
+    for (door, entry) in [
+        (Door::Realtime, "gpt-realtime-2"),
+        (Door::Gemini, "gemini-live"),
+        (Door::Twilio, "gpt-realtime-2"),
+    ] {
+        let path = door.pattern().replace("{call_id}", "rtc_example");
+        let input = case(door, &path, &[], 101);
+        let mut walked = None;
+        let mut session = port
+            .request(&input.req, b"", &mut |o| {
+                if let busbar_plugin_test::PlaneOut::Want(
+                    busbar_plugin_abi::plane::W_MEMBER,
+                    value,
+                ) = o
+                {
+                    walked = Some(format!("{value:?}"));
+                }
+            })
+            .expect("configured door");
+        assert_eq!(walked, Some(format!("Text({entry:?})")));
+        use busbar_plugin_abi::{
+            plane as p,
+            records::{tag as gt, Reply, U32Rec, Writer},
+        };
+        use busbar_plugin_test::{PlaneOut, TargetIn};
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            protocol: door.provider().unwrap(),
+            member: if door == Door::Gemini {
+                "gemini-live-2.5-flash"
+            } else {
+                "gpt-realtime-2"
+            },
+            base_path: "",
+            upstream: entry,
+            provider: "{}",
+            params: &[],
+            admission: &[],
+        };
+        port.upstream(&mut session, &target, &mut |_| {})
+            .expect("dial selected model");
+        let mut head = Reply::new();
+        head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+            .unwrap();
+        let mut upgraded = false;
+        port.piece(
+            &mut session,
+            p::FROM_UPSTREAM,
+            0,
+            p::P_HEAD,
+            head.as_bytes(),
+            &mut |o| upgraded |= matches!(o, PlaneOut::Respond { status: 101 }),
+        )
+        .expect("provider accepted");
+        assert!(upgraded);
+        port.end(session, &mut |_| {}).expect("end");
+    }
+}
+
+/// What one translated piece wrote, in order, as readable labels with any JSON frame.
+macro_rules! translated_piece {
+    ($port:expr, $session:expr, $from:expr, $flags:expr, $bytes:expr $(,)?) => {{
+        use busbar_plugin_test::PlaneOut;
+        let mut seen: Vec<(String, serde_json::Value)> = Vec::new();
+        let json = |b: &[u8]| serde_json::from_slice(b).unwrap_or(serde_json::Value::Null);
+        $port
+            .piece($session, $from, 0, $flags, $bytes, &mut |out| match out {
+                PlaneOut::Respond { status } => {
+                    seen.push((format!("respond {status}"), serde_json::Value::Null))
+                }
+                PlaneOut::Msg { bytes, .. } => seen.push(("caller".into(), json(bytes))),
+                PlaneOut::UpMsg { bytes, .. } => seen.push(("far".into(), json(bytes))),
+                PlaneOut::Fact(key, value) => {
+                    seen.push((format!("fact {key:#x} {value:?}"), serde_json::Value::Null))
+                }
+                PlaneOut::WakeAt(_) => seen.push(("wake".into(), serde_json::Value::Null)),
+                PlaneOut::Finish => seen.push(("finish".into(), serde_json::Value::Null)),
+                _ => {}
+            })
+            .expect("piece");
+        seen
+    }};
+}
+
+/// An OpenAI Realtime caller selecting a Gemini Live entry is bridged: the 101 answer carries
+/// `session.created` after the 101 and the translation facts, the configure timer is armed, the
+/// caller's `session.update` becomes the Live `setup`, `setupComplete` becomes `session.updated`, and
+/// the model's turn is synthesized as an OpenAI response.
+#[test]
+fn a_realtime_caller_is_bridged_to_a_live_member_through_the_event_ir() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("bridge", SETTINGS).expect("open");
+    let mut input = case(Door::Realtime, "/v1/realtime", &[], 101);
+    input.req.query = "model=live";
+    let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        protocol: "gemini_live",
+        member: "gemini-live",
+        base_path: "",
+        upstream: "live",
+        provider: "g",
+        params: &[],
+        admission: &[],
+    };
+    let mut path = String::new();
+    port.upstream(&mut session, &target, &mut |out| {
+        if let PlaneOut::UpPath(dialled) = out {
+            path = dialled.to_owned();
+        }
+    })
+    .expect("a Live member is dialled for the realtime door");
+    assert!(
+        path.contains("BidiGenerateContent"),
+        "the far end is dialled on the Live socket: {path}"
+    );
+
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
+    let opened = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_UPSTREAM,
+        p::P_HEAD,
+        head.as_bytes()
+    );
+    let labels: Vec<&str> = opened.iter().map(|(label, _)| label.as_str()).collect();
+    let respond = labels
+        .iter()
+        .position(|l| *l == "respond 101")
+        .expect("101");
+    let created = labels
+        .iter()
+        .position(|l| *l == "caller")
+        .expect("session.created");
+    assert!(
+        respond < created,
+        "MSG items follow RESPOND(101): {labels:?}"
+    );
+    assert_eq!(opened[created].1["type"], "session.created");
+    assert!(
+        labels.contains(&"fact 0x20c Text(\"openai_realtime\")"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"fact 0x20d Text(\"gemini_live\")"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"wake"),
+        "the configure timer is armed: {labels:?}"
+    );
+    assert!(
+        !labels.contains(&"far"),
+        "nothing reaches the member before configure"
+    );
+
+    let update = br#"{"type":"session.update","event_id":"e1","session":{"type":"realtime","instructions":"hi"}}"#;
+    let configured = translated_piece!(port, &mut session, p::FROM_CLIENT, p::P_TEXT, update);
+    let setup: Vec<_> = configured.iter().filter(|(l, _)| l == "far").collect();
+    assert_eq!(setup.len(), 1, "one setup: {configured:?}");
+    assert_eq!(setup[0].1["setup"]["model"], "models/gemini-live");
+
+    let ready = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_UPSTREAM,
+        p::P_TEXT,
+        br#"{"setupComplete":{}}"#,
+    );
+    assert!(
+        ready
+            .iter()
+            .any(|(l, v)| l == "caller" && v["type"] == "session.updated"),
+        "{ready:?}"
+    );
+
+    let turn = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_UPSTREAM,
+        p::P_TEXT,
+        br#"{"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"hello"}]}}}"#,
+    );
+    let kinds: Vec<&str> = turn
+        .iter()
+        .filter(|(l, _)| l == "caller")
+        .filter_map(|(_, v)| v["type"].as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "response.created",
+            "conversation.item.added",
+            "response.output_item.added",
+            "response.content_part.added",
+            "response.output_text.delta",
+        ]
+    );
+    let done = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_UPSTREAM,
+        p::P_TEXT,
+        br#"{"serverContent":{"turnComplete":true}}"#,
+    );
+    assert_eq!(
+        done.iter()
+            .filter(|(l, v)| l == "caller" && v["type"] == "response.done")
+            .count(),
+        1,
+        "{done:?}"
+    );
+    port.end(session, &mut |_| {}).expect("end");
+}
+
+/// A gated session (RQ_OUTPUT) screens far frames in the caller's own dialect, so it is never
+/// bridged: the attempt on a Live member is refused before any dial.
+#[test]
+fn a_gated_realtime_session_is_not_bridged() {
+    use busbar_plugin_abi::fail::refused;
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_test::{PortError, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("bridge-gated", SETTINGS).expect("open");
+    let mut input = case(Door::Realtime, "/v1/realtime", &[], 101);
+    input.req.query = "model=live";
+    input.req.flags = p::RQ_OUTPUT;
+    let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        protocol: "gemini_live",
+        member: "gemini-live",
+        base_path: "",
+        upstream: "live",
+        provider: "g",
+        params: &[],
+        admission: &[],
+    };
+    let mut dialled = false;
+    let result = port.upstream(&mut session, &target, &mut |_| dialled = true);
+    assert!(matches!(
+        result,
+        Err(PortError::Refused {
+            code: refused::R_UNSUPPORTED,
+            ..
+        })
+    ));
+    assert!(!dialled);
+}
+
+#[test]
+fn twilio_dials_the_live_endpoint_and_drops_configured_tools_once_per_session() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).unwrap();
+    let mut settings: serde_json::Value = serde_json::from_slice(SETTINGS).unwrap();
+    settings["doors"]["twilio"] = "live".into();
+    settings["session"]["voice"] =
+        serde_json::json!({"openai_realtime":"alloy","gemini_live":"Kore"});
+    settings["session"]["tools"] = serde_json::json!([{"type":"function","name":"lookup"}]);
+    let port = harness
+        .open_plane("voice", &serde_json::to_vec(&settings).unwrap())
+        .unwrap();
+    let mut head = Reply::new();
+    head.put_pod(tag::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .unwrap();
+    for _ in 0..2 {
+        let input = case(Door::Twilio, "/twilio/call", &[], 101);
+        let mut session = port.request(&input.req, b"", &mut |_| {}).unwrap();
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            protocol: "gemini_live",
+            member: "gemini-live",
+            base_path: "/proxy",
+            upstream: "live",
+            provider: "{}",
+            params: &[],
+            admission: &[],
+        };
+        let mut path = String::new();
+        port.upstream(&mut session, &target, &mut |output| {
+            if let PlaneOut::UpPath(p) = output {
+                path.push_str(p);
+            }
+        })
+        .unwrap();
+        assert_eq!(path, format!("/proxy{}", Door::Gemini.dial_path()));
+        let mut losses = 0;
+        for _ in 0..2 {
+            port.piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_HEAD,
+                head.as_bytes(),
+                &mut |output| {
+                    if let PlaneOut::Audit {
+                        verdict,
+                        action,
+                        resource,
+                    } = output
+                    {
+                        if resource == "tools on gemini_live" {
+                            assert_eq!(verdict, p::AUDIT_DEGRADED);
+                            assert_eq!(action, "streams.request_unrepresentable");
+                            losses += 1;
+                        }
+                    }
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(losses, 1);
+        let mut setup = Vec::new();
+        port.piece(&mut session,p::FROM_CLIENT,0,p::P_TEXT,
+            br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#,
+            &mut |output| if let PlaneOut::UpMsg { bytes,.. }=output {setup.extend_from_slice(bytes);}
+        ).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&setup).unwrap();
+        assert_eq!(value["setup"]["model"], "models/gemini-live");
+        assert!(value["setup"].get("tools").is_none());
+        assert_eq!(
+            value["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]
+                ["prebuiltVoiceConfig"]["voiceName"],
+            "Kore"
+        );
+        port.end(session, &mut |_| {}).unwrap();
+    }
+}
+
+/// The Live door whose entry is an OpenAI Realtime member: the settings of the bridged tests.
+const LIVE_ON_REALTIME: &[u8] =
+    br#"{"public_url":"https://gw.example","models":{"realtime":{"provider":"rt"},"live":{"provider":"g","upstream_model":"gemini-live"}},
+    "doors":{"realtime":"realtime","twilio":"realtime","sdp":"realtime","gemini":"realtime"}}"#;
+
+/// A Live caller whose entry is an OpenAI Realtime member, dialled and accepted: the session and
+/// what the 101 answer wrote.
+macro_rules! live_on_realtime {
+    ($port:expr) => {{
+        let port = &$port;
+        use busbar_plugin_abi::plane as p;
+        use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+        use busbar_plugin_test::{PlaneOut, TargetIn};
+        let input = case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101);
+        let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            protocol: "openai_realtime",
+            member: "realtime",
+            base_path: "",
+            upstream: "voice",
+            provider: "rt",
+            params: &[],
+            admission: &[],
+        };
+        let mut path = String::new();
+        port.upstream(&mut session, &target, &mut |out| {
+            if let PlaneOut::UpPath(dialled) = out {
+                path = dialled.to_owned();
+            }
+        })
+        .expect("a Realtime member is dialled for the Live door");
+        assert_eq!(path, "/v1/realtime?model=realtime", "the Realtime socket");
+        let mut head = Reply::new();
+        head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+            .unwrap();
+        let opened = translated_piece!(
+            port,
+            &mut session,
+            p::FROM_UPSTREAM,
+            p::P_HEAD,
+            head.as_bytes()
+        );
+        (session, opened)
+    }};
+}
+
+/// A Live caller selecting an OpenAI Realtime entry is bridged through the event IR: the 101
+/// answer carries the translation facts and nothing for the caller (Live speaks after `setup`),
+/// the member's `session.created` is swallowed, the caller's `setup` becomes one
+/// `session.update`, and the member's `session.updated` is the caller's `setupComplete`.
+#[test]
+fn a_live_caller_is_bridged_to_a_realtime_member_through_the_event_ir() {
+    use busbar_plugin_abi::plane as p;
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness
+        .open_plane("live-bridge", LIVE_ON_REALTIME)
+        .expect("open");
+    let (mut session, opened) = live_on_realtime!(port);
+    let labels: Vec<&str> = opened.iter().map(|(label, _)| label.as_str()).collect();
+    assert!(labels.contains(&"respond 101"), "{labels:?}");
+    assert!(
+        labels.contains(&"fact 0x20c Text(\"gemini_live\")"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"fact 0x20d Text(\"openai_realtime\")"),
+        "{labels:?}"
+    );
+    assert!(
+        !labels.contains(&"caller") && !labels.contains(&"far"),
+        "nothing is said before the caller's setup: {labels:?}"
+    );
+
+    let created = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_UPSTREAM,
+        p::P_TEXT,
+        br#"{"type":"session.created","event_id":"e0","session":{"type":"realtime"}}"#
+    );
+    assert!(
+        !created.iter().any(|(l, _)| l == "caller"),
+        "the member's session.created is swallowed: {created:?}"
+    );
+    let configured = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_CLIENT,
+        p::P_TEXT,
+        br#"{"setup":{"model":"models/realtime"}}"#
+    );
+    let far: Vec<_> = configured.iter().filter(|(l, _)| l == "far").collect();
+    assert_eq!(far.len(), 1, "one session.update: {configured:?}");
+    assert_eq!(far[0].1["type"], "session.update");
+    let ready = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_UPSTREAM,
+        p::P_TEXT,
+        br#"{"type":"session.updated","event_id":"e1","session":{"type":"realtime"}}"#
+    );
+    let caller: Vec<_> = ready.iter().filter(|(l, _)| l == "caller").collect();
+    assert_eq!(caller.len(), 1, "{ready:?}");
+    assert_eq!(caller[0].1, serde_json::json!({"setupComplete":{}}));
+    port.end(session, &mut |_| {}).expect("end");
+}
+
+/// STREAMS-P2-PLANE-REFUSE on the bridge: the member is dialled before the Live caller's `setup`
+/// names a model, so a `setup.model` naming no entry on the door is the session's REFUSED answer
+/// (R_NOT_FOUND) before anything reaches the member, as on the native Live door: no goAway (core
+/// writes the close), no session fee.
+#[test]
+fn a_bridged_live_setup_naming_another_model_is_refused_with_no_session_fee() {
+    use busbar_plugin_abi::{fail::refused, plane as p};
+    use busbar_plugin_test::{PlaneOut, PortError};
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness
+        .open_plane("live-bridge-model", LIVE_ON_REALTIME)
+        .expect("open");
+    let (mut session, _) = live_on_realtime!(port);
+    let mut fee = 0;
+    let mut far = 0;
+    let mut to_caller = 0;
+    let mut finished = false;
+    let result = port.piece(
+        &mut session,
         p::FROM_CLIENT,
         0,
         p::P_TEXT,
-        br#"{"type":"response.create","response":{}}"#,
-        &mut |out| {
-            if let PlaneOut::UpMsg { bytes, .. } = out {
-                updates.extend_from_slice(bytes);
-            }
+        br#"{"setup":{"model":"models/another"}}"#,
+        &mut |o| match o {
+            PlaneOut::Usage {
+                class: busbar_plane_streams::plane::PER_SESSION,
+                amount,
+                ..
+            } => fee += amount,
+            PlaneOut::UpMsg { .. } => far += 1,
+            PlaneOut::Msg { .. } => to_caller += 1,
+            PlaneOut::Finish => finished = true,
+            _ => {}
         },
-    )
-    .expect("response request");
-    let response: serde_json::Value = serde_json::from_slice(&updates).expect("response request");
-    assert_eq!(response["response"]["audio"]["output"]["voice"], "cedar");
+    );
+    assert!(
+        matches!(&result, Err(PortError::Refused { code, .. }) if *code == refused::R_NOT_FOUND),
+        "{result:?}"
+    );
+    assert_eq!(far, 0, "nothing reaches the member");
+    assert_eq!(to_caller, 0, "no goAway: core writes the close");
+    assert!(!finished, "core ends the refused session, not the plane");
+    assert_eq!(fee, 0, "no session fee for a refused setup");
+    port.end(session, &mut |o| {
+        if let PlaneOut::Usage {
+            class: busbar_plane_streams::plane::PER_SESSION,
+            amount,
+            ..
+        } = o
+        {
+            assert_eq!(amount, 0);
+        }
+    })
+    .expect("settle");
+}
+
+/// The plane's own diagnostics reach core's log on a linked image. A Twilio carrier bridged to a
+/// Live member raises 7111 when the member refuses the setup and 7117 when the carrier's audio
+/// overruns what the bridge may hold before setup. Both are raised inside a piece, under the
+/// plane's log bridge, where core's log sink cannot write them (`tracing` dispatches nothing from
+/// inside a subscriber's event): the piece holds them and they reach core's log, once each, after
+/// it returns.
+#[test]
+fn a_linked_image_logs_its_own_bridge_diagnostics_to_core() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag, Reply, U32Rec, Writer};
+    use busbar_plugin_test::TargetIn;
+
+    let start = br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#;
+    // 12 bytes of µ-law: more than the 1 ms (8 bytes) the bridge may hold before setup.
+    let media = br#"{"event":"media","streamSid":"MZ1","media":{"payload":"AAAAAAAAAAAAAAAA"}}"#;
+    let refusal = br#"{"error":{"message":"bad setup"}}"#;
+    for (number, from, frame) in [
+        ("-7111", p::FROM_UPSTREAM, &refusal[..]),
+        ("-7117", p::FROM_CLIENT, &media[..]),
+    ] {
+        let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+        let mut settings: serde_json::Value = serde_json::from_slice(SETTINGS).unwrap();
+        settings["doors"]["twilio"] = "live".into();
+        settings["bridge"] = serde_json::json!({"held_audio_ms": 1});
+        let port = harness
+            .open_plane("diagnostics", &serde_json::to_vec(&settings).unwrap())
+            .expect("open streaming");
+        let input = case(Door::Twilio, "/twilio/call", &[], 101);
+        let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
+        let target = TargetIn {
+            attempt: 0,
+            flags: 0,
+            protocol: "gemini_live",
+            member: "gemini-live",
+            base_path: "",
+            upstream: "live",
+            provider: "g",
+            params: &[],
+            admission: &[],
+        };
+        port.upstream(&mut session, &target, &mut |_| {})
+            .expect("dial the Live member");
+        let mut head = Reply::new();
+        head.put_pod(tag::H_STATUS, &U32Rec { value: 101, _r: 0 })
+            .unwrap();
+        port.piece(
+            &mut session,
+            p::FROM_UPSTREAM,
+            0,
+            p::P_HEAD,
+            head.as_bytes(),
+            &mut |_| {},
+        )
+        .expect("the member accepts the socket");
+        port.piece(
+            &mut session,
+            p::FROM_CLIENT,
+            0,
+            p::P_TEXT,
+            start,
+            &mut |_| {},
+        )
+        .expect("start the carrier");
+        // The piece may end the session or refuse the frame; what it logged is the point here.
+        let ended = port.piece(&mut session, from, 0, p::P_TEXT, frame, &mut |_| {});
+        let logs = harness.logs();
+        assert_eq!(
+            logs.iter()
+                .filter(|line| line.code.ends_with(number))
+                .count(),
+            1,
+            "{number} reaches core's log once ({ended:?}): {logs:?}"
+        );
+        assert!(
+            harness.undeclared().is_empty(),
+            "{number} is declared in the plugin namespace"
+        );
+    }
+}
+
+/// Core replaces each (class, source) separately on every piece and on the final answer.
+#[test]
+fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+    use std::collections::BTreeMap;
+
+    const COMPLETE: &[u8] = br#"{"serverContent":{"turnComplete":true}}"#;
+    const TEN: &[u8] =
+        br#"{"usageMetadata":{"responseTokenCount":10},"serverContent":{"turnComplete":true}}"#;
+    const FIVE: &[u8] = br#"{"usageMetadata":{"responseTokenCount":5}}"#;
+    const FLOOR: &[u8] = br#"{"usageMetadata":false}"#;
+    const FINAL_FLOOR: &[u8] = br#"{"usageMetadata":false,"serverContent":{"turnComplete":true}}"#;
+    const BARE_FLOOR_TOKENS: u64 = FLOOR.len() as u64 / 4;
+    const FINAL_FLOOR_TOKENS: u64 = FINAL_FLOOR.len() as u64 / 4;
+    type Step = (&'static [u8], u64, u64);
+    // Each row gives every piece's expected reported/floor subtotals and the final end answer.
+    let cases: &[(&[Step], (u64, u64))] = &[
+        (
+            &[
+                (TEN, 10, 0),
+                (FLOOR, 10, 0),
+                (FIVE, 10, 0),
+                (COMPLETE, 15, 0),
+            ],
+            (15, 0),
+        ),
+        (
+            &[
+                (TEN, 10, 0),
+                (FIVE, 10, 0),
+                (FINAL_FLOOR, 10, FINAL_FLOOR_TOKENS),
+                (FIVE, 10, FINAL_FLOOR_TOKENS),
+                (COMPLETE, 15, FINAL_FLOOR_TOKENS),
+                (FLOOR, 15, FINAL_FLOOR_TOKENS),
+                (COMPLETE, 15, FINAL_FLOOR_TOKENS + BARE_FLOOR_TOKENS),
+            ],
+            (15, FINAL_FLOOR_TOKENS + BARE_FLOOR_TOKENS),
+        ),
+        (
+            &[
+                (FINAL_FLOOR, 0, FINAL_FLOOR_TOKENS),
+                (FIVE, 0, FINAL_FLOOR_TOKENS),
+                (COMPLETE, 5, FINAL_FLOOR_TOKENS),
+            ],
+            (5, FINAL_FLOOR_TOKENS),
+        ),
+        (&[(TEN, 10, 0), (FLOOR, 10, 0)], (10, BARE_FLOOR_TOKENS)),
+        (
+            &[
+                (COMPLETE, 0, 0),
+                (FLOOR, 0, BARE_FLOOR_TOKENS),
+                (b"{}", 0, BARE_FLOOR_TOKENS),
+            ],
+            (0, BARE_FLOOR_TOKENS),
+        ),
+    ];
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let plane = harness.open_plane("settlement", SETTINGS).expect("open");
+    let input = case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101);
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        protocol: "gemini_live",
+        member: "gemini-live",
+        base_path: "",
+        upstream: "voice",
+        provider: "{}",
+        params: &[],
+        admission: &[],
+    };
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .expect("status");
+    for &(steps, final_totals) in cases {
+        let mut session = plane
+            .request(&input.req, b"", &mut |_| {})
+            .expect("request");
+        plane
+            .upstream(&mut session, &target, &mut |_| {})
+            .expect("attempt");
+        let mut totals = BTreeMap::new();
+        let observe = |totals: &mut BTreeMap<(String, u32), u64>, out: PlaneOut<'_>| {
+            if let PlaneOut::Usage {
+                class,
+                amount,
+                source,
+                scale,
+            } = out
+            {
+                assert_eq!(scale, 0);
+                assert_ne!(amount, 0);
+                totals.insert((class.to_owned(), source), amount);
+            }
+        };
+        let expected = |reported, floor| {
+            let mut totals = BTreeMap::from([
+                (("session".to_owned(), p::SRC_REPORTED), 1),
+                (("per_session".to_owned(), p::SRC_REPORTED), 1),
+                (("tool_calls".to_owned(), p::SRC_REPORTED), 1),
+            ]);
+            for (source, amount) in [(p::SRC_REPORTED, reported), (p::SRC_FLOOR, floor)] {
+                if amount != 0 {
+                    totals.insert(("text_tokens_out".to_owned(), source), amount);
+                }
+            }
+            totals
+        };
+        plane
+            .piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_HEAD,
+                head.as_bytes(),
+                &mut |out| observe(&mut totals, out),
+            )
+            .expect("accept");
+        plane
+            .piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_TEXT | p::P_FIN,
+                br#"{"toolCall":{"functionCalls":[{"id":"f"}]}}"#,
+                &mut |out| observe(&mut totals, out),
+            )
+            .expect("tool");
+        assert_eq!(totals, expected(0, 0));
+        for &(frame, reported, floor) in steps {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_UPSTREAM,
+                    0,
+                    p::P_TEXT | p::P_FIN,
+                    frame,
+                    &mut |out| observe(&mut totals, out),
+                )
+                .expect("upstream frame");
+            assert_eq!(totals, expected(reported, floor), "frame {frame:?}");
+        }
+        // Core can receive both a transport close and the final answer. The final answer
+        // must also stand alone when a pending report first settles there.
+        if final_totals == (0, BARE_FLOOR_TOKENS) {
+            for _ in 0..2 {
+                plane
+                    .piece(
+                        &mut session,
+                        p::FROM_UPSTREAM,
+                        0,
+                        p::P_END,
+                        &[],
+                        &mut |out| observe(&mut totals, out),
+                    )
+                    .expect("close");
+                assert_eq!(totals, expected(final_totals.0, final_totals.1));
+            }
+        }
+        totals.clear();
+        plane
+            .end(session, &mut |out| observe(&mut totals, out))
+            .expect("end");
+        assert_eq!(totals, expected(final_totals.0, final_totals.1));
+    }
+}
+
+#[test]
+fn the_plane_states_no_member_set_path_and_the_words_it_names_its_members_by() {
+    let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
+        Ok(harness) => harness,
+        Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
+    };
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let groups: Vec<&str> = described
+        .paths(busbar_plugin_abi::plane::tag::D_GROUP_PATH)
+        .collect();
+    // No member set sits in the plane's block (its settings refuse a `pools` key), so it states no path
+    // and no word for a member set.
+    assert!(groups.is_empty(), "no member-set path: {groups:?}");
+    let words: Vec<(String, String)> = described
+        .items
+        .iter()
+        .filter(|(t, _)| *t == 0x01B6)
+        .map(|(_, bytes)| {
+            let (mut slot, mut word) = (String::new(), String::new());
+            for rec in busbar_plugin_abi::records::Records::new(&bytes[..]).flatten() {
+                let text = String::from_utf8(rec.body.to_vec()).expect("text");
+                if rec.tag == 0x01B7 {
+                    slot = text;
+                } else if rec.tag == 0x01B8 {
+                    word = text;
+                }
+            }
+            (slot, word)
+        })
+        .collect();
+    let want: Vec<(String, String)> = [
+        ("member_set_label", "pool"),
+        ("member_label", "model"),
+        ("noun.member", "model"),
+        ("noun.members", "models"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(words, want);
 }

@@ -5,9 +5,7 @@
 
 pub mod ir;
 
-/// The one topology module that is a GRAMMAR rather than a dial: it keeps its `topology::` parent for the carrier envelope.
-// Not request-path marked: dev's own wrong_self_convention allowance on
-// `TwilioBridge::from_caller` stays as on dev, which the marker's allow_attributes deny would refuse.
+/// Session state connecting the carrier and provider codecs.
 pub mod topology {
     pub mod twilio;
 }
