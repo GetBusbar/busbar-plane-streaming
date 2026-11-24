@@ -132,6 +132,19 @@ pub fn scan<'a>(
     }
 }
 
+/// Select the same last native member as Lite without decoding unrelated response output.
+pub(crate) fn last_member<'a>(object: &'a [u8], name: &str) -> Option<Option<&'a [u8]>> {
+    let mut selected = None;
+    scan(object, 0, |member| {
+        if member.raw_key.len() <= 2 + name.len() * 6
+            && text_of(member.raw_key).as_deref() == Some(name)
+        {
+            selected = Some(&object[member.value_start..member.value_end]);
+        }
+    })?;
+    Some(selected)
+}
+
 /// The JSON string `raw` (quotes included), unescaped: borrowed from the frame where it holds no
 /// escape; `None` when it is no JSON string.
 pub(crate) fn text_of(raw: &[u8]) -> Option<Cow<'_, str>> {
