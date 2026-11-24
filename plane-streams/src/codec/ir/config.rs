@@ -136,21 +136,16 @@ mod opt_audio_fmt {
     }
 }
 
-/// Flat session configuration IR. Every field is optional (a partial
-/// `session.update` patches only what it names), so absent keys decode to `None`/empty and are
-/// omitted on re-encode — keeping a partial patch JSON-stable. `turn_detection` is the ONE field with
-/// THREE wire states rather than two, because GA gives `null` its own meaning: see the field.
+/// Flat operator session settings. Absent top-level members retain their defaults.
+/// A supplied VAD object receives defaults for its omitted members. An explicit
+/// null turn detector disables detection, while omission leaves it unspecified.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SessionConfig {
     /// Operator-authored VAD members; absent for a programmatically constructed IR.
     #[serde(skip)]
     pub authored_vad: Option<Vec<&'static str>>,
-    /// The upstream model id the session targets. OpenAI Realtime carries this SERVER-SIDE (it appears
-    /// on `session.created`, not the writable `session.update` patch), so it stays `None` for the
-    /// OpenAI dialect; Gemini Live carries it as `setup.model`. Modeled here as the genuinely-shared
-    /// field the second dialect (Gemini) earns into the superset IR. Optional — an OpenAI
-    /// `session.update` omits it (decodes to `None`, skipped on re-encode, so the OpenAI round-trip is
-    /// unaffected).
+    /// The resolved provider model travels in an OpenAI mint or SDP placement
+    /// and in Gemini setup. A live OpenAI socket selects it in the handshake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The requested output modality, one of `["audio"]` or `["text"]` (a realtime session answers
@@ -393,10 +388,8 @@ impl Default for IrVad {
     }
 }
 
-/// VOICE-ACTIVITY-DETECTION config — the plane's neutral VAD surface. Its serde shape IS the GA
-/// `turn_detection` object (tagged on `type`): `server_vad` with the threshold/padding/silence knobs,
-/// or `semantic_vad` with an eagerness. VAD DISABLED is not a variant here — it is the ABSENCE of a
-/// `turn_detection` (a `null` on the wire, `None` at [`SessionConfig::turn_detection`]).
+/// The server or semantic detector settings. The enclosing session represents
+/// explicit disablement as `Some(None)` and omission as `None`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IrVad {
