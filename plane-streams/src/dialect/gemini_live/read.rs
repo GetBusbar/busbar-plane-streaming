@@ -6,7 +6,7 @@
 use super::{Fact, Frame, Piece, SourceMime, UsageCount, UsageShape};
 use crate::codec::ir::codec::{
     gemini::usage::{Split, UsageMetadata},
-    peek::Lite,
+    peek::{proto_field_matches as field_matches, Lite},
 };
 use crate::codec::ir::usage::{read_gemini_count, IrDuplexUsage};
 use crate::ir::event::*;
@@ -170,22 +170,6 @@ impl<'f> Node<'f> {
                 .filter(|(_, node)| !matches!(node.value, Lite::Null)),
         )
     }
-}
-
-// Compare a known lowerCamelCase schema field to either ProtoJSON spelling.
-// Unknown names and arbitrary JSON values never pass through a case conversion.
-fn field_matches(wire: &str, name: &str) -> bool {
-    if wire == name {
-        return true;
-    }
-    if !wire.as_bytes().contains(&b'_') {
-        return false;
-    }
-    let mut bytes = wire.bytes();
-    name.bytes().all(|letter| {
-        (!letter.is_ascii_uppercase() || bytes.next() == Some(b'_'))
-            && bytes.next() == Some(letter.to_ascii_lowercase())
-    }) && bytes.next().is_none()
 }
 
 struct Bound<'f> {

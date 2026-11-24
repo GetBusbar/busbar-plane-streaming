@@ -4,7 +4,7 @@
 //! Same-dialect reconstruction into the session's reusable output buffer.
 
 use crate::ir::event::*;
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 use serde::Serialize;
 
 struct Object<'a> {
@@ -14,15 +14,14 @@ struct Object<'a> {
 impl Object<'_> {
     fn field(&mut self, key: &str, value: impl Serialize) -> Option<()> {
         self.key(key)?;
-        let mut writer = Buffer(self.out);
-        serde_json::to_writer(&mut writer, &value).ok()
+        serde_json::to_writer((&mut *self.out).writer(), &value).ok()
     }
     fn key(&mut self, key: &str) -> Option<()> {
         if !self.first {
             self.out.extend_from_slice(b",");
         }
         self.first = false;
-        serde_json::to_writer(Buffer(self.out), key).ok()?;
+        serde_json::to_writer((&mut *self.out).writer(), key).ok()?;
         self.out.extend_from_slice(b":");
         Some(())
     }
@@ -153,17 +152,6 @@ impl Object<'_> {
         Some(())
     }
 }
-struct Buffer<'a>(&'a mut BytesMut);
-impl std::io::Write for Buffer<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn render<T>(
     event: &Event<'_, T>,
     out: &mut BytesMut,
