@@ -26,17 +26,12 @@ const MEMBERS_KEY: &str = "models";
 /// plane alone (ROOT-TERM-CUT G4).
 pub const MEMBER_PATH: &str = "/models/*";
 
-/// Where this plane's member sets sit in its block (`D_GROUP_PATH`, RFC 6901): every entry of the
-/// section's `pools` map is one set. Disjoint from [`MEMBER_PATH`].
-pub const GROUP_PATH: &str = "/pools/*";
-
 /// `D_METRIC_LABEL` (plane kind, 1.6 growth): the `(slot, word)` pairs this plane states, the label keys core
-/// publishes a member set and a member under and the nouns it speaks them in.
+/// publishes a member set and a member under and the nouns it speaks its members in. The plane has no
+/// member sets of its own (its settings refuse a `pools` key), so it states no member-set noun.
 pub const METRIC_WORDS: &[(&str, &str)] = &[
     ("member_set_label", "pool"),
     ("member_label", "model"),
-    ("noun.member_set", "pool"),
-    ("noun.member_sets", "pools"),
     ("noun.member", "model"),
     ("noun.members", "models"),
 ];
