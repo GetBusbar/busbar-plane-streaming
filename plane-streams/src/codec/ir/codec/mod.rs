@@ -205,21 +205,48 @@ fn projected_openai_head(frame: &[u8]) -> Option<Head<'static>> {
     if crate::spans::past_ws(frame, close + 1) != frame.len() {
         return None;
     }
-    if ty == openai_wire::RESPONSE_DONE {
-        let deep =
-            busbar_contract::json::exceeds_max_depth(frame, busbar_contract::json::MAX_JSON_DEPTH);
-        if !(if deep {
-            crate::spans::valid_deep_document(frame)
-        } else {
-            crate::spans::valid_document(frame)
-        }) {
-            return None;
-        }
+    if ty == openai_wire::RESPONSE_DONE && !valid_completion_document(frame) {
+        return None;
     }
     Some(Head {
         ty: Some(ty),
         named: false,
     })
+}
+
+fn valid_completion_document(frame: &[u8]) -> bool {
+    if busbar_contract::json::exceeds_max_depth(frame, busbar_contract::json::MAX_JSON_DEPTH) {
+        crate::spans::valid_deep_document(frame)
+    } else {
+        crate::spans::valid_document(frame)
+    }
+}
+
+/// Select the same last native member as Lite without decoding unrelated response output.
+fn last_member<'a>(object: &'a [u8], name: &str) -> Option<Option<&'a [u8]>> {
+    let mut selected = None;
+    crate::spans::scan(object, 0, |member| {
+        if member.raw_key.len() <= 2 + name.len() * 6
+            && crate::spans::text_of(member.raw_key).as_deref() == Some(name)
+        {
+            selected = Some(&object[member.value_start..member.value_end]);
+        }
+    })?;
+    Some(selected)
+}
+
+fn projected_usage(frame: &[u8]) -> Option<IrDuplexUsage> {
+    if !valid_completion_document(frame) {
+        return None;
+    }
+    let response = last_member(frame, "response")??;
+    match last_member(response, "usage")? {
+        None | Some(b"null") => Some(IrDuplexUsage::default()),
+        Some(raw) => {
+            let arena = bumpalo::Bump::new();
+            extract_usage(&Lite::read_in(raw, &arena)?).ok()
+        }
+    }
 }
 
 impl DuplexReader for OpenAiRealtimeCodec {
@@ -244,10 +271,12 @@ impl DuplexReader for OpenAiRealtimeCodec {
         let arena = bumpalo::Bump::new();
         let Some(v) = Lite::read_in(frame, &arena) else {
             if head.is_some_and(|h| h.ty == Some(openai_wire::RESPONSE_DONE)) {
-                out.push(Metered::Usage(usage_floor(
-                    frame.len(),
-                    "the response exceeds the bounded JSON reader",
-                )));
+                let usage =
+                    projected_usage(frame).unwrap_or_else(|| {
+                        usage_floor(frame.len(),
+                    "the completion usage exceeds the bounded JSON reader or cannot be read")
+                    });
+                out.push(Metered::Usage(usage));
             }
             return;
         };
