@@ -179,7 +179,7 @@ pub(crate) fn unit_step(op: &str, input: &[u8], plan: &Plan, units: CumulativeUn
             "op": op, "input": base64_encode(input),
             "to_far": plan.to_far_end.iter().map(|f| base64_encode(f)).collect::<Vec<_>>(),
             "to_caller": plan.to_caller.iter().map(|f| base64_encode(f)).collect::<Vec<_>>(),
-            "audit": base64_encode(&plan.audit), "units": units.0, "end": plan.end,
+            "audit": base64_encode(&plan.audit), "units": units.totals, "end": plan.end,
         })
     });
 }

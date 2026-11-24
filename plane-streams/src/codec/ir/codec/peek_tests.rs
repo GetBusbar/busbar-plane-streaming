@@ -3,7 +3,7 @@
 
 //! The meter's frame reads answer as the whole-frame reads they stand in for: the base64 length is
 
-use super::peek::{base64_len, head_of, member, Head, Lite, Spelled, MAX_LITE_NODES};
+use super::peek::{base64_len, head_of, Head, Lite, Spelled, MAX_LITE_NODES};
 use serde_json::Value;
 
 /// The string member `key` of `v`, as a whole-frame read answers it; empty where there is none.
