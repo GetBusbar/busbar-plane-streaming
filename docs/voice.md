@@ -272,7 +272,8 @@ What crosses, in each direction:
   `mark`; its echo confirms playback through that chunk. Busbar tracks each item separately,
   including when their chunks interleave.
 - The provider's `input_audio_buffer.speech_started` event clears the carrier's queue and
-  suppresses further audio for each interrupted item. For every item with unacknowledged audio
+  suppresses further audio for each interrupted item. This carrier behavior also applies when
+  `interrupt_response: false` lets the provider keep generating its response. For every item with unacknowledged audio
   in content part zero, Busbar requests `conversation.item.truncate` at the last acknowledged
   offset in that part, rounded down to milliseconds. Marks returned after the clear can report
   discarded audio and leave this offset frozen. If all known audio in part zero was acknowledged
@@ -321,13 +322,11 @@ to the previous turn and its final report charged to the new one.
 
 Core checks the presenting key's budget and each ancestor group's budget. An exhausted applicable
 budget prevents admission. A caller with no applicable cap opens an uncapped session. During a
-live session, core evaluates the priced cumulative usage the plane has exposed. Admitted uplink
-audio seconds and opened tool calls contribute while the turn is open. Provider tokens contribute when their report settles. Work since the last checkpoint
-can take spend over the remaining budget before core sees it. Core cuts the session when a
-checkpoint exhausts a budget configured to cut. A budget with `on_exhaustion: finish` lets its
-sessions continue after exhaustion (see [groups](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#groups)).
-`session_max_secs` also closes a session at its wall-clock ceiling, including sessions on a
-`finish` budget.
+live session, core records the priced cumulative usage the plane exposes. Admitted uplink
+audio seconds and opened tool calls contribute while the turn is open. Provider tokens contribute
+when their report settles. The pinned host lets an admitted session finish even if this usage
+exhausts its budget, so its final cost can exceed the remaining balance. `session_max_secs`
+sets a separate wall-clock ceiling. See [group configuration](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#groups).
 
 Session-end control frames use the caller's dialect, including when the far end speaks another
 dialect. OpenAI Realtime receives an `error` event, Gemini Live receives `goAway`, and Twilio
