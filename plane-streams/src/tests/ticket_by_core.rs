@@ -93,6 +93,7 @@ fn mint_target() -> reply::MintTarget {
         provider: "rt".to_owned(),
         upstream: "rt-upstream".to_owned(),
         base_path: String::new(),
+        path: None,
     }
 }
 

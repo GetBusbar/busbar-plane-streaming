@@ -424,6 +424,8 @@ pub(crate) struct MintTarget {
     pub provider: String,
     pub upstream: String,
     pub base_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// Version two of the plane's opaque record, stored only through core's sealed ticket service.
