@@ -42,6 +42,24 @@
     }
   ],
   "$defs": {
+    "member": {
+      "description": "One model of the section (a member at D_UPSTREAM_PATH `/models/*`). The connection and capacity words are core's; the plane owns the keys stated here. No value is constrained here: the plane's read judges them exactly as before.",
+      "properties": {
+        "upstream_model": {
+          "description": "The model id the session dials when it differs from the entry's name (a client may select the entry by either). Absent: the name.",
+          "x-busbar-role": "upstream-name"
+        },
+        "default_max_tokens": {
+          "description": "Accepted for a model and not read by this plane."
+        },
+        "reasoning": {
+          "description": "Accepted for a model and not read by this plane."
+        },
+        "prompt_caching": {
+          "description": "Accepted for a model and not read by this plane."
+        }
+      }
+    },
     "section": {
       "type": "object",
       "properties": {
@@ -341,7 +359,10 @@
           "description": "The plane's members (D_UPSTREAM_PATH /models/*): each entry is read by core with its member grammar and served on this plane alone.",
           "anyOf": [
             {
-              "type": "object"
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/member"
+              }
             },
             {
               "type": "null"

@@ -199,10 +199,8 @@ production bootstrap in the core revision pinned by `.busbar-ref` starts without
 the HTTP route can be present while SDP offers fail at media setup. The pinned route grammar
 rejects `streams.routes.<id>.media`.
 
-When converting legacy `streams.media.listen`, the plane removes the setting from its canonical
-settings and emits a `CORE_CFG(ROUTE_MEDIA)` migration record. The pinned migration reports that
-it has no key for the record and leaves the listener out of the settled configuration. Browser SDP
-and its sideband require a host that supplies the media carrier.
+The plane converts no older shape: a section `media` key (the former `streams.media.listen`) is
+refused at load. Browser SDP and its sideband require a host that supplies the media carrier.
 
 ### Session deadlines
 

@@ -55,8 +55,8 @@ model's provider and wire model.
   `context_window_tokens`.
 
 The core revision in `.busbar-ref` starts without a WebRTC media carrier, so it cannot place
-browser SDP calls. Its route grammar rejects `streams.routes.<id>.media`. Migration removes legacy
-`streams.media.listen` without placing a listener in the settled configuration.
+browser SDP calls. Its route grammar rejects `streams.routes.<id>.media`. A section `media` key (the former `streams.media.listen`) is refused at
+load: the plane converts no older shape.
 See [SDP media and host support](docs/voice.md#sdp-media-and-host-support).
 
 The pinned core leaves WebSocket routes with bound hooks unmounted. Twilio also needs a signature

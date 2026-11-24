@@ -392,12 +392,11 @@ fn an_unreadable_issued_record_is_refused_as_expired() {
 
 /// Each door states who it admits and nothing of how they are verified: the telephony door's
 /// caller is a signed sender (served once core config binds it), every other door a credential
-/// holder (core's issued ticket included). Only the SDP door's route word carries a mask: while
-/// core still reads the mask (the 1.6 growth, phase 1) a holder class stands for a principal
-/// alone, so the door the mint door sells tickets for states principal-or-ticket beside its
-/// class, as it did before the class existed; every other door's word is 0.
+/// holder (core's issued ticket included: the SDP door is entered with the ticket the mint door
+/// sells, and the holder class admits it). No door states the retired AUTH_* mask: every
+/// `RouteRec.auth` word is 0, and the class is the route's only statement of its caller.
 #[test]
-fn every_door_states_its_caller_class_and_only_the_sdp_door_a_ticket_mask() {
+fn every_door_states_its_caller_class_and_no_auth_mask() {
     for door in Door::ALL {
         let expected = if door == Door::Twilio {
             p::CALLER_SIGNED
@@ -405,12 +404,7 @@ fn every_door_states_its_caller_class_and_only_the_sdp_door_a_ticket_mask() {
             p::CALLER_HOLDER
         };
         assert_eq!(door.caller(), expected, "{door:?}");
-        let mask = if door == Door::Sdp {
-            p::AUTH_PRINCIPAL | p::AUTH_TICKET
-        } else {
-            0
-        };
-        assert_eq!(route_words(door)[3], mask, "{door:?}: RouteRec.auth");
+        assert_eq!(route_words(door)[3], 0, "{door:?}: RouteRec.auth");
         assert_eq!(
             caller_item(door),
             pod_tail(&[door.route(), expected], &[]),

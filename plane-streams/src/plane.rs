@@ -9,11 +9,11 @@
 //! `describe` declares the one root config key it owns (`D_ROOT_TERM`, `streams`); six doors
 //! (`D_ROUTE`, [`Door`]): the ticket mint, the SDP offer door, and four socket doors marked
 //! `ROUTE_UPGRADE` (sideband, Gemini Live, telephony, plain OpenAI Realtime), each with its caller
-//! class (`D_ROUTE_CALLER`); the realtime far-end dialects it dials (`D_DIALECT`, the provider
+//! class (`D_ROUTE_CALLER`); the realtime far-end dialects it dials (`D_PROVIDER_PROTOCOL`, the provider
 //! words; the telephony caller dialect is never dialled and is not one); the billable classes a
 //! session counts in (`D_USAGE_CLASS`); core's `public_url` position (`D_PUBLIC_URL_PATH`); each
-//! far-end dialect's native outbound credential presentation in core's generic fields
-//! (`D_DIALECT_AUTH`), the default core applies to a keyed provider that states no `auth:`. How a
+//! far-end protocol word's default outbound binding (`D_PROTOCOL_AUTH`: an auth style and its
+//! settings), which core binds for a keyed provider that states no `auth:`. How a
 //! caller is verified, and any other outbound presentation, is core configuration.
 //!
 //! ## What a session is
@@ -38,7 +38,7 @@ use busbar_plugin_abi::host::{level, Host, HostExt};
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plane::{self as p, tag as t};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{core_cfg, settled, tag as gt, Full, Out, Records, Writer};
+use busbar_plugin_abi::records::{tag as gt, Full, Out, Records, Writer};
 use busbar_plugin_abi::types::Bytes;
 use busbar_plugin_abi::Plane;
 
@@ -55,9 +55,19 @@ use crate::reply;
 use crate::session_unit::{Carry, CumulativeUnits, SessionUnit, CLASSES, TEXT_TOKENS_OUT};
 use crate::settings;
 
-/// JSON Schema for the settings document, embedded in the describe answer. It covers every shape
-/// `check` accepts: the canonical section and the older ones `open` converts.
+/// JSON Schema for the settings document, embedded in the describe answer. It still admits the
+/// former wrapper (`streams`, `providers`) and a section `media` key, which the reader refuses: the
+/// schema is describe surface, so those rows go with ABI wave 2.
 const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
+
+/// `D_METRIC_LABEL` (plane kind, 1.6 growth, describe): one metric word the plane owns; nested `ML_SLOT` then
+/// `ML_WORD`. The pinned SDK does not expose these tags yet, so they are stated raw (as the other 1.6 growth
+/// tags are by the planes that need them).
+const D_METRIC_LABEL: u16 = 0x01B6;
+/// `ML_SLOT`: the slot core names (TEXT).
+const ML_SLOT: u16 = 0x01B7;
+/// `ML_WORD`: the plane's word for it (TEXT).
+const ML_WORD: u16 = 0x01B8;
 
 /// Why a gated voice session refuses a member reached through a protocol bridge.
 pub(crate) const GATED_TRANSLATION_TEXT: &str =
@@ -74,7 +84,7 @@ fn rendered_cut(h: &Host) {
 /// The class key the per-session fee is counted under.
 pub const PER_SESSION: &str = meta::CLASS_SESSION;
 
-/// The upstream dialects the plane dials, in the order D_DIALECT lists them: the two realtime
+/// The upstream dialects the plane dials, in the order D_PROVIDER_PROTOCOL lists them: the two realtime
 /// far-end dialects, which are the `protocol` words a realtime provider entry states (its own
 /// `providers:` entry, owned by this plane). The telephony caller dialect (`twilio_media_streams`)
 /// is an ingress dialect, never dialled, so it is no provider word and core refuses an entry
@@ -85,23 +95,30 @@ pub const DIALECTS: [&str; 2] = [
     crate::provider::GEMINI_LIVE,
 ];
 
-/// The native outbound credential presentation of each far-end dialect (D_DIALECT_AUTH, stated in
-/// core's generic fields only): OpenAI Realtime takes the key as `Authorization: Bearer` (no key
-/// header), Gemini Live in `x-goog-api-key`. Core picks a keyed provider's outbound style from these
-/// rows when the provider states no `auth:`; they stay until core's provider library states that
-/// default itself (additive first). The telephony dialect dials no keyed provider and states none.
-const DIALECT_AUTH: [(&str, Option<&str>); 2] = [
-    (crate::provider::OPENAI_REALTIME, None),
-    (crate::provider::GEMINI_LIVE, Some("x-goog-api-key")),
+/// The default outbound binding of each far-end protocol word (`D_PROTOCOL_AUTH`: word, auth style,
+/// settings JSON), which core binds opaque for a keyed provider (`api_key`) that states no `auth:`:
+/// an implicit outbound instance of that style with the provider's key as its credential (sealed by
+/// core; the plane never sees it) and these settings verbatim. OpenAI Realtime presents the key as
+/// `Authorization: Bearer`, Gemini Live in `x-goog-api-key`. The settings are byte-identical to what
+/// core wrote from the retired D_DIALECT_AUTH rows. The telephony dialect dials no keyed provider
+/// and states none.
+pub(crate) const PROTOCOL_AUTH: [(&str, &str, &str); 2] = [
+    (
+        crate::provider::OPENAI_REALTIME,
+        "bearer",
+        r#"{"own":{},"passthrough":{},"families":[],"protocol":"openai_realtime"}"#,
+    ),
+    (
+        crate::provider::GEMINI_LIVE,
+        "api-key",
+        r#"{"header":"x-goog-api-key","own":{},"passthrough":{},"families":[],"protocol":"gemini_live"}"#,
+    ),
 ];
 
 /// The protocol word a socket far end is dialled under (`T_PROTOCOL`): core picks the client
 /// transport whose `D_PROTOCOL` is this word. A request/answer far end (the mint, the provider call)
 /// states no word: `CARRIER_DEFAULT` rides the member URL's own carrier.
 pub(crate) const WEBSOCKET_PROTOCOL: &str = "websocket";
-
-/// The presentation word of a header-carried key (core's `PRESENT_HEADER`).
-const PRESENT_HEADER: &str = "header";
 
 /// The JSON Schema of the provider keys this plane owns in a resolved `providers:` entry
 /// (D_PROVIDER_SCHEMA, IF §8.6 provider keys): none. A session reads only what core hands every
@@ -505,10 +522,6 @@ pub struct Streaming {
     cfg: StreamsCfg,
     selection: crate::selection::Selection,
     calls: std::sync::Arc<Mutex<Calls>>,
-    /// The canonical settings, when `open` converted an older shape.
-    canonical: Option<String>,
-    /// The media listener an older bag named, as core route config.
-    media: Option<String>,
 }
 
 impl std::fmt::Debug for Streaming {
@@ -1053,31 +1066,12 @@ fn dial_target(
 impl Open for Streaming {
     async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let read = config.with(settings::read).map_err(config_refusal)?;
-        let media = read
-            .media
-            .as_ref()
-            .and_then(crate::cold::json)
-            .map(|json| String::from_utf8_lossy(&json).into_owned());
         Ok(Self {
             log: crate::log_bridge::LogBridge::dispatch(h),
             cfg: read.cfg,
             selection: read.selection,
             calls: crate::call_registry::open(h).await,
-            canonical: read.canonical,
-            media,
         })
-    }
-
-    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
-        let Some(bag) = &self.canonical else {
-            return Ok(());
-        };
-        settled::config(w, bag.as_bytes())?;
-        if let Some(media) = &self.media {
-            let route = Door::Sdp.route().to_string();
-            settled::core_cfg(w, core_cfg::ROUTE_MEDIA, &route, media.as_bytes())?;
-        }
-        Ok(())
     }
 
     fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
@@ -1118,21 +1112,27 @@ impl Open for Streaming {
             }
         }
         for dialect in DIALECTS {
-            d.item_text(t::D_DIALECT, dialect);
+            d.item_text(t::D_PROVIDER_PROTOCOL, dialect);
         }
         d.item_text(t::D_PROVIDER_SCHEMA, PROVIDER_SCHEMA);
         // Where this plane's members sit in its block: every `streams.models` entry is one member,
         // read by core with its member grammar and served on this plane alone (ROOT-TERM-CUT G4).
         // A session dials the member its model names; with no member path no model reaches here.
         d.upstream_path(settings::MEMBER_PATH);
-        for (dialect, key_header) in DIALECT_AUTH {
-            d.item_nested(t::D_DIALECT_AUTH, |n| {
-                n.put_text(gt::TEXT, dialect)?;
-                n.put_text(gt::TEXT, PRESENT_HEADER)?;
-                match key_header {
-                    Some(name) => n.put_text(t::DA_KEY_HEADER, name),
-                    None => Ok(()),
-                }
+        // Where this plane's member sets sit in its block (`streams.pools.<name>.members`), and the words it
+        // names them and its members by. Disjoint from the member path above.
+        d.item_text(t::D_GROUP_PATH, settings::GROUP_PATH);
+        for &(slot, word) in settings::METRIC_WORDS {
+            d.item_nested(D_METRIC_LABEL, |n| {
+                n.put_text(ML_SLOT, slot)?;
+                n.put_text(ML_WORD, word)
+            });
+        }
+        for (word, style, bound) in PROTOCOL_AUTH {
+            d.item_nested(t::D_PROTOCOL_AUTH, |n| {
+                n.put_text(gt::TEXT, word)?;
+                n.put_text(gt::TEXT, style)?;
+                n.put_text(gt::TEXT, bound)
             });
         }
         d.item(t::D_SESSION_CEILING_S, &session_ceiling_item());
@@ -1153,14 +1153,10 @@ fn session_ceiling_item() -> [u8; 8] {
 }
 
 /// The words of `door`'s `RouteRec`: route, methods, flags, and the auth word (who may call is the
-/// door's `D_ROUTE_CALLER`; the word is 0 except where [`Door::ticket_mask`] states one).
+/// door's `D_ROUTE_CALLER`; the retired AUTH_* mask word is always 0: a holder route admits the
+/// credentials core issued for it by its class alone).
 fn route_words(door: Door) -> [u32; 4] {
-    [
-        door.route(),
-        door.methods(),
-        door.flags(),
-        door.ticket_mask(),
-    ]
+    [door.route(), door.methods(), door.flags(), 0]
 }
 
 /// The body of `door`'s `D_ROUTE_CALLER` item: a `RouteCallerRec` (route, class), no tail.
