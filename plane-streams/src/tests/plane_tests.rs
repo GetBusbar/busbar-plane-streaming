@@ -435,6 +435,7 @@ fn usage_is_stated_only_when_it_moved() {
     let first = Told {
         units,
         accepted: true,
+        fee_earned: false,
     };
     assert!(usage(&mut out, &mut told, first).is_ok());
     assert_eq!(stated(&out), 2, "the class that moved and the fee unit");
@@ -498,7 +499,10 @@ fn an_accepted_sideband_bills_no_second_session_fee_but_its_own_audio() {
     assert!(Streaming::live_usage(&mut plain, &mut out).is_ok());
     assert_eq!(
         usage_stated(&out),
-        vec![(PER_SESSION.to_owned(), 1)],
+        vec![
+            (PER_SESSION.to_owned(), 1),
+            (SESSION_FEE_MARKER.to_owned(), 1)
+        ],
         "an accepted session pays its one fee"
     );
 
@@ -704,4 +708,41 @@ fn core_ending_accepts_the_original_prefix_and_the_additive_drain_window() {
     assert_eq!(core_ending(&p::END_DRAINING.to_le_bytes()), None);
     record[..4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(core_ending(&record), None);
+}
+
+#[test]
+fn native_fee_eligibility_starts_on_acceptance_and_survives_later_transport_end() {
+    for door in [Door::Realtime, Door::Twilio, Door::Gemini] {
+        let mut live = accepted_live(door);
+        live.accepted = false;
+        live.committed = false;
+        let report = |live: &mut Live| {
+            let mut out = Reply::new();
+            Streaming::live_usage(live, &mut out).unwrap();
+            usage_stated(&out)
+        };
+        assert!(report(&mut live).is_empty());
+        live.refused_attempt = true;
+        assert!(report(&mut live).is_empty());
+        live.refused_attempt = false;
+        live.committed = true;
+        live.accepted = true;
+        assert_eq!(
+            report(&mut live),
+            [
+                (PER_SESSION.to_owned(), 1),
+                (SESSION_FEE_MARKER.to_owned(), 1)
+            ]
+        );
+        assert!(report(&mut live).is_empty());
+        live.ended = true;
+        live.told = Told::default();
+        assert_eq!(
+            report(&mut live),
+            [
+                (PER_SESSION.to_owned(), 1),
+                (SESSION_FEE_MARKER.to_owned(), 1)
+            ]
+        );
+    }
 }

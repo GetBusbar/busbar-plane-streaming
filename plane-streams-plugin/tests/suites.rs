@@ -1529,6 +1529,7 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
         let expected = |reported, floor| {
             let mut totals = BTreeMap::from([
                 (("session".to_owned(), p::SRC_REPORTED), 1),
+                (("per_session".to_owned(), p::SRC_REPORTED), 1),
                 (("tool_calls".to_owned(), p::SRC_REPORTED), 1),
             ]);
             for (source, amount) in [(p::SRC_REPORTED, reported), (p::SRC_FLOOR, floor)] {

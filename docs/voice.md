@@ -163,7 +163,11 @@ Like every plane section, `streams:` accepts the reserved core-owned keys `hooks
 
 Its billable classes are `audio_tokens_in`, `audio_tokens_out`, `text_tokens_in`, `text_tokens_out`,
 `audio_seconds_in`, `tool_calls`, `image_tokens_in`, `video_tokens_in` and a per-session count
-(`session`).
+(`session`). A successful native OpenAI, Gemini or Twilio upstream socket also reports the
+reserved `per_session` fee marker at one. Core settles the configured `fees.per_session`
+from this cumulative marker. Repeated checkpoints keep the value at one. A mirrored sideband
+incurs no additional marker. The pinned SDP transport supplies no positive acknowledgement
+of remote answer application, so SDP reports only its ordinary accepted-session count.
 
 ### SDP media and host support
 
