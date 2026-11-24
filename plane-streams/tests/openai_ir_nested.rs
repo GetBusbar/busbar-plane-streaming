@@ -295,3 +295,19 @@ fn item_edits_refuse_colliding_extension_names_atomically() {
         assert_eq!(&out[..], b"prefix");
     }
 }
+
+#[test]
+fn extension_groups_follow_their_part_after_reordering() {
+    let value = json!({"type":"response.output_item.done","item":{"type":"message",
+      "content":[{"type":"output_text","text":"a","extra":1},{"type":"output_text","text":"b","extra":2}]}});
+    let bytes = serde_json::to_vec(&value).unwrap();
+    let arena = Bump::new();
+    let mut event = openai::read::down(&bytes, &arena, format()).unwrap();
+    event.origin.bytes = &[];
+    let reversed = arena.alloc_slice_copy(event.unmodeled);
+    reversed.reverse();
+    event.unmodeled = reversed;
+    let mut output = BytesMut::new();
+    openai::write::down(&event, &mut output).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), value);
+}

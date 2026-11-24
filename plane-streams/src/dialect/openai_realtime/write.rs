@@ -114,6 +114,16 @@ impl Object<'_> {
             object.field("type", "message")?;
             object.key("content")?;
             object.out.extend_from_slice(b"[");
+            // Callers may supply extensions in any order. Group each part's wire
+            // members once and preserve the order supplied within that part.
+            let mut by_part = foldhash::HashMap::<usize, Vec<RawMember<'_>>>::default();
+            for member in extensions {
+                if let [PathPart::Member("item"), PathPart::Member("content"), PathPart::Index(index)] =
+                    member.path
+                {
+                    by_part.entry(*index).or_default().push(*member);
+                }
+            }
             for (index, part) in item.parts.iter().enumerate() {
                 if index != 0 {
                     object.out.extend_from_slice(b",");
@@ -135,7 +145,7 @@ impl Object<'_> {
                 };
                 content.field(key, text)?;
                 content.extensions(
-                    extensions,
+                    by_part.get(&index).map_or(&[], Vec::as_slice),
                     &[
                         PathPart::Member("item"),
                         PathPart::Member("content"),
