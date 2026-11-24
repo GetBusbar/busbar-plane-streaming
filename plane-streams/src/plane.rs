@@ -296,9 +296,8 @@ struct Call {
     provider_call: Option<String>,
     /// The provider's answer description, as it arrives.
     remote: Vec<u8>,
-    /// The browser's data channel stream, and the provider's, as first seen.
+    /// The first usable mirrored browser channel, for a final control notice.
     client_stream: Option<u64>,
-    far_stream: Option<u64>,
     ended: bool,
     /// The usage core was last told, including whether the browser has its SDP answer.
     told: Told,
@@ -1371,7 +1370,6 @@ impl Streaming {
                 provider_call: None,
                 remote: Vec::new(),
                 client_stream: None,
-                far_stream: None,
                 ended: false,
                 told: Told::default(),
             })),
@@ -1695,10 +1693,9 @@ impl Streaming {
                             return Ok(());
                         };
                         call.client_stream.get_or_insert(stream);
-                        let far = call.far_stream.unwrap_or(stream);
                         let mut writer = PieceWriter::new(
                             out,
-                            |o, f| on_exchange(o, RTC_EXCHANGE, far, f),
+                            |o, f| on_exchange(o, RTC_EXCHANGE, stream, f),
                             |o, f| on_exchange(o, CLIENT_EXCHANGE, stream, f),
                         );
                         let ended =
@@ -1724,12 +1721,14 @@ impl Streaming {
                         else {
                             return Ok(());
                         };
-                        call.far_stream.get_or_insert(stream);
-                        let near = call.client_stream.unwrap_or(stream);
                         let mut writer = PieceWriter::new(
                             out,
                             |o, f| on_exchange(o, RTC_EXCHANGE, stream, f),
-                            |o, f| on_exchange(o, CLIENT_EXCHANGE, near, f),
+                            |o, f| {
+                                on_exchange(o, CLIENT_EXCHANGE, stream, f)?;
+                                call.client_stream.get_or_insert(stream);
+                                Ok(())
+                            },
                         );
                         let ended = each!(&mut call.unit, |u| u
                             .far_end_piece_into(&frame, &mut writer));
@@ -2171,7 +2170,6 @@ impl Plane for Streaming {
                 }
                 // A member can fail partway through placement before the browser sees any reply.
                 call.messages.replace_provider();
-                call.far_stream = None;
                 call.remote.clear();
                 call.status = 0;
                 call.provider_call = None;
