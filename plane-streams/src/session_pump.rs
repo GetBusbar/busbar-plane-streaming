@@ -331,7 +331,7 @@ where
             .as_ref()
             .and_then(|c| c.input_audio_format);
         if !plain {
-            let Ok(named) = self.codec.uplink_format(frame) else {
+            let Ok(named) = self.codec.uplink_format_in(frame, &read) else {
                 self.dropped("it names an uplink audio format the plane cannot meter");
                 return None;
             };
@@ -351,7 +351,7 @@ where
                 }
                 _ => {}
             }
-            if self.locked_config.is_some() && self.codec.authors_instructions(frame) {
+            if self.locked_config.is_some() && self.codec.authors_instructions_in(frame, &read) {
                 self.dropped("it authors an instruction the locked session holds");
                 return None;
             }
@@ -365,6 +365,12 @@ where
             let mut unread = false;
             let [first, second] = &mut self.spliced;
             for rule in self.configure.iter().chain(self.response.iter()) {
+                // A rule edits only the inside of its named top-level object. Other
+                // rules therefore cannot introduce its key. A present key, including
+                // a duplicate, still goes through the ordinary raw splice.
+                if matches!(read, Lite::Obj(_)) && read.get(rule.at).is_none() {
+                    continue;
+                }
                 let (from, into): (&[u8], &mut Vec<u8>) = match last {
                     None => (frame, &mut *first),
                     Some(0) => (&first[..], &mut *second),
