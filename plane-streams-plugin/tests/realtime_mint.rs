@@ -526,3 +526,84 @@ fn granted_mint_validates_the_requested_session_before_forwarding() {
     assert_eq!(output.issues, 0);
     port.end(session, &mut |_| {}).expect("end");
 }
+
+#[test]
+fn malformed_success_marks_the_member_failed_without_minting_again() {
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).unwrap();
+    let port = harness.open_plane("realtime", SETTINGS).unwrap();
+    for complete in [true, false] {
+        let mut session = port
+            .request(&request(Door::Mint, &[]), b"{}", &mut |_| {})
+            .unwrap();
+        port.piece(
+            &mut session,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            entitled(1).as_bytes(),
+            &mut |_| {},
+        )
+        .unwrap();
+        port.upstream(&mut session, &target(), &mut |_| {}).unwrap();
+        let mut head = Reply::new();
+        head.put_pod(gt::H_STATUS, &U32Rec { value: 200, _r: 0 })
+            .unwrap();
+        port.piece(
+            &mut session,
+            p::FROM_UPSTREAM,
+            0,
+            p::P_HEAD,
+            head.as_bytes(),
+            &mut |_| {},
+        )
+        .unwrap();
+        if complete {
+            let mut failed = 0;
+            port.piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_BODY | p::P_END,
+                b"{}",
+                &mut |out| {
+                    assert!(matches!(
+                        out,
+                        PlaneOut::Attempt {
+                            verdict: p::ATT_RETRY,
+                            class: p::FC_PROTOCOL,
+                            ..
+                        }
+                    ));
+                    failed += 1;
+                },
+            )
+            .unwrap();
+            assert_eq!(failed, 1);
+        }
+        let mut declined = 0;
+        port.upstream(&mut session, &target(), &mut |out| {
+            assert!(matches!(
+                out,
+                PlaneOut::Attempt {
+                    verdict: p::ATT_DECLINE,
+                    ..
+                }
+            ));
+            declined += 1;
+        })
+        .unwrap();
+        assert_eq!(declined, 1);
+        let mut answer = Output::default();
+        port.piece(
+            &mut session,
+            p::FROM_CORE,
+            0,
+            p::P_EXHAUSTED,
+            &[],
+            &mut |out| answer.take(out),
+        )
+        .unwrap();
+        assert_eq!(answer.status, Some(502));
+        assert_eq!(answer.issues, 0);
+    }
+}

@@ -366,7 +366,12 @@ impl ProviderMint {
         if bytes.trim_ascii_start().first() != Some(&b'{') {
             return Err(INVALID_MINT);
         }
-        let minted: Self = serde_json::from_slice(bytes).map_err(|_| INVALID_MINT)?;
+        let mut minted: Self = serde_json::from_slice(bytes).map_err(|_| INVALID_MINT)?;
+        // Older provider wrappers identify their session only by its object.
+        // Our GA response also requires the corresponding type discriminator.
+        if !minted.session.contains_key("type") {
+            minted.session.insert("type".into(), "realtime".into());
+        }
         if !valid_secret(&minted.value)
             || minted.expires_at <= now_s
             || !minted
