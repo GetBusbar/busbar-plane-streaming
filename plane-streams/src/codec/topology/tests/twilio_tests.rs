@@ -292,6 +292,19 @@ fn live_stream_identity_uses_a_byte_budget() {
     assert!(!over.started());
 }
 
+#[test]
+fn ordinary_carrier_audio_after_large_frame_releases_peak_capacity() {
+    use super::{TwilioBridge, MAX_RETAINED_FRAME_BYTES};
+    let mut bridge = TwilioBridge::default();
+    bridge.read_caller(&start_of("MZ1", "audio/x-mulaw", 8000));
+    let audio = "AQID".repeat(MAX_RETAINED_FRAME_BYTES / 4 + 1);
+    let event = frame(serde_json::json!({"type":"response.output_audio.delta", "delta":audio}));
+    let wire = bridge.to_caller(&event).unwrap();
+    let delivered: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(delivered["media"]["payload"], audio);
+    assert!(bridge.out.capacity() <= MAX_RETAINED_FRAME_BYTES);
+}
+
 /// A second start frame cannot rebind the call's stream.
 #[test]
 fn a_second_start_does_not_rebind_the_calls_stream() {
