@@ -238,6 +238,10 @@ impl SessionConfig {
         } else if self.output_audio_format.is_some() {
             return Err("streams.session.output_audio_format cannot be locked for native Gemini Live output; omit it");
         }
+        if matches!(self.max_output_tokens, Some(MaxOutputTokens::Limit(n)) if i32::try_from(n).is_err())
+        {
+            return Err("streams.session.max_output_tokens must fit int32 for Gemini Live");
+        }
         if let Some(Some(IrVad::ServerVad {
             prefix_padding_ms,
             silence_duration_ms,
@@ -526,10 +530,11 @@ pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> serde_json::Valu
         gc.insert("responseModalities".into(), Value::Array(mods));
     }
     if let Some(voice) = &cfg.voice {
-        gc.insert(
-            "speechConfig".into(),
-            json!({ "voiceConfig": { "prebuiltVoiceConfig": { "voiceName": voice.as_str() } } }),
-        );
+        let config = match voice {
+            Voice::Name(name) => json!({"prebuiltVoiceConfig": {"voiceName": name}}),
+            Voice::Custom { id } => json!({"voice": id}),
+        };
+        gc.insert("speechConfig".into(), json!({"voiceConfig": config}));
     }
     if let Some(MaxOutputTokens::Limit(n)) = cfg.max_output_tokens {
         gc.insert("maxOutputTokens".into(), json!(n));
@@ -648,7 +653,7 @@ const TRANSCRIPTION_PATH: &[&str] = &["audio", "input", "transcription"];
 const LEGACY_TRANSCRIPTION: &str = "input_audio_transcription";
 /// The members the lock writes whole. A partial merge can mix VAD variants or preserve
 /// undeclared properties on a custom voice or opaque tool choice.
-const WHOLE: &[&str] = &["turn_detection", "voice", "tool_choice"];
+const WHOLE: &[&str] = &["turn_detection", "voice", "tool_choice", "voiceConfig"];
 /// Gemini Live: the `setup` members the caller cannot author.
 const LIVE_CUT: &[&str] = &["systemInstruction", "tools", "inputAudioTranscription"];
 
@@ -966,7 +971,11 @@ pub(crate) fn gemini_configure_rule(locked: &SessionConfig) -> Rule {
     RuleSpec {
         at: "setup",
         cut: LIVE_CUT.to_vec(),
-        cut_under: Vec::new(),
+        cut_under: if locked.voice.is_some() {
+            vec![&[GENERATION_CONFIG, "speechConfig", "multiSpeakerVoiceConfig"]]
+        } else {
+            Vec::new()
+        },
         set,
         proto_names: true,
         caps: output_ceiling(locked)

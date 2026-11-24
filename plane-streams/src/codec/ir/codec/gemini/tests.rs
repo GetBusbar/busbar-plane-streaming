@@ -989,3 +989,18 @@ fn malformed_tool_entries_never_add_a_tool_call_fee() {
         }
     }
 }
+
+#[test]
+fn quoted_gemini_counts_keep_provider_attribution() {
+    for text in ["12", "1.2e1"] {
+        let frame = json!({"usageMetadata":{"responseTokensDetails":[{"modality":"AUDIO","tokenCount":text}]}}).to_string();
+        let facts = GeminiLiveCodec.meter_down(frame.as_bytes());
+        let mut projected = Vec::new();
+        projection::meter(frame.as_bytes(), &mut projected);
+        assert!(matches!(facts.as_slice(), [Metered::Usage(u)] if u.audio_out == 12 && !u.floor));
+        assert_eq!(facts, projected);
+    }
+    for text in ["2147483648", "-2", "1.1", "twelve"] {
+        assert!(usage_of(json!({"responseTokenCount":text})).floor);
+    }
+}
