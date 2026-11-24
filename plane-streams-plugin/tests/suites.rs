@@ -103,6 +103,48 @@ fn output_gated_sdp_is_refused_before_media_or_upstream_intents() {
     suites::plane(&PLUGIN, SETTINGS, FakeNeeds::new(), &[call]);
 }
 
+/// Complete the named member check and verify that only now does the plane accept the offer.
+macro_rules! approve_sdp {
+    ($port:expr, $session:expr) => {{
+        use busbar_plugin_abi::{
+            plane as wire,
+            records::{Reply, Writer},
+        };
+        let mut granted = Reply::new();
+        granted
+            .put_pod(
+                wire::tag::ENTITLE_ANS,
+                &wire::EntitleAns {
+                    check: 1,
+                    granted: 1,
+                },
+            )
+            .unwrap();
+        let mut accepts = 0;
+        $port
+            .piece(
+                &mut $session,
+                wire::FROM_CORE,
+                0,
+                wire::P_ENTITLE,
+                granted.as_bytes(),
+                &mut |out| match out {
+                    busbar_plugin_test::PlaneOut::Rendezvous {
+                        flags: wire::RV_ACCEPT,
+                        description,
+                        ..
+                    } => {
+                        assert_eq!(description, "v=0\r\n");
+                        accepts += 1;
+                    }
+                    _ => panic!("expected the browser rendezvous"),
+                },
+            )
+            .unwrap();
+        assert_eq!(accepts, 1);
+    }};
+}
+
 /// Older flags alone must keep the existing SDP rendezvous path available.
 #[test]
 fn sdp_without_an_output_gate_still_opens_media() {
@@ -113,17 +155,80 @@ fn sdp_without_an_output_gate_still_opens_media() {
     for flags in [0, 1, 2, 4, 7] {
         let mut call = case(Door::Sdp, "/v1/realtime/calls", &[], 200);
         call.req.flags = flags;
-        let mut rendezvous = 0;
-        let session = port
-            .request(&call.req, b"v=0\r\n", &mut |out| {
-                if let busbar_plugin_test::PlaneOut::Rendezvous { .. } = out {
-                    rendezvous += 1;
-                }
+        let mut grants = 0;
+        let mut session = port
+            .request(&call.req, b"v=0\r\n", &mut |out| match out {
+                busbar_plugin_test::PlaneOut::Entitle {
+                    check: 1,
+                    grant: "streams:realtime",
+                } => grants += 1,
+                _ => panic!("expected only the member grant check"),
             })
-            .expect("an ungated call still opens");
-        assert_eq!(rendezvous, 1);
+            .expect("an ungated call asks for its member");
+        assert_eq!(grants, 1);
+        approve_sdp!(port, session);
         drop(session);
     }
+}
+
+#[test]
+fn pending_and_denied_member_checks_use_no_call_capacity() {
+    use busbar_plane_streams::calls::MAX_CALLS_PER_SUBJECT;
+    use busbar_plugin_abi::{
+        fail::refused,
+        plane as p,
+        records::{Reply, Writer},
+    };
+    use busbar_plugin_test::PortError;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).unwrap();
+    let port = harness.open_plane("named-grant", SETTINGS).unwrap();
+    let input = case(Door::Sdp, "/v1/realtime/calls", &[], 201);
+    let mut pending = Vec::new();
+    for _ in 0..=MAX_CALLS_PER_SUBJECT {
+        pending.push(
+            port.request(&input.req, b"v=0\r\n", &mut |out| {
+                assert!(matches!(
+                    out,
+                    busbar_plugin_test::PlaneOut::Entitle {
+                        grant: "streams:realtime",
+                        ..
+                    }
+                ));
+            })
+            .unwrap(),
+        );
+    }
+    let mut approved = pending.pop().unwrap();
+    approve_sdp!(port, approved);
+    for mut denied in pending {
+        let mut answer = Reply::new();
+        answer
+            .put_pod(
+                p::tag::ENTITLE_ANS,
+                &p::EntitleAns {
+                    check: 1,
+                    granted: 0,
+                },
+            )
+            .unwrap();
+        let result = port.piece(
+            &mut denied,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            answer.as_bytes(),
+            &mut |_| panic!("denied session emitted an intent"),
+        );
+        assert!(matches!(
+            result,
+            Err(PortError::Refused {
+                code: refused::R_DENIED,
+                ..
+            })
+        ));
+    }
+    port.end(approved, &mut |_| {}).unwrap();
 }
 
 const INVALID_OPENAI_VAD_SETTINGS: &[u8] = br#"{"models":{"realtime":{"provider":"rt"}},"session":{
@@ -454,6 +559,7 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
         let mut session = plane
             .request(&input.req, b"v=0\r\n", &mut |_| {})
             .expect("open call");
+        approve_sdp!(plane, session);
         let mut early_outputs = 0;
         plane
             .piece(&mut session, p::FROM_CORE, 0, p::P_TIMER, &[], &mut |_| {
@@ -1099,6 +1205,7 @@ fn rejected_initial_media_offer_keeps_the_host_status() {
     let plane = harness.open_plane("sdp-refused", SETTINGS).unwrap();
     let input = case(Door::Sdp, "/v1/realtime/calls", &[], 400);
     let mut session = plane.request(&input.req, b"v=0\r\n", &mut |_| {}).unwrap();
+    approve_sdp!(plane, session);
     let mut refusal = Reply::new();
     refusal
         .put_pod_tail(
@@ -1162,6 +1269,7 @@ fn exhausted_socket_and_sdp_walks_return_the_dialect_quota_status() {
             .request(&input.req, b"v=0\r\n", &mut |_| {})
             .expect("request");
         if door == Door::Sdp {
+            approve_sdp!(plane, session);
             plane
                 .piece(
                     &mut session,
@@ -1217,6 +1325,9 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         let mut session = plane
             .request(&input.req, b"v=0\r\n", &mut |_| {})
             .expect("session");
+        if door == Door::Sdp {
+            approve_sdp!(plane, session);
+        }
         // 375 ms per frame in each door's wire format. Two open-turn frames bill one
         // second, then one more frame crosses the next billing boundary.
         let audio = match door {
