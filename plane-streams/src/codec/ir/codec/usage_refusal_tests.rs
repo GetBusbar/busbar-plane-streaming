@@ -32,6 +32,18 @@ fn openai_realtime_bills_the_floor_for_a_stringified_count() {
 }
 
 #[test]
+fn openai_realtime_bills_the_floor_for_malformed_detail_objects() {
+    for key in ["input_token_details", "output_token_details"] {
+        for invalid in [json!([]), json!(false), json!(3), json!("unknown")] {
+            let mut usage = json!({"input_tokens": 12});
+            usage[key] = invalid;
+            let src = json!({"type": "response.done", "response": {"usage": usage}});
+            assert!(floored(&OpenAiRealtimeCodec.meter_down(&wire(&src)), &src));
+        }
+    }
+}
+
+#[test]
 fn openai_realtime_absent_counts_still_read_as_zero() {
     let src = json!({"type": "response.done", "response": {"usage": {"output_tokens": 9}}});
     let ir = OpenAiRealtimeCodec.meter_down(&wire(&src));

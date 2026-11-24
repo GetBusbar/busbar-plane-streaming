@@ -71,6 +71,129 @@ fn line<'a>(name: &'a str, value: &'a str) -> Pair<'a> {
     }
 }
 
+#[test]
+fn a_placed_sdp_call_schedules_and_handles_the_configured_deadline_once() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::PlaneOut;
+
+    const SETTINGS_WITH_DEADLINE: &[u8] =
+        br#"{"public_url":"https://gw.example","models":{"realtime":{"provider":"rt"}},
+        "session":{"model":"realtime"},"session_max_secs":3}"#;
+    const CLIENT_EXCHANGE: u32 = 1;
+    const PROVIDER_HTTP_EXCHANGE: u32 = 1;
+
+    for stream in [None, Some(7u64)] {
+        let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+        let plane = harness
+            .open_plane("sdp-deadline", SETTINGS_WITH_DEADLINE)
+            .expect("open streaming");
+        let input = case(Door::Sdp, "/v1/realtime/calls", &[], 201);
+        let mut session = plane
+            .request(&input.req, b"v=0\r\n", &mut |_| {})
+            .expect("open call");
+        let mut early_outputs = 0;
+        plane
+            .piece(&mut session, p::FROM_CORE, 0, p::P_TIMER, &[], &mut |_| {
+                early_outputs += 1
+            })
+            .expect("timer before placement");
+        assert_eq!(early_outputs, 0);
+
+        let mut head = Reply::new();
+        head.put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
+            .expect("status");
+        let mut wakes = Vec::new();
+        let mut replies = Vec::new();
+        let mut fees = Vec::new();
+        for flags in [p::P_HEAD | p::P_END, p::P_END] {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_UPSTREAM,
+                    PROVIDER_HTTP_EXCHANGE,
+                    flags,
+                    head.as_bytes(),
+                    &mut |out| match out {
+                        PlaneOut::WakeAt(at) => wakes.push(at),
+                        PlaneOut::Respond { status } => replies.push(status),
+                        PlaneOut::Usage {
+                            class: "session",
+                            amount,
+                            ..
+                        } => fees.push(amount),
+                        _ => {}
+                    },
+                )
+                .expect("place call");
+        }
+        assert_eq!(replies, [201]);
+        assert_eq!(fees, [1]);
+        assert_eq!(wakes.len(), 1);
+        assert!(wakes[0] >= 3_000_000_000);
+
+        if let Some(stream) = stream {
+            let frame = [
+                stream.to_le_bytes().as_slice(),
+                br#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#,
+            ]
+            .concat();
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CLIENT,
+                    CLIENT_EXCHANGE,
+                    p::P_TEXT,
+                    &frame,
+                    &mut |_| {},
+                )
+                .expect("browser data channel");
+        }
+        let mut controls = Vec::new();
+        let mut finishes = 0;
+        for _ in 0..2 {
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CORE,
+                    0,
+                    p::P_TIMER,
+                    &[],
+                    &mut |out| match out {
+                        PlaneOut::ExMsg {
+                            exchange,
+                            stream,
+                            bytes,
+                            ..
+                        } => {
+                            let control: serde_json::Value =
+                                serde_json::from_slice(bytes).expect("control frame");
+                            controls.push((exchange, stream, control));
+                        }
+                        PlaneOut::Finish => finishes += 1,
+                        PlaneOut::Respond { .. } | PlaneOut::End => {
+                            panic!("call expiry follows the completed HTTP response");
+                        }
+                        _ => {}
+                    },
+                )
+                .expect("deadline");
+        }
+        assert_eq!(finishes, 1);
+        assert_eq!(controls.len(), usize::from(stream.is_some()));
+        if let Some(stream) = stream {
+            let (exchange, channel, control) = &controls[0];
+            assert_eq!((*exchange, *channel), (CLIENT_EXCHANGE, stream));
+            assert_eq!(control["error"]["code"], "session_expired");
+            assert!(control["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("3 s"));
+        }
+        plane.end(session, &mut |_| {}).expect("release session");
+    }
+}
+
 /// The doors the plane declares answer as they did: the three socket doors that need no brokered call
 /// go on to a member and commit their upgrade (101) as it accepts, the telephony door among them with
 /// its signature line present; a sideband for a call no offer placed is refused, and a request for a
@@ -246,4 +369,111 @@ fn a_canonical_bag_converts_nothing() {
             core_cfg: &[],
         },
     );
+}
+
+/// A same-owner sideband inherits the accepted call's route and ticket policy.
+#[test]
+fn a_sideband_inherits_its_accepted_calls_route_and_policy() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admitted image");
+    let port = harness
+        .open_plane("streams", SETTINGS)
+        .expect("opened plane");
+    let mut offer = case(Door::Sdp, "/v1/realtime/calls", &[], 201);
+    offer.req.ticket_record =
+        br#"{"model":"ticket-route","instructions":"Keep the accepted policy"}"#;
+    let mut call = port
+        .request(&offer.req, b"browser offer", &mut |_| {})
+        .expect("owned offer");
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        1,
+        p::P_RENDEZVOUS,
+        b"browser answer",
+        &mut |_| {},
+    )
+    .expect("answer");
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        dialect: "",
+        model: "wire-model",
+        base_path: "/voice",
+        upstream: "voice-primary",
+        provider: "rt",
+        params: &[],
+        admission: &[],
+    };
+    port.upstream(&mut call, &target, &mut |_| {})
+        .expect("selected call target");
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        0,
+        p::P_RENDEZVOUS,
+        b"provider offer",
+        &mut |_| {},
+    )
+    .expect("provider offer");
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
+        .expect("status");
+    head.put_pair(gt::PAIR, "location", b"/v1/realtime/calls/rtc_provider")
+        .expect("location");
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        1,
+        p::P_HEAD,
+        head.as_bytes(),
+        &mut |_| {},
+    )
+    .expect("provider head");
+    let mut location = String::new();
+    port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, b"", &mut |out| {
+        if let PlaneOut::Header(name, value) = out {
+            if name == "location" {
+                location = String::from_utf8(value.to_vec()).expect("call location");
+            }
+        }
+    })
+    .expect("accepted call");
+    let id = location.rsplit('/').next().expect("call id");
+    let path = format!("/v1/realtime/sideband/{id}");
+    let sideband = case(Door::Sideband, &path, &[], 101);
+    let mut route = String::new();
+    let mut attached = port
+        .request(&sideband.req, b"", &mut |out| {
+            if let PlaneOut::Want(key, value) = out {
+                if key == p::W_MODEL {
+                    route = format!("{value:?}");
+                }
+            }
+        })
+        .expect("same-owner sideband");
+    assert!(
+        route.contains("ticket-route"),
+        "saved catalog member: {route}"
+    );
+    port.upstream(&mut attached, &target, &mut |_| {})
+        .expect("original target");
+    let mut updates = Vec::new();
+    port.piece(
+        &mut attached,
+        p::FROM_CLIENT,
+        0,
+        p::P_TEXT,
+        br#"{"type":"session.update","session":{"instructions":"A normal later update"}}"#,
+        &mut |out| {
+            if let PlaneOut::UpMsg { bytes, .. } = out {
+                updates.extend_from_slice(bytes);
+            }
+        },
+    )
+    .expect("session update");
+    assert!(String::from_utf8_lossy(&updates).contains("Keep the accepted policy"));
 }

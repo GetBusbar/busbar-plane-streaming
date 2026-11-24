@@ -840,7 +840,20 @@ impl Streaming {
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
         let random = h.random::<16>().map_err(|_| internal())?;
         let id = reply::call_id(&random);
-        if !lock(&self.calls).record(&id, subject, Self::now_ms(h)) {
+        self.reserved_call(id, subject, Self::now_ms(h), locked, offer, out)
+    }
+
+    /// Open a reserved call from the host-resolved request values.
+    fn reserved_call(
+        &self,
+        id: String,
+        subject: &str,
+        now_ms: u64,
+        locked: SessionConfig,
+        offer: &str,
+        out: &mut impl Writer,
+    ) -> Result<Session, Fail> {
+        if !lock(&self.calls).record(&id, subject, now_ms) {
             return Err(Fail::refused_because(
                 refused::R_RATE_LIMITED,
                 reply::CALLS_FULL_TEXT,

@@ -282,3 +282,21 @@ fn the_dropped_facts_of_the_translated_pair_name_a_documentation_line_and_an_aud
         "the one bill every served pair must settle"
     );
 }
+
+#[test]
+fn openai_script_opens_every_tool_call_it_expects_to_meter() {
+    let text = read(&xdialect().join("cases").join("session.json"));
+    let case: serde_json::Value = serde_json::from_str(&text).expect("session.json is JSON");
+    let steps = case["upstream"]["openai_realtime"]["whole"]["session"]
+        .as_array()
+        .expect("OpenAI provider script");
+    let opens = steps
+        .iter()
+        .filter(|step| {
+            let event = &step["send"];
+            event["type"] == "response.output_item.added"
+                && event["item"]["type"] == "function_call"
+        })
+        .count();
+    assert_eq!(Some(opens as u64), case["units"]["tool_calls"].as_u64());
+}

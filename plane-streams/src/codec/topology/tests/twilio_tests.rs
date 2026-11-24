@@ -373,3 +373,54 @@ fn the_written_envelopes_are_the_templates_bytes() {
         );
     }
 }
+
+/// Provider errors are operator-visible without copying their contents or interrupting media.
+#[test]
+fn provider_errors_are_said_once_and_media_continues() {
+    use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = std::sync::Arc::clone(&output);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || Log(std::sync::Arc::clone(&writer)))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        let mut bridge = TwilioBridge::default();
+        // Even errors before the carrier start need an operator diagnostic.
+        let error = br#"{"type":"error","error":{"code":"private-code","message":"private-message","event_id":"private-id"}}"#;
+        for _ in 0..3 {
+            assert!(bridge.to_caller(error).is_none());
+        }
+        assert_eq!(
+            bridge.from_caller(&start_of("MZ1", "audio/x-mulaw", 8000)),
+            CallerStep::Nothing
+        );
+        assert!(matches!(
+            bridge.from_caller(&media_of("MZ1")),
+            CallerStep::Append { .. }
+        ));
+        assert!(bridge
+            .to_caller(br#"{"type":"response.output_audio.delta","delta":"/w=="}"#)
+            .is_some());
+    });
+    let lines = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    assert_eq!(lines.lines().count(), 1, "{lines}");
+    assert!(lines.contains("provider error"), "{lines}");
+    assert!(
+        !lines.contains("private-"),
+        "provider contents must not reach logs: {lines}"
+    );
+    assert!(lines.len() < 512, "{lines}");
+}

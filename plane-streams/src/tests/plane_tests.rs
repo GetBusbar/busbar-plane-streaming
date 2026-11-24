@@ -467,3 +467,52 @@ fn the_call_form_carries_the_locked_session_up_to_the_description() {
         "{form}"
     );
 }
+
+/// An offer owns capacity only if its initial rendezvous can be written; a successful
+/// session retains that capacity until the session is dropped.
+#[test]
+fn the_initial_rendezvous_and_session_share_the_call_reservations_lifetime() {
+    let streaming = Streaming {
+        cfg: StreamsCfg::default(),
+        calls: std::sync::Arc::new(Mutex::new(Calls::default())),
+        canonical: None,
+        media: None,
+    };
+    let mut bytes = [];
+    let mut full = busbar_plugin_abi::records::Fixed::new(&mut bytes);
+    assert!(streaming
+        .reserved_call(
+            "rtc_failed".to_owned(),
+            "alice",
+            0,
+            SessionConfig::default(),
+            "offer",
+            &mut full
+        )
+        .is_err());
+    assert!(lock(&streaming.calls).is_empty());
+
+    let mut out = Reply::new();
+    let session = streaming
+        .reserved_call(
+            "rtc_ok".to_owned(),
+            "alice",
+            0,
+            SessionConfig::default(),
+            "offer",
+            &mut out,
+        )
+        .expect("the rendezvous fits");
+    assert!(lock(&streaming.calls).holds("rtc_ok"));
+    let record = Records::new(out.as_bytes())
+        .next()
+        .expect("one intent")
+        .expect("record");
+    assert_eq!(record.tag, t::RENDEZVOUS);
+    let (head, offer) = record.pod_tail::<p::RendezvousRec>().expect("rendezvous");
+    assert_eq!(head.exchange, CLIENT_EXCHANGE);
+    assert_eq!(head.flags, p::RV_ACCEPT);
+    assert_eq!(offer, b"offer");
+    drop(session);
+    assert!(lock(&streaming.calls).is_empty());
+}
