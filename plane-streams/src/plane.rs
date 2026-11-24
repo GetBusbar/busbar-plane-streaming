@@ -1047,16 +1047,7 @@ fn ask_issue(
         );
     }
     let record = match reply::ticket_record(locked, entry, minted, target) {
-        Ok(record) if u64::try_from(record.len()).is_ok_and(|len| len <= p::MAX_ISSUED_RECORD) => {
-            record
-        }
-        Ok(_) => {
-            return respond_json(
-                out,
-                reply::MINT_FAILED_STATUS,
-                &reply::mint_failed(reply::RECORD_TOO_LARGE_TEXT),
-            );
-        }
+        Ok(record) => record,
         Err(reason) => {
             return respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(&reason));
         }
