@@ -58,9 +58,9 @@ impl TurnCounters {
         self.audio_ticks_rem = total % TICKS_PER_MS;
     }
 
-    /// Count one tool call the upstream opened.
-    pub fn open_tool_call(&mut self) {
-        self.tool_calls = self.tool_calls.saturating_add(1);
+    /// Count the tool calls the upstream opened in this frame.
+    pub fn open_tool_calls(&mut self, count: u64) {
+        self.tool_calls = self.tool_calls.saturating_add(count);
     }
 
     /// Whether nothing has been counted since the turn opened.

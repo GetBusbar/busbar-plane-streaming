@@ -39,8 +39,8 @@ pub enum Metered {
     Usage(IrDuplexUsage),
     /// The far end ended its turn: the turn closes with its last usage report.
     TurnEnd,
-    /// The far end opened a tool call.
-    ToolOpen,
+    /// The number of tool calls opened by this frame.
+    ToolOpens(u64),
 }
 
 /// The most characters of an unreadable value a log line repeats.
@@ -207,7 +207,7 @@ impl DuplexReader for OpenAiRealtimeCodec {
                 if v.get("item").map_or("", |item| item.str_at("type"))
                     == openai_wire::ITEM_FN_CALL =>
             {
-                out.push(Metered::ToolOpen);
+                out.push(Metered::ToolOpens(1));
             }
 
             openai_wire::RESPONSE_DONE => {
