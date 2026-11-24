@@ -1235,6 +1235,13 @@ impl Open for Streaming {
                 }
             }
         }
+        // The doors whose units issue a credential (the mint door's ticket): stated, so core judges the caller
+        // and reserves the ticket-quota place before money and before the provider is dialled.
+        for door in Door::ALL {
+            if door.issues() {
+                p::route_issues(d, door.route());
+            }
+        }
         for dialect in DIALECTS {
             d.item_text(t::D_PROVIDER_PROTOCOL, dialect);
         }
