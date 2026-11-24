@@ -616,3 +616,15 @@ fn exact_integral_sample_rate_spellings_select_the_same_native_format() {
         );
     }
 }
+
+#[test]
+fn gemini_splice_preserves_unknown_names_that_resemble_a_governed_field() {
+    let locked = crate::codec::ir::config::SessionConfig::default();
+    let rule = crate::codec::ir::codec::gemini::GeminiLiveCodec.configure_rule(&locked);
+    let frame =
+        br#"{"setup":{"input_audio_transcription":{},"input__audio_transcription":{"future":1}}}"#;
+    let bytes = splice(frame, &rule).unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(value["setup"].get("input_audio_transcription").is_none());
+    assert_eq!(value["setup"]["input__audio_transcription"]["future"], 1);
+}

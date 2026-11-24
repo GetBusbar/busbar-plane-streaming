@@ -36,9 +36,9 @@ pub struct Outbound {
     pub downlink: Vec<WireEvent>,
 }
 
-/// Where a closed turn goes: its usage and its counters.
+/// Receives settled counter increments and provider usage adjustments.
 pub trait TurnSink {
-    /// One turn closed.
+    /// Apply these counters and any reported usage. A late report can arrive after its turn.
     fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters);
 }
 

@@ -14,7 +14,8 @@
 //!
 //! ## What this crate is not
 //!
-//! It holds no governance, no breaker, no hook seat, no price and no credential. The plane reports
+//! Core owns governance, breaker state, hook execution and pricing. The plane transiently holds
+//! provider credentials during mint and redeemed-call placement. It reports
 //! facts, usage and intents; core decides. It opens no socket, reads no file, and reads no clock
 //! other than the one the host hands it.
 //!

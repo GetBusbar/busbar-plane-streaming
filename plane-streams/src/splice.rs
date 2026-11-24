@@ -259,7 +259,7 @@ impl LockedKeys for OpenAiRealtimeCodec {
             )
         };
         match code {
-            "session_expired" => write_event(format_args!(
+            crate::session_pump::SESSION_CEILING_REASON => write_event(format_args!(
                 "the session reached its configured ceiling of {ceiling_secs} s (streams.session_max_secs)"
             )),
             _ => write_event(format_args!("the session ends: {code}")),
@@ -499,8 +499,8 @@ impl LockedKeys for GeminiLiveCodec {
         Some(out.split().freeze())
     }
 
-    /// Gemini Live has no in-band error message; the server says it ends the session with
-    /// `goAway`, here with no time left, so the cut reads as the server's end, not a drop.
+    /// A Gemini `goAway` carries the remaining drain window for a draining server,
+    /// and zero time for an immediate session ending.
     fn ceiling_frame_into(
         &self,
         code: &str,
@@ -565,10 +565,9 @@ impl LockedKeys for GeminiLiveCodec {
     }
 }
 
-/// `frame` with `rule` applied to its top-level `rule.at` object, written into `out` (which the
-/// caller has emptied): `Some(true)`. A frame that holds no such object is unchanged and nothing
-/// is written, no copy of it made: `Some(false)`. `None` when the frame is not one JSON object,
-/// or names the governed object more than once, or the object cannot be read.
+/// Apply the rule to a previously validated JSON object. The caller supplies an
+/// empty output buffer. Return true when a governed object was rewritten, false
+/// when absent, and None for ambiguous members or an unreadable governed shape.
 #[must_use]
 pub fn splice_into(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Option<bool> {
     let open = past_ws(frame, 0);
@@ -612,29 +611,13 @@ pub fn splice(frame: &[u8], rule: &Rule) -> Option<Vec<u8>> {
     }
 }
 
-/// `key` as a protobuf JSON reader resolves it when `proto` (its lowerCamelCase JSON name: an
-/// underscore is dropped and the letter after it raised), else as written, is `name`.
+/// Match an ordinary JSON name or a declared ProtoJSON field spelling.
 fn named(key: &str, proto: bool, name: &str) -> bool {
-    if !proto || !key.contains('_') {
-        return key == name;
+    if proto {
+        crate::codec::ir::codec::peek::proto_field_matches(key, name)
+    } else {
+        key == name
     }
-    let mut want = name.chars();
-    let mut raise = false;
-    for c in key.chars() {
-        if c == '_' {
-            raise = true;
-        } else if raise {
-            raise = false;
-            for upper in c.to_uppercase() {
-                if want.next() != Some(upper) {
-                    return false;
-                }
-            }
-        } else if want.next() != Some(c) {
-            return false;
-        }
-    }
-    want.next().is_none()
 }
 
 /// Write the separator before every member but the first.
