@@ -10,7 +10,8 @@
 //! - OpenAI Realtime: the client and server event schemas, extracted unchanged from the openai-openapi
 //!   document at commit 91cc0564f0e7ea0c53890061f1847162cf93cea7 (the one plane-llm pins), with the
 //!   extraction recorded in `vendor_spec/openai-realtime-extraction.txt`. Every fixture under
-//!   `fixtures/openai` is validated against the schema of its `type`.
+//!   `fixtures/openai` is validated against its event schema with the documented GA
+//!   conversation enum used for that field's overlapping alternatives.
 //! - Gemini Live: the Live API WebSockets reference (<https://ai.google.dev/api/live>), fetched 19 Nov
 //!   2026. Every fixture's messages are checked against the message and field names it names.
 //! - Twilio Media Streams: the WebSocket messages reference
@@ -181,6 +182,35 @@ mod vendor_spec {
         }
         assert!(checked >= 20, "the openai fixtures were read ({checked})");
         assert_none(&failures);
+    }
+
+    #[test]
+    fn openai_response_create_accepts_the_documented_conversation_modes() {
+        let openai = OpenAi::new();
+        let event = |conversation: Value| {
+            json!({
+                "type": "response.create",
+                "response": {"conversation": conversation}
+            })
+        };
+        for mode in ["auto", "none"] {
+            openai
+                .check(Side::Client, &event(json!(mode)))
+                .expect("documented conversation mode");
+        }
+        for invalid in [
+            json!("other"),
+            Value::Null,
+            json!(false),
+            json!(0),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(
+                openai.check(Side::Client, &event(invalid.clone())).is_err(),
+                "invalid conversation mode {invalid}"
+            );
+        }
     }
 
     #[test]
