@@ -49,6 +49,26 @@ fn unfinished_data_channels_are_independent_and_released_at_fin() {
 }
 
 #[test]
+fn ordinary_fragment_buffers_are_reused_without_retaining_oversized_frames() {
+    let mut parts = MessageParts::default();
+    let fin = p::P_TEXT | p::P_FIN;
+    assert!(parts.receive(0, p::P_TEXT, b"prefix").unwrap().is_none());
+    let frame = parts.receive(0, fin, b"end").unwrap().unwrap();
+    let address = frame.as_ptr();
+    parts.recycle(frame);
+    assert!(parts.receive(1, p::P_TEXT, b"next").unwrap().is_none());
+    let next = parts.receive(1, fin, b"end").unwrap().unwrap();
+    assert_eq!(next.as_ref(), b"nextend");
+    assert_eq!(next.as_ptr(), address);
+    parts.recycle(next);
+    let large = vec![0; RETAINED_FRAGMENT_BYTES + 1];
+    assert!(parts.receive(0, p::P_TEXT, &large).unwrap().is_none());
+    let frame = parts.receive(0, fin, b"").unwrap().unwrap();
+    parts.recycle(frame);
+    assert_eq!(parts.spare.capacity(), 0);
+}
+
+#[test]
 fn a_replacement_provider_cannot_complete_the_previous_providers_message() {
     let mut messages = DuplexMessages::default();
     assert!(messages
