@@ -1236,6 +1236,212 @@ fn an_sdp_call_routes_its_streams_by_the_core_written_stream_kind() {
     port.end(call, &mut |_| {}).expect("end");
 }
 
+/// An SDP call on `$port` taken to the point the provider placed it and the browser was answered:
+/// the offer accepted, the leg dialled by `mirror`, the provider's answer handed on as RV_REMOTE.
+macro_rules! answered_sdp_call {
+    ($port:expr) => {{
+        use busbar_plugin_abi::plane as p;
+        use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+        let port = $port;
+        let offer = case(Door::Sdp, Door::Sdp.pattern(), &[], 201);
+        let mut call = port
+            .request(&offer.req, b"v=0\r\n", &mut |_| {})
+            .expect("request");
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            grant_answer().as_bytes(),
+            &mut |_| {},
+        )
+        .expect("admit offer");
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            1,
+            p::P_RENDEZVOUS,
+            b"busbar answer",
+            &mut |_| {},
+        )
+        .expect("client rendezvous");
+        let target = busbar_plugin_test::TargetIn {
+            attempt: 0,
+            flags: 0,
+            protocol: "openai_realtime",
+            member: "realtime",
+            base_path: "",
+            upstream: "rt",
+            provider: "rt",
+            params: &[],
+            admission: &[],
+        };
+        port.upstream(&mut call, &target, &mut |_| {})
+            .expect("dial the leg");
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            0,
+            p::P_RENDEZVOUS,
+            b"local offer",
+            &mut |_| {},
+        )
+        .expect("the leg's local offer");
+        let mut placed = Reply::new();
+        placed
+            .put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
+            .expect("status");
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_HEAD,
+            placed.as_bytes(),
+            &mut |_| {},
+        )
+        .expect("the provider placed the call");
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_BODY,
+            b"provider answer",
+            &mut |_| {},
+        )
+        .expect("remote description");
+        port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, b"", &mut |_| {})
+            .expect("answer the browser");
+        call
+    }};
+}
+
+/// The EX_MSGs one piece answered: (exchange, flags, stream, payload).
+type Sent = Vec<(u32, u32, u64, Vec<u8>)>;
+
+/// A placed call carries its audio: each media line of one leg is relayed to the other leg's media
+/// line of the same STREAM_KIND line index (the browser's line 0 to the provider's line 0 on exchange
+/// 0, and back on exchange 1), its message flags as the piece said. Nothing crosses before both
+/// lines' heads have arrived, a line with no peer reaches nothing, and a media frame is never sent on
+/// a stream without a head.
+#[test]
+fn an_sdp_call_relays_each_media_line_to_the_other_legs_same_line() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_test::PlaneOut;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("media-relay", SETTINGS).expect("open");
+    let mut call = answered_sdp_call!(&port);
+    let mut piece = |from: u32, exchange: u32, flags: u32, bytes: &[u8]| -> Sent {
+        let mut sent = Sent::new();
+        port.piece(&mut call, from, exchange, flags, bytes, &mut |o| {
+            if let PlaneOut::ExMsg {
+                exchange,
+                flags,
+                stream,
+                bytes,
+            } = o
+            {
+                sent.push((exchange, flags, stream, bytes.to_vec()));
+            }
+        })
+        .expect("a piece");
+        sent
+    };
+    let on = |stream: u64, frame: &[u8]| [stream.to_le_bytes().as_slice(), frame].concat();
+    let rtp_in: &[u8] = b"\x80\x6f\x00\x01caller audio";
+    let rtp_out: &[u8] = b"\x80\x6f\x00\x01provider audio";
+
+    // The provider's line 0 is named first: its audio has no peer on the browser's leg yet.
+    let far_line = stream_head(4, p::SK_MEDIA, 0, "audio", &[]);
+    assert!(piece(p::FROM_UPSTREAM, 0, p::P_HEAD, &far_line).is_empty());
+    assert!(
+        piece(p::FROM_UPSTREAM, 0, p::P_BINARY | p::P_FIN, &on(4, rtp_out)).is_empty(),
+        "nothing crosses before both heads"
+    );
+    // A browser frame on a stream with no head yet crosses nowhere.
+    assert!(
+        piece(p::FROM_CLIENT, 1, p::P_BINARY | p::P_FIN, &on(2, rtp_in)).is_empty(),
+        "no frame on a stream without a head"
+    );
+    for head in [
+        stream_head(2, p::SK_MEDIA, 0, "audio", &[]),
+        stream_head(5, p::SK_CHANNEL, 1, "oai-events", &[]),
+        stream_head(7, p::SK_MEDIA, 2, "video", &[]),
+    ] {
+        assert!(piece(p::FROM_CLIENT, 1, p::P_HEAD, &head).is_empty());
+    }
+    assert_eq!(
+        piece(p::FROM_CLIENT, 1, p::P_BINARY | p::P_FIN, &on(2, rtp_in)),
+        [(0, p::MSG_BINARY | p::MSG_FIN, 4, rtp_in.to_vec())],
+        "the browser's line 0 reaches the provider's line 0"
+    );
+    assert_eq!(
+        piece(p::FROM_UPSTREAM, 0, p::P_BINARY, &on(4, rtp_out)),
+        [(1, p::MSG_BINARY, 2, rtp_out.to_vec())],
+        "the provider's line 0 reaches the browser's line 0, flags as the piece said"
+    );
+    assert!(
+        piece(p::FROM_CLIENT, 1, p::P_BINARY | p::P_FIN, &on(7, rtp_in)).is_empty(),
+        "a line with no peer on the other leg reaches nothing"
+    );
+    port.end(call, &mut |_| {}).expect("end");
+}
+
+/// An event is never sent to a leg on a stream that leg's STREAM_KIND did not name its channel: one
+/// that arrives before the channel's head is held (at most eight, oldest first) and sent on the
+/// channel once its head arrives; the ninth and later are dropped.
+#[test]
+fn an_sdp_call_holds_events_until_the_other_legs_channel_is_named() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_test::PlaneOut;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("held-events", SETTINGS).expect("open");
+    let mut call = answered_sdp_call!(&port);
+    let mut piece = |from: u32, exchange: u32, flags: u32, bytes: &[u8]| -> Sent {
+        let mut sent = Sent::new();
+        port.piece(&mut call, from, exchange, flags, bytes, &mut |o| {
+            if let PlaneOut::ExMsg {
+                exchange,
+                flags,
+                stream,
+                bytes,
+            } = o
+            {
+                sent.push((exchange, flags, stream, bytes.to_vec()));
+            }
+        })
+        .expect("a piece");
+        sent
+    };
+    let on = |stream: u64, frame: &[u8]| [stream.to_le_bytes().as_slice(), frame].concat();
+    let append = |n: usize| {
+        format!(r#"{{"type":"input_audio_buffer.append","event_id":"e{n}","audio":"AAAA"}}"#)
+    };
+
+    let channel = stream_head(5, p::SK_CHANNEL, 1, "oai-events", &[]);
+    assert!(piece(p::FROM_CLIENT, 1, p::P_HEAD, &channel).is_empty());
+    for n in 0..10 {
+        assert!(
+            piece(p::FROM_CLIENT, 1, p::P_TEXT, &on(5, append(n).as_bytes())).is_empty(),
+            "event {n}: the provider's channel has no head yet"
+        );
+    }
+    let released = piece(
+        p::FROM_UPSTREAM,
+        0,
+        p::P_HEAD,
+        &stream_head(9, p::SK_CHANNEL, 1, "oai-events", &[]),
+    );
+    assert_eq!(released.len(), 8, "at most eight events are held");
+    for (n, (exchange, _, stream, bytes)) in released.iter().enumerate() {
+        assert_eq!((*exchange, *stream), (0, 9), "event {n}");
+        let event: serde_json::Value = serde_json::from_slice(bytes).expect("an event");
+        assert_eq!(event["event_id"], format!("e{n}"), "oldest first");
+    }
+    port.end(call, &mut |_| {}).expect("end");
+}
+
 /// A canonical bag is read as it is and written nowhere: no CONFIG, no CORE_CFG.
 #[test]
 fn a_canonical_bag_converts_nothing() {
