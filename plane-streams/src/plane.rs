@@ -870,23 +870,26 @@ fn dial_target(
     if let Some(at) = result.find('?') {
         configured = result.split_off(at);
     }
-    let query = configured.strip_prefix('?').unwrap_or(&configured);
-    let mut separator = '?';
-    for field in query.split('&').filter(|field| !field.is_empty()) {
-        let name = url::form_urlencoded::parse(field.as_bytes())
-            .next()
-            .map(|(name, _)| name);
-        if name.as_deref() == Some("call_id")
-            || (binding.is_some() && name.as_deref() == Some("model"))
-        {
-            continue;
+    let mut separator = "?";
+    if let Some(query) = configured.strip_prefix('?') {
+        result.push('?');
+        separator = "";
+        for field in query.split('&').filter(|_| !query.is_empty()) {
+            let name = url::form_urlencoded::parse(field.as_bytes())
+                .next()
+                .map(|(name, _)| name);
+            if name.as_deref() == Some("call_id")
+                || (binding.is_some() && name.as_deref() == Some("model"))
+            {
+                continue;
+            }
+            result.push_str(separator);
+            result.push_str(field);
+            separator = "&";
         }
-        result.push(separator);
-        result.push_str(field);
-        separator = '&';
     }
     if let Some((name, value)) = binding {
-        result.push(separator);
+        result.push_str(separator);
         result.push_str(name);
         result.push('=');
         result.extend(url::form_urlencoded::byte_serialize(value.as_bytes()));

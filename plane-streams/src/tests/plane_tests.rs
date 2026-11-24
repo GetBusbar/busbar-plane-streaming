@@ -192,6 +192,17 @@ fn a_door_dials_its_own_socket_under_the_members_base_path() {
 
 #[test]
 fn fixed_paths_preserve_provider_query_and_use_the_approved_socket_binding() {
+    for raw in ["/native?", "/native?a&&b%2Fc&", "/native?&"] {
+        assert_eq!(dial_target("", Some(raw), Door::Realtime, None, None), raw);
+    }
+    assert_eq!(
+        dial_target("", Some("/native?"), Door::Sideband, None, Some("id")),
+        "/native?call_id=id"
+    );
+    assert_eq!(
+        dial_target("", Some("/native?a&&"), Door::Sideband, None, Some("id")),
+        "/native?a&&&call_id=id"
+    );
     let fixed = Some("/native?version=vendor%2Fv1&model=static&call_id=static&tag=a+b");
     assert_eq!(
         dial_target("/unused", fixed, Door::Sideband, None, Some("current call")),
