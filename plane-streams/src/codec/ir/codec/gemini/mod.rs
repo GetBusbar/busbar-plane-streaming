@@ -4,7 +4,7 @@
 //! The second dialect, Google **Gemini Live** (`BidiGenerateContent`): what a session meters off each frame.
 
 use super::peek::{base64_len_any_alphabet, Head, Lite};
-use super::{usage_floor, usage_object, DuplexReader, Metered, Unreadable};
+use super::{usage_floor, DuplexReader, Metered, Unreadable};
 use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
 
@@ -15,10 +15,8 @@ use crate::codec::ir::config::{setup_from_session_config, IrVad, MaxOutputTokens
 #[cfg(test)]
 use serde_json::{json, Value};
 
-/// The canonical message keys the usage conversion reads.
-mod wire {
-    pub(crate) const USAGE_METADATA: &str = "usageMetadata";
-}
+/// ProtoJSON spellings of the server's usage report.
+const USAGE_METADATA: &[&str] = &["usageMetadata", "usage_metadata"];
 
 /// THE Gemini Live DIALECT CODEC — the plane's SECOND dialect. A unit struct: stateless and
 /// shareable, exactly like [`super::OpenAiRealtimeCodec`].
@@ -182,7 +180,6 @@ fn details<'l, 'a>(um: &'l Lite<'a>, names: &[&str]) -> &'l [Lite<'a>] {
 /// Extract the split token classes from a Gemini `usageMetadata` object (audio vs text are attributed separately).
 fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l, 'a>> {
     check_usage(um)?;
-    usage_object(um, wire::USAGE_METADATA)?;
     let count =
         |camel: &'static str, snake: &str| billed_count_at(proto_field(um, &[camel, snake]), camel);
     let prompt = modality_split(details(
@@ -251,8 +248,8 @@ fn read_server<'l, 'a>(
     }
     // Usage metadata is read separately so a malformed report does not discard the tool calls
     // already counted above: the floor covers only the usage, not the tools.
-    let usage = proto_value(top, &["usageMetadata", "usage_metadata"])
-        .and_then(|um| um.map(usage_from_metadata).transpose());
+    let usage =
+        proto_value(top, USAGE_METADATA).and_then(|um| um.map(usage_from_metadata).transpose());
     match usage {
         Ok(Some(u)) => out.push(Metered::Usage(u)),
         Ok(None) => {}
@@ -347,14 +344,14 @@ fn realtime_audio(
     let audio = proto_member(ri, &["audio"])?.map(|(_, blob)| blob);
     // Every blob written is judged, the ones a later alias replaces included. A blob the far end
     // reads is judged where it is counted, so its data is walked once.
-    let mut audio_len = None;
+    let mut selected_audio = None;
     for (key, value) in members.iter() {
         match (key.as_ref(), value) {
             ("audio", Lite::Null) | ("mediaChunks" | "media_chunks", Lite::Null) => {}
             ("audio", value) => {
-                let len = validate_blob(value)?;
+                let blob = validate_blob(value)?;
                 if audio.is_some_and(|read| std::ptr::eq(read, value)) {
-                    audio_len = len;
+                    selected_audio = Some(blob);
                 }
             }
             ("mediaChunks" | "media_chunks", Lite::Arr(written)) => {
@@ -369,41 +366,42 @@ fn realtime_audio(
         }
     }
     for chunk in chunks.iter() {
-        let len = validate_blob(chunk)?;
-        if is_audio(chunk)? {
+        let blob = validate_blob(chunk)?;
+        if blob.is_audio() {
             if audio.is_some() {
                 return Err(Unmeterable);
             }
-            count_blob(chunk, len, admit)?;
+            blob.count(admit)?;
         }
     }
-    if let Some(audio) = audio {
-        count_blob(audio, audio_len, admit)?;
+    if let Some(blob) = selected_audio {
+        blob.count(admit)?;
     }
     Ok(())
 }
 
-/// Whether the Blob `b` is audio: its mime type is `audio/...`, ignoring case.
-fn is_audio(b: &Lite<'_>) -> Result<bool, crate::splice::Unmeterable> {
-    let mime = proto_text(b, &["mimeType", "mime_type"])?;
-    let trimmed = mime.trim_start();
-    Ok(trimmed
-        .get(..AUDIO_MIME_PREFIX.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(AUDIO_MIME_PREFIX)))
+/// The selected MIME type and decoded length of a validated Gemini Blob.
+struct Blob<'a> {
+    mime: &'a str,
+    data_len: usize,
 }
 
-/// Count the audio Blob `b` at the format its mime type states: `Err` for a format the plane
-/// cannot meter. `data_len` is what [`validate_blob`] answered for this blob: the decoded length
-/// of its data (`None`: it states none, which is no audio at all).
-fn count_blob(
-    b: &Lite<'_>,
-    data_len: Option<usize>,
-    admit: &mut dyn FnMut(Option<AudioFormat>, usize),
-) -> Result<(), crate::splice::Unmeterable> {
-    let format = audio_format_from_mime(proto_text(b, &["mimeType", "mime_type"])?)
-        .ok_or(crate::splice::Unmeterable)?;
-    admit(Some(format), data_len.unwrap_or(0));
-    Ok(())
+impl Blob<'_> {
+    fn is_audio(&self) -> bool {
+        self.mime
+            .trim_start()
+            .get(..AUDIO_MIME_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(AUDIO_MIME_PREFIX))
+    }
+
+    fn count(
+        &self,
+        admit: &mut dyn FnMut(Option<AudioFormat>, usize),
+    ) -> Result<(), crate::splice::Unmeterable> {
+        let format = audio_format_from_mime(self.mime).ok_or(crate::splice::Unmeterable)?;
+        admit(Some(format), self.data_len);
+        Ok(())
+    }
 }
 
 /// The audio a `clientContent` message carries in its turns: every part's `inlineData` Blob that
@@ -427,9 +425,9 @@ fn client_audio(
         };
         for part in parts {
             if let Some((_, blob)) = proto_member(part, &["inlineData", "inline_data"])? {
-                let len = validate_blob(blob)?;
-                if is_audio(blob)? {
-                    count_blob(blob, len, admit)?;
+                let blob = validate_blob(blob)?;
+                if blob.is_audio() {
+                    blob.count(admit)?;
                 }
             }
         }
@@ -473,25 +471,26 @@ fn oneof<'a, 'frame>(
     Ok(found)
 }
 
-/// A Blob's known scalar fields must be well-typed even when a later alias replaces them: every
-/// `data` it writes is base64. Answers the decoded length of the `data` the far end reads (the
-/// one written last), `None` where it states none.
-fn validate_blob(blob: &Lite<'_>) -> Result<Option<usize>, crate::splice::Unmeterable> {
-    use crate::splice::Unmeterable;
-    proto_text(blob, &["mimeType", "mime_type"])?;
-    proto_text(blob, &["data"])?;
-    let Lite::Obj(members) = blob else {
-        return Err(Unmeterable);
-    };
-    let mut len = None;
-    for (key, value) in members.iter() {
-        if key == "data" {
-            if let Lite::Str(data) = value {
-                len = Some(base64_len_any_alphabet(data).ok_or(Unmeterable)?);
-            }
-        }
-    }
-    Ok(len)
+/// Read every occurrence of each known scalar, including values a later alias replaces.
+fn validate_blob<'a>(blob: &'a Lite<'_>) -> Result<Blob<'a>, crate::splice::Unmeterable> {
+    Ok(Blob {
+        mime: blob_scalar(blob, &["mimeType", "mime_type"], Some)?.unwrap_or_default(),
+        data_len: blob_scalar(blob, &["data"], base64_len_any_alphabet)?.unwrap_or_default(),
+    })
+}
+
+/// Validate each spelling under the same null and wire-order rules as `proto_member`, keeping
+/// the parsed value of the last string. Missing and single null fields use the protobuf default.
+fn blob_scalar<'a, T>(
+    blob: &'a Lite<'_>,
+    names: &[&str],
+    parse: impl Fn(&'a str) -> Option<T>,
+) -> Result<Option<T>, crate::splice::Unmeterable> {
+    select_field(blob, names, |value| match value {
+        Lite::Str(text) => parse(text).ok_or(crate::splice::Unmeterable),
+        _ => Err(crate::splice::Unmeterable),
+    })
+    .map(|found| found.map(|(_, value)| value))
 }
 
 /// A known field's value, resolved as [`proto_member`] resolves it; `Err` in the meter's words.
@@ -511,6 +510,16 @@ fn proto_member<'a, 'frame>(
     top: &'a Lite<'frame>,
     names: &[&str],
 ) -> Result<Option<(&'a str, &'a Lite<'frame>)>, crate::splice::Unmeterable> {
+    select_field(top, names, Ok)
+}
+
+/// Read the field in wire order, validating every non-null occurrence, including superseded ones.
+/// A null is accepted only as the sole occurrence of the field across all its spellings.
+fn select_field<'a, 'frame, T>(
+    top: &'a Lite<'frame>,
+    names: &[&str],
+    read: impl Fn(&'a Lite<'frame>) -> Result<T, crate::splice::Unmeterable>,
+) -> Result<Option<(&'a str, T)>, crate::splice::Unmeterable> {
     use crate::splice::Unmeterable;
     let Lite::Obj(members) = top else {
         return Err(Unmeterable);
@@ -519,32 +528,16 @@ fn proto_member<'a, 'frame>(
     let mut saw_null = false;
     for (key, value) in members.iter().filter(|(k, _)| names.contains(&k.as_ref())) {
         let null = matches!(value, Lite::Null);
-        if selected.is_some() && (saw_null || null) {
+        if saw_null || (null && selected.is_some()) {
             return Err(Unmeterable);
         }
-        saw_null |= null;
-        selected = Some((key.as_ref(), value));
-    }
-    Ok(selected.filter(|(_, value)| !matches!(value, Lite::Null)))
-}
-
-/// A known string field; absent/null is its protobuf default, an empty string. A malformed scalar is refused.
-fn proto_text<'a, 'frame>(
-    top: &'a Lite<'frame>,
-    names: &[&str],
-) -> Result<&'a str, crate::splice::Unmeterable> {
-    if let Lite::Obj(members) = top {
-        for (key, value) in members.iter() {
-            if names.contains(&key.as_ref()) && !matches!(value, Lite::Str(_) | Lite::Null) {
-                return Err(crate::splice::Unmeterable);
-            }
+        if null {
+            saw_null = true;
+        } else {
+            selected = Some((key.as_ref(), read(value)?));
         }
     }
-    match proto_member(top, names)? {
-        Some((_, Lite::Str(text))) => Ok(text),
-        Some(_) => Err(crate::splice::Unmeterable),
-        None => Ok(""),
-    }
+    Ok(selected)
 }
 
 #[cfg(test)]

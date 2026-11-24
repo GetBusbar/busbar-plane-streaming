@@ -242,12 +242,28 @@ fn frame_type<'l>(top: &'l Lite<'_>) -> Result<&'l str, crate::splice::Unmeterab
     let Lite::Obj(members) = top else {
         return Ok("");
     };
-    let mut types = members.iter().filter(|(k, _)| k == "type").map(|(_, v)| v);
-    let audio_bearing = |v: &Lite<'_>| matches!(v, Lite::Str(t) if matches!(t.as_ref(), wire::INPUT_AUDIO_APPEND | wire::ITEM_CREATE | wire::RESPONSE_CREATE | wire::INPUT_AUDIO_PART));
-    if types.clone().nth(1).is_some() && types.any(audio_bearing) {
+    let mut types = members
+        .iter()
+        .rev()
+        .filter(|(k, _)| k == "type")
+        .map(|(_, v)| match v {
+            Lite::Str(kind) => kind.as_ref(),
+            _ => "",
+        });
+    let last = types.next().unwrap_or_default();
+    let carries_audio = |kind: &str| {
+        matches!(
+            kind,
+            wire::INPUT_AUDIO_APPEND
+                | wire::ITEM_CREATE
+                | wire::RESPONSE_CREATE
+                | wire::INPUT_AUDIO_PART
+        )
+    };
+    if types.any(|earlier| carries_audio(last) || carries_audio(earlier)) {
         return Err(crate::splice::Unmeterable);
     }
-    Ok(top.str_at("type"))
+    Ok(last)
 }
 
 /// The decoded length of `holder`'s `audio`: `0` where it names none, `Err` where it is not one
