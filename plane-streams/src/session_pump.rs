@@ -49,8 +49,6 @@ pub struct SessionPump<C> {
     response: Option<Rule>,
     /// The two buffers a caller frame's splices are written into, in turn, reused frame to frame.
     spliced: [Vec<u8>; 2],
-    /// What the far end's frame says that the session meters, reused frame to frame.
-    metered: Vec<Metered>,
     /// Whether the session already said, once, that it refused a caller's audio it cannot meter.
     told_unmeterable: bool,
     /// Whether the session already said, once, that it did not relay a caller's frame.
@@ -80,7 +78,6 @@ where
             configure,
             response,
             spliced: [Vec::new(), Vec::new()],
-            metered: Vec::new(),
             turn: TurnCounters::default(),
             locked_config,
             audio_in,
@@ -131,16 +128,14 @@ where
             return false;
         }
         let mut unreadable = false;
-        self.codec.meter_head(head, frame, &mut self.metered);
-        for m in self.metered.drain(..) {
-            match m {
+        self.codec
+            .meter_head(head, frame, &mut |event| match event {
                 Metered::Usage(u) => {
                     unreadable |= u.floor;
                     sink.turn_closed(Some(&u), self.turn.close());
                 }
                 Metered::ToolCalls(count) => self.turn.open_tool_calls(count),
-            }
-        }
+            });
         unreadable
     }
 
@@ -164,7 +159,7 @@ where
                 .locked_config
                 .as_ref()
                 .and_then(|c| c.input_audio_format);
-            let Ok(named) = self.codec.uplink_format(frame) else {
+            let Ok(named) = self.codec.uplink_format(frame, &read) else {
                 self.dropped("it names an uplink audio format the plane cannot meter");
                 return None;
             };
@@ -176,7 +171,7 @@ where
                 (None, Some(named)) => switch = Some(named),
                 _ => {}
             }
-            if self.locked_config.is_some() && self.codec.authors_instructions(frame) {
+            if self.locked_config.is_some() && self.codec.authors_instructions(&read) {
                 self.dropped("it authors an instruction the locked session holds");
                 return None;
             }
@@ -190,6 +185,11 @@ where
             let mut unread = false;
             let [first, second] = &mut self.spliced;
             for rule in self.configure.iter().chain(self.response.iter()) {
+                // A splice changes only its own member's value. The original object's keys
+                // still identify every rule that can apply after an earlier splice.
+                if matches!(read, Lite::Obj(_)) && read.get(rule.at).is_none() {
+                    continue;
+                }
                 let (from, into): (&[u8], &mut Vec<u8>) = match last {
                     None => (frame, &mut *first),
                     Some(0) => (&first[..], &mut *second),

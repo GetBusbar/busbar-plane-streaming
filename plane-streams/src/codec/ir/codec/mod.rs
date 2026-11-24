@@ -120,9 +120,9 @@ pub trait DuplexReader {
     const METERED_MEMBERS: &'static [&'static str] = &[];
 
     /// What a far-end frame whose head the caller already read as `head` (`None`: it is not a
-    /// JSON object) says that a session meters, pushed onto `out` in the order the frame says
-    /// it; nothing for a frame that says none of it.
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>);
+    /// JSON object) says that a session meters, sent to `emit` in wire order. A frame with no billable
+    /// event emits nothing.
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], emit: &mut impl FnMut(Metered));
 
     /// The uplink audio of a caller frame read whole as `top`: each blob's stated format (`None`:
     fn uplink_audio(
@@ -146,7 +146,7 @@ impl<R: DuplexReader + ?Sized> MeterDown for R {
         self.meter_head(
             Head::read_naming(frame, Self::METERED_MEMBERS).as_ref(),
             frame,
-            &mut out,
+            &mut |event| out.push(event),
         );
         out
     }
@@ -160,7 +160,7 @@ impl DuplexReader for OpenAiRealtimeCodec {
     const KNOWN_APPEND: bool = true;
 
     /// A `response.done` (its usage) and a `response.output_item.added` that adds a function call are the billable events.
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], emit: &mut impl FnMut(Metered)) {
         let metered = head
             .is_none_or(|h| matches!(h.ty, Some(wire::RESPONSE_DONE | wire::OUTPUT_ITEM_ADDED)));
         if !metered {
@@ -169,7 +169,7 @@ impl DuplexReader for OpenAiRealtimeCodec {
         let arena = bumpalo::Bump::new();
         let Some(v) = Lite::read_in(frame, &arena) else {
             if head.is_some_and(|h| h.ty == Some(wire::RESPONSE_DONE)) {
-                out.push(Metered::Usage(usage_floor(
+                emit(Metered::Usage(usage_floor(
                     frame.len(),
                     "the response exceeds the bounded JSON reader",
                 )));
@@ -180,10 +180,10 @@ impl DuplexReader for OpenAiRealtimeCodec {
             wire::OUTPUT_ITEM_ADDED
                 if v.get("item").map_or("", |item| item.str_at("type")) == wire::ITEM_FN_CALL =>
             {
-                out.push(Metered::ToolCalls(1));
+                emit(Metered::ToolCalls(1));
             }
 
-            wire::RESPONSE_DONE => out.push(Metered::Usage(
+            wire::RESPONSE_DONE => emit(Metered::Usage(
                 match v
                     .get("response")
                     .and_then(|r| r.get("usage"))
@@ -245,9 +245,9 @@ fn frame_type<'l>(top: &'l Lite<'_>) -> Result<&'l str, crate::splice::Unmeterab
     let mut types = members
         .iter()
         .rev()
-        .filter(|(k, _)| k == "type")
+        .filter(|(k, _)| *k == "type")
         .map(|(_, v)| match v {
-            Lite::Str(kind) => kind.as_ref(),
+            Lite::Str(kind) => *kind,
             _ => "",
         });
     let last = types.next().unwrap_or_default();

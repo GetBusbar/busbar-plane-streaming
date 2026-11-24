@@ -583,7 +583,7 @@ impl TwilioBridge {
                 // The frame is read whole (as `Lite::read` reads it), keeping only its `delta`.
                 let arena = bumpalo::Bump::new();
                 let audio = match member_in(frame, "delta", &arena)? {
-                    Some(Lite::Str(audio)) if base64_len(&audio).is_some() => Some(audio),
+                    Some(Lite::Str(audio)) if base64_len(audio).is_some() => Some(audio),
                     _ => None,
                 };
                 if audio.is_none() && !self.told_unreadable.replace(true) {

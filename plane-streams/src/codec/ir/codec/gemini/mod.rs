@@ -87,7 +87,7 @@ fn modality_split<'l, 'a>(details: &'l [Lite<'a>]) -> Result<Split, Unreadable<'
         let n = billed_count_at(proto_field(d, &["tokenCount", "token_count"]), "tokenCount")?;
         split.all = split.all.saturating_add(n);
         let modality = match proto_field(d, &["modality", "modality"]) {
-            Some(Lite::Str(m)) => m.as_ref(),
+            Some(Lite::Str(m)) => *m,
             _ => "",
         };
         let class = if modality.eq_ignore_ascii_case("AUDIO") {
@@ -224,11 +224,11 @@ fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unread
     })
 }
 
-/// What a Gemini server message `top` says that a session meters, pushed onto `out`.
+/// What a Gemini server message `top` says that a session meters, sent to `emit` in billing order.
 fn read_server<'l, 'a>(
     top: &'l Lite<'a>,
     len: usize,
-    out: &mut Vec<Metered>,
+    emit: &mut impl FnMut(Metered),
 ) -> Result<(), Unreadable<'l, 'a>> {
     let kind = oneof(top, SERVER_KINDS).map_err(|_| {
         Unreadable::Said("a Gemini message that is not an object, or names more than one kind")
@@ -242,7 +242,7 @@ fn read_server<'l, 'a>(
                 return Err(Unreadable::Said("Gemini functionCalls is not an array"));
             };
             if !calls.is_empty() {
-                out.push(Metered::ToolCalls(calls.len() as u64));
+                emit(Metered::ToolCalls(calls.len() as u64));
             }
         }
     }
@@ -251,9 +251,9 @@ fn read_server<'l, 'a>(
     let usage =
         proto_value(top, USAGE_METADATA).and_then(|um| um.map(usage_from_metadata).transpose());
     match usage {
-        Ok(Some(u)) => out.push(Metered::Usage(u)),
+        Ok(Some(u)) => emit(Metered::Usage(u)),
         Ok(None) => {}
-        Err(message) => out.push(Metered::Usage(usage_floor(len, message))),
+        Err(message) => emit(Metered::Usage(usage_floor(len, message))),
     }
     Ok(())
 }
@@ -264,7 +264,7 @@ impl DuplexReader for GeminiLiveCodec {
         &["usageMetadata", "usage_metadata", "toolCall", "tool_call"];
 
     /// Each call a `toolCall` opens (a frame that is a `setupComplete` or a `serverContent` opens no calls).
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], emit: &mut impl FnMut(Metered)) {
         let metered = head.is_none_or(|h| h.named);
         if !metered {
             return;
@@ -274,7 +274,7 @@ impl DuplexReader for GeminiLiveCodec {
             // Valid JSON the meter will not read whole (more values than it reads) may carry a
             // usage report: it bills the floor. Bytes that are not JSON at all are said, once each.
             if busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(frame).is_ok() {
-                out.push(Metered::Usage(usage_floor(
+                emit(Metered::Usage(usage_floor(
                     frame.len(),
                     "a Gemini frame holds more values than the meter reads",
                 )));
@@ -290,10 +290,8 @@ impl DuplexReader for GeminiLiveCodec {
         if !matches!(top, Lite::Obj(_)) || top.as_number().is_some() {
             return;
         }
-        let start = out.len();
-        if let Err(message) = read_server(&top, frame.len(), out) {
-            out.truncate(start);
-            out.push(Metered::Usage(usage_floor(frame.len(), message)));
+        if let Err(message) = read_server(&top, frame.len(), emit) {
+            emit(Metered::Usage(usage_floor(frame.len(), message)));
         }
     }
 
@@ -315,7 +313,7 @@ impl DuplexReader for GeminiLiveCodec {
 
         if let Lite::Obj(members) = top {
             for (key, value) in members.iter() {
-                if matches!(key.as_ref(), "realtimeInput" | "realtime_input")
+                if matches!(*key, "realtimeInput" | "realtime_input")
                     && !matches!(value, Lite::Null)
                     && !std::ptr::eq(value, ri)
                 {
@@ -346,7 +344,7 @@ fn realtime_audio(
     // reads is judged where it is counted, so its data is walked once.
     let mut selected_audio = None;
     for (key, value) in members.iter() {
-        match (key.as_ref(), value) {
+        match (*key, value) {
             ("audio", Lite::Null) | ("mediaChunks" | "media_chunks", Lite::Null) => {}
             ("audio", value) => {
                 let blob = validate_blob(value)?;
@@ -526,7 +524,7 @@ fn select_field<'a, 'frame, T>(
     };
     let mut selected = None;
     let mut saw_null = false;
-    for (key, value) in members.iter().filter(|(k, _)| names.contains(&k.as_ref())) {
+    for (key, value) in members.iter().filter(|(k, _)| names.contains(k)) {
         let null = matches!(value, Lite::Null);
         if saw_null || (null && selected.is_some()) {
             return Err(Unmeterable);
@@ -534,7 +532,7 @@ fn select_field<'a, 'frame, T>(
         if null {
             saw_null = true;
         } else {
-            selected = Some((key.as_ref(), read(value)?));
+            selected = Some((*key, read(value)?));
         }
     }
     Ok(selected)
