@@ -269,6 +269,7 @@ fn accepted_live(door: Door) -> Live {
         door,
         unit: Some(Unit::open(door, locked.clone())),
         locked,
+        binding: None,
         attach: (door == Door::Sideband).then(|| "rtc_abc".to_owned()),
         accepted: true,
         committed: true,

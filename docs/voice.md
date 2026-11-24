@@ -67,7 +67,7 @@ invalid one) the plane is not given a base to claim and mounts nothing. `streams
 |---|---|---|---|
 | `models` | map | none | The plane's own members: each entry is one model (`provider`, optional `model` wire name, or an inline connection, in core's member grammar), served on this plane only. `session.model` must name one of them: a model declared only in another plane's block is refused at load, naming `streams.models`. |
 | `session` | object | the locked session defaults below | The session every live session opens with. It is the plane's flat session configuration with these keys only: `model`, `modalities`, `instructions`, `voice`, `input_audio_format`, `output_audio_format`, `turn_detection`, `tools`, `tool_choice`, `max_output_tokens`. The plane translates them into each provider's wire format. |
-| `session_max_secs` | integer (seconds) | none (unlimited) | Hard wall-clock ceiling of one session. Absent means no limit. `0` is refused. |
+| `session_max_secs` | integer (seconds) | `3600` (plane ceiling) | Set a limit of 1 to 3600 seconds per session. |
 | `context_window_tokens` | integer | `32768` | Context-window ceiling. |
 | `max_output_tokens` | integer | `4096` | Per-response output ceiling. Must be **below** `context_window_tokens`; `0` is refused. |
 
@@ -95,6 +95,7 @@ streams:
     voice: marin
     instructions: You are a support agent for Acme. Be concise.
     turn_detection:
+      type: server_vad
       threshold: 0.6
       prefix_padding_ms: 300
       silence_duration_ms: 400
