@@ -118,6 +118,9 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
         if let Some(listener) = keys.remove(MEDIA_KEY) {
             converted = true;
             if !listener.is_null() {
+                if !listener.is_object() {
+                    return Err("streams.media must be an object or null".to_owned());
+                }
                 media = Some(
                     serde_json::from_value::<MediaCfg>(listener)
                         .map_err(|e| format!("streams.media: {e}"))?,

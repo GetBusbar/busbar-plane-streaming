@@ -152,11 +152,10 @@ the provider's supported range of 1 to 4096 tokens.
 `protocol` is `openai_realtime` or `gemini_live` (this plane's words; the model plane's `openai` and
 `gemini` entries are not reachable from `streams:`; `twilio_media_streams` is a caller-side word,
 read on the telephony door and never dialled, so it is not a provider protocol and an entry stating
-it is refused), with its own `base_url` and its own outbound
-credential binding (`auth`): `streams.session.model` names a member of `streams.models`, and that
-member names the realtime provider entry.
-How the key is presented upstream is that binding's, not the plane's: OpenAI Realtime takes a
-bearer, and a Gemini Live provider's binding names the `x-goog-api-key` header.
+it is refused), with its own `base_url`. The member named by `streams.session.model` selects
+the provider entry. Core applies an explicit outbound `auth` binding when configured. For an
+API-key provider with the binding omitted, the dialect declaration supplies the default
+presentation: bearer for OpenAI Realtime, or the `x-goog-api-key` header for Gemini Live.
 
 Like every plane section, `streams:` accepts the reserved core-owned keys `hooks`, `rate_card` and
 `fees`. See [Reserved names](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#reserved-names).
