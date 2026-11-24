@@ -135,6 +135,11 @@ pub trait DuplexReader {
     /// a frame that names one is one [`Self::meter_head`] may meter.
     const METERED_MEMBERS: &'static [&'static str] = &[];
 
+    /// Read the provider frame's header, including any dialect-specific control classification.
+    fn provider_head<'a>(frame: &'a [u8], arena: &'a bumpalo::Bump) -> Option<Head<'a>> {
+        Head::read_naming_in(frame, Self::METERED_MEMBERS, arena)
+    }
+
     /// Whether a usage report closes its turn (OpenAI's `response.done` reports one response,
     /// once). `false`: a report states the open turn's usage so far, and the turn closes on the
     /// far end's [`Metered::TurnEnd`], billing the turn's last report.
@@ -165,11 +170,8 @@ pub(crate) trait MeterDown {
 impl<R: DuplexReader + ?Sized> MeterDown for R {
     fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
         let mut out = Vec::new();
-        self.meter_head(
-            Head::read_naming(frame, Self::METERED_MEMBERS).as_ref(),
-            frame,
-            &mut out,
-        );
+        let arena = bumpalo::Bump::new();
+        self.meter_head(Self::provider_head(frame, &arena).as_ref(), frame, &mut out);
         out
     }
 }
@@ -178,8 +180,46 @@ impl<R: DuplexReader + ?Sized> MeterDown for R {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OpenAiRealtimeCodec;
 
+fn projected_openai_head(frame: &[u8]) -> Option<Head<'static>> {
+    // Only the protected control and the settlement event need classification
+    // when an unusual extension exceeds the ordinary header reader's limits.
+    let mut kind = None;
+    let (_, close) = crate::spans::scan(frame, 0, |member| {
+        if member.raw_key.len() > 26
+            || crate::spans::text_of(member.raw_key).as_deref() != Some("type")
+        {
+            return;
+        }
+        let raw = &frame[member.value_start..member.value_end];
+        kind = if raw.len() <= openai_wire::RATE_LIMITS_UPDATED.len() * 6 + 2 {
+            match crate::spans::text_of(raw).as_deref() {
+                Some(openai_wire::RATE_LIMITS_UPDATED) => Some(openai_wire::RATE_LIMITS_UPDATED),
+                Some(openai_wire::RESPONSE_DONE) => Some(openai_wire::RESPONSE_DONE),
+                _ => None,
+            }
+        } else {
+            None
+        };
+    })?;
+    let ty = kind?;
+    if crate::spans::past_ws(frame, close + 1) != frame.len()
+        || (ty == openai_wire::RESPONSE_DONE && !crate::spans::valid_document(frame))
+    {
+        return None;
+    }
+    Some(Head {
+        ty: Some(ty),
+        named: false,
+    })
+}
+
 impl DuplexReader for OpenAiRealtimeCodec {
     const KNOWN_APPEND: bool = true;
+
+    fn provider_head<'a>(frame: &'a [u8], arena: &'a bumpalo::Bump) -> Option<Head<'a>> {
+        Head::read_naming_in(frame, Self::METERED_MEMBERS, arena)
+            .or_else(|| projected_openai_head(frame))
+    }
 
     /// A `response.done` (its usage) and a `response.output_item.added` that adds a function call are the billable events.
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {

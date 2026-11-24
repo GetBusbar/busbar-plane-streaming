@@ -80,50 +80,8 @@ fn tool_count(calls: &[u8]) -> Result<usize, Unreadable<'static, 'static>> {
     Ok(count)
 }
 
-fn hex_quad(bytes: &mut impl Iterator<Item = u8>) -> Option<u16> {
-    let mut value = 0u16;
-    for _ in 0..4 {
-        let digit = char::from(bytes.next()?).to_digit(16)?;
-        value = (value << 4) | digit as u16;
-    }
-    Some(value)
-}
-
-/// The host's skipped-value reader checks raw UTF-8 and structure. Validate the
-/// contents of skipped strings without allocating a decoded copy of opaque data.
-fn valid_strings(frame: &[u8]) -> bool {
-    let mut bytes = frame.iter().copied();
-    let mut quoted = false;
-    while let Some(byte) = bytes.next() {
-        match byte {
-            b'"' => quoted = !quoted,
-            b'\\' if quoted => match bytes.next() {
-                Some(b'u') => match hex_quad(&mut bytes) {
-                    Some(0xd800..=0xdbff) => {
-                        if bytes.next() != Some(b'\\')
-                            || bytes.next() != Some(b'u')
-                            || !matches!(hex_quad(&mut bytes), Some(0xdc00..=0xdfff))
-                        {
-                            return false;
-                        }
-                    }
-                    Some(0xdc00..=0xdfff) | None => return false,
-                    Some(_) => {}
-                },
-                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {}
-                _ => return false,
-            },
-            0..=31 if quoted => return false,
-            _ => {}
-        }
-    }
-    !quoted
-}
-
 pub(super) fn meter(frame: &[u8], out: &mut Vec<Metered>) {
-    if busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(frame).is_err()
-        || !valid_strings(frame)
-    {
+    if !crate::spans::valid_document(frame) {
         tracing::warn!(
             delivered = frame.len(),
             "a Gemini frame is not JSON: nothing in it is metered"

@@ -579,7 +579,7 @@ impl<'de> Visitor<'de> for TypeSeed<'_, 'de> {
 /// A frame's head, read leniently: its `type` (the last one written, where that is a string) and
 /// whether any top-level member is one of the names the read was asked after. What a far-end frame
 /// says it is before anything reads what it carries; the member names are matched as they are
-/// read, never kept, so a head whose `type` holds no escape is read without allocating.
+/// read and dropped. Escaped names may use temporary parser scratch.
 #[derive(Debug, Default)]
 pub struct Head<'a> {
     /// Whether a top-level member names one of the names the head was read for.
@@ -677,6 +677,13 @@ pub(crate) fn head_of<'a, K: HeadKeys<'a>>(
     keys: K,
     arena: &'a Bump,
 ) -> Option<(K, Option<&'a str>)> {
+    // IgnoredAny uses a heap stack while skipping nested containers. Bound its peak
+    // for large inputs without adding an extra pass to ordinary audio frames.
+    if frame.len() > MAX_LITE_NODES
+        && busbar_contract::json::exceeds_max_depth(frame, busbar_contract::json::MAX_JSON_DEPTH)
+    {
+        return None;
+    }
     let mut de = serde_json::Deserializer::from_slice(frame);
     let head = HeadVisitor(keys, arena).deserialize(&mut de).ok()?;
     de.end().ok()?;

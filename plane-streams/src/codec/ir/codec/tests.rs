@@ -352,3 +352,14 @@ fn audit_openai_owned_meter_parse_enforces_node_budget() {
     let events = OpenAiRealtimeCodec.meter_down(&frame);
     assert!(matches!(events.as_slice(), [Metered::Usage(usage)] if usage.floor));
 }
+
+#[test]
+fn completion_projection_matches_escaped_native_field_names() {
+    let frame = br#"{"metadata":{"type":"other"},"t\u0079pe":"response.done"}"#;
+    assert_eq!(
+        super::projected_openai_head(frame).unwrap().ty,
+        Some("response.done")
+    );
+    assert!(super::projected_openai_head(br#"{"type":"vendor.extension"}"#).is_none());
+    assert!(super::projected_openai_head(br#"{"type":"response.done"} trailing"#).is_none());
+}
