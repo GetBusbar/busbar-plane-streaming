@@ -270,32 +270,84 @@ fn every_upstream_dialect_is_one_far_end_one_provider_and_one_member() {
 }
 
 #[test]
-fn the_dropped_facts_of_the_translated_pair_name_a_documentation_line_and_an_audit_action() {
+fn the_translated_pair_accounts_for_each_consumed_or_audited_fact() {
     let table = Table::load(&xdialect()).expect("the table loads");
     let case = &table.cases["session"];
-    let tool = case
-        .dropped_for("tool_call", "twilio_media_streams", "openai_realtime")
-        .expect("a tool call on a telephony session is filtered, and the case says so");
-    assert_eq!(tool.doc, "docs/voice.md");
-    assert!(!tool.audit.is_empty(), "the filter names its audit action");
-    let relayed = case
-        .dropped
+    let controls = [
+        ("mark", "mark"),
+        ("mark_repeat", "mark"),
+        ("dtmf", "dtmf"),
+        ("dtmf_repeat", "dtmf"),
+    ];
+    let carrier = "twilio_media_streams";
+    let provider = "openai_realtime";
+    let raw: serde_json::Value =
+        serde_json::from_str(&read(&xdialect().join("cases/session.json"))).unwrap();
+    let frames: Vec<_> = raw["caller"][carrier]["whole"]["session"]
+        .as_array()
+        .unwrap()
         .iter()
-        .filter(|d| d.caller != "twilio_media_streams")
-        .count();
-    assert_eq!(relayed, 0, "a relayed pair drops nothing");
+        .filter_map(|step| step.get("send"))
+        .collect();
+    let caller_envelope = serde_json::json!({ "frames": frames });
+    assert_eq!(case.dropped.len(), controls.len());
+    for (id, event) in controls {
+        let dropped = case
+            .dropped_for(id, carrier, provider)
+            .expect("audited carrier control");
+        assert_eq!(dropped.audit, "streams.request_unrepresentable");
+        let fact = case.facts.iter().find(|fact| fact.id == id).unwrap();
+        assert_eq!(
+            caller_envelope.pointer(&fact.at[carrier]).unwrap()["event"],
+            event
+        );
+    }
+
+    // Pinned core requires every entry in dropped to name an emitted audit action.
+    // These four documented omissions have no action. Keep their facts in the case so
+    // the matrix reports their missing destination until core can check consumed.
+    let consumed = raw["consumed"].as_array().unwrap();
+    let mut ids = BTreeSet::new();
+    for entry in consumed {
+        let id = entry["fact"].as_str().unwrap();
+        assert!(ids.insert(id));
+        assert_eq!(entry["caller"], carrier);
+        assert_eq!(entry["upstream"], provider);
+        assert!(case.facts.iter().any(|f| f.id == id));
+        assert!(case.dropped_for(id, carrier, provider).is_none());
+        assert!(entry.get("audit").is_none());
+        let doc = entry["doc"].as_str().unwrap();
+        let text = read(&plugin_dir().parent().unwrap().join(doc));
+        spec::named_line(doc, &text, entry["says"].as_str().unwrap()).unwrap();
+    }
     assert_eq!(
-        case.units
-            .keys()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>(),
+        ids,
         BTreeSet::from([
-            "audio_seconds_in",
-            "audio_tokens_in",
-            "audio_tokens_out",
-            "text_tokens_in",
-            "tool_calls",
-        ]),
-        "the one bill every served pair must settle"
+            "carrier_connected",
+            "carrier_start",
+            "carrier_stream_id",
+            "tool_call"
+        ])
     );
+}
+
+#[test]
+fn every_served_pair_seals_the_same_class_counts() {
+    let table = Table::load(&xdialect()).expect("the table loads");
+    let case = &table.cases["session"];
+    // Core settles the reserved per_session fee separately from usage.classes.
+    for (upstream, _) in UPSTREAMS {
+        let units = case.units_for(upstream);
+        assert_eq!(units.len(), 6);
+        for (class, expected) in [
+            ("audio_seconds_in", 1),
+            ("audio_tokens_in", 100),
+            ("audio_tokens_out", 80),
+            ("session", 1),
+            ("text_tokens_in", 40),
+            ("tool_calls", 1),
+        ] {
+            assert_eq!(units.get(class), Some(&expected), "{upstream} {class}");
+        }
+    }
 }
