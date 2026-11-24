@@ -1001,8 +1001,8 @@ fn write_refusal(out: &mut impl Writer, refusal: p::RefusalRec, text: &[u8]) -> 
     )
 }
 
-/// Report the host's final walk refusal to a caller who has not received an answer.
-fn exhausted_answer(out: &mut impl Writer, bytes: &[u8]) -> Result<(), Full> {
+/// Render the host's pre-commit walk or media refusal, then finish the request.
+fn finish_refused(out: &mut impl Writer, bytes: &[u8]) -> Result<(), Full> {
     if let Some((refusal, text)) = first::<p::RefusalRec>(bytes, t::REFUSAL) {
         write_refusal(out, refusal, text)?;
     } else {
@@ -1495,11 +1495,9 @@ impl Streaming {
             {
                 if call.told.accepted {
                     Self::finish_call(h, call, None, out)?;
-                } else if flags & p::P_EXHAUSTED != 0 {
-                    exhausted_answer(out, bytes)?;
-                    call.ended = true;
                 } else {
-                    Self::fail_call(call, 0, out)?;
+                    finish_refused(out, bytes)?;
+                    call.ended = true;
                 }
             }
             p::FROM_CORE
@@ -1939,7 +1937,7 @@ impl Streaming {
                 } else {
                     // The client never had its 101: it is told why (core's refusal when core gave
                     // up on every member, else the far end's failure), then the session ends.
-                    exhausted_answer(out, bytes)?;
+                    finish_refused(out, bytes)?;
                 }
             }
             _ => {}
