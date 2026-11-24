@@ -185,7 +185,7 @@ where
 
     /// A native socket's caller frame, the owed lock settled first.
     fn relay_native(&mut self, bytes: &[u8], to: &mut dyn Carry) {
-        let configures = self.pump.configures(bytes);
+        let configures = !self.locked_told && self.pump.configures(bytes);
         if self.lock_owed && !configures {
             self.lock_owed = false;
             self.locked_told = true;

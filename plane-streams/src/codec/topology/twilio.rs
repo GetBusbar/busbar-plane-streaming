@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::media::{base64_decode, base64_encode};
 use bytes::{BufMut, Bytes, BytesMut};
 
-use crate::codec::ir::codec::peek::{base64_len, member_in, Head, Lite};
+use crate::codec::ir::codec::peek::{base64_len, base64_len_in_json_string, member_in, Head, Lite};
 use crate::codec::ir::codec::{wire, WireEvent};
 
 /// The most characters of a carrier-chosen string a log line repeats.
@@ -498,15 +498,9 @@ impl TwilioBridge {
                 payload,
             }) => {
                 // The payload is counted, never decoded: it is relayed as the carrier wrote it.
-                let Some(audio_len) = base64_len(payload) else {
+                let Some(audio_len) = base64_len_in_json_string(payload) else {
                     return refused(&TwilioError::BadPayload);
                 };
-                // A JSON-decoded payload may contain literal control characters (a
-                // source \n that base64_len skips as whitespace). Embedding them in
-                // the append frame below produces invalid JSON, so reject them.
-                if payload.bytes().any(|b| b < 0x20) {
-                    return refused(&TwilioError::BadPayload);
-                }
                 if stream_sid.is_empty() || self.stream_sid.as_deref() != Some(stream_sid) {
                     return CallerStep::Nothing;
                 }
@@ -582,14 +576,7 @@ impl TwilioBridge {
     /// [`Self::rewrite_for_caller`], written into `out` (the bridge's reused envelope buffer).
     fn write_to_caller(&self, head: &Head<'_>, frame: &[u8], out: &mut BytesMut) -> Option<Bytes> {
         let kind = head.ty?;
-        // Function-call frames are not forwarded: the carrier speaks only media, mark and clear,
-        // and relaying tool names or arguments would leak data to the telephony transport.
-        if kind.starts_with(FUNCTION_CALL_ARGUMENTS) {
-            return None;
-        }
-        if ITEM_EVENTS.contains(&kind) {
-            return None;
-        }
+        // Only audio and clear are forwarded to the carrier.
         let envelope = self.envelope.as_ref()?;
         match kind {
             "response.output_audio.delta" | "response.audio.delta" => {
@@ -630,18 +617,6 @@ struct Envelope {
 
 /// The tail a media frame closes its payload, `media` object and frame with.
 const MEDIA_SUFFIX: &[u8] = br#""}}"#;
-
-/// The far end's events streaming a tool call's arguments, by their type's prefix.
-const FUNCTION_CALL_ARGUMENTS: &str = "response.function_call_arguments.";
-
-/// The far end's item events: a tool call the model made is one whose item is a function call.
-const ITEM_EVENTS: &[&str] = &[
-    wire::OUTPUT_ITEM_ADDED,
-    "response.output_item.done",
-    "conversation.item.created",
-    "conversation.item.added",
-    "conversation.item.done",
-];
 
 #[cfg(test)]
 #[path = "tests/twilio_tests.rs"]

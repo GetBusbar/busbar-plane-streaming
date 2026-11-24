@@ -872,6 +872,15 @@ pub fn base64_len(b64: &str) -> Option<usize> {
     digits_len(b64, &STANDARD_DIGITS)
 }
 
+/// The standard base64 length for a payload embedded verbatim in a JSON string. Only literal
+/// spaces may be skipped here, since the other ASCII whitespace bytes require JSON escapes.
+#[must_use]
+pub fn base64_len_in_json_string(b64: &str) -> Option<usize> {
+    #[cfg(test)]
+    crate::counts::bump(&crate::counts::BASE64_LENS);
+    digits_len(b64, &JSON_STRING_DIGITS)
+}
+
 /// [`base64_len`] over either base64 alphabet, the standard one (`+`, `/`) and the URL-safe one (`-`, `_`).
 #[must_use]
 pub fn base64_len_any_alphabet(b64: &str) -> Option<usize> {
@@ -887,14 +896,14 @@ const SPACE: u8 = 2;
 const PAD: u8 = 3;
 
 /// Every byte's reading under the alphabet of the ASCII letters and digits and `extra`.
-const fn readings(extra: &[u8]) -> [u8; 256] {
+const fn readings(extra: &[u8], allow_control_whitespace: bool) -> [u8; 256] {
     let mut table = [0_u8; 256];
     let mut b = 0_usize;
     while b < table.len() {
         let byte = b as u8;
         if byte.is_ascii_alphanumeric() {
             table[b] = DIGIT;
-        } else if byte.is_ascii_whitespace() {
+        } else if byte == b' ' || (allow_control_whitespace && byte.is_ascii_whitespace()) {
             table[b] = SPACE;
         } else if byte == b'=' {
             table[b] = PAD;
@@ -910,9 +919,11 @@ const fn readings(extra: &[u8]) -> [u8; 256] {
 }
 
 /// The standard alphabet's readings.
-const STANDARD_DIGITS: [u8; 256] = readings(b"+/");
+const STANDARD_DIGITS: [u8; 256] = readings(b"+/", true);
+/// The standard alphabet when writing the string verbatim into a JSON envelope.
+const JSON_STRING_DIGITS: [u8; 256] = readings(b"+/", false);
 /// The readings under either alphabet, standard or URL-safe.
-const ANY_DIGITS: [u8; 256] = readings(b"+/-_");
+const ANY_DIGITS: [u8; 256] = readings(b"+/-_", true);
 
 /// The decoded length of `b64` read under `readings`: its digits counted up to the first padding
 /// (whitespace skipped anywhere), after which only padding and whitespace may follow.
