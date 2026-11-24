@@ -321,6 +321,30 @@ fn a_session_locks_under_the_ceilings_and_the_telephony_carriers_format() {
     );
 }
 
+/// The telephony carrier's 8 kHz µ-law is the carrier's own: on a Gemini Live member the carrier
+/// bridge converts it to and from the member's PCM (`TwilioBridge`'s uplink and downlink), so the
+/// lock projected onto that member is dialled, not refused as a format Live cannot carry, and it
+/// keeps the carrier's format for metering the carrier's source bytes (xdialect
+/// twilio_media_streams->gemini_live: "the gemini_live far end was never dialled", 502).
+#[test]
+fn the_telephony_lock_projects_onto_a_live_member() {
+    let cfg = StreamsCfg::default();
+    let far = crate::dialect::far_door(Door::Twilio, crate::provider::GEMINI_LIVE);
+    assert_eq!(far, Door::Gemini);
+    let mut lock = locked_for(
+        Door::Twilio,
+        &cfg,
+        cfg.session.clone(),
+        Some("gemini-live-test"),
+    );
+    assert!(
+        crate::dialect::project_lock(&mut lock, far).is_ok(),
+        "the carrier's lock dials a Live member"
+    );
+    assert_eq!(lock.input_audio_format, Some(AudioFormat::G711Ulaw));
+    assert_eq!(lock.output_audio_format, Some(AudioFormat::G711Ulaw));
+}
+
 /// The telephony carrier speaks only media, mark and clear: it can never answer a tool call, so the
 /// lock it sends the far end names no tool (the call's turn would wait on an answer that never
 /// comes), while every other door keeps the section's tools.
