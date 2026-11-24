@@ -154,6 +154,14 @@ impl Playback {
         Ok(&mut self.items[index])
     }
 
+    /// Register an assistant message before its first audio, so a clear can interrupt it.
+    pub(crate) fn announced(&mut self, id: &str) -> Result<(), PlaybackLimit> {
+        if !self.items.iter().any(|item| item.id.as_ref() == id) {
+            self.start(id)?;
+        }
+        Ok(())
+    }
+
     /// Return the mark for relayed audio, or suppress empty and interrupted deltas.
     pub fn relay(
         &mut self,

@@ -304,7 +304,8 @@ What crosses, in each direction:
   `mark`; its echo confirms playback through that chunk. Busbar tracks each item separately,
   including when their chunks interleave.
 - The provider's `input_audio_buffer.speech_started` event clears the carrier's queue and
-  suppresses further audio for each interrupted item. This carrier behavior also applies when
+  suppresses further audio for each interrupted item, including a named assistant message announced by the provider
+  whose first audio chunk has yet to arrive. This carrier behavior also applies when
   `interrupt_response: false` lets the provider keep generating its response. For every item with unacknowledged audio
   in content part zero, Busbar requests `conversation.item.truncate` at the last acknowledged
   offset in that part, rounded down to milliseconds. Marks returned after the clear can report
@@ -315,8 +316,8 @@ What crosses, in each direction:
 - A call can track 32 outstanding items whose IDs together occupy up to 8 KiB of UTF-8. These bounds
   limit per-call memory and the size of a single barge-in's truncate batch. An item's slot
   becomes reusable after `response.output_item.done` when its playback and any owed truncate
-  have settled. If another named chunk exceeds either bound, Busbar ends the call before
-  sending that chunk to the carrier.
+  have settled. If a new assistant message or named chunk exceeds either bound, Busbar ends the call
+  before sending its audio to the carrier.
 - A tool call the model makes on a telephony session is filtered, not relayed: the carrier speaks only media, mark and clear.
 
 ### Admission and route hooks
