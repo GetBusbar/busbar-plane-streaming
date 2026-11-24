@@ -1527,6 +1527,9 @@ impl Streaming {
             }
         } else if from == p::FROM_CORE && flags & p::P_EXHAUSTED != 0 {
             let reason = match m.stage {
+                MintStage::Upstream if (200..300).contains(&m.status) => {
+                    "provider mint response was interrupted"
+                }
                 MintStage::Upstream => "no provider accepted the mint",
                 MintStage::FailedProvider(reason) => reason,
                 _ => return Ok(()),
@@ -2163,6 +2166,12 @@ impl Plane for Streaming {
                 Ok(())
             }
             State::Mint(m) => {
+                // A broken response body can advance the host walk without a final
+                // piece. A successful head already means the POST may have minted.
+                if m.stage == MintStage::Upstream && (200..300).contains(&m.status) {
+                    m.remote = Vec::new();
+                    m.stage = MintStage::FailedProvider("provider mint response was interrupted");
+                }
                 if matches!(m.stage, MintStage::FailedProvider(_)) {
                     decline(out, "the provider mint was already attempted")?;
                     return Ok(());
