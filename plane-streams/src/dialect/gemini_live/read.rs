@@ -449,8 +449,10 @@ impl<'f> Reader<'f> {
             if let Some(n) = generation
                 .get("speechConfig")
                 .and_then(|n| n.get("voiceConfig"))
-                .and_then(|n| n.get("prebuiltVoiceConfig"))
-                .and_then(|n| n.get("voiceName"))
+                .and_then(|n| {
+                    n.get("voice")
+                        .or_else(|| n.get("prebuiltVoiceConfig")?.get("voiceName"))
+                })
             {
                 voice = self
                     .text(n, index, Fact::Voice)
@@ -662,7 +664,9 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
                             events.push(Up::Audio(reader.chunk(node, index, Fact::Audio)?))
                         }
                         "mediaChunks" => {
-                            for (_, blob) in node.children() {
+                            // Only the first legacy chunk reaches the provider. Preserve the
+                            // remaining wire entries as extensions during reconstruction.
+                            if let Some((_, blob)) = node.children().first() {
                                 if let Some(chunk) = reader.chunk(*blob, events.len(), Fact::Audio)
                                 {
                                     events.push(Up::Audio(chunk));
