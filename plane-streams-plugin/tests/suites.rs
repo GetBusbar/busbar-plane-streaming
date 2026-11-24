@@ -1039,7 +1039,7 @@ fn stream_head(stream: u64, kind: u32, line: u32, word: &str, pairs: &[(&str, &s
 /// (the first record after the stream id in the stream's one P_HEAD), never by which stream spoke first
 /// or by the transport's own head pairs. The browser's offer is accepted on the client exchange
 /// (RV_ACCEPT), the dialled leg opens by `mirror` = the client exchange only and takes RV_REMOTE on
-/// exchange 0. A frame on a media line reaches neither the session nor the other leg; the far end's
+/// exchange 0. A frame on a media line is never read as an event (it crosses to the other leg's same line); the far end's
 /// channel events reach the browser's channel, and the browser's reach the far end's.
 #[test]
 fn an_sdp_call_routes_its_streams_by_the_core_written_stream_kind() {
@@ -1211,16 +1211,17 @@ fn an_sdp_call_routes_its_streams_by_the_core_written_stream_kind() {
         .expect("a message");
         messages
     };
-    // A media line's frame is no channel event, even when its bytes read as one.
+    // A media line's frame is no channel event, even when its bytes read as one: it reaches the
+    // other leg's media line of the same index and no channel.
     assert_eq!(
         sent(p::FROM_CLIENT, 1, p::P_BINARY, &on(2, append)),
-        Vec::<(u32, u64)>::new(),
-        "the browser's media line reaches no channel"
+        [(0, 4)],
+        "the browser's media line reaches the far end's line 0 alone"
     );
     assert_eq!(
         sent(p::FROM_UPSTREAM, 0, p::P_BINARY, &on(4, append)),
-        Vec::<(u32, u64)>::new(),
-        "the far end's media line reaches no channel"
+        [(1, 2)],
+        "the far end's media line reaches the browser's line 0 alone"
     );
     let created = br#"{"type":"session.created","event_id":"e1","session":{}}"#;
     assert_eq!(
@@ -2120,6 +2121,16 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     &mut |_| {},
                 )
                 .expect("the browser's channel opens");
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_UPSTREAM,
+                    0,
+                    p::P_HEAD,
+                    &stream_head(1, p::SK_CHANNEL, 0, "oai-events", &[]),
+                    &mut |_| {},
+                )
+                .expect("the provider's channel opens");
         }
 
         let mut open_seconds = Vec::new();

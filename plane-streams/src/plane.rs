@@ -448,9 +448,9 @@ struct Call {
     provider_call: Option<String>,
     /// The provider's answer description, as it arrives.
     remote: Vec<u8>,
-    /// The browser's event channel and the provider leg's, as core's STREAM_KIND heads named them.
-    client_stream: Option<u64>,
-    far_stream: Option<u64>,
+    /// The browser's leg and the provider's, as core's STREAM_KIND heads named their streams.
+    client: Leg,
+    far: Leg,
     ended: bool,
     /// The usage core was last told, including whether the browser has its SDP answer.
     told: Told,
@@ -1328,14 +1328,109 @@ fn route_media_item() -> p::RouteMediaRec {
 /// piece of the stream carries) and its STREAM_KIND (`SK_MEDIA` or `SK_CHANNEL`), read from the first
 /// record after the id and nowhere else (the transport's own pairs after it are not read). A head
 /// whose first record is not STREAM_KIND states no kind.
-fn stream_kind(bytes: &[u8]) -> Option<(u64, u32)> {
+/// Answered as (stream, kind, line): `line` is the stream's index in the opening's order.
+fn stream_kind(bytes: &[u8]) -> Option<(u64, u32, u32)> {
     let (stream, records) = split_stream(bytes)?;
     let rec = Records::new(records).next()?.ok()?;
     if rec.tag != t::STREAM_KIND {
         return None;
     }
     let (kind, _word) = rec.pod_tail::<p::StreamKindRec>().ok()?;
-    Some((stream, kind.kind))
+    Some((stream, kind.kind, kind.line))
+}
+
+/// The most events held for a leg whose channel has not been named yet; later ones are dropped.
+const HELD_EVENTS: usize = 8;
+
+/// The most media lines a leg's heads may name; later ones are not relayed.
+const MEDIA_LINES_MAX: usize = 16;
+
+/// One leg of an SDP call's media session, as core's STREAM_KIND heads named its streams.
+#[derive(Debug, Default)]
+struct Leg {
+    /// The leg's event channel: the first stream its head named SK_CHANNEL.
+    channel: Option<u64>,
+    /// Its media lines, (STREAM_KIND line, stream), at most [`MEDIA_LINES_MAX`].
+    media: Vec<(u32, u64)>,
+    /// Events bound for this leg before its channel was named, oldest first, at most
+    /// [`HELD_EVENTS`].
+    held: Vec<Vec<u8>>,
+}
+
+impl Leg {
+    /// Take one stream head of this leg (on `exchange`): a channel sends the events held for it.
+    fn head(&mut self, out: &mut Out<'_>, exchange: u32, bytes: &[u8]) -> Result<(), Full> {
+        let Some((stream, kind, line)) = stream_kind(bytes) else {
+            return Ok(());
+        };
+        if kind == p::SK_CHANNEL && self.channel.is_none() {
+            self.channel = Some(stream);
+            for frame in std::mem::take(&mut self.held) {
+                on_exchange(out, exchange, stream, &frame)?;
+            }
+        } else if kind == p::SK_MEDIA
+            && self.media.len() < MEDIA_LINES_MAX
+            && !self.media.iter().any(|&(l, s)| l == line || s == stream)
+        {
+            self.media.push((line, stream));
+        }
+        Ok(())
+    }
+
+    /// One event for this leg (on `exchange`): sent on its channel, or held until the channel's
+    /// head arrives. Never sent on a stream the leg did not name its channel.
+    fn event(&mut self, out: &mut Out<'_>, exchange: u32, frame: &[u8]) -> Result<(), Full> {
+        match self.channel {
+            Some(stream) => on_exchange(out, exchange, stream, frame),
+            None => {
+                if self.held.len() < HELD_EVENTS {
+                    self.held.push(frame.to_vec());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A piece of `from` (its stream id, then the frame): when the stream is one of `from`'s media lines,
+/// the frame is relayed to `to`'s media stream of the same line on `exchange` (MSG_BINARY or
+/// MSG_TEXT and MSG_FIN as the piece said) or, when `to` has not named that line, dropped; then
+/// `true`. Any other stream: `false`, nothing written.
+fn relay_media(
+    out: &mut Out<'_>,
+    from: &Leg,
+    to: &Leg,
+    exchange: u32,
+    flags: u32,
+    bytes: &[u8],
+) -> Result<bool, Full> {
+    let Some((stream, frame)) = split_stream(bytes) else {
+        return Ok(false);
+    };
+    let Some(&(line, _)) = from.media.iter().find(|&&(_, s)| s == stream) else {
+        return Ok(false);
+    };
+    let peer = to.media.iter().find(|&&(l, _)| l == line).map(|&(_, s)| s);
+    if let (Some(peer), false) = (peer, frame.is_empty()) {
+        let mut msg = if flags & p::P_BINARY != 0 {
+            p::MSG_BINARY
+        } else {
+            p::MSG_TEXT
+        };
+        if flags & p::P_FIN != 0 {
+            msg |= p::MSG_FIN;
+        }
+        out.put_pod_tail(
+            t::EX_MSG,
+            &p::ExMsg {
+                exchange,
+                flags: msg,
+                stream: peer,
+            },
+            frame,
+        )?;
+    }
+    Ok(true)
 }
 
 /// The body of `door`'s `D_ROUTE_CALLER` item: a `RouteCallerRec` (route, class), no tail.
@@ -1718,8 +1813,8 @@ impl Streaming {
                 status: 0,
                 provider_call: None,
                 remote: Vec::new(),
-                client_stream: None,
-                far_stream: None,
+                client: Leg::default(),
+                far: Leg::default(),
                 ended: false,
                 told: Told::default(),
                 clock: SessionClock::default(),
@@ -2057,29 +2152,27 @@ impl Streaming {
             }
             p::FROM_CLIENT if exchange == CLIENT_EXCHANGE => {
                 if flags & p::P_HEAD != 0 {
-                    // Core names each stream once, before its first message: the browser's
-                    // event channel is the stream its STREAM_KIND says is a channel.
-                    if let Some((stream, _)) =
-                        stream_kind(bytes).filter(|&(_, kind)| kind == p::SK_CHANNEL)
-                    {
-                        call.client_stream.get_or_insert(stream);
-                    }
+                    // Core names each stream once, before its first message (STREAM_KIND).
+                    call.client.head(out, CLIENT_EXCHANGE, bytes)?;
                 } else if flags & (p::P_TEXT | p::P_BINARY) != 0 {
-                    // Only the named channel carries session events; a media line's frame is none
-                    // (busbar does not relay media between the legs), and is never reassembled.
-                    let channel = call.client_stream;
-                    if let Some((stream, piece)) =
-                        split_stream(bytes).filter(|(stream, _)| channel == Some(*stream))
-                    {
+                    // Only the named channel carries session events; a media line's frame is
+                    // relayed to the other leg's same line, never read (or reassembled) as one.
+                    let channel = call.client.channel;
+                    let event =
+                        if relay_media(out, &call.client, &call.far, RTC_EXCHANGE, flags, bytes)? {
+                            None
+                        } else {
+                            split_stream(bytes).filter(|(stream, _)| channel == Some(*stream))
+                        };
+                    if let Some((stream, piece)) = event {
                         let Some(frame) = call.messages.caller.receive(stream, flags, piece)?
                         else {
                             return Ok(());
                         };
-                        // The far leg's named channel; until its head, the mirrored identity.
-                        let far = call.far_stream.unwrap_or(stream);
+                        let far = &mut call.far;
                         let mut writer = PieceWriter::new(
                             out,
-                            |o, f| on_exchange(o, RTC_EXCHANGE, far, f),
+                            |o, f| far.event(o, RTC_EXCHANGE, f),
                             |o, f| on_exchange(o, CLIENT_EXCHANGE, stream, f),
                         );
                         let ended =
@@ -2101,27 +2194,31 @@ impl Streaming {
             }
             p::FROM_UPSTREAM if exchange == RTC_EXCHANGE => {
                 if flags & p::P_HEAD != 0 {
-                    // The far end's event channel, as core's STREAM_KIND names it.
-                    if let Some((stream, _)) =
-                        stream_kind(bytes).filter(|&(_, kind)| kind == p::SK_CHANNEL)
-                    {
-                        call.far_stream.get_or_insert(stream);
-                    }
+                    call.far.head(out, RTC_EXCHANGE, bytes)?;
                 } else if flags & (p::P_TEXT | p::P_BINARY) != 0 {
-                    let channel = call.far_stream;
-                    if let Some((stream, piece)) =
+                    let channel = call.far.channel;
+                    let event = if relay_media(
+                        out,
+                        &call.far,
+                        &call.client,
+                        CLIENT_EXCHANGE,
+                        flags,
+                        bytes,
+                    )? {
+                        None
+                    } else {
                         split_stream(bytes).filter(|(stream, _)| channel == Some(*stream))
-                    {
+                    };
+                    if let Some((stream, piece)) = event {
                         let Some(frame) = call.messages.provider.receive(stream, flags, piece)?
                         else {
                             return Ok(());
                         };
-                        // The browser's named channel; until its head, the mirrored identity.
-                        let near = call.client_stream.unwrap_or(stream);
+                        let near = &mut call.client;
                         let mut writer = PieceWriter::new(
                             out,
                             |o, f| on_exchange(o, RTC_EXCHANGE, stream, f),
-                            |o, f| on_exchange(o, CLIENT_EXCHANGE, near, f),
+                            |o, f| near.event(o, CLIENT_EXCHANGE, f),
                         );
                         let ended = call.unit.far_end_piece_into(&frame, &mut writer);
                         call.messages.provider.recycle(frame);
@@ -2152,7 +2249,7 @@ impl Streaming {
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         if let Some((code, window)) = reason {
-            let near = call.client_stream;
+            let near = call.client.channel;
             let mut writer = PieceWriter::new(
                 out,
                 |_, _| Ok(()),
@@ -2908,8 +3005,9 @@ impl Plane for Streaming {
                 }
                 // A member can fail partway through placement before the browser sees any reply.
                 call.messages.replace_provider();
-                // The new leg names its own streams.
-                call.far_stream = None;
+                // The new leg names its own streams; events held for the far end stay held.
+                call.far.channel = None;
+                call.far.media.clear();
                 call.remote.clear();
                 call.status = 0;
                 call.provider_call = None;
