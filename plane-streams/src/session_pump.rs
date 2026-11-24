@@ -131,19 +131,16 @@ where
             return false;
         }
         let mut unreadable = false;
-        let mut metered = std::mem::take(&mut self.metered);
-        metered.clear();
-        self.codec.meter_head(head, frame, &mut metered);
-        for m in metered.drain(..) {
+        self.codec.meter_head(head, frame, &mut self.metered);
+        for m in self.metered.drain(..) {
             match m {
                 Metered::Usage(u) => {
                     unreadable |= u.floor;
                     sink.turn_closed(Some(&u), self.turn.close());
                 }
-                Metered::ToolOpen => self.turn.open_tool_call(),
+                Metered::ToolCalls(count) => self.turn.open_tool_calls(count),
             }
         }
-        self.metered = metered;
         unreadable
     }
 

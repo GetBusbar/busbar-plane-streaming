@@ -274,7 +274,7 @@ pub struct Streaming {
     /// The canonical settings, when `open` converted an older shape.
     canonical: Option<String>,
     /// The media listener an older bag named, as core route config.
-    media: Option<String>,
+    media: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for Streaming {
@@ -293,12 +293,11 @@ fn config_refusal(text: String) -> Fail {
 }
 
 /// The verified subject of a request (the identity's `ID_SUBJECT`), empty for a public request.
-fn subject_of(identity: Bytes<'_>) -> String {
+fn subject_of(identity: Bytes<'_>) -> &str {
     Records::new(identity.get())
         .filter_map(Result::ok)
         .find(|rec| rec.tag == gt::ID_SUBJECT)
         .and_then(|rec| rec.text().ok())
-        .map(crate::cold::owned)
         .unwrap_or_default()
 }
 
@@ -558,11 +557,7 @@ fn dial_target(base_path: &str, door: Door, model: Option<&str>, attach: Option<
 impl Open for Streaming {
     async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let read = config.with(settings::read).map_err(config_refusal)?;
-        let media = read
-            .media
-            .as_ref()
-            .and_then(crate::cold::json)
-            .map(|json| String::from_utf8_lossy(&json).into_owned());
+        let media = read.media.as_ref().and_then(crate::cold::json);
         Ok(Self {
             cfg: read.cfg,
             calls: std::sync::Arc::new(Mutex::new(Calls::default())),
@@ -578,7 +573,7 @@ impl Open for Streaming {
         settled::config(w, bag.as_bytes())?;
         if let Some(media) = &self.media {
             let route = Door::Sdp.route().to_string();
-            settled::core_cfg(w, core_cfg::ROUTE_MEDIA, &route, media.as_bytes())?;
+            settled::core_cfg(w, core_cfg::ROUTE_MEDIA, &route, media)?;
         }
         Ok(())
     }
@@ -845,7 +840,7 @@ impl Streaming {
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
         let random = h.random::<16>().map_err(|_| internal())?;
         let id = reply::call_id(&random);
-        if !lock(&self.calls).record(&id, &subject, Self::now_ms(h)) {
+        if !lock(&self.calls).record(&id, subject, Self::now_ms(h)) {
             return Err(Fail::refused_because(
                 refused::R_RATE_LIMITED,
                 reply::CALLS_FULL_TEXT,
@@ -891,7 +886,7 @@ impl Streaming {
             let call = sideband_call_id(req.path.get())
                 .ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
             let subject = subject_of(req.identity);
-            let provider = lock(&self.calls).attach(call, &subject, Self::now_ms(h));
+            let provider = lock(&self.calls).attach(call, subject, Self::now_ms(h));
             Some(provider.ok_or_else(|| {
                 Fail::refused_because(
                     refused::R_NOT_FOUND,

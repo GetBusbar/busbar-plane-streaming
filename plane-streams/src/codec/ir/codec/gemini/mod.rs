@@ -244,11 +244,13 @@ fn read_server<'l, 'a>(
             let Lite::Arr(calls) = calls else {
                 return Err(Unreadable::Said("Gemini functionCalls is not an array"));
             };
-            out.resize(out.len() + calls.len(), Metered::ToolOpen);
+            if !calls.is_empty() {
+                out.push(Metered::ToolCalls(calls.len() as u64));
+            }
         }
     }
-    // Usage metadata is read separately so a malformed report does not discard tool-open
-    // entries already accumulated above: the floor covers only the usage, not the tools.
+    // Usage metadata is read separately so a malformed report does not discard the tool calls
+    // already counted above: the floor covers only the usage, not the tools.
     let usage = proto_value(top, &["usageMetadata", "usage_metadata"])
         .and_then(|um| um.map(usage_from_metadata).transpose());
     match usage {

@@ -69,7 +69,7 @@ fn an_added_function_call_item_opens_a_tool_call_and_no_other_item_does() {
     let added = |item: Value| down(&json!({ "type": "response.output_item.added", "item": item }));
     assert_eq!(
         added(json!({ "type": "function_call", "call_id": "call_1", "name": "get_weather" })),
-        vec![Metered::ToolOpen]
+        vec![Metered::ToolCalls(1)]
     );
     assert!(added(json!({ "type": "message", "role": "assistant" })).is_empty());
     assert!(

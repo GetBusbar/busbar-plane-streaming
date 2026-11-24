@@ -33,8 +33,8 @@ pub struct WireEvent(pub bytes::Bytes);
 pub enum Metered {
     /// A usage report: the turn closes with it.
     Usage(IrDuplexUsage),
-    /// The far end opened a tool call.
-    ToolOpen,
+    /// The number of tool calls the far end opened together.
+    ToolCalls(u64),
 }
 
 /// The most characters of an unreadable value a log line repeats.
@@ -180,7 +180,7 @@ impl DuplexReader for OpenAiRealtimeCodec {
             wire::OUTPUT_ITEM_ADDED
                 if v.get("item").map_or("", |item| item.str_at("type")) == wire::ITEM_FN_CALL =>
             {
-                out.push(Metered::ToolOpen);
+                out.push(Metered::ToolCalls(1));
             }
 
             wire::RESPONSE_DONE => out.push(Metered::Usage(

@@ -42,14 +42,11 @@ pub struct Calls {
 impl Calls {
     /// Every row older than [`REALTIME_CALL_MAX_MS`] at `now_ms` is freed: its call has ended.
     fn expire(&mut self, now_ms: u64) {
-        let old: Vec<String> = self
+        for (_, row) in self
             .rows
-            .iter()
-            .filter(|(_, row)| now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS)
-            .map(|(call, _)| crate::cold::owned(call))
-            .collect();
-        for call in old {
-            self.end(&call);
+            .extract_if(|_, row| now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS)
+        {
+            Self::release_subject(&mut self.per_subject, &row.owner);
         }
     }
 
@@ -100,18 +97,15 @@ impl Calls {
     /// The provider's call busbar's call `call` resolves to, when `call` is live at `now_ms` and
     /// `subject`'s.
     pub fn attach(&mut self, call: &str, subject: &str, now_ms: u64) -> Option<String> {
-        let live = self
-            .rows
-            .get(call)
-            .is_some_and(|row| now_ms.saturating_sub(row.recorded) < REALTIME_CALL_MAX_MS);
-        if !live {
+        let row = self.rows.get(call)?;
+        if now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS {
             self.end(call);
             return None;
         }
-        self.rows
-            .get(call)
-            .filter(|row| !subject.is_empty() && row.owner == subject)
-            .and_then(|row| row.upstream.clone())
+        if subject.is_empty() || row.owner != subject {
+            return None;
+        }
+        row.upstream.clone()
     }
 
     /// Whether busbar's call `call` is held at all (any subject's): the tests' reading.
@@ -126,13 +120,17 @@ impl Calls {
         let Some(row) = self.rows.remove(call) else {
             return false;
         };
-        if let Some(rows) = self.per_subject.get_mut(row.owner.as_str()) {
+        Self::release_subject(&mut self.per_subject, &row.owner);
+        true
+    }
+
+    fn release_subject(per_subject: &mut HashMap<String, usize>, owner: &str) {
+        if let Some(rows) = per_subject.get_mut(owner) {
             *rows = rows.saturating_sub(1);
             if *rows == 0 {
-                self.per_subject.remove(row.owner.as_str());
+                per_subject.remove(owner);
             }
         }
-        true
     }
 
     /// How many calls are held: the tests' reading.
