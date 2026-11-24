@@ -16,8 +16,6 @@ door.rs	assert_eq!(Door::Twilio.admission().money, Money::Unit);
 door.rs	assert_eq!(Door::Twilio.caller(), CALLER_SIGNED);
 door.rs	const GEMINI_SOCKET_PATH: &str =
 ir/mod.rs	pub use crate::dialect::{gemini_live, openai_realtime};
-plane.rs	(crate::provider::GEMINI_LIVE, Some("x-goog-api-key")),
-plane.rs	(crate::provider::OPENAI_REALTIME, None),
 plane.rs	Door::Gemini => locked.validate_gemini(),
 plane.rs	Gemini(SessionUnit<GeminiLiveCodec>),
 plane.rs	Realtime(SessionUnit<OpenAiRealtimeCodec>),
@@ -32,6 +30,8 @@ plane.rs	crate::provider::OPENAI_REALTIME,
 plane.rs	if door == Door::Gemini {
 plane.rs	if door == Door::Twilio {
 plane.rs	if matches!(live.door, Door::Realtime | Door::Gemini) {
+plane.rs	r#"{"header":"x-goog-api-key","own":{},"passthrough":{},"families":[],"protocol":"gemini_live"}"#,
+plane.rs	r#"{"own":{},"passthrough":{},"families":[],"protocol":"openai_realtime"}"#,
 plane.rs	use crate::codec::ir::codec::OpenAiRealtimeCodec;
 plane.rs	use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 reply.rs	pub const GEMINI_EGRESS: &str = "gemini_live";

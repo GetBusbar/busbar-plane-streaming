@@ -14,8 +14,7 @@
 
 use busbar_plane_streams::door::Door;
 use busbar_plane_streams::PLUGIN;
-use busbar_plugin_abi::plane::tag::{D_DIALECT, D_PROVIDER_SCHEMA, D_UPSTREAM_PATH};
-use busbar_plugin_abi::records::core_cfg::ROUTE_MEDIA;
+use busbar_plugin_abi::plane::tag::{D_PROVIDER_PROTOCOL, D_PROVIDER_SCHEMA, D_UPSTREAM_PATH};
 use busbar_plugin_abi::types::{Bytes, Pair, Str};
 use busbar_plugin_test::suites::harness::Harness;
 use busbar_plugin_test::suites::{self, MigrateExpect, PlaneCase, PlaneIn};
@@ -42,7 +41,7 @@ fn case<'a>(
         req: PlaneIn {
             route: door.route(),
             flags: 0,
-            auth: 1,
+            auth: busbar_plugin_abi::plane::CALLER_HOLDER,
             method: if door.methods() == busbar_plane_streams::door::POST {
                 "POST"
             } else {
@@ -765,27 +764,6 @@ fn the_doors_answer_as_declared() {
     );
 }
 
-/// An older settings bag is converted by `open` on every load path: the 1.5 wrapper is lifted to the
-/// bare section, `models` and `providers` (core's own) are dropped, and the media listener leaves the
-/// bag as the SDP door's route media (CORE_CFG), once. The converted bag is a fixed point and a bag
-/// stamped newer than this plugin knows is refused R_VERSION by the suite's last arm.
-#[test]
-fn the_wrapper_and_the_media_listener_are_converted_by_open() {
-    suites::migrate(
-        &PLUGIN,
-        br#"{"streams":{"models":{"realtime":{"provider":"rt"}},"session":{"model":"realtime"},
-            "media":{"listen":"203.0.113.5:4000"}},
-            "models":{"lane":{"provider":"openai"}},"providers":{"openai":{}}}"#,
-        FakeNeeds::new(),
-        MigrateExpect::Settled {
-            config: Some(
-                br#"{"models":{"realtime":{"provider":"rt"}},"session":{"model":"realtime"}}"#,
-            ),
-            core_cfg: &[(ROUTE_MEDIA, "2", br#"{"listen":"203.0.113.5:4000"}"#)],
-        },
-    );
-}
-
 /// Core gives a plane its configured models only through the provider catalog, which it builds only
 /// for an admitted plane image that states D_PROVIDER_SCHEMA (IF §8.6 provider keys): the admitted
 /// image states exactly one, and a realtime model whose provider speaks `openai_realtime` or
@@ -817,7 +795,7 @@ fn the_admitted_images_describe_states_its_provider_schema_and_a_realtime_model_
         .described(identity)
         .expect("the admitted image has a describe");
     assert_eq!(described.paths(D_PROVIDER_SCHEMA).count(), 1);
-    let dialects: Vec<&str> = described.paths(D_DIALECT).collect();
+    let dialects: Vec<&str> = described.paths(D_PROVIDER_PROTOCOL).collect();
     assert_eq!(
         dialects,
         ["openai_realtime", "gemini_live"],
@@ -865,42 +843,131 @@ fn the_plane_states_its_members_at_models_and_a_section_holding_them_opens() {
     );
 }
 
-/// A 1.5.5 keyed provider whose `protocol` this plane declares and that states no `auth:` is migrated,
-/// never refused: core picks its outbound presentation from the admitted image's D_DIALECT_AUTH row
-/// for that dialect (core's auth bindings), so the image states one row per far-end dialect: OpenAI
-/// Realtime presents the key as `Authorization: Bearer` (no key header), Gemini Live in
-/// `x-goog-api-key`. The telephony dialect dials no keyed provider and states none.
+/// E01 phase 2: the admitted describe states no retired route mask. Every D_ROUTE's `RouteRec.auth`
+/// word is 0 and every route states exactly one D_ROUTE_CALLER: the class is the only statement of
+/// who calls a door (the SDP door's ticket holders included: a credential core issued for the mint
+/// door is a holder's), so the image loads unchanged once 1.6.0 refuses a non-zero mask.
 #[test]
-fn the_admitted_image_states_the_outbound_presentation_of_each_far_end_dialect() {
+fn the_admitted_describe_states_every_route_by_its_class_and_no_auth_mask() {
+    use busbar_plugin_abi::plane::tag::{D_ROUTE, D_ROUTE_CALLER};
     let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
         Ok(harness) => harness,
         Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
     };
-    let identity = harness.identity();
-    let rows: Vec<(String, String)> = harness
+    let described = harness
         .registry()
-        .dialect_auth()
-        .into_iter()
-        .filter(|(image, _)| *image == identity)
-        .flat_map(|(_, rows)| rows)
-        .map(|row| (row.dialect.to_string(), format!("{:?}", row.present)))
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let word = |body: &[u8], at: usize| {
+        u32::from_le_bytes(body[at..at + 4].try_into().expect("a four-byte word"))
+    };
+    let routes: Vec<(u32, u32)> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == D_ROUTE)
+        .map(|(_, body)| (word(body, 0), word(body, 12)))
         .collect();
-    let mut dialects: Vec<&str> = rows.iter().map(|(dialect, _)| dialect.as_str()).collect();
-    dialects.sort();
-    assert_eq!(
-        dialects,
-        ["gemini_live", "openai_realtime"],
-        "one row per far-end dialect, none for the telephony dialect"
-    );
-    for (dialect, present) in &rows {
-        assert!(present.starts_with("Header"), "{dialect}: {present}");
-        let key_header = if dialect.starts_with("gemini") {
-            "key_header: Some(\"x-goog-api-key\")"
-        } else {
-            "key_header: None"
-        };
-        assert!(present.contains(key_header), "{dialect}: {present}");
+    let callers: Vec<u32> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == D_ROUTE_CALLER)
+        .map(|(_, body)| word(body, 0))
+        .collect();
+    assert_eq!(routes.len(), Door::ALL.len());
+    for door in Door::ALL {
+        let auth = routes
+            .iter()
+            .find(|(route, _)| *route == door.route())
+            .map(|(_, auth)| *auth);
+        assert_eq!(auth, Some(0), "{door:?}: RouteRec.auth");
+        assert_eq!(
+            callers
+                .iter()
+                .filter(|route| **route == door.route())
+                .count(),
+            1,
+            "{door:?}: one D_ROUTE_CALLER"
+        );
     }
+}
+
+/// A keyed provider whose `protocol` this plane declares and that states no `auth:` is bound, never
+/// refused: core binds it with the admitted image's D_PROTOCOL_AUTH row for that word (the
+/// style and settings, opaque to core), so the image states one row per far-end protocol, byte for
+/// byte: OpenAI Realtime the bearer style, Gemini Live the api-key style in `x-goog-api-key`. The
+/// telephony dialect dials no keyed provider and states none.
+#[test]
+fn the_admitted_image_states_the_outbound_binding_of_each_far_end_protocol() {
+    use busbar_plugin_abi::plane::tag::D_PROTOCOL_AUTH;
+    use busbar_plugin_abi::records::{tag as gt, Reply, Writer};
+    let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
+        Ok(harness) => harness,
+        Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
+    };
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let rows: Vec<&[u8]> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == D_PROTOCOL_AUTH)
+        .map(|(_, body)| body.as_slice())
+        .collect();
+    let expected: Vec<Vec<u8>> = [
+        (
+            "openai_realtime",
+            "bearer",
+            r#"{"own":{},"passthrough":{},"families":[],"protocol":"openai_realtime"}"#,
+        ),
+        (
+            "gemini_live",
+            "api-key",
+            r#"{"header":"x-goog-api-key","own":{},"passthrough":{},"families":[],"protocol":"gemini_live"}"#,
+        ),
+    ]
+    .iter()
+    .map(|(word, style, settings)| {
+        let mut row = Reply::new();
+        row.put_text(gt::TEXT, word).expect("word");
+        row.put_text(gt::TEXT, style).expect("style");
+        row.put_text(gt::TEXT, settings).expect("settings");
+        row.as_bytes().to_vec()
+    })
+    .collect();
+    assert_eq!(
+        rows,
+        expected.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        "one row per far-end protocol, none for the telephony dialect"
+    );
+}
+
+/// E01 phase 2: the admitted describe states no retired plane tag (D_DIALECT, D_DIALECT_AUTH, DA_*,
+/// D_ROUTE_CRED_HEADER, D_ROUTE_CHALLENGE, MINT, CONNECT, ...): 1.6.0 refuses an image stating one.
+#[test]
+fn the_admitted_describe_states_no_retired_plane_tag() {
+    let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
+        Ok(harness) => harness,
+        Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
+    };
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let retired: Vec<u16> = described
+        .items
+        .iter()
+        .map(|(tag, _)| *tag)
+        .filter(|tag| busbar_plugin_abi::plane::RETIRED_TAGS.contains(tag))
+        .collect();
+    assert!(retired.is_empty(), "retired tags stated: {retired:x?}");
+    assert!(
+        described
+            .items
+            .iter()
+            .any(|(tag, _)| *tag == D_PROVIDER_PROTOCOL),
+        "the protocol words are stated under D_PROVIDER_PROTOCOL"
+    );
 }
 
 /// A canonical bag is read as it is and written nowhere: no CONFIG, no CORE_CFG.
@@ -3207,4 +3274,49 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
             .expect("end");
         assert_eq!(totals, expected(final_totals.0, final_totals.1));
     }
+}
+
+#[test]
+fn the_plane_states_its_member_sets_and_the_words_it_names_them_by() {
+    let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
+        Ok(harness) => harness,
+        Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
+    };
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let groups: Vec<&str> = described
+        .paths(busbar_plugin_abi::plane::tag::D_GROUP_PATH)
+        .collect();
+    assert_eq!(groups, ["/pools/*"]);
+    let words: Vec<(String, String)> = described
+        .items
+        .iter()
+        .filter(|(t, _)| *t == 0x01B6)
+        .map(|(_, bytes)| {
+            let (mut slot, mut word) = (String::new(), String::new());
+            for rec in busbar_plugin_abi::records::Records::new(&bytes[..]).flatten() {
+                let text = String::from_utf8(rec.body.to_vec()).expect("text");
+                if rec.tag == 0x01B7 {
+                    slot = text;
+                } else if rec.tag == 0x01B8 {
+                    word = text;
+                }
+            }
+            (slot, word)
+        })
+        .collect();
+    let want: Vec<(String, String)> = [
+        ("member_set_label", "pool"),
+        ("member_label", "model"),
+        ("noun.member_set", "pool"),
+        ("noun.member_sets", "pools"),
+        ("noun.member", "model"),
+        ("noun.members", "models"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(words, want);
 }

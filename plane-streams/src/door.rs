@@ -4,9 +4,7 @@
 //! The six doors of the plane: each is one `D_ROUTE` the plane declares, in the order its id counts
 //! (`route` = position + 1), with the method, caller class and dialect it speaks.
 
-use busbar_plugin_abi::plane::{
-    AUTH_PRINCIPAL, AUTH_TICKET, CALLER_HOLDER, CALLER_SIGNED, ROUTE_UPGRADE,
-};
+use busbar_plugin_abi::plane::{CALLER_HOLDER, CALLER_SIGNED, ROUTE_UPGRADE};
 
 use crate::route_record::Admission;
 
@@ -110,18 +108,6 @@ impl Door {
         match self {
             Door::Twilio => CALLER_SIGNED,
             _ => CALLER_HOLDER,
-        }
-    }
-
-    /// The door's `RouteRec.auth` word. While core still reads the mask (the 1.6 growth, phase 1)
-    /// a holder class stands for a principal alone, so the SDP door, entered with the ticket the
-    /// mint door sold, states principal-or-ticket beside its class (the loader admits a mask
-    /// inside the class's bits); every other door states 0 and is admitted by its class alone.
-    #[must_use]
-    pub const fn ticket_mask(self) -> u32 {
-        match self {
-            Door::Sdp => AUTH_PRINCIPAL | AUTH_TICKET,
-            _ => 0,
         }
     }
 
