@@ -136,7 +136,7 @@ pub(super) fn meter(frame: &[u8], out: &mut Vec<Metered>) {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_strings;
+    use crate::spans::valid_document;
 
     #[test]
     fn skipped_strings_require_valid_json_escapes_and_unicode_scalars() {
@@ -146,7 +146,7 @@ mod tests {
             br#""\udc00""#,
             br#""\ud800\u0041""#,
         ] {
-            assert!(!valid_strings(invalid));
+            assert!(!valid_document(invalid));
         }
         for valid in [
             br#""\u0041""#.as_slice(),
@@ -154,7 +154,7 @@ mod tests {
             br#""\\uqqqq""#,
             br#""\"\/\b\f\n\r\t""#,
         ] {
-            assert!(valid_strings(valid));
+            assert!(valid_document(valid));
         }
     }
 }
