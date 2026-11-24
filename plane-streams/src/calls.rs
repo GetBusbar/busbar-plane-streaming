@@ -10,6 +10,7 @@
 //! record and attach: no tick runs for it. Calls beyond [`MAX_CALLS_PER_SUBJECT`] are refused without
 //! evicting live work, and at [`MAX_BROKERED_CALLS`] unexpired rows a new offer is refused instead.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -79,28 +80,22 @@ struct Row {
 /// Live calls held for a configured instance, shared across overlapping opens when possible.
 #[derive(Default)]
 pub struct Calls {
-    rows: HashMap<String, Row>,
+    rows: HashMap<Arc<str>, Row>,
     per_subject: HashMap<String, usize>,
-    /// The oldest possible recording time. Removals may leave it earlier than any live row.
-    oldest_recorded_at: Option<u64>,
+    /// One entry per live row, ordered by the timestamp governing expiry.
+    recorded: BTreeSet<(u64, Arc<str>)>,
 }
 
 impl Calls {
     /// Free rows at least [`REALTIME_CALL_MAX_MS`] old when any row could have expired.
     fn expire(&mut self, now_ms: u64) {
-        let mut expired = Vec::new();
-        let mut oldest_live: Option<u64> = None;
-        for (call, row) in &self.rows {
-            if now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS {
-                expired.push(crate::cold::owned(call));
-            } else {
-                oldest_live = Some(oldest_live.unwrap_or(row.recorded).min(row.recorded));
+        while let Some((recorded, call)) = self.recorded.first() {
+            if now_ms.saturating_sub(*recorded) < REALTIME_CALL_MAX_MS {
+                break;
             }
-        }
-        for call in expired {
+            let call = Arc::clone(call);
             self.end(&call);
         }
-        self.oldest_recorded_at = oldest_live;
     }
 
     /// Whether a new call may be brokered for `subject` at `now_ms`: the instance holds fewer than
@@ -108,12 +103,6 @@ impl Calls {
     fn admits(&mut self, now_ms: u64, subject: &str) -> bool {
         if self.has_capacity(subject) {
             return true;
-        }
-        if self
-            .oldest_recorded_at
-            .is_none_or(|oldest| now_ms.saturating_sub(oldest) < REALTIME_CALL_MAX_MS)
-        {
-            return false;
         }
         self.expire(now_ms);
         self.has_capacity(subject)
@@ -140,28 +129,37 @@ impl Calls {
                 .entry(crate::cold::owned(subject))
                 .or_insert(0) += 1;
         }
+        let call: Arc<str> = Arc::from(call);
+        self.recorded.insert((now_ms, Arc::clone(&call)));
         self.rows.insert(
-            crate::cold::owned(call),
+            call,
             Row {
                 owner: crate::cold::owned(subject),
                 attachment: None,
                 recorded: now_ms,
             },
         );
-        self.oldest_recorded_at = Some(self.oldest_recorded_at.unwrap_or(now_ms).min(now_ms));
         true
     }
 
     /// Start the live row's lifetime on acceptance. A reservation lost during setup cannot
-    /// become an unaccounted live call. The cached oldest time remains a safe lower bound.
+    /// become an unaccounted live call.
     pub(crate) fn activate(&mut self, call: &str, now_ms: u64) -> bool {
-        let Some(row) = self.rows.get_mut(call) else {
+        let key = self
+            .rows
+            .get_key_value(call)
+            .map(|(key, _)| Arc::clone(key));
+        let (Some(key), Some(row)) = (key, self.rows.get_mut(call)) else {
             return false;
         };
         if now_ms.saturating_sub(row.recorded) >= REALTIME_CALL_MAX_MS {
             return false;
         }
-        row.recorded = now_ms;
+        if row.recorded != now_ms {
+            self.recorded.remove(&(row.recorded, Arc::clone(&key)));
+            self.recorded.insert((now_ms, key));
+            row.recorded = now_ms;
+        }
         true
     }
 
@@ -211,7 +209,7 @@ impl Calls {
 
     /// `call` ended: its row is freed. Answers whether it was held.
     pub fn end(&mut self, call: &str) -> bool {
-        let Some(row) = self.rows.remove(call) else {
+        let Some((call, row)) = self.rows.remove_entry(call) else {
             return false;
         };
         if let Some(rows) = self.per_subject.get_mut(row.owner.as_str()) {
@@ -220,9 +218,7 @@ impl Calls {
                 self.per_subject.remove(row.owner.as_str());
             }
         }
-        if self.rows.is_empty() {
-            self.oldest_recorded_at = None;
-        }
+        self.recorded.remove(&(row.recorded, call));
         true
     }
 
