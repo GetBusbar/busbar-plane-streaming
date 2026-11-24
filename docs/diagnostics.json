@@ -16,7 +16,7 @@
     "plugin": "busbar-plane-streams",
     "slug": "session-end-rendered",
     "title": "A session-end control frame was rendered to the caller",
-    "summary": "The plane rendered a session-end frame into its response to core. OpenAI Realtime receives an error event with the reason. Gemini Live receives goAway with the remaining drain time, or zero seconds for an immediate close.",
+    "summary": "The plane rendered a session-end frame into its response to core. The OpenAI Realtime frame is an error event with the reason. The Gemini Live frame is goAway with the remaining drain time, or zero seconds for an immediate close.",
     "action": "Informational. Consult the core session record for the ending reason.",
     "since": "1.6.0",
     "retired": false
