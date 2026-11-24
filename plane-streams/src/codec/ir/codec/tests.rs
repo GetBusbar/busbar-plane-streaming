@@ -352,3 +352,24 @@ fn audit_openai_owned_meter_parse_enforces_node_budget() {
     let events = OpenAiRealtimeCodec.meter_down(&frame);
     assert!(matches!(events.as_slice(), [Metered::Usage(usage)] if usage.floor));
 }
+
+#[test]
+fn cache_details_bound_each_input_modality_without_counting_twice() {
+    let src = json!({"type":"response.done","response":{"usage":{"input_tokens":100,
+      "input_token_details":{"audio_tokens":60,"cached_tokens":80,"cached_tokens_details":{"audio_tokens":45,"image_tokens":30,"text_tokens":5}}
+    }}});
+    assert!(
+        matches!(down(&src).as_slice(),[Metered::Usage(u)] if !u.floor && (u.audio_in,u.image_in,u.text_in,u.cached)==(60,30,10,80))
+    );
+}
+
+#[test]
+fn saturated_aggregates_keep_readable_text_subtotals() {
+    let src = json!({"type":"response.done","response":{"usage":{
+       "input_token_details":{"audio_tokens":u64::MAX,"text_tokens":6},
+       "output_token_details":{"audio_tokens":u64::MAX,"text_tokens":7}
+    }}});
+    assert!(
+        matches!(down(&src).as_slice(), [Metered::Usage(u)] if !u.floor && (u.audio_in,u.text_in,u.audio_out,u.text_out)==(u64::MAX,6,u64::MAX,7))
+    );
+}
