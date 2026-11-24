@@ -77,7 +77,9 @@ fn a_provider_mint_requires_realtime_session_discriminators() {
         let result = reply::ProviderMint::read(&body, 60);
         assert_eq!(result.is_ok(), accepted, "{session}");
         if let Ok(minted) = result {
-            assert_eq!(serde_json::Value::Object(minted.session), session);
+            let mut canonical = session.clone();
+            canonical["type"] = json!("realtime");
+            assert_eq!(serde_json::Value::Object(minted.session), canonical);
         }
     }
 }

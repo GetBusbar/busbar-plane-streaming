@@ -360,7 +360,25 @@ enum MintStage {
     Grant,
     Upstream,
     Issue,
+    /// A provider accepted the POST but its answer was unusable. Mark that member
+    /// failed and decline every later candidate so the mint is never replayed.
+    FailedProvider(&'static str),
     Done,
+}
+
+impl Mint {
+    fn failed_provider(&mut self, reason: &'static str, out: &mut impl Writer) -> Result<(), Full> {
+        self.remote = Vec::new();
+        self.stage = MintStage::FailedProvider(reason);
+        out.put_pod(
+            t::ATTEMPT,
+            &p::AttemptRec {
+                verdict: p::ATT_RETRY,
+                class: p::FC_PROTOCOL,
+                retry_after_s: 0,
+            },
+        )
+    }
 }
 
 impl std::fmt::Debug for Mint {
@@ -1473,13 +1491,7 @@ impl Streaming {
                 && (200..300).contains(&m.status)
                 && !append_bounded(&mut m.remote, bytes, CONTROL_BODY_MAX)
             {
-                m.remote = Vec::new();
-                m.stage = MintStage::Done;
-                respond_json(
-                    out,
-                    reply::MINT_FAILED_STATUS,
-                    &reply::mint_failed("provider mint response exceeds available space"),
-                )?;
+                m.failed_provider("provider mint response exceeds available space", out)?;
                 return Ok(());
             }
             if flags & (p::P_END | p::P_ERROR) != 0 {
@@ -1505,21 +1517,22 @@ impl Streaming {
                         m.minted = Some(minted);
                         m.stage = MintStage::Issue;
                     }
+                    Err(reason) if flags & p::P_ERROR == 0 && (200..300).contains(&m.status) => {
+                        m.failed_provider(reason, out)?;
+                    }
                     Err(reason) => {
                         respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(reason))?
                     }
                 }
             }
-        } else if from == p::FROM_CORE
-            && flags & p::P_EXHAUSTED != 0
-            && m.stage == MintStage::Upstream
-        {
+        } else if from == p::FROM_CORE && flags & p::P_EXHAUSTED != 0 {
+            let reason = match m.stage {
+                MintStage::Upstream => "no provider accepted the mint",
+                MintStage::FailedProvider(reason) => reason,
+                _ => return Ok(()),
+            };
             m.stage = MintStage::Done;
-            respond_json(
-                out,
-                reply::MINT_FAILED_STATUS,
-                &reply::mint_failed("no provider accepted the mint"),
-            )?;
+            respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(reason))?;
         }
         Ok(())
     }
@@ -2150,6 +2163,10 @@ impl Plane for Streaming {
                 Ok(())
             }
             State::Mint(m) => {
+                if matches!(m.stage, MintStage::FailedProvider(_)) {
+                    decline(out, "the provider mint was already attempted")?;
+                    return Ok(());
+                }
                 if m.stage != MintStage::Upstream {
                     return Err(internal());
                 }
