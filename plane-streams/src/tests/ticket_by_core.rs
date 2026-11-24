@@ -373,7 +373,7 @@ fn redeemed_calls_retain_the_minted_member_and_history_policy_after_a_refresh() 
     let (head, value) = want[1]
         .pod_tail::<busbar_plugin_abi::records::FactTextRec>()
         .unwrap();
-    assert_eq!(head.key, p::W_MODEL);
+    assert_eq!(head.key, p::W_MEMBER);
     assert_eq!(value, b"voice-eu");
     let rebound = admit_lock(Door::Sdp, &refreshed, base).expect("admitted");
     assert_eq!(rebound.context_window_tokens, Some(1024));

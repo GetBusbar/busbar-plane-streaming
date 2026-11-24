@@ -370,6 +370,13 @@ spend appears on the key's usage and the admin usage series exactly like a model
 priced against the plane's `streams.rate_card`; a class with no rate is unpriced rather than free
 (see [per-plane rate cards](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#per-plane-rate-cards-toolsrate_card-agentsrate_card-streamsrate_card-decisionsrate_card)).
 
+A session's duration is a unit of its own, `session_ms`: the whole milliseconds since the far end accepted
+the session, on the host's monotonic clock, so it can be priced, limited and budgeted like any other class.
+It is reported as a running total that never decreases: whenever any other total moves, on each of core's
+timers for the session, and once more when the session ends, with its whole duration. It is counted where
+the session fee is: a sideband's time is its call's, which already counts it, and a Live caller's
+is reported once its `setup` reached the member (a session refused at its setup reports none).
+
 OpenAI Realtime reports tokens on `response.done`. On Gemini Live, Busbar keeps the latest
 `usageMetadata` for the open turn. When `serverContent.turnComplete` is true, Busbar settles that
 report once. Usage on the completion frame belongs to the turn ending there. If a turn completes

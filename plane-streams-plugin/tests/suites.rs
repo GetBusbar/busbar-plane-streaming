@@ -2532,7 +2532,7 @@ fn published_models_and_doors_open_together() {
         let mut session = port
             .request(&input.req, b"", &mut |o| {
                 if let busbar_plugin_test::PlaneOut::Want(
-                    busbar_plugin_abi::plane::W_MODEL,
+                    busbar_plugin_abi::plane::W_MEMBER,
                     value,
                 ) = o
                 {

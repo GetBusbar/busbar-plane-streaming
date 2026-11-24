@@ -11,7 +11,7 @@
 //! `ROUTE_UPGRADE` (sideband, Gemini Live, telephony, plain OpenAI Realtime), each with its caller
 //! class (`D_ROUTE_CALLER`); the realtime far-end dialects it dials (`D_PROVIDER_PROTOCOL`, the provider
 //! words; the telephony caller dialect is never dialled and is not one); the billable classes a
-//! session counts in (`D_USAGE_CLASS`); core's `public_url` position (`D_PUBLIC_URL_PATH`); each
+//! session counts in (`D_USAGE_CLASS`) and the `tokens` sum of its token classes (`D_UNIT_SUM`); core's `public_url` position (`D_PUBLIC_URL_PATH`); each
 //! far-end protocol word's default outbound binding (`D_PROTOCOL_AUTH`: an auth style and its
 //! settings), which core binds for a keyed provider that states no `auth:`. How a
 //! caller is verified, and any other outbound presentation, is core configuration.
@@ -84,6 +84,12 @@ fn rendered_cut(h: &Host) {
 /// The class key the per-session fee is counted under.
 pub const PER_SESSION: &str = meta::CLASS_SESSION;
 
+/// The session-duration unit (`UNIT_MILLISECONDS`): the whole milliseconds a session ran from its far end's
+/// acceptance, stated as the running total. It is a class of `USAGE_CLASSES` but not of the turn counters
+/// (`session_unit::CLASSES`): a session's time grows without any frame, so the plane measures it on its own
+/// clock (`SessionClock`), not per turn.
+pub const SESSION_MS: &str = meta::CLASS_SESSION_MS;
+
 /// The upstream dialects the plane dials, in the order D_PROVIDER_PROTOCOL lists them: the two realtime
 /// far-end dialects, which are the `protocol` words a realtime provider entry states (its own
 /// `providers:` entry, owned by this plane). The telephony caller dialect (`twilio_media_streams`)
@@ -122,7 +128,7 @@ pub(crate) const WEBSOCKET_PROTOCOL: &str = "websocket";
 
 /// The JSON Schema of the provider keys this plane owns in a resolved `providers:` entry
 /// (D_PROVIDER_SCHEMA, IF §8.6 provider keys): none. A session reads only what core hands every
-/// attempt in its own vocabulary (`Target.dialect`, `Target.model`, `Target.base_path`, from core's
+/// attempt in its own vocabulary (`Target.protocol`, `Target.member`, `Target.base_path`, from core's
 /// `protocol`, the model and `base_url`/`path`), so the closed empty object admits exactly the
 /// projection of a provider that names core's keys alone. Stating it is what makes core build this
 /// plane a provider catalog: the configured models it serves resolve only through that catalog.
@@ -130,17 +136,39 @@ pub(crate) const PROVIDER_SCHEMA: &str =
     r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
 
 /// The unit and name of each billable class a session may report.
-const USAGE_CLASSES: [(&str, u32); 9] = [
-    (meta::CLASS_AUDIO_TOKENS_IN, p::UNIT_TOKENS),
-    (meta::CLASS_AUDIO_TOKENS_OUT, p::UNIT_TOKENS),
-    (meta::CLASS_TEXT_TOKENS_IN, p::UNIT_TOKENS),
-    (meta::CLASS_TEXT_TOKENS_OUT, p::UNIT_TOKENS),
+const USAGE_CLASSES: [(&str, u32); 10] = [
+    (meta::CLASS_AUDIO_TOKENS_IN, p::UNIT_COUNT),
+    (meta::CLASS_AUDIO_TOKENS_OUT, p::UNIT_COUNT),
+    (meta::CLASS_TEXT_TOKENS_IN, p::UNIT_COUNT),
+    (meta::CLASS_TEXT_TOKENS_OUT, p::UNIT_COUNT),
     (meta::CLASS_AUDIO_SECONDS_IN, p::UNIT_COUNT),
     (meta::CLASS_TOOL_CALLS, p::UNIT_COUNT),
-    (meta::CLASS_IMAGE_TOKENS_IN, p::UNIT_TOKENS),
-    (meta::CLASS_VIDEO_TOKENS_IN, p::UNIT_TOKENS),
+    (meta::CLASS_IMAGE_TOKENS_IN, p::UNIT_COUNT),
+    (meta::CLASS_VIDEO_TOKENS_IN, p::UNIT_COUNT),
     (PER_SESSION, p::UNIT_COUNT),
+    (SESSION_MS, p::UNIT_MILLISECONDS),
 ];
+
+/// The token classes a session reports (each a `UNIT_COUNT` class of [`USAGE_CLASSES`] named in [`TOKENS_SUM`]), in the order the plane
+/// declares them: the members of the one unit sum this plane declares.
+const TOKEN_CLASSES: [&str; 6] = [
+    meta::CLASS_AUDIO_TOKENS_IN,
+    meta::CLASS_AUDIO_TOKENS_OUT,
+    meta::CLASS_TEXT_TOKENS_IN,
+    meta::CLASS_TEXT_TOKENS_OUT,
+    meta::CLASS_IMAGE_TOKENS_IN,
+    meta::CLASS_VIDEO_TOKENS_IN,
+];
+
+/// The one unit sum this plane declares (D_UNIT_SUM): the count of its six token classes together, a
+/// unit in the same list as the classes, priced, limited and budgeted under this name.
+const TOKENS_SUM: &str = "tokens";
+
+/// The body of the `D_UNIT_SUM` item: [`TOKENS_SUM`] over exactly [`TOKEN_CLASSES`].
+fn tokens_sum_item() -> Vec<u8> {
+    busbar_plugin_abi::unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES)
+        .expect("each text fits one length byte")
+}
 
 /// Apply the section's per-response output cap (keeping a lower session cap) and the configured
 /// basis for the provider's history management threshold.
@@ -290,11 +318,41 @@ fn deadline(now: u64, seconds: u32) -> u64 {
     now.saturating_add(u64::from(seconds) * 1_000_000_000)
 }
 
+/// The period of a live session's checkpoint wake, in seconds. Core checks a session's budgets when an
+/// answer states its usage, and a quiet session (no frame, no turn) states none on its own, so without a
+/// regular wake its growing `session_ms` would go unstated until it ends. Waking every 10 s states the
+/// running duration that often, which bounds how far a session can run past a time budget that has
+/// dried to about one period. A shorter period wakes every held session more often for little gain.
+const CHECKPOINT_SECS: u32 = 10;
+
+/// Ask core for the session's next wake: the earliest of the bridge's configure timer, the wall-clock
+/// ceiling and the next checkpoint. An ended session asks for none.
 fn arm(live: &Live, out: &mut impl Writer) -> Result<(), Full> {
-    if let Some(mono_ns) = live.configure_at.into_iter().chain(live.ceiling_at).min() {
+    if live.ended {
+        return Ok(());
+    }
+    if let Some(mono_ns) = live
+        .configure_at
+        .into_iter()
+        .chain(live.ceiling_at)
+        .chain(live.checkpoint_at)
+        .min()
+    {
         out.put_pod(t::WAKE_AT, &p::WakeAt { mono_ns })?;
     }
     Ok(())
+}
+
+/// The next checkpoint, a period from `now_ns`: only for a live session the far end accepted that owes
+/// the session fee. A sideband's time is its call's (`SessionUnit::owes_session_fee`), and an ended
+/// session keeps none, so no wake outlives the session.
+fn schedule_checkpoint(live: &mut Live, now_ns: u64) {
+    let owes = live
+        .unit
+        .as_ref()
+        .is_some_and(|unit| each!(unit, |u| u.owes_session_fee()));
+    live.checkpoint_at =
+        (!live.ended && live.accepted && owes).then(|| deadline(now_ns, CHECKPOINT_SECS));
 }
 
 /// Decode core's fixed ending record without treating unknown reasons as a normal close.
@@ -347,6 +405,11 @@ struct Live {
     ended: bool,
     /// The usage core was last told.
     told: Told,
+    /// How long the session has run since its far end accepted it.
+    clock: SessionClock,
+    /// When the next checkpoint is due (`CHECKPOINT_SECS` after the last): only while a session that owes
+    /// the session fee is live.
+    checkpoint_at: Option<u64>,
 }
 
 impl Live {
@@ -390,6 +453,8 @@ struct Call {
     ended: bool,
     /// The usage core was last told, including whether the browser has its SDP answer.
     told: Told,
+    /// How long the call has run since the provider accepted it.
+    clock: SessionClock,
 }
 
 impl Call {
@@ -416,6 +481,47 @@ impl reply::MintTarget {
             && self.path.as_deref() == static_path(target)
     }
 }
+
+/// A session's duration on the host's monotonic clock (`Host::mono_ns`, the reading core hands each
+/// entry): from the far end's acceptance to the latest reading, in whole milliseconds. The figure only
+/// grows: a measurement below the one already taken keeps the earlier one, so the running total core
+/// is told never decreases.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SessionClock {
+    /// The reading at which the far end accepted the session; none before it.
+    accepted_at: Option<u64>,
+    /// The latest reading this session was handed.
+    read_ns: u64,
+    /// The duration last measured, in whole milliseconds.
+    ms: u64,
+}
+
+impl SessionClock {
+    /// Take this entry's reading.
+    fn read(&mut self, now_ns: u64) {
+        self.read_ns = now_ns;
+    }
+
+    /// The far end accepted the session at the latest reading (the first acceptance counts).
+    fn accept(&mut self) {
+        self.accepted_at.get_or_insert(self.read_ns);
+    }
+
+    /// Measure the duration at the latest reading: 0 before the far end accepted, and never less than
+    /// the last measurement.
+    fn measure(&mut self) -> u64 {
+        if let Some(at) = self.accepted_at {
+            self.ms = self.ms.max(self.read_ns.saturating_sub(at) / 1_000_000);
+        }
+        self.ms
+    }
+}
+
+/// The pieces a session's duration is measured on: core's timer and every way a session ends. An
+/// ordinary frame is not one (measuring there would restate every total on every frame); the duration
+/// also rides along whenever another total moves ([`Streaming::live_usage`]).
+const MEASURED_ON: u32 =
+    p::P_TIMER | p::P_ENDING | p::P_END | p::P_ERROR | p::P_CLIENT_GONE | p::P_EXHAUSTED;
 
 impl std::fmt::Debug for Call {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -584,7 +690,7 @@ fn restore_ticket_member(grant: &mut reply::ProviderGrant, identity: &[u8]) -> R
 fn forward_call(out: &mut impl Writer, member: Option<&str>) -> Result<(), Full> {
     out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
     if let Some(member) = member {
-        out.put_fact_text(p::W_MODEL, member)?;
+        out.put_fact_text(p::W_MEMBER, member)?;
     }
     Ok(())
 }
@@ -781,15 +887,22 @@ fn finish(out: &mut Out<'_>) -> Result<(), Full> {
 struct Told {
     units: CumulativeUnits,
     accepted: bool,
+    /// The session's duration in whole milliseconds ([`SESSION_MS`]), 0 = none stated.
+    session_ms: u64,
 }
 
 /// Core keeps the last amount for each (class, source) pair. Whenever the session's totals
-/// change, restate all nonzero subtotals. The accepted session's fee is one unit.
+/// change, restate all nonzero subtotals. The accepted session's fee is one unit; the session's
+/// duration ([`SESSION_MS`]) is its running total in milliseconds, stated once it is above 0.
 fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> {
     if *told == now {
         return Ok(());
     }
-    let Told { units, accepted } = now;
+    let Told {
+        units,
+        accepted,
+        session_ms,
+    } = now;
     for (index, amount) in units.reported_counts() {
         let Some(class) = usize::try_from(index).ok().and_then(|i| CLASSES.get(i)) else {
             continue;
@@ -822,6 +935,17 @@ fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> 
                 source: p::SRC_REPORTED,
             },
             PER_SESSION.as_bytes(),
+        )?;
+    }
+    if session_ms != 0 {
+        out.put_pod_tail(
+            t::USAGE,
+            &p::UsageRec {
+                amount: session_ms,
+                scale: 0,
+                source: p::SRC_REPORTED,
+            },
+            SESSION_MS.as_bytes(),
         )?;
     }
     *told = now;
@@ -1143,6 +1267,7 @@ impl Open for Streaming {
             body.extend_from_slice(class.as_bytes());
             d.item(t::D_USAGE_CLASS, &body);
         }
+        d.item(t::D_UNIT_SUM, &tokens_sum_item());
     }
 }
 
@@ -1542,6 +1667,7 @@ impl Streaming {
                 client_stream: None,
                 ended: false,
                 told: Told::default(),
+                clock: SessionClock::default(),
             })),
         };
         out.put_pod_tail(
@@ -1607,7 +1733,7 @@ impl Streaming {
                 _r: 0,
             },
         )?;
-        out.put_fact_text(p::W_MODEL, &entry)?;
+        out.put_fact_text(p::W_MEMBER, &entry)?;
         out.put_fact(p::W_STREAM, 1)?;
         Ok(Session {
             state: State::Live(Box::new(Live {
@@ -1629,6 +1755,8 @@ impl Streaming {
                 refused_attempt: false,
                 ended: false,
                 told: Told::default(),
+                clock: SessionClock::default(),
+                checkpoint_at: None,
             })),
         })
     }
@@ -1656,7 +1784,7 @@ impl Streaming {
                 }
                 m.stage = MintStage::Upstream;
                 out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
-                out.put_fact_text(p::W_MODEL, &m.entry)?;
+                out.put_fact_text(p::W_MEMBER, &m.entry)?;
             } else {
                 m.stage = MintStage::Done;
                 let entry = &m.entry;
@@ -1758,6 +1886,10 @@ impl Streaming {
         let (from, exchange) = source;
         if call.ended {
             return Ok(());
+        }
+        call.clock.read(h.mono_ns());
+        if flags & MEASURED_ON != 0 {
+            call.clock.measure();
         }
         match from {
             p::FROM_CORE if flags & p::P_ENDING != 0 => {
@@ -2013,6 +2145,7 @@ impl Streaming {
             }
             _ => false,
         };
+        call.clock.accept();
         out.put_pod(
             t::RESPOND,
             &p::Respond {
@@ -2044,11 +2177,16 @@ impl Streaming {
         Told {
             units: each!(&call.unit, |u| u.units()),
             accepted: call.told.accepted,
+            session_ms: call.clock.ms,
         }
     }
 
     fn call_usage(call: &mut Call, out: &mut Out<'_>) -> Result<(), Full> {
-        let now = Self::call_totals(call);
+        let mut now = Self::call_totals(call);
+        // Another total moved, so the totals are stated: the duration rides along, measured now.
+        if now != call.told {
+            now.session_ms = call.clock.measure();
+        }
         usage(out, &mut call.told, now)
     }
 
@@ -2078,6 +2216,10 @@ impl Streaming {
     ) -> Result<(), Fail> {
         if live.ended {
             return Ok(());
+        }
+        live.clock.read(h.mono_ns());
+        if flags & MEASURED_ON != 0 {
+            live.clock.measure();
         }
         let message = flags & (p::P_TEXT | p::P_BINARY) != 0;
         match from {
@@ -2209,6 +2351,8 @@ impl Streaming {
                     live.committed = true;
                 }
                 live.accepted = true;
+                // The session's duration counts from here, on the same reading as its ceiling.
+                live.clock.accept();
                 crate::dialect::note_locked(
                     live.door,
                     live.far.provider().expect("a socket has a provider"),
@@ -2233,6 +2377,7 @@ impl Streaming {
                 live.configure_at =
                     matches!(&live.unit,Some(Unit::Translated(b)) if b.needs_configure())
                         .then(|| deadline(now, self.cfg.bridge.configure_secs));
+                schedule_checkpoint(live, now);
                 arm(live, out)?;
                 Self::live_usage(live, out)?;
             }
@@ -2309,7 +2454,8 @@ impl Streaming {
                             writer.result?;
                         }
                     }
-                    arm(live, out)?;
+                    // A checkpoint: the session's duration grew without any frame.
+                    Self::checkpoint(live, now, out)?;
                 }
             }
             p::FROM_UPSTREAM
@@ -2476,14 +2622,50 @@ impl Streaming {
         let Some(unit) = live.unit.as_ref() else {
             return Ok(());
         };
-        let now = Told {
+        // A sideband's call already paid the session fee: one call, one fee.
+        let accepted = live.accepted
+            && each!(unit, |u| u.owes_session_fee())
+            && (!crate::dialect::selects_in_setup(live.door) || each!(unit, |u| u.lock_sent()));
+        let mut now = Told {
             units: each!(unit, |u| u.units()),
-            // A sideband's call already paid the session fee: one call, one fee.
-            accepted: live.accepted
-                && each!(unit, |u| u.owes_session_fee())
-                && (!crate::dialect::selects_in_setup(live.door) || each!(unit, |u| u.lock_sent())),
+            accepted,
+            // The session's time is counted where its fee is: a sideband's time is its call's, already
+            // counted on the call, and a session whose fee is not owed has no time to bill either.
+            session_ms: if accepted { live.clock.ms } else { 0 },
         };
+        // Another total moved, so the totals are stated: the duration rides along, measured now.
+        if accepted && now != live.told {
+            now.session_ms = live.clock.measure();
+        }
         usage(out, &mut live.told, now)
+    }
+
+    /// Core's timer fired short of the ceiling (`P_TIMER`, after any due configure): the duration is measured
+    /// at `now_ns`, the next checkpoint is a period from now, the next wake is asked for (the earliest
+    /// pending), and the totals are stated. Core clears a wake once it fires, so this is what keeps a quiet
+    /// session's checkpoints coming.
+    fn checkpoint(live: &mut Live, now_ns: u64, out: &mut impl Writer) -> Result<(), Full> {
+        live.clock.read(now_ns);
+        live.clock.measure();
+        schedule_checkpoint(live, now_ns);
+        arm(live, out)?;
+        Self::live_usage(live, out)
+    }
+
+    /// A socket session's last word (`end`): its totals whole, whatever core was told before, its
+    /// duration measured at `now_ns`.
+    fn live_final_usage(live: &mut Live, now_ns: u64, out: &mut impl Writer) -> Result<(), Full> {
+        if let Some(unit) = live.unit.as_mut() {
+            each!(unit, |u| u.end_session());
+            live.clock.read(now_ns);
+            live.clock.measure();
+            live.told = Told::default();
+            Self::live_usage(live, out)
+        } else {
+            // P_ENDING released the unit after settling its final counters (its duration measured
+            // on that piece).
+            usage(out, &mut Told::default(), live.told)
+        }
     }
 }
 
@@ -2545,7 +2727,7 @@ impl Plane for Streaming {
         // An unstated dialect establishes no transcription capability. Both supported
         // dialects supply output transcripts: OpenAI intrinsically, Gemini by the forced
         // setup setting. A provider unable to honor that setup must refuse the session.
-        if session_lock.output_transcription && !crate::dialect::speaks(door, target.dialect.get())
+        if session_lock.output_transcription && !crate::dialect::speaks(door, target.protocol.get())
         {
             decline(
                 out,
@@ -2556,15 +2738,15 @@ impl Plane for Streaming {
         // The output gate screens the far end's frames in the caller's own dialect, so a gated
         // session is never bridged to a far end of another dialect.
         if session_lock.output_transcription
-            && crate::dialect::translated(door, target.dialect.get())
+            && crate::dialect::translated(door, target.protocol.get())
         {
             return Err(Fail::refused_because(
                 refused::R_UNSUPPORTED,
                 GATED_TRANSLATION_TEXT,
             ));
         }
-        require_protocol(door, target.dialect.get())?;
-        if session_lock.model.as_deref() != Some(target.model.get()) {
+        require_protocol(door, target.protocol.get())?;
+        if session_lock.model.as_deref() != Some(target.member.get()) {
             if matches!(&s.state, State::Call(call) if call.grant.is_some()) {
                 return Err(Fail::refused_because(
                     refused::R_EXPIRED,
@@ -2579,7 +2761,7 @@ impl Plane for Streaming {
         match &mut s.state {
             State::CallGrant(_) => Err(Fail::refused(refused::R_DENIED)),
             State::Live(live) => {
-                let far = crate::dialect::far_door(live.door, target.dialect.get());
+                let far = crate::dialect::far_door(live.door, target.protocol.get());
                 live.far = far;
                 let mut lock = live.locked.clone();
                 lock.voice = self.selection.voice(far).map(crate::cold::owned);
@@ -2801,22 +2983,18 @@ impl Plane for Streaming {
         })
     }
 
-    fn end(&self, _h: &Host, s: Session, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn end(&self, h: &Host, s: Session, out: &mut Out<'_>) -> Result<(), Fail> {
         tracing::dispatcher::with_default(&self.log, || match s.state {
             State::Mint(_) | State::CallGrant(_) => Ok(()),
-            // The session's last word states its totals whole, whatever core was told before.
+            // The session's last word states its totals whole, whatever core was told before, its
+            // duration measured as it ends.
             State::Live(mut live) => {
-                if let Some(unit) = live.unit.as_mut() {
-                    each!(unit, |u| u.end_session());
-                    live.told = Told::default();
-                    Self::live_usage(&mut live, out).map_err(Fail::from)
-                } else {
-                    // P_ENDING released the unit after settling its final counters.
-                    usage(out, &mut Told::default(), live.told).map_err(Fail::from)
-                }
+                Self::live_final_usage(&mut live, h.mono_ns(), out).map_err(Fail::from)
             }
             State::Call(mut call) => {
                 each!(&mut call.unit, |u| u.end_session());
+                call.clock.read(h.mono_ns());
+                call.clock.measure();
                 usage(out, &mut Told::default(), Self::call_totals(&call)).map_err(Fail::from)
             }
         })
