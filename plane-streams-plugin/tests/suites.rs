@@ -411,15 +411,16 @@ fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin(
         dialect: "",
         ..target
     };
-    let mut intents = 0;
-    assert!(matches!(
-        port.upstream(&mut reattached, &unspecified, &mut |_| intents += 1),
-        Err(PortError::Refused {
-            code: busbar_plugin_abi::fail::refused::R_UNSUPPORTED,
+    let mut declines = 0;
+    port.upstream(&mut reattached, &unspecified, &mut |out| match out {
+        PlaneOut::Attempt {
+            verdict: p::ATT_DECLINE,
             ..
-        })
-    ));
-    assert_eq!(intents, 0);
+        } => declines += 1,
+        _ => panic!("an unavailable gated dialect must emit only its decline"),
+    })
+    .expect("continue to a candidate with a declared dialect");
+    assert_eq!(declines, 1);
     port.end(reattached, &mut |_| {})
         .expect("end gated attachment");
     port.end(call, &mut |_| {}).expect("end the SDP call");
