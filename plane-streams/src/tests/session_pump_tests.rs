@@ -681,6 +681,25 @@ fn a_gemini_callers_snake_case_instruction_is_governed_as_the_camel_case_one() {
     }
 }
 
+/// An inline audio item is admitted and metered directly from the parsed frame.
+#[test]
+fn a_caller_audio_item_needs_no_raw_governance_scan() {
+    use crate::counts::{get, BASE64_LENS, GOVERNED_OBJECT_SCANS};
+
+    let mut pump = locked_pump();
+    let frame = wire(serde_json::json!({
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [
+            {"type": "input_audio", "audio": "AAAA".repeat(128)}
+        ]}
+    }));
+    let scans = get(&GOVERNED_OBJECT_SCANS);
+    let counts = get(&BASE64_LENS);
+    assert!(matches!(pump.client_frame(&frame.0), Some(None)));
+    assert_eq!(get(&BASE64_LENS) - counts, 1);
+    assert_eq!(get(&GOVERNED_OBJECT_SCANS), scans);
+}
+
 /// A caller's instructing item is refused.
 #[test]
 fn a_callers_instructing_item_goes_nowhere() {

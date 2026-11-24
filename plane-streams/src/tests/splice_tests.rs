@@ -606,6 +606,33 @@ fn configured_tool_choice_replaces_the_whole_caller_object() {
 }
 
 #[test]
+fn parsed_frame_checks_preserve_the_raw_readers_object_and_array_semantics() {
+    let codec = OpenAiRealtimeCodec;
+    for frame in [
+        "[]",
+        r#"{"item":null,"response":{"input":{"role":"system"}}}"#,
+        r#"{"response":{"input":[null,{"role":"system"}],"input":[]}}"#,
+        r#"{"item":{"role":"user"},"item":{"role":"user"}}"#,
+        r#"{"session":{"input_audio_format":"pcm16"},"session":null}"#,
+        r#"{"session":{"audio":{"input":{"format":null},"input":{"format":{"type":"audio/pcm","rate":2.4e4}}}}}"#,
+    ] {
+        let arena = bumpalo::Bump::new();
+        let bytes = frame.as_bytes();
+        let read = Lite::read_in(bytes, &arena).expect("valid JSON");
+        assert_eq!(
+            codec.authors_instructions_in(bytes, &read),
+            codec.authors_instructions(bytes),
+            "{frame}"
+        );
+        assert_eq!(
+            codec.uplink_format_in(bytes, &read),
+            codec.uplink_format(bytes),
+            "{frame}"
+        );
+    }
+}
+
+#[test]
 fn exact_integral_sample_rate_spellings_select_the_same_native_format() {
     for rate in ["24000", "24000.00", "2.4e4"] {
         let frame = format!(
