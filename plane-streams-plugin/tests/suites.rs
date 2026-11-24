@@ -1237,6 +1237,175 @@ fn an_sdp_call_routes_its_streams_by_the_core_written_stream_kind() {
     port.end(call, &mut |_| {}).expect("end");
 }
 
+/// What one SDP-call step wrote, as readable labels in order.
+fn call_labels(out: busbar_plugin_test::PlaneOut<'_>, seen: &mut Vec<String>) {
+    use busbar_plugin_test::PlaneOut;
+    match out {
+        PlaneOut::Respond { status } => seen.push(format!("respond {status}")),
+        PlaneOut::Header(name, value) => {
+            seen.push(format!("{name}: {}", String::from_utf8_lossy(value)))
+        }
+        PlaneOut::Body(body) => seen.push(format!("body {}", String::from_utf8_lossy(body))),
+        PlaneOut::End => seen.push("end".into()),
+        PlaneOut::Forward { .. } => seen.push("forward".into()),
+        PlaneOut::UpCarrier { carrier, .. } => seen.push(format!("open exchange 0 by {carrier}")),
+        PlaneOut::UpNew { exchange, .. } => seen.push(format!("dial exchange {exchange}")),
+        PlaneOut::Rendezvous {
+            exchange, flags, ..
+        } => seen.push(format!("rendezvous {exchange} {flags}")),
+        PlaneOut::Finish => seen.push("finish".into()),
+        PlaneOut::Usage {
+            class: busbar_plane_streams::plane::PER_SESSION,
+            amount,
+            ..
+        } => seen.push(format!("session fee {amount}")),
+        _ => {}
+    }
+}
+
+/// Core dials the mirrored leg only once the browser's lines settle, and the browser opens them only
+/// once it has busbar's answer: so the browser is answered (201 `application/sdp`, busbar's answer,
+/// `location` = busbar's call) as soon as core's RV_ACCEPT answer arrives, before exchange 0 opens
+/// and before any provider dial, and the session stays held. The provider's answer then rides
+/// RV_REMOTE on exchange 0 and nothing more is said to the browser; a provider that refuses the call
+/// ends the session in-session (FINISH, no second response), its fee never incurred.
+#[test]
+fn an_sdp_call_answers_the_browser_before_any_provider_dial() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("answer-first", SETTINGS).expect("open");
+    for provider_status in [201, 500] {
+        let offer = case(Door::Sdp, Door::Sdp.pattern(), &[], 201);
+        let mut call = port
+            .request(&offer.req, b"v=0\r\n", &mut |_| {})
+            .expect("request");
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            0,
+            p::P_ENTITLE,
+            grant_answer().as_bytes(),
+            &mut |_| {},
+        )
+        .expect("admit offer");
+        let mut answered = Vec::new();
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            1,
+            p::P_RENDEZVOUS,
+            b"busbar answer",
+            &mut |o| call_labels(o, &mut answered),
+        )
+        .expect("core's answer to the browser's offer");
+        let location = answered
+            .iter()
+            .find_map(|l| l.strip_prefix("location: "))
+            .expect("the browser is told busbar's call")
+            .to_owned();
+        assert!(
+            location.starts_with("/v1/realtime/calls/rtc_"),
+            "{location}"
+        );
+        assert_eq!(
+            answered,
+            [
+                "respond 201".to_owned(),
+                "content-type: application/sdp".to_owned(),
+                format!("location: {location}"),
+                "body busbar answer".to_owned(),
+                "end".to_owned(),
+                "forward".to_owned(),
+            ],
+            "the browser is answered at once, then the member is selected"
+        );
+        let target = busbar_plugin_test::TargetIn {
+            attempt: 0,
+            flags: 0,
+            protocol: "openai_realtime",
+            member: "realtime",
+            base_path: "",
+            upstream: "rt",
+            provider: "rt",
+            params: &[],
+            admission: &[],
+        };
+        let mut dialled = Vec::new();
+        port.upstream(&mut call, &target, &mut |o| call_labels(o, &mut dialled))
+            .expect("dial the leg");
+        assert_eq!(
+            dialled,
+            [
+                format!("open exchange 0 by {}", p::CARRIER_DATAGRAM),
+                "mirror: 1".to_owned()
+            ]
+        );
+        let mut placing = Vec::new();
+        port.piece(
+            &mut call,
+            p::FROM_CORE,
+            0,
+            p::P_RENDEZVOUS,
+            b"local offer",
+            &mut |o| call_labels(o, &mut placing),
+        )
+        .expect("the leg's local offer");
+        assert_eq!(placing.first().map(String::as_str), Some("dial exchange 1"));
+        assert!(!placing.iter().any(|l| l.starts_with("respond")));
+        let mut placed = Reply::new();
+        placed
+            .put_pod(
+                gt::H_STATUS,
+                &U32Rec {
+                    value: provider_status,
+                    _r: 0,
+                },
+            )
+            .expect("status");
+        let mut after = Vec::new();
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_HEAD,
+            placed.as_bytes(),
+            &mut |o| call_labels(o, &mut after),
+        )
+        .expect("the provider's head");
+        port.piece(
+            &mut call,
+            p::FROM_UPSTREAM,
+            1,
+            p::P_BODY,
+            b"provider answer",
+            &mut |o| call_labels(o, &mut after),
+        )
+        .expect("the provider's body");
+        port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, b"", &mut |o| {
+            call_labels(o, &mut after)
+        })
+        .expect("the provider's answer is whole");
+        assert!(
+            !after.iter().any(|l| l.starts_with("respond") || l == "end"),
+            "{provider_status}: the browser was answered once, already: {after:?}"
+        );
+        if provider_status == 201 {
+            assert_eq!(
+                after.first().map(String::as_str),
+                Some(format!("rendezvous 0 {}", p::RV_REMOTE).as_str())
+            );
+            assert!(!after.contains(&"finish".to_owned()), "the call goes on");
+        } else {
+            assert!(after.contains(&"finish".to_owned()), "{after:?}");
+            assert!(!after.iter().any(|l| l.starts_with("rendezvous")));
+            assert!(!after.contains(&"session fee 1".to_owned()), "{after:?}");
+        }
+        port.end(call, &mut |_| {}).expect("end");
+    }
+}
+
 /// An SDP call on `$port` taken to the point the provider placed it and the browser was answered:
 /// the offer accepted, the leg dialled by `mirror`, the provider's answer handed on as RV_REMOTE.
 macro_rules! answered_sdp_call {
