@@ -495,10 +495,12 @@ fn playback_limits_end_once_before_relay_and_empty_chunks_take_no_slots() {
 fn an_assistant_item_announced_before_barge_in_cannot_resume_on_its_first_audio() {
     let mut session = telephony();
     session.from_caller(&start("audio/x-mulaw"));
-    let item = br#"{"type":"response.output_item.added","item":{"type":"message","role":"assistant","id":"it1","content":[]}}"#;
+    let item = br#"{"event_id":"evt1","type":"response.output_item.added","response_id":"resp1","output_index":0,"item":{"type":"message","role":"assistant","id":"it1","content":[]}}"#;
     let mut wide: serde_json::Value = serde_json::from_slice(item).unwrap();
-    wide["item"]["content"] =
-        serde_json::json!(vec![0; crate::codec::ir::codec::peek::MAX_LITE_NODES]);
+    wide["item"]["content"] = serde_json::json!(vec![
+        serde_json::json!({"type":"output_text","text":"x"});
+        crate::codec::ir::codec::peek::MAX_LITE_NODES
+    ]);
     assert_eq!(session.from_far_end(&json(wide)), Plan::default());
     assert_eq!(session.from_far_end(&speech_started()).to_caller.len(), 1);
     // A repeated announcement cannot reopen an interrupted item.
