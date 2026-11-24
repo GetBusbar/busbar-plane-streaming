@@ -68,17 +68,18 @@ fn gemini_caller_setup_removes_input_transcription_in_both_spellings() {
     locked.output_transcription = true;
     let rule = GeminiLiveCodec.configure_rule(&locked);
     for spelling in ["inputAudioTranscription", "input_audio_transcription"] {
-        assert!(rule
-            .node
-            .cut
-            .iter()
-            .any(|key| named(spelling, rule.proto_names, key)));
+        let frame = serde_json::to_vec(&serde_json::json!({
+            "setup": {(spelling): {}, "futureField": true}
+        }))
+        .unwrap();
+        let wire = splice(&frame, &rule).expect("spliced setup");
+        let value: Value = serde_json::from_slice(&wire).unwrap();
+        let setup = &value["setup"];
+        assert!(setup.get("inputAudioTranscription").is_none());
+        assert!(setup.get("input_audio_transcription").is_none());
+        assert_eq!(setup["outputAudioTranscription"], serde_json::json!({}));
+        assert_eq!(setup["futureField"], true);
     }
-    assert!(rule
-        .node
-        .set
-        .iter()
-        .any(|member| member.key == "outputAudioTranscription"));
 }
 
 #[test]
@@ -158,9 +159,9 @@ fn a_frame_without_the_governed_object_is_unchanged() {
 
 #[test]
 fn an_escaped_or_repeated_key_is_cut_as_the_far_end_reads_it() {
-    let frame = br#"{"session":{"instructions":"a","instructions":"b","tools":[1],"x":{"y":[2,{"z":"}"}]}}}"#;
+    let frame = br#"{"s\u0065ssion":{"instructions":"a","instru\u0063tions":"b","t\u006fols":[1],"x":{"y":[2,{"z":"}"}]}}}"#;
     let out = splice(frame, &rule(serde_json::json!({}))).expect("spliced");
-    assert_eq!(text(&out), r#"{"session":{"x":{"y":[2,{"z":"}"}]}}}"#);
+    assert_eq!(text(&out), r#"{"s\u0065ssion":{"x":{"y":[2,{"z":"}"}]}}}"#);
 }
 
 #[test]
