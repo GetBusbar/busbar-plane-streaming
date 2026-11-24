@@ -46,7 +46,7 @@
           {"send":{"event":"mark","sequenceNumber":"3","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","mark":{"name":"played"}}},
           {"send":{"event":"dtmf","sequenceNumber":"4","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","dtmf":{"track":"inbound","digit":"5"}}},
           {"send":{"event":"dtmf","sequenceNumber":"5","streamSid":"MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX","dtmf":{"track":"inbound","digit":"5"}}},
-          {"send": {"event": "media", "streamSid": "MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", "media": {"payload": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}},
+          {"send": {"event": "media", "sequenceNumber": "6", "streamSid": "MZXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX", "media": {"track": "inbound", "chunk": "1", "timestamp": "0", "payload": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}},
           {"await": {"pointer": "/event", "value": "clear"}}
         ]
       }
@@ -98,6 +98,10 @@
     {"id": "dtmf", "on": "request", "at": {"twilio_media_streams": "/frames/4"}},
     {"id": "dtmf_repeat", "on": "request", "at": {"twilio_media_streams": "/frames/5"}},
     {"id": "carrier_stream_id", "on": "request", "at": {"twilio_media_streams": "/frames/6/streamSid"}},
+    {"id": "carrier_media_sequence", "on": "request", "at": {"twilio_media_streams": "/frames/6/sequenceNumber"}},
+    {"id": "carrier_media_track", "on": "request", "at": {"twilio_media_streams": "/frames/6/media/track"}},
+    {"id": "carrier_media_chunk", "on": "request", "at": {"twilio_media_streams": "/frames/6/media/chunk"}},
+    {"id": "carrier_media_timestamp", "on": "request", "at": {"twilio_media_streams": "/frames/6/media/timestamp"}},
     {"id": "audio_in_event", "on": "request",
      "at": {"openai_realtime": "/frames/1/type", "twilio_media_streams": "/frames/6/event"},
      "value": {"openai_realtime": "input_audio_buffer.append"}},
@@ -140,6 +144,14 @@
      "says": "The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider."},
     {"fact": "carrier_stream_id", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
      "says": "A `media` frame's `streamSid` names the call and is read by the plane; only its `media.payload` is sent to the provider."},
+    {"fact": "carrier_media_sequence", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
+     "says": "only its `media.payload` is sent to the provider."},
+    {"fact": "carrier_media_track", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
+     "says": "only its `media.payload` is sent to the provider."},
+    {"fact": "carrier_media_chunk", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
+     "says": "only its `media.payload` is sent to the provider."},
+    {"fact": "carrier_media_timestamp", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
+     "says": "only its `media.payload` is sent to the provider."},
     {"fact": "tool_call", "caller": "twilio_media_streams", "upstream": "openai_realtime", "doc": "docs/voice.md",
      "says": "A tool call the model makes on a telephony session is filtered, not relayed: the carrier speaks only media, mark and clear."}
   ],

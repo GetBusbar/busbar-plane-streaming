@@ -303,8 +303,24 @@ fn the_translated_pair_accounts_for_each_consumed_or_audited_fact() {
         );
     }
 
+    for (id, value) in [
+        ("carrier_media_sequence", "6"),
+        ("carrier_media_track", "inbound"),
+        ("carrier_media_chunk", "1"),
+        ("carrier_media_timestamp", "0"),
+    ] {
+        let fact = case.facts.iter().find(|fact| fact.id == id).unwrap();
+        assert_eq!(
+            caller_envelope
+                .pointer(&fact.at[carrier])
+                .and_then(serde_json::Value::as_str),
+            Some(value),
+            "{id}"
+        );
+    }
+
     // Pinned core requires every entry in dropped to name an emitted audit action.
-    // These four documented omissions have no action. Keep their facts in the case so
+    // These documented omissions have no action. Keep their facts in the case so
     // the matrix reports their missing destination until core can check consumed.
     let consumed = raw["consumed"].as_array().unwrap();
     let mut ids = BTreeSet::new();
@@ -324,6 +340,10 @@ fn the_translated_pair_accounts_for_each_consumed_or_audited_fact() {
         ids,
         BTreeSet::from([
             "carrier_connected",
+            "carrier_media_sequence",
+            "carrier_media_track",
+            "carrier_media_chunk",
+            "carrier_media_timestamp",
             "carrier_start",
             "carrier_stream_id",
             "tool_call"
