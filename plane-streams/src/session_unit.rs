@@ -146,9 +146,6 @@ pub struct SessionUnit<C> {
     /// How much of the model's audio the telephony caller heard, by the carrier's echoed marks:
     /// the call's own state, whatever envelope reads and writes the carrier's frames.
     playback: Playback,
-    /// The far end has been sent the locked session the telephony carrier's start called for, or
-    /// a native socket's caller's first frame settled the lock it owed ([`Self::owe_lock`]).
-    locked_told: bool,
     /// A native socket's far end accepted it and has not yet been told the locked session.
     lock_owed: bool,
     /// A prepared first-frame prefix, retained if the candidate caller frame is discarded.
@@ -183,7 +180,6 @@ where
             units: CumulativeUnits::default(),
             twilio: telephony.then(TwilioBridge::default),
             playback: Playback::default(),
-            locked_told: false,
             lock_owed: false,
             prepared_lock: None,
             ended: false,
@@ -231,7 +227,7 @@ where
     /// the lock. So the far end reads one client configuration in the protocol's order, and nothing
     /// of the caller's reaches it unlocked.
     pub fn owe_lock(&mut self) {
-        if !self.locked_told {
+        if !self.pump.locked_told {
             self.lock_owed = true;
         }
     }
@@ -256,7 +252,7 @@ where
         }
         to.far_end(relayed.as_deref().unwrap_or(bytes));
         self.lock_owed = false;
-        self.locked_told = true;
+        self.pump.locked_told = true;
     }
 
     /// A piece from the caller: what it owes the far end goes to `to`. Answers whether the
@@ -287,8 +283,8 @@ where
             }
             CallerStep::Nothing => None,
         };
-        if started && !self.locked_told {
-            self.locked_told = true;
+        if started && !self.pump.locked_told {
+            self.pump.locked_told = true;
             if let Some(w) = self.pump.locked_update() {
                 to.far_end(&w.0);
             }

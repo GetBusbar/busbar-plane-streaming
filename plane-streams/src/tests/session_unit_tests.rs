@@ -1113,6 +1113,23 @@ fn a_dropped_first_frame_preserves_gemini_setup_for_the_callers_first_relay() {
     assert_eq!(frames.len(), 1);
     let setup: serde_json::Value = serde_json::from_slice(&frames[0]).unwrap();
     assert_eq!(setup["setup"]["model"], "models/voice");
+    assert!(session
+        .from_caller(br#"{"setup":{}}"#)
+        .to_far_end
+        .is_empty());
+
+    let mut session = SessionUnit::open(GeminiLiveCodec, SessionConfig::default(), false);
+    session.owe_lock();
+    assert!(session.from_caller(b"unreadable").to_far_end.is_empty());
+    let content = br#"{"clientContent":{"turnComplete":true}}"#;
+    let frames = session.from_caller(content).to_far_end;
+    assert_eq!(frames.len(), 2);
+    let setup: serde_json::Value = serde_json::from_slice(&frames[0]).unwrap();
+    assert!(setup["setup"].is_object());
+    assert_eq!(frames[1].as_ref(), content.as_slice());
+    let next = session.from_caller(content).to_far_end;
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].as_ref(), content.as_slice());
 }
 
 /// The lock owed to the far end goes nowhere until the caller speaks: the far end's own frames
