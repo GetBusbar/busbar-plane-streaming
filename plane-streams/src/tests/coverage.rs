@@ -1065,6 +1065,53 @@ fn every_served_row_runs_its_case_with_exactly_its_declared_drops_and_its_bill()
     assert!(faults.is_empty(), "{}", faults.join("\n"));
 }
 
+/// A relayed row (the caller speaks its member's dialect) hands the far end each request fact of
+/// its case at the member's pointer: the far end's `n`th frame holds what `/frames/{n}/...`
+/// names, as the engine's xdialect check 4 reads it (`gemini_live->gemini_live`: "tool_result was
+/// not carried: gemini_live has nothing at /frames/2/toolResponse").
+#[test]
+fn every_relayed_row_hands_its_member_each_request_fact_of_its_case() {
+    let mut faults = Vec::new();
+    for row in served_rows()
+        .into_iter()
+        .filter(|row| row.caller == row.upstream)
+    {
+        let label = format!("{}->{} ({})", row.caller, row.upstream, row.case);
+        let (text, doc) = case_doc(&row.case);
+        let scripts: CaseScripts = serde_json::from_str(&text).expect("the case scripts read");
+        let (rig, done) = run_case(&row, &scripts);
+        if let Err(why) = done {
+            faults.push(format!("{label}: {why}"));
+        }
+        let far: Vec<Value> = rig
+            .tape
+            .frames
+            .iter()
+            .filter(|f| f.to == To::Far)
+            .map(|f| serde_json::from_slice(&f.bytes).unwrap_or(Value::Null))
+            .collect();
+        let envelope = serde_json::json!({ "frames": far.clone() });
+        for fact in doc["facts"].as_array().into_iter().flatten() {
+            if fact["on"] != "request" {
+                continue;
+            }
+            let Some(at) = fact["at"][row.upstream.as_str()].as_str() else {
+                continue;
+            };
+            if !at.starts_with("/frames/") {
+                continue;
+            }
+            if envelope.pointer(at).is_none() {
+                faults.push(format!(
+                    "{label}: fact `{}` was not carried: the far end has nothing at {at} (it read {far:?})",
+                    fact["id"].as_str().unwrap_or_default()
+                ));
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Agents SDK
 // ---------------------------------------------------------------------------------------------
