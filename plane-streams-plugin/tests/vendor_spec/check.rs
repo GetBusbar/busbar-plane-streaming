@@ -9,7 +9,8 @@
 //!
 //! - OpenAI Realtime: the client and server event schemas, extracted unchanged from the openai-openapi
 //!   document plane-llm pins (`openai-realtime-schemas.json`, extraction in `openai-realtime-extraction.txt`).
-//!   An event is valid when it is an instance, under JSON Schema, of a schema documented for its `type`.
+//!   The checker validates each event against its documented schema. For the overlapping
+//!   `response.create` conversation alternatives it uses the enum named by the field's prose.
 //! - Gemini Live: the Live API WebSockets reference (`gemini-live-websockets-api.md`). Its data models
 //!   are tables of field names; a message is valid when every member it carries is a field the
 //!   document names for that message, down through every nested type the document itself defines.
@@ -114,9 +115,27 @@ pub struct OpenAi {
 
 impl OpenAi {
     pub fn new() -> Self {
-        let doc: Value = serde_json::from_slice(OPENAI_SCHEMAS).expect("the closure is JSON");
+        let mut doc: Value = serde_json::from_slice(OPENAI_SCHEMAS).expect("the closure is JSON");
+        // At this pin the GA conversation enum overlaps a plain string in oneOf. Both
+        // documented choices match twice, while an unsupported string matches once.
+        // Keep the enumerated branch only when these exact two alternatives are present.
+        let alternatives = doc
+            .pointer_mut(
+                "/components/schemas/RealtimeResponseCreateParams/properties/conversation/oneOf",
+            )
+            .and_then(Value::as_array_mut);
+        if let Some(options) = alternatives {
+            if options.as_slice()
+                == [
+                    serde_json::json!({"type":"string"}),
+                    serde_json::json!({"type":"string","default":"auto","enum":["auto","none"]}),
+                ]
+            {
+                options.remove(0);
+            }
+        }
         Self {
-            components: doc["components"].clone(),
+            components: doc["components"].take(),
             validators: RefCell::new(HashMap::new()),
         }
     }
