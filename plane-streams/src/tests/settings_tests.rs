@@ -87,8 +87,8 @@ fn a_bag_that_is_no_section_is_refused() {
 
 /// The describe-time schema and the reader agree on representative bags: every shape the schema
 /// admits the reader takes (the section, core's `public_url`), and the ones the schema refuses the
-/// reader refuses. The schema still admits the former wrapper and a section `media` key, which the
-/// reader refuses; those schema rows are describe surface and leave with ABI wave 2.
+/// reader refuses. The schema still admits the former wrapper, which the reader refuses; those
+/// schema rows are describe surface and leave with ABI wave 2.
 #[test]
 fn the_schema_and_the_reader_agree() {
     let schema: serde_json::Value =
