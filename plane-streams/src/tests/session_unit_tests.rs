@@ -1217,3 +1217,30 @@ fn crossing_the_host_subtotal_limit_ends_once() {
         assert!(!session.from_far_end(&report(1)).end);
     }
 }
+
+#[test]
+fn a_wide_provider_control_still_interrupts_carrier_playback() {
+    let mut session = telephony();
+    session.from_caller(&start("audio/x-mulaw"));
+    session.from_far_end(&model_audio("it1", 160));
+    let nesting = 160;
+    let extension = format!(
+        "{}\"{}\"{}",
+        "[".repeat(nesting),
+        "x".repeat(65536),
+        "]".repeat(nesting)
+    );
+    let event =
+        format!(r#"{{"extension":{extension},"type":"input_audio_buffer.speech_started"}}"#);
+    let plan = session.from_far_end(event.as_bytes());
+    assert_eq!(
+        values(&plan.to_caller),
+        [serde_json::json!({"event":"clear","streamSid":"MZ1"})]
+    );
+    assert_eq!(
+        values(&plan.to_far_end),
+        [
+            serde_json::json!({"type":"conversation.item.truncate","item_id":"it1","content_index":0,"audio_end_ms":0})
+        ]
+    );
+}
