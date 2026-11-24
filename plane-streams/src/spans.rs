@@ -213,3 +213,106 @@ pub(crate) fn valid_document(frame: &[u8]) -> bool {
     busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(frame).is_ok()
         && valid_strings(frame)
 }
+
+/// Check opaque JSON beyond the ordinary tree-depth limit without recursion. A bit per open
+/// container records whether its closer must be a brace. The normal parser checks each scalar.
+pub(crate) fn valid_deep_document(frame: &[u8]) -> bool {
+    if std::str::from_utf8(frame).is_err() || !valid_strings(frame) {
+        return false;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Next {
+        Value,
+        FirstValue,
+        Key,
+        FirstKey,
+        Colon,
+        After,
+    }
+    let mut next = Next::Value;
+    let mut depth = 0usize;
+    let mut objects: Vec<u8> = Vec::new();
+    let mut at = 0;
+    loop {
+        at = past_ws(frame, at);
+        let Some(&byte) = frame.get(at) else {
+            return depth == 0 && next == Next::After;
+        };
+        if matches!(byte, b'}' | b']') {
+            let Some(parent) = depth.checked_sub(1) else {
+                return false;
+            };
+            let object = objects[parent / 8] & (1 << (parent % 8)) != 0;
+            if object != (byte == b'}')
+                || !(next == Next::After
+                    || (object && next == Next::FirstKey)
+                    || (!object && next == Next::FirstValue))
+            {
+                return false;
+            }
+            depth = parent;
+            next = Next::After;
+            at += 1;
+            continue;
+        }
+        match next {
+            Next::Value | Next::FirstValue => match byte {
+                b'{' | b'[' => {
+                    let index = depth / 8;
+                    if index == objects.len() {
+                        objects.push(0);
+                    }
+                    let mask = 1u8 << (depth % 8);
+                    if byte == b'{' {
+                        objects[index] |= mask;
+                        next = Next::FirstKey;
+                    } else {
+                        objects[index] &= !mask;
+                        next = Next::FirstValue;
+                    }
+                    depth += 1;
+                    at += 1;
+                }
+                b'"' => {
+                    let Some(end) = string_end(frame, at) else {
+                        return false;
+                    };
+                    at = end;
+                    next = Next::After;
+                }
+                _ => {
+                    let Some(end) = value_end(frame, at) else {
+                        return false;
+                    };
+                    // Pass only a scalar to the parser so it never allocates a nesting stack.
+                    if serde_json::from_slice::<serde::de::IgnoredAny>(&frame[at..end]).is_err() {
+                        return false;
+                    }
+                    at = end;
+                    next = Next::After;
+                }
+            },
+            Next::Key | Next::FirstKey => {
+                let Some(end) = string_end(frame, at) else {
+                    return false;
+                };
+                at = end;
+                next = Next::Colon;
+            }
+            Next::Colon if byte == b':' => {
+                at += 1;
+                next = Next::Value;
+            }
+            Next::After if byte == b',' && depth > 0 => {
+                let parent = depth - 1;
+                next = if objects[parent / 8] & (1 << (parent % 8)) != 0 {
+                    Next::Key
+                } else {
+                    Next::Value
+                };
+                at += 1;
+            }
+            _ => return false,
+        }
+    }
+}

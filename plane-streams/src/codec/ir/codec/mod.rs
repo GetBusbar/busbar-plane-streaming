@@ -202,10 +202,19 @@ fn projected_openai_head(frame: &[u8]) -> Option<Head<'static>> {
         };
     })?;
     let ty = kind?;
-    if crate::spans::past_ws(frame, close + 1) != frame.len()
-        || (ty == openai_wire::RESPONSE_DONE && !crate::spans::valid_document(frame))
-    {
+    if crate::spans::past_ws(frame, close + 1) != frame.len() {
         return None;
+    }
+    if ty == openai_wire::RESPONSE_DONE {
+        let deep =
+            busbar_contract::json::exceeds_max_depth(frame, busbar_contract::json::MAX_JSON_DEPTH);
+        if !(if deep {
+            crate::spans::valid_deep_document(frame)
+        } else {
+            crate::spans::valid_document(frame)
+        }) {
+            return None;
+        }
     }
     Some(Head {
         ty: Some(ty),
