@@ -104,7 +104,7 @@ fn gemini_coexisting_fields_and_parts_are_ordered_borrowed_facts() {
     assert!(matches!(
         &events[1],
         Down::TranscriptDelta {
-            text: "heard",
+            text: Some("heard"),
             input: true,
             ..
         }
@@ -112,7 +112,7 @@ fn gemini_coexisting_fields_and_parts_are_ordered_borrowed_facts() {
     assert!(matches!(
         &events[2],
         Down::TranscriptDelta {
-            text: "said",
+            text: Some("said"),
             input: false,
             ..
         }
@@ -696,4 +696,33 @@ fn gemini_unreadable_retained_cache_only_restricts_mutations() {
     let mut output = bytes::BytesMut::from(&b"prefix"[..]);
     assert!(gemini_live::write::down(&frame, &mut output).is_err());
     assert_eq!(&output[..], b"prefix");
+}
+
+#[test]
+fn unsupported_batch_edits_leave_existing_output_untouched() {
+    let arena = Bump::new();
+    let mut frame =
+        gemini_live::read::down(br#"{"serverContent":{"turnComplete":true}}"#, &arena).unwrap();
+    let mut output = bytes::BytesMut::from(&b"existing"[..]);
+    for replacement in [
+        &*arena.alloc_slice_fill_iter([Down::Interrupted]) as &[Down<'_>],
+        &*arena.alloc_slice_fill_iter([Down::TurnComplete, Down::GenerationComplete]),
+    ] {
+        frame.event.kind = Down::Batch(replacement);
+        assert!(gemini_live::write::down(&frame, &mut output).is_err());
+        assert_eq!(&output[..], b"existing");
+    }
+}
+
+#[test]
+fn direct_video_blob_without_payload_preserves_its_realtime_text() {
+    let arena = Bump::new();
+    let bytes = br#"{"realtimeInput":{"video":{"mimeType":"video/test"},"text":"hello"}}"#;
+    let frame = gemini_live::read::up(bytes, &arena).unwrap();
+    assert!(
+        matches!(frame.event.kind, Up::Batch([Up::Video(blob), Up::Text("hello")]) if blob.payload.is_none())
+    );
+    let mut output = bytes::BytesMut::new();
+    gemini_live::write::up(&frame, &mut output).unwrap();
+    assert_eq!(&output[..], bytes);
 }

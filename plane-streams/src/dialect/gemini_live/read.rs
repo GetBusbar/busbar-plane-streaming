@@ -546,7 +546,13 @@ impl<'f> Reader<'f> {
             }
         }
     }
-    fn finish<T>(mut self, bytes: &'f [u8], root: Node<'f>, kind: T) -> Option<Frame<'f, T>> {
+    fn finish<T>(
+        mut self,
+        bytes: &'f [u8],
+        root: Node<'f>,
+        original_events: &'f [T],
+        batch: impl FnOnce(&'f [T]) -> T,
+    ) -> Option<Frame<'f, T>> {
         self.bound.sort_by_key(|bound| bound.start);
         self.unknown.clear();
         let mut path = ArenaVec::new_in(self.arena);
@@ -573,10 +579,11 @@ impl<'f> Reader<'f> {
                 },
                 wire_kind: "batch",
                 event_id: None,
-                kind,
+                kind: batch(original_events),
                 unmodeled: self.unknown.into_bump_slice(),
             },
             pieces: pieces.into_bump_slice(),
+            original_events,
         })
     }
 }
@@ -667,7 +674,6 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
                         }
                         "video" => {
                             let video = reader.media(node, index, None)?;
-                            video.payload?;
                             events.push(Up::Video(video));
                         }
                         "activityStart" => events.push(Up::ActivityStart),
@@ -697,7 +703,7 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
             _ => {}
         }
     }
-    reader.finish(bytes, root, Up::Batch(events.into_bump_slice()))
+    reader.finish(bytes, root, events.into_bump_slice(), Up::Batch)
 }
 
 const POSITION: Position<'static> = Position {
@@ -755,7 +761,7 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
                             if let Some(text) = node.get("text") {
                                 events.push(Down::TranscriptDelta {
                                     position: POSITION,
-                                    text: reader.text(text, index, Fact::Text)?,
+                                    text: Some(reader.text(text, index, Fact::Text)?),
                                     input: key != "outputTranscription",
                                 });
                             }
@@ -826,7 +832,7 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
             _ => {}
         }
     }
-    reader.finish(bytes, root, Down::Batch(events.into_bump_slice()))
+    reader.finish(bytes, root, events.into_bump_slice(), Down::Batch)
 }
 
 fn count(node: Node<'_>) -> Option<u64> {

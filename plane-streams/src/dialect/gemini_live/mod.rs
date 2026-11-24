@@ -19,6 +19,7 @@ pub struct Frame<'f, T> {
     /// Dialect-neutral facts, in source order.
     pub event: Event<'f, T>,
     pub(crate) pieces: &'f [Piece<'f>],
+    original_events: &'f [T],
 }
 
 #[derive(Debug)]
