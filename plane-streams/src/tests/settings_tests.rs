@@ -228,3 +228,13 @@ fn the_schema_and_the_reader_agree() {
         }
     }
 }
+
+#[test]
+fn legacy_media_requires_an_object_or_null() {
+    for wrong in [
+        r#"{"media":[]}"#,
+        r#"{"streams":{"media":["127.0.0.1:4000"]}}"#,
+    ] {
+        assert!(read(wrong.as_bytes()).unwrap_err().contains("media"));
+    }
+}

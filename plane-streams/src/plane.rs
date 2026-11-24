@@ -2262,7 +2262,7 @@ impl Plane for Streaming {
     }
 
     fn end(&self, _h: &Host, s: Session, out: &mut Out<'_>) -> Result<(), Fail> {
-        match s.state {
+        tracing::dispatcher::with_default(&self.log, || match s.state {
             State::Mint(_) => Ok(()),
             // The session's last word states its totals whole, whatever core was told before.
             State::Live(mut live) => {
@@ -2276,7 +2276,7 @@ impl Plane for Streaming {
                 each!(&mut call.unit, |u| u.end_session());
                 usage(out, &mut Told::default(), Self::call_totals(&call)).map_err(Fail::from)
             }
-        }
+        })
     }
 
     fn render(
