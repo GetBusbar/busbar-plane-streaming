@@ -315,6 +315,7 @@ impl reply::MintTarget {
             provider: crate::cold::owned(target.provider.get()),
             upstream: crate::cold::owned(target.upstream.get()),
             base_path: crate::cold::owned(target.base_path.get()),
+            path: static_path(target).map(crate::cold::owned),
         }
     }
 
@@ -322,6 +323,7 @@ impl reply::MintTarget {
         self.provider == target.provider.get()
             && self.upstream == target.upstream.get()
             && self.base_path == target.base_path.get()
+            && self.path.as_deref() == static_path(target)
     }
 }
 
@@ -829,21 +831,67 @@ fn decline(out: &mut impl Writer, reason: &str) -> Result<(), Full> {
     )
 }
 
-/// The path a session dials upstream: the member's base path, the door's socket and its query.
-fn dial_target(base_path: &str, door: Door, model: Option<&str>, attach: Option<&str>) -> String {
-    let mut target = String::new();
-    target.push_str(base_path.trim_end_matches('/'));
-    target.push_str(door.dial_path());
-    if let Some(call) = attach {
-        target.push_str("?call_id=");
-        target.extend(url::form_urlencoded::byte_serialize(call.as_bytes()));
-    } else if door != Door::Gemini {
-        if let Some(model) = model.filter(|m| !m.is_empty()) {
-            target.push_str("?model=");
-            target.extend(url::form_urlencoded::byte_serialize(model.as_bytes()));
-        }
-    }
+fn static_path<'a>(target: &'a p::Target<'_>) -> Option<&'a str> {
     target
+        .params
+        .get()
+        .iter()
+        .find(|param| param.name.get() == "path")
+        .and_then(|param| std::str::from_utf8(param.value.get()).ok())
+}
+
+fn provider_path(base: &str, fixed: Option<&str>, default: &str) -> String {
+    match fixed {
+        Some(path) => crate::cold::owned(path),
+        None => crate::cold::words(format_args!("{}{default}", base.trim_end_matches('/'))),
+    }
+}
+
+/// Use the configured endpoint and preserve its unrelated query fields byte-for-byte.
+/// OpenAI's model and sideband call selection come from the current governed session.
+fn dial_target(
+    base: &str,
+    fixed: Option<&str>,
+    door: Door,
+    model: Option<&str>,
+    attach: Option<&str>,
+) -> String {
+    let path = provider_path(base, fixed, door.dial_path());
+    if door == Door::Gemini {
+        return path;
+    }
+    let binding = attach.map(|call| ("call_id", call)).or_else(|| {
+        model
+            .filter(|v| !v.is_empty())
+            .map(|value| ("model", value))
+    });
+    let mut result = path;
+    let mut configured = String::new();
+    if let Some(at) = result.find('?') {
+        configured = result.split_off(at);
+    }
+    let query = configured.strip_prefix('?').unwrap_or(&configured);
+    let mut separator = '?';
+    for field in query.split('&').filter(|field| !field.is_empty()) {
+        let name = url::form_urlencoded::parse(field.as_bytes())
+            .next()
+            .map(|(name, _)| name);
+        if name.as_deref() == Some("call_id")
+            || (binding.is_some() && name.as_deref() == Some("model"))
+        {
+            continue;
+        }
+        result.push(separator);
+        result.push_str(field);
+        separator = '&';
+    }
+    if let Some((name, value)) = binding {
+        result.push(separator);
+        result.push_str(name);
+        result.push('=');
+        result.extend(url::form_urlencoded::byte_serialize(value.as_bytes()));
+    }
+    result
 }
 
 impl Open for Streaming {
@@ -1549,11 +1597,11 @@ impl Streaming {
                     },
                 )?;
                 out.put_text(gt::H_METHOD, "POST")?;
-                let path = crate::cold::words(format_args!(
-                    "{}{}",
-                    origin.base_path.trim_end_matches('/'),
-                    crate::door::CALLS_PATH
-                ));
+                let path = provider_path(
+                    &origin.base_path,
+                    origin.path.as_deref(),
+                    crate::door::CALLS_PATH,
+                );
                 out.put_text(gt::H_PATH, &path)?;
                 if let Some(grant) = &call.grant {
                     let bearer =
@@ -2030,6 +2078,7 @@ impl Plane for Streaming {
                 let model = wire.or(self.cfg.session.model.as_deref());
                 let path = dial_target(
                     target.base_path.get(),
+                    static_path(target),
                     live.door,
                     model,
                     live.attach
@@ -2100,11 +2149,11 @@ impl Plane for Streaming {
                     },
                 )?;
                 out.put_text(gt::H_METHOD, "POST")?;
-                let path = crate::cold::words(format_args!(
-                    "{}{}",
-                    target.base_path.get().trim_end_matches('/'),
-                    Door::Mint.pattern()
-                ));
+                let path = provider_path(
+                    target.base_path.get(),
+                    static_path(target),
+                    Door::Mint.pattern(),
+                );
                 out.put_text(gt::H_PATH, &path)?;
                 out.put_pair(
                     gt::PAIR,
@@ -2259,6 +2308,7 @@ mod root_term {
             provider: "rt".to_owned(),
             upstream: "rt-upstream".to_owned(),
             base_path: String::new(),
+            path: None,
         };
         assert!(ask_issue(
             &mut out,

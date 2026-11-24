@@ -10,6 +10,7 @@ fn attachment(call_id: &str) -> Attachment {
             provider: "{}".into(),
             upstream: "rt".into(),
             base_path: "/v1".into(),
+            path: None,
         },
         member: Some("voice".into()),
         negotiated_input: None,
