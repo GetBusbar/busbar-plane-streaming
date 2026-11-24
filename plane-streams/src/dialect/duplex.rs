@@ -164,9 +164,11 @@ impl Duplex {
             return;
         }
         self.caller.finish(Some("client_cancelled"), to);
-        if let Some(frame) =
-            OpenAiRealtimeCodec.ceiling_frame_into(code, seconds, &mut bytes::BytesMut::new())
-        {
+        if let Some(frame) = OpenAiRealtimeCodec.ceiling_frame_into(
+            code,
+            std::time::Duration::from_secs(seconds),
+            &mut bytes::BytesMut::new(),
+        ) {
             to.caller(&frame)
         }
         self.end_session();
@@ -576,7 +578,7 @@ impl Duplex {
                     self.flush(true, to)
                 }
                 Down::ToolCall { call, .. } => {
-                    self.turn.open_tool_call();
+                    self.turn.open_tool_calls(1);
                     if !self.suppress {
                         self.tool(call, to);
                         tools = true
@@ -608,7 +610,7 @@ impl Duplex {
                                 }
                             }
                             Part::ToolCall(call) => {
-                                self.turn.open_tool_call();
+                                self.turn.open_tool_calls(1);
                                 self.tool(call, to);
                                 tools = true
                             }

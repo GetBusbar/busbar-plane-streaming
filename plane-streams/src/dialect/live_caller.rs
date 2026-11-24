@@ -527,7 +527,7 @@ impl LiveDuplex {
                 self.active = true;
                 for part in item.parts {
                     if let Part::ToolCall(call) = part {
-                        self.turn.open_tool_call();
+                        self.turn.open_tool_calls(1);
                         if let (Some(id), Some(name)) = (call.call_id, call.name) {
                             self.named.insert(id.into(), name.into());
                         }
