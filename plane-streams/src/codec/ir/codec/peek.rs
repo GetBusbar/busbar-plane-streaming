@@ -9,6 +9,7 @@
 
 use bumpalo::Bump;
 use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+#[cfg(test)]
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
@@ -24,9 +25,9 @@ pub const MAX_LITE_NODES: usize = 1 << 16;
 #[derive(Debug)]
 pub enum Lite<'a> {
     /// A string.
-    Str(Cow<'a, str>),
+    Str(&'a str),
     /// An object's members, in the order written.
-    Obj(&'a [(Cow<'a, str>, Lite<'a>)]),
+    Obj(&'a [(&'a str, Lite<'a>)]),
     /// An array.
     Arr(&'a [Lite<'a>]),
     /// JSON `null` (ProtoJSON reads a null field as unset).
@@ -106,7 +107,7 @@ impl<'a> Lite<'a> {
         let Lite::Obj(members) = self else {
             return Ok(None);
         };
-        let mut named = members.iter().filter(|(k, _)| k == key).map(|(_, v)| v);
+        let mut named = members.iter().filter(|(k, _)| *k == key).map(|(_, v)| v);
         let first = named.next();
         if named.next().is_some() {
             return Err(Ambiguous);
@@ -118,7 +119,11 @@ impl<'a> Lite<'a> {
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Lite<'a>> {
         match self {
-            Lite::Obj(members) => members.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
+            Lite::Obj(members) => members
+                .iter()
+                .rev()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v),
             _ => None,
         }
     }
@@ -136,7 +141,7 @@ impl<'a> Lite<'a> {
     #[must_use]
     pub fn keys(&self) -> Option<impl Iterator<Item = &str>> {
         match self {
-            Lite::Obj(members) => Some(members.iter().map(|(k, _)| &**k)),
+            Lite::Obj(members) => Some(members.iter().map(|(k, _)| *k)),
             _ => None,
         }
     }
@@ -162,7 +167,7 @@ impl<'a> Lite<'a> {
     fn token_digits(&self) -> Option<&str> {
         match self {
             Lite::Obj(members) => match members.first() {
-                Some((k, Lite::Str(digits))) if k == NUMBER_TOKEN => Some(digits.as_ref()),
+                Some((k, Lite::Str(digits))) if *k == NUMBER_TOKEN => Some(*digits),
                 _ => None,
             },
             _ => None,
@@ -340,13 +345,13 @@ impl<'a> Visitor<'a> for LiteVisitor<'_, 'a> {
 
     fn visit_borrowed_str<E: Error>(self, v: &'a str) -> Result<Self::Value, E> {
         self.spend::<E>()?;
-        Ok(Lite::Str(Cow::Borrowed(v)))
+        Ok(Lite::Str(v))
     }
 
     /// A string the reader unescaped: laid out in the arena.
     fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
         self.spend::<E>()?;
-        Ok(Lite::Str(Cow::Borrowed(self.0.arena.alloc_str(v))))
+        Ok(Lite::Str(self.0.arena.alloc_str(v)))
     }
 
     fn visit_string<E: Error>(self, v: String) -> Result<Self::Value, E> {
@@ -606,7 +611,7 @@ impl<'a> Head<'a> {
 /// What a head read does with each top-level member name, in the order written.
 pub(crate) trait HeadKeys<'a> {
     /// One more member name, borrowed from the frame.
-    fn push(&mut self, key: Cow<'a, str>);
+    fn push(&mut self, key: &'a str);
     /// One more member name the reader unescaped, lent for this call only.
     fn push_lent(&mut self, key: &str);
     /// How many member names were pushed.
@@ -616,8 +621,8 @@ pub(crate) trait HeadKeys<'a> {
 /// The tests' reading of a head: every member name kept.
 #[cfg(test)]
 impl<'a> HeadKeys<'a> for Vec<Cow<'a, str>> {
-    fn push(&mut self, key: Cow<'a, str>) {
-        Vec::push(self, key);
+    fn push(&mut self, key: &'a str) {
+        Vec::push(self, Cow::Borrowed(key));
     }
     fn push_lent(&mut self, key: &str) {
         Vec::push(self, Cow::Owned(key.to_owned()));
@@ -635,9 +640,9 @@ struct Named<'n> {
 }
 
 impl<'a> HeadKeys<'a> for Named<'_> {
-    fn push(&mut self, key: Cow<'a, str>) {
+    fn push(&mut self, key: &'a str) {
         self.count += 1;
-        self.any |= self.names.contains(&key.as_ref());
+        self.any |= self.names.contains(&key);
     }
     fn push_lent(&mut self, key: &str) {
         self.count += 1;
@@ -727,7 +732,7 @@ impl<'de, K: HeadKeys<'de>> Visitor<'de> for KeySeed<'_, K> {
         if self.keys.count() >= MAX_LITE_NODES {
             return Err(E::custom("too many frame members"));
         }
-        self.keys.push(Cow::Borrowed(v));
+        self.keys.push(v);
         Ok(v == "type")
     }
 

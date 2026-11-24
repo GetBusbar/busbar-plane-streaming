@@ -11,7 +11,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use serde::Serialize;
 
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
-use crate::codec::ir::codec::OpenAiRealtimeCodec;
+use crate::codec::ir::codec::{peek::Lite, OpenAiRealtimeCodec};
 use crate::codec::ir::config::{self, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
 
@@ -151,14 +151,18 @@ pub trait LockedKeys {
         self.ceiling_frame_into(code, ceiling_secs, &mut BytesMut::new())
     }
     /// Whether `frame` carries an item the caller may never author: a conversation item, or a
-    /// per-response input item, in a role that instructs the model (`system`, `developer`). Such a
-    /// frame goes nowhere. A frame whose bytes cannot be read here is answered `true`.
-    fn authors_instructions(&self, frame: &[u8]) -> bool;
+    /// per-response input item, in a role that instructs the model (`system`, `developer`). The caller has
+    /// already validated the complete JSON frame.
+    fn authors_instructions(&self, frame: &Lite<'_>) -> bool;
     /// The uplink audio format `frame` configures the session to (`Ok(None)`: it names none), read
     /// from every key the dialect's far end reads one from. `Err` when it names one the plane
     /// cannot meter, or names two that disagree: such a frame goes nowhere, because the far end
     /// would read audio at a rate the plane does not count it at.
-    fn uplink_format(&self, frame: &[u8]) -> Result<Option<AudioFormat>, Unmeterable>;
+    fn uplink_format(
+        &self,
+        frame: &[u8],
+        read: &Lite<'_>,
+    ) -> Result<Option<AudioFormat>, Unmeterable>;
 }
 
 /// The roles an item instructs the model in: never the caller's to author.
@@ -231,23 +235,27 @@ impl LockedKeys for OpenAiRealtimeCodec {
 
     /// `conversation.item.create`'s `item`, and `response.create`'s `response.input` items,
     /// read wherever they sit at the top level.
-    fn authors_instructions(&self, frame: &[u8]) -> bool {
-        let mut instructs_model = false;
-        let read = each_member(frame, past_ws(frame, 0), |key, m| {
-            let verdict = match key {
-                "item" => instructs(frame, m.at),
-                "response" => input_instructs(frame, m.at),
-                _ => Some(false),
-            };
-            instructs_model |= verdict != Some(false);
-            Ok::<(), Unmeterable>(())
-        });
-        read.is_none() || instructs_model
+    fn authors_instructions(&self, frame: &Lite<'_>) -> bool {
+        let Lite::Obj(members) = frame else {
+            return true;
+        };
+        members.iter().any(|(key, value)| match *key {
+            "item" => instructs(value),
+            "response" => input_instructs(value),
+            _ => false,
+        })
     }
 
     /// The legacy `session.input_audio_format` and the GA `session.audio.input.format`, every
     /// spelling of each the frame carries.
-    fn uplink_format(&self, frame: &[u8]) -> Result<Option<AudioFormat>, Unmeterable> {
+    fn uplink_format(
+        &self,
+        frame: &[u8],
+        read: &Lite<'_>,
+    ) -> Result<Option<AudioFormat>, Unmeterable> {
+        if matches!(read, Lite::Obj(_)) && read.get("session").is_none() {
+            return Ok(None);
+        }
         let mut named = Named::default();
         each_member(frame, past_ws(frame, 0), |key, session| {
             if key != "session" || frame.get(session.at) != Some(&b'{') {
@@ -357,86 +365,27 @@ fn ga_format(b: &[u8], at: usize) -> Result<Option<AudioFormat>, Unmeterable> {
     }
 }
 
-/// Whether the item at `b[at]` is in an instructing role: `Some(true)` when any `role` it
-/// carries is one, `Some(false)` when none is (or it is not an object), `None` when it cannot
-/// be read.
-fn instructs(b: &[u8], at: usize) -> Option<bool> {
-    if b.get(at) != Some(&b'{') {
-        return Some(false);
-    }
-    let mut instructing = false;
-    each_member(b, at, |key, m| {
-        if key == "role" {
-            if let Some(role) = text_of(&b[m.at..m.end]) {
-                instructing |= INSTRUCTING_ROLES
-                    .iter()
-                    .any(|r| r.eq_ignore_ascii_case(role.trim()));
-            }
-        }
-        Ok::<(), Unmeterable>(())
-    })?
-    .ok()?;
-    Some(instructing)
+/// Check all role occurrences, including those superseded by a duplicate.
+fn instructs(item: &Lite<'_>) -> bool {
+    let Lite::Obj(members) = item else {
+        return false;
+    };
+    members.iter().any(|(key, value)| {
+        *key == "role"
+            && matches!(value, Lite::Str(role) if INSTRUCTING_ROLES
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(role.trim())))
+    })
 }
 
-/// Whether the response object at `b[at]` carries, in any `input` array, an item in an
-/// instructing role.
-fn input_instructs(b: &[u8], at: usize) -> Option<bool> {
-    if b.get(at) != Some(&b'{') {
-        return Some(false);
-    }
-    // `Err(Some(true))`: an item in an instructing role; `Err(None)`: an `input` array or an item
-    // in it that cannot be read. Either ends the read, in the order the items are written.
-    let read = each_member(b, at, |key, m| {
-        if key != "input" {
-            return Ok(());
-        }
-        // The array is read whole before any item in it is judged.
-        if each_element(b, m.at, |_| Ok::<(), ()>(())).is_err() {
-            return Err(None);
-        }
-        let judged = each_element(b, m.at, |item| match instructs(b, item) {
-            Some(false) => Ok(()),
-            Some(true) => Err(true),
-            None => Err(false),
-        });
-        match judged {
-            Ok(()) => Ok(()),
-            Err(Some(true)) => Err(Some(true)),
-            Err(_) => Err(None),
-        }
-    })?;
-    match read {
-        Ok(()) => Some(false),
-        Err(verdict) => verdict,
-    }
-}
-
-/// Each element of the array at `b[open]`, where it starts, handed to `f` in order until `f`
-/// answers `Err(e)` (answered `Err(Some(e))`); nothing when `b[open]` is not an array, and
-/// `Err(None)` when it is one that cannot be read.
-fn each_element<E>(
-    b: &[u8],
-    open: usize,
-    mut f: impl FnMut(usize) -> Result<(), E>,
-) -> Result<(), Option<E>> {
-    if b.get(open) != Some(&b'[') {
-        return Ok(());
-    }
-    let mut i = past_ws(b, open + 1);
-    if b.get(i) == Some(&b']') {
-        return Ok(());
-    }
-    loop {
-        let end = value_end(b, i).ok_or(None)?;
-        f(i).map_err(Some)?;
-        let next = past_ws(b, end);
-        match b.get(next).ok_or(None)? {
-            b',' => i = past_ws(b, next + 1),
-            b']' => return Ok(()),
-            _ => return Err(None),
-        }
-    }
+/// Every input array in the response can contain an item in an instructing role.
+fn input_instructs(response: &Lite<'_>) -> bool {
+    let Lite::Obj(members) = response else {
+        return false;
+    };
+    members.iter().any(|(key, value)| {
+        *key == "input" && matches!(value, Lite::Arr(items) if items.iter().any(instructs))
+    })
 }
 
 impl LockedKeys for GeminiLiveCodec {
@@ -472,13 +421,17 @@ impl LockedKeys for GeminiLiveCodec {
     }
 
     /// Gemini Live's conversation turns are `user` and `model`: no item instructs the model.
-    fn authors_instructions(&self, _frame: &[u8]) -> bool {
+    fn authors_instructions(&self, _frame: &Lite<'_>) -> bool {
         false
     }
 
     /// Gemini Live states each uplink blob's format on the blob itself (its `mimeType`), and
     /// each blob is metered at the format it states: `setup` configures none.
-    fn uplink_format(&self, _frame: &[u8]) -> Result<Option<AudioFormat>, Unmeterable> {
+    fn uplink_format(
+        &self,
+        _frame: &[u8],
+        _read: &Lite<'_>,
+    ) -> Result<Option<AudioFormat>, Unmeterable> {
         Ok(None)
     }
 }
