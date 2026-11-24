@@ -77,7 +77,7 @@ invalid one) the plane is not given a base to claim and mounts nothing. `streams
 |---|---|---|---|
 | `models` | map | none | The plane's own members: each entry is one model (`provider`, optional `model` wire name, or an inline connection, in core's member grammar), served on this plane only. `session.model` must name one of them: a model declared only in another plane's block is refused at load, naming `streams.models`. |
 | `session` | object | the locked session defaults below | The session every live session opens with. It is the plane's flat session configuration with these keys only: `model`, `modalities`, `instructions`, `voice`, `input_audio_format`, `output_audio_format`, `turn_detection`, `tools`, `tool_choice`, `max_output_tokens`. The plane translates them into each provider's wire format. |
-| `session_max_secs` | integer (seconds) | 3600 (the plane ceiling) | Hard wall-clock ceiling of one session. Absent means the plane's own ceiling of 3600 s (`D_SESSION_CEILING_S`, the longest session OpenAI Realtime allows), which the engine enforces. A larger value, a negative one and `0` are refused. |
+| `session_max_secs` | integer (seconds) | 3600 (the plane ceiling) | Accepted range 1–3600 s. The listener enforces the plane's advertised 3600 s WebSocket limit (`D_SESSION_CEILING_S`). A shorter configured duration requests a host timer after provider acceptance. Pending socket I/O can delay that timer. |
 | `context_window_tokens` | integer | `32768` | Basis for the provider's history management threshold after reserving output tokens. |
 | `max_output_tokens` | integer | `4096` | Per-response output ceiling. Must be **below** `context_window_tokens`; `0` is refused. |
 
@@ -326,7 +326,7 @@ live session, core records the priced cumulative usage the plane exposes. Admitt
 audio seconds and opened tool calls contribute while the turn is open. Provider tokens contribute
 when their report settles. The pinned host lets an admitted session finish even if this usage
 exhausts its budget, so its final cost can exceed the remaining balance. `session_max_secs`
-sets a separate wall-clock ceiling. See [group configuration](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#groups).
+requests a separate deadline as described above. See [group configuration](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#groups).
 
 Session-end control frames use the caller's dialect, including when the far end speaks another
 dialect. OpenAI Realtime receives an `error` event, Gemini Live receives `goAway`, and Twilio
