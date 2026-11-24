@@ -179,6 +179,7 @@ struct Live {
     unit: Option<Unit>,
     /// The provider's call a sideband attaches to.
     attach: Option<String>,
+    binding: Option<std::sync::Arc<crate::calls::Binding>>,
     /// The far end accepted the session: its fee unit is incurred, where the session owes one (a
     /// sideband's call already paid it: `SessionUnit::owes_session_fee`).
     accepted: bool,
@@ -197,12 +198,12 @@ struct Live {
 /// The SDP door's call: busbar terminates the browser's media and places its own call.
 struct Call {
     locked: SessionConfig,
+    /// The selected provider, wire model and accepted configuration of this attempt.
+    binding: Option<std::sync::Arc<crate::calls::Binding>>,
     unit: Unit,
     /// The calls this instance holds: the row of this call is freed when the session is dropped,
     /// whether it ended or core cancelled it.
     calls: std::sync::Arc<Mutex<Calls>>,
-    /// The member's base path, as the attempt named it: busbar's own call is placed under it.
-    base_path: String,
     /// Busbar's own call id (named in the `Location` the browser is answered with).
     id: String,
     /// The description busbar answered the browser's offer with, until the call is placed.
@@ -859,21 +860,13 @@ impl Streaming {
                 reply::CALLS_FULL_TEXT,
             ));
         }
-        out.put_pod_tail(
-            t::RENDEZVOUS,
-            &p::RendezvousRec {
-                exchange: CLIENT_EXCHANGE,
-                flags: p::RV_ACCEPT,
-            },
-            offer.as_bytes(),
-        )?;
-        Ok(Session {
+        let session = Session {
             state: State::Call(Box::new(Call {
                 unit: Unit::open(Door::Sdp, locked.clone()),
+                binding: None,
                 locked,
                 id,
                 calls: std::sync::Arc::clone(&self.calls),
-                base_path: String::new(),
                 answer: None,
                 status: 0,
                 provider_call: None,
@@ -885,7 +878,16 @@ impl Streaming {
                 ended: false,
                 told: Told::default(),
             })),
-        })
+        };
+        out.put_pod_tail(
+            t::RENDEZVOUS,
+            &p::RendezvousRec {
+                exchange: CLIENT_EXCHANGE,
+                flags: p::RV_ACCEPT,
+            },
+            offer.as_bytes(),
+        )?;
+        Ok(session)
     }
 
     fn open_live(
@@ -895,11 +897,11 @@ impl Streaming {
         req: &p::PlaneReq<'_>,
         out: &mut Out<'_>,
     ) -> Result<Session, Fail> {
-        let attach = if door == Door::Sideband {
+        let attached = if door == Door::Sideband {
             let call = sideband_call_id(req.path.get())
                 .ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
             let subject = subject_of(req.identity);
-            let provider = lock(&self.calls).attach(call, subject, Self::now_ms(h));
+            let provider = lock(&self.calls).attached(call, subject, Self::now_ms(h));
             Some(provider.ok_or_else(|| {
                 Fail::refused_because(
                     refused::R_NOT_FOUND,
@@ -909,7 +911,14 @@ impl Streaming {
         } else {
             None
         };
-        let locked = locked_for(door, &self.cfg, self.cfg.session.clone(), None);
+        let (attach, binding) = match attached {
+            Some((provider, binding)) => (Some(provider), Some(binding)),
+            None => (None, None),
+        };
+        let locked = binding.as_ref().map_or_else(
+            || locked_for(door, &self.cfg, self.cfg.session.clone(), None),
+            |binding| binding.locked.clone(),
+        );
         if door == Door::Gemini {
             if let Err(why) = locked.validate_gemini() {
                 return Err(Fail::refused_because(refused::R_CONFIG, why.to_owned()));
@@ -925,7 +934,11 @@ impl Streaming {
                 _r: 0,
             },
         )?;
-        if let Some(model) = &self.cfg.session.model {
+        let member = match &binding {
+            Some(bound) => &bound.member,
+            None => &self.cfg.session.model,
+        };
+        if let Some(model) = member {
             out.put_fact_text(p::W_MODEL, model)?;
         }
         out.put_fact(p::W_STREAM, 1)?;
@@ -935,6 +948,7 @@ impl Streaming {
                 locked,
                 unit: None,
                 attach,
+                binding,
                 accepted: false,
                 committed: false,
                 refused_attempt: false,
@@ -978,6 +992,7 @@ impl Streaming {
     /// The SDP door's piece.
     fn piece_call(
         &self,
+        h: &Host,
         call: &mut Call,
         from: u32,
         exchange: u32,
@@ -989,6 +1004,25 @@ impl Streaming {
             return Ok(());
         }
         match from {
+            p::FROM_CORE if flags & p::P_TIMER != 0 && call.accepted => {
+                if let Some(secs) = self.cfg.session_max_secs {
+                    let near = call.client_stream;
+                    let mut writer = PieceWriter::new(
+                        out,
+                        |_, _| Ok(()),
+                        |o, frame| match near {
+                            Some(stream) => on_exchange(o, CLIENT_EXCHANGE, stream, frame),
+                            None => Ok(()),
+                        },
+                    );
+                    each!(&mut call.unit, |u| u
+                        .close_at_ceiling_into(u64::from(secs.get()), &mut writer));
+                    writer.result?;
+                    Self::call_usage(call, out)?;
+                    call.ended = true;
+                    out.put(t::FINISH, &[])?;
+                }
+            }
             p::FROM_CORE if flags & p::P_RV_FAILED != 0 || flags & p::P_EXHAUSTED != 0 => {
                 call.ended = true;
                 respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(0))?;
@@ -998,13 +1032,14 @@ impl Streaming {
                 // Busbar's answer to the browser's offer is held until the provider's call is up.
                 call.answer = std::str::from_utf8(bytes).ok().map(crate::cold::owned);
                 out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
-                if let Some(model) = &self.cfg.session.model {
+                if let Some(model) = &call.locked.model {
                     out.put_fact_text(p::W_MODEL, model)?;
                 }
             }
             p::FROM_CORE if flags & p::P_RENDEZVOUS != 0 && exchange == RTC_EXCHANGE => {
                 // The RTC leg's local offer: placed as busbar's own call to the provider.
-                let mut form = reply::call_form(&call.locked);
+                let binding = call.binding.as_deref();
+                let mut form = reply::call_form(binding.map_or(&call.locked, |b| &b.locked));
                 form.extend_from_slice(bytes);
                 form.extend_from_slice(
                     crate::cold::words(format_args!("\r\n--{}--\r\n", reply::FORM_BOUNDARY))
@@ -1022,7 +1057,7 @@ impl Streaming {
                 out.put_text(gt::H_METHOD, "POST")?;
                 let path = crate::cold::words(format_args!(
                     "{}{}",
-                    call.base_path.trim_end_matches('/'),
+                    binding.map_or("", |b| b.base_path.trim_end_matches('/')),
                     crate::door::CALLS_PATH
                 ));
                 out.put_text(gt::H_PATH, &path)?;
@@ -1043,7 +1078,7 @@ impl Streaming {
                     call.status = 0;
                 }
                 if flags & (p::P_END | p::P_ERROR) != 0 {
-                    Self::call_placed(call, out)?;
+                    self.call_placed(h, call, out)?;
                 }
             }
             p::FROM_CLIENT if exchange == CLIENT_EXCHANGE => {
@@ -1099,7 +1134,7 @@ impl Streaming {
     }
 
     /// The provider's answer to busbar's call is whole: the browser is answered, or told why not.
-    fn call_placed(call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn call_placed(&self, h: &Host, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         if call.answered {
             return Ok(());
         }
@@ -1124,7 +1159,9 @@ impl Streaming {
             remote.as_bytes(),
         )?;
         if let Some(provider) = call.provider_call.as_deref() {
-            lock(&call.calls).named(&call.id, provider);
+            if let Some(binding) = call.binding.clone() {
+                lock(&call.calls).accepted(&call.id, provider, binding);
+            }
         }
         call.accepted = true;
         let answer = call.answer.take().unwrap_or_default();
@@ -1143,6 +1180,7 @@ impl Streaming {
         )?;
         out.put(t::BODY, answer.as_bytes())?;
         out.put(t::END, &[])?;
+        self.schedule_session_ceiling(h, out)?;
         Self::call_usage(call, out)?;
         Ok(())
     }
@@ -1154,6 +1192,21 @@ impl Streaming {
             accepted: call.accepted,
         };
         usage(out, &mut call.told, now)
+    }
+
+    /// Ask core to wake an accepted session at its configured monotonic deadline.
+    fn schedule_session_ceiling(&self, h: &Host, out: &mut Out<'_>) -> Result<(), Full> {
+        if let Some(secs) = self.cfg.session_max_secs {
+            out.put_pod(
+                t::WAKE_AT,
+                &p::WakeAt {
+                    mono_ns: h
+                        .mono_ns()
+                        .saturating_add(u64::from(secs.get()).saturating_mul(1_000_000_000)),
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// A socket door's piece.
@@ -1239,16 +1292,7 @@ impl Streaming {
                         each!(unit, |u| u.owe_lock());
                     }
                 }
-                if let Some(secs) = self.cfg.session_max_secs {
-                    out.put_pod(
-                        t::WAKE_AT,
-                        &p::WakeAt {
-                            mono_ns: h.mono_ns().saturating_add(
-                                u64::from(secs.get()).saturating_mul(1_000_000_000),
-                            ),
-                        },
-                    )?;
-                }
+                self.schedule_session_ceiling(h, out)?;
                 Self::live_usage(live, out)?;
             }
             p::FROM_UPSTREAM if message => {
@@ -1351,8 +1395,29 @@ impl Plane for Streaming {
         }
         match &mut s.state {
             State::Live(live) => {
+                if let Some(binding) = &live.binding {
+                    if binding.provider != target.provider.get()
+                        || binding.upstream != target.upstream.get()
+                        || binding.base_path != target.base_path.get()
+                    {
+                        out.put_pod_tail(
+                            t::ATTEMPT,
+                            &p::AttemptRec {
+                                verdict: p::ATT_DECLINE,
+                                class: p::FC_NONE,
+                                retry_after_s: 0,
+                            },
+                            b"the member is not the accepted call's provider target",
+                        )?;
+                        return Ok(());
+                    }
+                }
                 let wire = Some(target.model.get()).filter(|m| !m.is_empty());
-                let locked = self.cfg.wire_session(live.locked.clone(), wire);
+                let locked = if live.binding.is_some() {
+                    live.locked.clone()
+                } else {
+                    self.cfg.wire_session(live.locked.clone(), wire)
+                };
                 live.unit = Some(Unit::open(live.door, locked));
                 live.accepted = false;
                 live.refused_attempt = false;
@@ -1375,7 +1440,18 @@ impl Plane for Streaming {
                 Ok(())
             }
             State::Call(call) => {
-                call.base_path = crate::cold::owned(target.base_path.get());
+                let mut locked = call.locked.clone();
+                if !target.model.get().is_empty() {
+                    locked.model = Some(crate::cold::owned(target.model.get()));
+                }
+                call.unit = Unit::open(Door::Sdp, locked.clone());
+                call.binding = Some(std::sync::Arc::new(crate::calls::Binding {
+                    member: call.locked.model.clone(),
+                    locked,
+                    provider: crate::cold::owned(target.provider.get()),
+                    upstream: crate::cold::owned(target.upstream.get()),
+                    base_path: crate::cold::owned(target.base_path.get()),
+                }));
                 // Exchange 0 is the RTC leg busbar dials, mirroring the browser's accepted leg.
                 out.put_pod(
                     t::UP_CARRIER,
@@ -1404,7 +1480,7 @@ impl Plane for Streaming {
         let bytes = bytes.get();
         match &mut s.state {
             State::Mint(m) => Self::piece_mint(m, flags, bytes, out),
-            State::Call(call) => self.piece_call(call, from, exchange, flags, bytes, out),
+            State::Call(call) => self.piece_call(h, call, from, exchange, flags, bytes, out),
             State::Live(live) => self.piece_live(h, live, from, flags, bytes, out),
         }
     }

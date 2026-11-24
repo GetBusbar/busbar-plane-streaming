@@ -22,6 +22,16 @@ pub const MAX_CALLS_PER_SUBJECT: usize = MAX_BROKERED_CALLS / 64;
 /// maximum duration of a Realtime session is 60 minutes."
 pub const REALTIME_CALL_MAX_MS: u64 = crate::config::SESSION_CEILING_SECS as u64 * 1000;
 
+/// Immutable route and accepted policy of a brokered call.
+#[derive(Clone, Debug)]
+pub(crate) struct Binding {
+    pub locked: crate::codec::ir::config::SessionConfig,
+    pub member: Option<String>,
+    pub provider: String,
+    pub upstream: String,
+    pub base_path: String,
+}
+
 /// One brokered call's row.
 struct Row {
     /// The verified subject whose offer created the call.
@@ -30,6 +40,7 @@ struct Row {
     upstream: Option<String>,
     /// The monotonic reading (milliseconds) when the call was recorded.
     recorded: u64,
+    binding: Option<std::sync::Arc<Binding>>,
 }
 
 /// The calls an instance holds.
@@ -53,9 +64,14 @@ impl Calls {
     /// Whether a new call may be brokered for `subject` at `now_ms`: the instance holds fewer than
     /// [`MAX_BROKERED_CALLS`] unexpired rows and the subject fewer than [`MAX_CALLS_PER_SUBJECT`].
     fn admits(&mut self, now_ms: u64, subject: &str) -> bool {
-        if self.rows.len() >= MAX_BROKERED_CALLS {
-            self.expire(now_ms);
+        if self.has_capacity(subject) {
+            return true;
         }
+        self.expire(now_ms);
+        self.has_capacity(subject)
+    }
+
+    fn has_capacity(&self, subject: &str) -> bool {
         self.rows.len() < MAX_BROKERED_CALLS
             && self
                 .per_subject
@@ -82,6 +98,7 @@ impl Calls {
                 owner: crate::cold::owned(subject),
                 upstream: None,
                 recorded: now_ms,
+                binding: None,
             },
         );
         true
@@ -90,8 +107,36 @@ impl Calls {
     /// The provider named busbar's call `call` `upstream`.
     pub fn named(&mut self, call: &str, upstream: &str) {
         if let Some(row) = self.rows.get_mut(call) {
-            row.upstream = Some(crate::cold::owned(upstream));
+            if row.binding.is_none() {
+                row.upstream = Some(crate::cold::owned(upstream));
+            }
         }
+    }
+
+    /// Publish the provider id and accepted policy together, once.
+    pub(crate) fn accepted(
+        &mut self,
+        call: &str,
+        upstream: &str,
+        binding: std::sync::Arc<Binding>,
+    ) {
+        if let Some(row) = self.rows.get_mut(call) {
+            if row.binding.is_none() {
+                row.upstream = Some(crate::cold::owned(upstream));
+                row.binding = Some(binding);
+            }
+        }
+    }
+
+    /// Resolve an owned, accepted call together with its immutable binding.
+    pub(crate) fn attached(
+        &mut self,
+        call: &str,
+        subject: &str,
+        now_ms: u64,
+    ) -> Option<(String, std::sync::Arc<Binding>)> {
+        let upstream = self.attach(call, subject, now_ms)?;
+        Some((upstream, self.rows.get(call)?.binding.clone()?))
     }
 
     /// The provider's call busbar's call `call` resolves to, when `call` is live at `now_ms` and

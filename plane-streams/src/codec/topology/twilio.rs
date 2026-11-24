@@ -425,6 +425,8 @@ pub struct TwilioBridge {
     envelope: Option<Envelope>,
     /// Whether the bridge already said, once, that it dropped model audio it could not read.
     told_unreadable: std::cell::Cell<bool>,
+    /// Whether a provider error has already been reported for this call.
+    told_provider_error: std::cell::Cell<bool>,
     /// The frames the bridge writes, each split off as its own: one allocation the bridge reuses
     /// once the frames written from it are dropped.
     out: BytesMut,
@@ -576,6 +578,16 @@ impl TwilioBridge {
     /// [`Self::rewrite_for_caller`], written into `out` (the bridge's reused envelope buffer).
     fn write_to_caller(&self, head: &Head<'_>, frame: &[u8], out: &mut BytesMut) -> Option<Bytes> {
         let kind = head.ty?;
+        // Twilio cannot represent provider errors. Most are recoverable: report the first
+        // without copying any provider-controlled fields, and leave the call running.
+        // The initial locked session.update has no event_id, so an error cannot reliably
+        // be identified here as its rejection (nor does this projection own settlement).
+        if kind == "error" && !self.told_provider_error.replace(true) {
+            tracing::warn!(
+                "the far end reported a provider error; the carrier cannot receive error events; \
+                 the call continues, and no later provider error on this call is said"
+            );
+        }
         // Only audio and clear are forwarded to the carrier.
         let envelope = self.envelope.as_ref()?;
         match kind {

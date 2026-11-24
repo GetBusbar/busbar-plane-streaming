@@ -41,13 +41,14 @@ section.
   including a written session that omits `turn_detection`; explicit `null` disables VAD. A key the plane does not model is refused, naming its path.
   Gemini Live has no tool-choice policy field: omit `tool_choice` for a Gemini model. An explicit
   policy is refused instead of being silently ignored; OpenAI Realtime supports this setting.
-- `session_max_secs`: the wall-clock ceiling of one session, in seconds. Default: none. Zero is
-  refused.
+- `session_max_secs`: the wall-clock limit per session, from 1 to 3600 seconds. The plane ceiling of
+  3600 seconds applies when omitted.
 - `context_window_tokens`: the context-window ceiling. Default 32768.
 - `max_output_tokens`: the output ceiling per response. Default 4096. Must be below
   `context_window_tokens`.
-- `media.listen`: the `ip:port` the browser's WebRTC media arrives on. Default: none, and the SDP
-  door refuses every offer.
+
+Set `routes.<id>.media` on the SDP route to the `ip:port` that receives browser WebRTC media.
+The SDP door refuses offers until a media listener is configured.
 
 Caller updates cannot replace locked instructions, tools, voice, modality, tool choice, or
 ceilings. Input transcription is refused by removing its configuration because the plane does not
