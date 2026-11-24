@@ -1255,9 +1255,8 @@ impl Open for Streaming {
         // read by core with its member grammar and served on this plane alone (ROOT-TERM-CUT G4).
         // A session dials the member its model names; with no member path no model reaches here.
         d.upstream_path(settings::MEMBER_PATH);
-        // Where this plane's member sets sit in its block (`streams.pools.<name>.members`), and the words it
-        // names them and its members by. Disjoint from the member path above.
-        d.item_text(t::D_GROUP_PATH, settings::GROUP_PATH);
+        // The words core publishes its series under and names its members by. No member-set path: no member
+        // set sits in the `streams:` block.
         for &(slot, word) in settings::METRIC_WORDS {
             d.item_nested(D_METRIC_LABEL, |n| {
                 n.put_text(ML_SLOT, slot)?;

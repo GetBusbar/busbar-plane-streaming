@@ -4014,7 +4014,7 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
 }
 
 #[test]
-fn the_plane_states_its_member_sets_and_the_words_it_names_them_by() {
+fn the_plane_states_no_member_set_path_and_the_words_it_names_its_members_by() {
     let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
         Ok(harness) => harness,
         Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
@@ -4026,7 +4026,9 @@ fn the_plane_states_its_member_sets_and_the_words_it_names_them_by() {
     let groups: Vec<&str> = described
         .paths(busbar_plugin_abi::plane::tag::D_GROUP_PATH)
         .collect();
-    assert_eq!(groups, ["/pools/*"]);
+    // No member set sits in the plane's block (its settings refuse a `pools` key), so it states no path
+    // and no word for a member set.
+    assert!(groups.is_empty(), "no member-set path: {groups:?}");
     let words: Vec<(String, String)> = described
         .items
         .iter()
@@ -4047,8 +4049,6 @@ fn the_plane_states_its_member_sets_and_the_words_it_names_them_by() {
     let want: Vec<(String, String)> = [
         ("member_set_label", "pool"),
         ("member_label", "model"),
-        ("noun.member_set", "pool"),
-        ("noun.member_sets", "pools"),
         ("noun.member", "model"),
         ("noun.members", "models"),
     ]
