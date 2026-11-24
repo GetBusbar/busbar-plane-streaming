@@ -70,8 +70,12 @@ fn rendered_cut(h: &Host) {
     );
 }
 
-/// The per-session fee unit: a count of 0 or 1, reported 1 once the far end first answers the session.
+/// The ordinary count of accepted sessions, available in the serving member’s rate card.
 pub const PER_SESSION: &str = meta::CLASS_SESSION;
+
+/// Core's reserved plane fee marker. Its source is the provider-confirmed session, separate
+/// from the ordinary usage class so that existing rate cards retain their meaning.
+const SESSION_FEE_MARKER: &str = busbar_contract::plane::PER_SESSION;
 
 /// The upstream dialects the plane dials, in the order D_DIALECT lists them: the two realtime
 /// far-end dialects, which are the `protocol` words a realtime provider entry states (its own
@@ -643,6 +647,7 @@ fn finish(out: &mut Out<'_>) -> Result<(), Full> {
 struct Told {
     units: CumulativeUnits,
     accepted: bool,
+    fee_earned: bool,
 }
 
 /// Core keeps the last amount for each (class, source) pair. Whenever the session's totals
@@ -651,7 +656,11 @@ fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> 
     if *told == now {
         return Ok(());
     }
-    let Told { units, accepted } = now;
+    let Told {
+        units,
+        accepted,
+        fee_earned,
+    } = now;
     for (index, amount) in units.reported_counts() {
         let Some(class) = usize::try_from(index).ok().and_then(|i| CLASSES.get(i)) else {
             continue;
@@ -675,16 +684,18 @@ fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> 
             }
         }
     }
-    if accepted {
-        out.put_pod_tail(
-            t::USAGE,
-            &p::UsageRec {
-                amount: 1,
-                scale: 0,
-                source: p::SRC_REPORTED,
-            },
-            PER_SESSION.as_bytes(),
-        )?;
+    for (earned, class) in [(accepted, PER_SESSION), (fee_earned, SESSION_FEE_MARKER)] {
+        if earned {
+            out.put_pod_tail(
+                t::USAGE,
+                &p::UsageRec {
+                    amount: 1,
+                    scale: 0,
+                    source: p::SRC_REPORTED,
+                },
+                class.as_bytes(),
+            )?;
+        }
     }
     *told = now;
     Ok(())
@@ -988,6 +999,16 @@ impl Open for Streaming {
                 &door.admission().item(door.route()),
             );
             d.item(t::D_ROUTE_CALLER, &caller_item(door));
+            // Sidebands mirror a primary session. RTC placement on this ABI has no
+            // positive remote-application receipt. Both keep their original usage classes.
+            if matches!(door, Door::Sideband | Door::Sdp) {
+                let names = USAGE_CLASSES.map(|(class, _)| class);
+                if let Some(body) =
+                    busbar_plugin_abi::vocab::route1::charges_body(door.route(), &names)
+                {
+                    d.item(t::D_ROUTE_CHARGES, &body);
+                }
+            }
         }
         for dialect in DIALECTS {
             d.item_text(t::D_DIALECT, dialect);
@@ -1008,7 +1029,10 @@ impl Open for Streaming {
             });
         }
         d.item(D_SESSION_CEILING_S, &session_ceiling_item());
-        for (class, unit) in USAGE_CLASSES {
+        for (class, unit) in USAGE_CLASSES
+            .into_iter()
+            .chain([(SESSION_FEE_MARKER, p::UNIT_COUNT)])
+        {
             // No class states an expected amount: NaN leaves it out of candidate cost recipes.
             let mut body = pod_tail(&[unit, 0], &[]);
             body.extend_from_slice(&f64::NAN.to_le_bytes());
@@ -1841,6 +1865,7 @@ impl Streaming {
         Told {
             units: each!(&call.unit, |u| u.units()),
             accepted: call.told.accepted,
+            fee_earned: false,
         }
     }
 
@@ -2035,10 +2060,13 @@ impl Streaming {
         let Some(unit) = live.unit.as_ref() else {
             return Ok(());
         };
+        let primary = each!(unit, |u| u.owes_session_fee());
         let now = Told {
             units: each!(unit, |u| u.units()),
-            // A sideband's call already paid the session fee: one call, one fee.
-            accepted: live.accepted && each!(unit, |u| u.owes_session_fee()),
+            accepted: primary && live.accepted,
+            // The first accepted upstream upgrade commits this logical session.
+            // Subsequent transport state cannot undo an already-earned marker.
+            fee_earned: primary && live.committed,
         };
         usage(out, &mut live.told, now)
     }
