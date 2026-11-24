@@ -386,3 +386,39 @@ fn output_gate_item_facts_reconstruct_with_nested_extensions() {
         assert_eq!(serde_json::from_slice::<Value>(&out).expect("JSON"), value);
     }
 }
+
+#[test]
+fn exact_decimal_positions_survive_reconstruction() {
+    let frame = br#"{"type":"response.output_text.delta","response_id":"r","item_id":"i","output_index":1.0,"content_index":90071992547409930e-1,"delta":"a"}"#;
+    let arena = Bump::new();
+    let mut event = openai::read::down(frame, &arena, format()).unwrap();
+    event.origin.bytes = &[];
+    let mut out = BytesMut::new();
+    openai::write::down(&event, &mut out).unwrap();
+    let value = serde_json::from_slice::<Value>(&out).unwrap();
+    assert_eq!(value["output_index"], 1);
+    assert_eq!(value["content_index"], 9_007_199_254_740_993u64);
+}
+
+#[test]
+fn replacing_a_null_predecessor_emits_only_the_typed_field() {
+    let frame =
+        br#"{"type":"input_audio_buffer.committed","item_id":"item","previous_item_id":null}"#;
+    let arena = Bump::new();
+    let mut event = openai::read::down(frame, &arena, format()).unwrap();
+    event.origin.bytes = &[];
+    let Down::Committed { previous_id, .. } = &mut event.kind else {
+        panic!("committed")
+    };
+    *previous_id = Some("old");
+    let mut out = BytesMut::new();
+    openai::write::down(&event, &mut out).unwrap();
+    let reconstructed = openai::read::down(&out, &arena, format()).expect("unique root names");
+    assert!(matches!(
+        reconstructed.kind,
+        Down::Committed {
+            previous_id: Some("old"),
+            ..
+        }
+    ));
+}
