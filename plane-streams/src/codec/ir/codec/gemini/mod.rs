@@ -163,6 +163,9 @@ fn emit_usage_and_tools(
     }
 }
 
+const INVALID_TOOL_ENTRY: Unreadable<'static, 'static> =
+    Unreadable::Said("Gemini functionCalls contains a non-object entry");
+
 const INVALID_KIND: Unreadable<'static, 'static> =
     Unreadable::Said("a Gemini message that is not an object, or names more than one kind");
 
@@ -187,7 +190,12 @@ fn read_server(top: &Lite<'_>, len: usize, out: &mut Vec<Metered>) {
     let tools = match kind {
         Some(("toolCall" | "tool_call", tc)) => {
             proto_value(tc, &FUNCTION_CALLS).and_then(|calls| match calls {
-                Some(Lite::Arr(calls)) => Ok(calls.len()),
+                Some(Lite::Arr(calls))
+                    if calls.iter().all(|entry| matches!(entry, Lite::Obj(_))) =>
+                {
+                    Ok(calls.len())
+                }
+                Some(Lite::Arr(_)) => Err(INVALID_TOOL_ENTRY),
                 None => Ok(0),
                 Some(_) => Err(Unreadable::Said("Gemini functionCalls is not an array")),
             })
