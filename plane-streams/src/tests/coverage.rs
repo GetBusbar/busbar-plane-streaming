@@ -289,9 +289,15 @@ impl Rig {
         self.fed.insert(frame.to_vec());
         let tape = &mut self.tape;
         match &mut self.unit {
-            Unit::Translated(b) => b.far_end_piece_into(frame, tape),
-            Unit::Realtime(u) => u.far_end_piece_into(frame, tape),
-            Unit::Gemini(u) => u.far_end_piece_into(frame, tape),
+            Unit::Translated(b) => {
+                b.far_end_piece_into(frame, tape);
+            }
+            Unit::Realtime(u) => {
+                u.far_end_piece_into(frame, tape);
+            }
+            Unit::Gemini(u) => {
+                u.far_end_piece_into(frame, tape);
+            }
         }
         self.mark();
     }
@@ -1048,10 +1054,10 @@ fn every_served_row_runs_its_case_with_exactly_its_declared_drops_and_its_bill()
         let units = rig.units();
         for (class, name) in CLASSES.iter().enumerate() {
             let want = doc["units"][*name].as_u64().unwrap_or_default();
-            if units.0[class] != want {
+            if units.totals[class] != want {
                 faults.push(format!(
                     "{label}: {name} settled {} where the case bills {want}",
-                    units.0[class]
+                    units.totals[class]
                 ));
             }
         }

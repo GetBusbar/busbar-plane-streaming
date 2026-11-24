@@ -29,7 +29,9 @@ impl Unit {
 
     fn far_step(&mut self, bytes: &[u8]) -> Plan {
         let mut plan = Plan::default();
-        each!(&mut *self, |u| u.far_end_piece_into(bytes, &mut plan));
+        each!(&mut *self, |u| {
+            u.far_end_piece_into(bytes, &mut plan);
+        });
         plan.end = each!(&*self, |u| u.closed());
         session_recording::unit_step("far", bytes, &plan, each!(&*self, |u| u.units()));
         plan
@@ -252,7 +254,7 @@ fn xdialect(door: Door, caller: &str, far: &str, model: &str, script: &str) {
     let units = each!(&unit, |u| u.units());
     // Both provider scripts report the same token split and receive one audio burst.
     // The recording also compares the per-cell tool count and every intermediate turn.
-    for (name, amount) in crate::session_unit::CLASSES.into_iter().zip(units.0) {
+    for (name, amount) in crate::session_unit::CLASSES.into_iter().zip(units.totals) {
         if matches!(
             name,
             "audio_tokens_in" | "audio_tokens_out" | "text_tokens_in" | "audio_seconds_in"

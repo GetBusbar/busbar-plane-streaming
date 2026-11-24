@@ -49,7 +49,7 @@ fn configure_once_and_flush_audio_only_at_ready() {
         json!({"type":"input_audio_buffer.append","audio":"AAAAAAAA"}),
     );
     assert_eq!(frames(&p, false).len(), 1);
-    assert_eq!(u.units().0[4], 0);
+    assert_eq!(u.units().totals[4], 0);
     let p = send(&mut u, false, json!({"setupComplete":{}}));
     assert_eq!(
         frames(&p, false)[0]["realtimeInput"]["audio"]["mimeType"],

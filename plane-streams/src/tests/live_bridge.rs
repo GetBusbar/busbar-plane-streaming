@@ -137,7 +137,7 @@ fn session_created_is_swallowed_and_setup_complete_flushes_held_audio() {
     let audio = json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":pcm16k(32_000)}}});
     let held = send(&mut u, true, audio);
     assert!(held.to_far_end.is_empty(), "held until the member is ready");
-    assert_eq!(u.units().0[4], 0, "held audio is not yet admitted");
+    assert_eq!(u.units().totals[4], 0, "held audio is not yet admitted");
     let p = send(&mut u, false, updated());
     assert_eq!(frames(&p, true), [json!({"setupComplete":{}})]);
     let far = frames(&p, false);
@@ -147,7 +147,7 @@ fn session_created_is_swallowed_and_setup_complete_flushes_held_audio() {
         .decode(far[0]["audio"].as_str().unwrap())
         .unwrap();
     assert_eq!(widened.len(), 48_000, "one second of 24 kHz PCM16");
-    assert_eq!(u.units().0[4], 1, "one second, in the caller's format");
+    assert_eq!(u.units().totals[4], 1, "one second, in the caller's format");
     let again = send(&mut u, false, updated());
     assert!(again.to_caller.is_empty(), "one setupComplete per setup");
 }
@@ -258,7 +258,7 @@ fn tool_calls_and_tool_responses_cross_the_bridge() {
         "the turn continues with the caller's response"
     );
     assert_eq!(end[0]["usageMetadata"]["totalTokenCount"], 30);
-    assert_eq!(u.units().0[5], 1, "one tool call, counted at the member");
+    assert_eq!(u.units().totals[5], 1, "one tool call, counted at the member");
 
     let p = send(
         &mut u,
@@ -350,7 +350,7 @@ fn model_output_is_synthesized_as_server_content() {
     assert_eq!(end[0]["usageMetadata"]["promptTokenCount"], 20);
     assert_eq!(end[0]["usageMetadata"]["responseTokenCount"], 10);
     assert_eq!(end[0]["usageMetadata"]["totalTokenCount"], 30);
-    let units = u.units().0;
+    let units = u.units().totals;
     assert_eq!(
         &units[..4],
         &[15, 6, 5, 4],
@@ -563,7 +563,7 @@ fn a_call_is_told_once_at_its_arguments_end() {
             "item":{"id":"item_5","type":"function_call","call_id":"call_5","name":"lookup","arguments":"{\"q\":1}"}}),
     );
     assert!(item.to_caller.is_empty(), "told once");
-    assert_eq!(u.units().0[5], 1);
+    assert_eq!(u.units().totals[5], 1);
 }
 
 /// The member hearing the caller with no response in progress still tells the Live caller to stop
