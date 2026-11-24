@@ -366,13 +366,20 @@ fn nested(
     each_member(b, open, |k, m| if k == key { f(m.at) } else { Ok(()) }).ok_or(Unmeterable)?
 }
 
+fn whole_number(raw: &[u8]) -> Option<u64> {
+    crate::codec::ir::codec::peek::decimal::Decimal::parse(std::str::from_utf8(raw).ok()?)?.as_u64()
+}
+
 /// A legacy format token (`"pcm16"`, `"g711_ulaw"`); `null` names none.
 fn legacy_format(value: &[u8]) -> Result<Option<AudioFormat>, Unmeterable> {
     if value == b"null" {
         return Ok(None);
     }
     let token = text_of(value).ok_or(Unmeterable)?;
-    AudioFormat::from_wire(&token).map(Some).ok_or(Unmeterable)
+    AudioFormat::from_wire(&token)
+        .filter(|format| format.session_negotiable())
+        .map(Some)
+        .ok_or(Unmeterable)
 }
 
 /// A GA format object (`{"type":"audio/pcm","rate":24000}`, `{"type":"audio/pcmu"}`), or a
@@ -403,8 +410,7 @@ fn ga_format(b: &[u8], at: usize) -> Result<Option<AudioFormat>, Unmeterable> {
             if key != "rate" {
                 return Ok(());
             }
-            let rate: u64 = serde_json::from_slice(&b[m.at..m.end]).map_err(|_| Unmeterable)?;
-            if rate != 24_000 {
+            if whole_number(&b[m.at..m.end]) != Some(24_000) {
                 return Err(Unmeterable);
             }
             Ok(())
@@ -707,10 +713,7 @@ fn object(b: &[u8], open: usize, node: &Node, proto: bool, out: &mut Vec<u8>) ->
         each_member(b, open, |key, m| {
             if named(key, proto, c.key) {
                 written = true;
-                let cap = std::str::from_utf8(&b[m.at..m.end])
-                    .ok()
-                    .and_then(crate::codec::ir::codec::peek::decimal::Decimal::parse)
-                    .and_then(|n| n.as_u64());
+                let cap = whole_number(&b[m.at..m.end]);
                 asked = asked.min(cap.unwrap_or(c.ceiling));
             }
             Ok::<(), Unmeterable>(())
