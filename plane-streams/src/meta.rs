@@ -34,5 +34,5 @@ pub const CLASS_VIDEO_TOKENS_IN: &str = "video_tokens_in";
 /// The class key a tool call is counted under.
 pub const CLASS_TOOL_CALLS: &str = "tool_calls";
 
-/// The class key the per-session fee is counted under: one unit per live session.
+/// The ordinary session count used by serving-member rate cards.
 pub const CLASS_SESSION: &str = "session";
