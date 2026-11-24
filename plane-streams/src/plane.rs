@@ -441,8 +441,6 @@ struct Call {
     origin: Option<reply::MintTarget>,
     /// Busbar's own call id (named in the `Location` the browser is answered with).
     id: String,
-    /// The description busbar answered the browser's offer with, until the call is placed.
-    answer: Option<String>,
     /// The provider call's response status and `Location`-named call id.
     status: u32,
     provider_call: Option<String>,
@@ -451,8 +449,11 @@ struct Call {
     /// The browser's leg and the provider's, as core's STREAM_KIND heads named their streams.
     client: Leg,
     far: Leg,
+    /// The browser has its answer (core's RV_ACCEPT description, sent as soon as it arrived):
+    /// from then on the call ends in-session, never with a second response.
+    answered: bool,
     ended: bool,
-    /// The usage core was last told, including whether the browser has its SDP answer.
+    /// The usage core was last told, including whether the provider accepted the call (the fee).
     told: Told,
     /// How long the call has run since the provider accepted it.
     clock: SessionClock,
@@ -1809,12 +1810,12 @@ impl Streaming {
                 id,
                 calls: std::sync::Arc::clone(calls),
                 origin: None,
-                answer: None,
                 status: 0,
                 provider_call: None,
                 remote: Vec::new(),
                 client: Leg::default(),
                 far: Leg::default(),
+                answered: false,
                 ended: false,
                 told: Told::default(),
                 clock: SessionClock::default(),
@@ -2066,7 +2067,8 @@ impl Streaming {
                     || (flags & p::P_ERROR != 0
                         && matches!(exchange, CLIENT_EXCHANGE | RTC_EXCHANGE)) =>
             {
-                if call.told.accepted {
+                // Once the browser has its answer the session ends in-session: no second response.
+                if call.told.accepted || call.answered {
                     Self::finish_call(h, call, None, out)?;
                 } else {
                     finish_refused(Some(Door::Sdp), out, bytes)?;
@@ -2078,11 +2080,13 @@ impl Streaming {
                     && exchange == CLIENT_EXCHANGE
                     && !call.told.accepted =>
             {
-                // Busbar's answer to the browser's offer is held until the provider's call is up.
+                // The browser is answered at once: core dials the mirrored leg only once the
+                // browser's lines settle, and it opens them only with this answer in hand. The
+                // session stays held; busbar's own call is placed after it.
                 let Some(answer) = description(bytes) else {
                     return Self::fail_call(call, 0, out);
                 };
-                call.answer = Some(crate::cold::owned(answer));
+                Self::answer_browser(call, out, answer)?;
                 forward_call(out, call.member())?;
             }
             p::FROM_CORE
@@ -2273,15 +2277,20 @@ impl Streaming {
         Ok(())
     }
 
-    /// Answer a call whose browser response has yet to be committed.
+    /// End a call that failed before the provider accepted it: a browser not yet answered is told
+    /// why; one that already has its answer ends in-session (core closes both legs) and the fee was
+    /// never incurred.
     fn fail_call(call: &mut Call, status: u32, out: &mut Out<'_>) -> Result<(), Fail> {
-        respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(status))?;
+        if !call.answered {
+            respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(status))?;
+        }
         out.put(t::FINISH, &[])?;
         call.ended = true;
         Ok(())
     }
 
-    /// The provider's answer to busbar's call is whole: the browser is answered, or told why not.
+    /// The provider's answer to busbar's call is whole: handed to the dialled leg as RV_REMOTE, or
+    /// the session ends.
     fn call_placed(&self, h: &Host, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
         if call.told.accepted {
             return Ok(());
@@ -2291,7 +2300,7 @@ impl Streaming {
             return Self::fail_call(call, status, out);
         }
         let remote = std::mem::take(&mut call.remote);
-        let (Some(answer), Some(remote)) = (call.answer.as_deref(), description(&remote)) else {
+        let Some(remote) = description(&remote) else {
             return Self::fail_call(call, 0, out);
         };
         let now_ms = Self::now_ms(h);
@@ -2306,45 +2315,49 @@ impl Streaming {
             },
             remote.as_bytes(),
         )?;
-        let sideband = match (call.provider_call.take(), call.origin.take()) {
-            (Some(call_id), Some(origin)) => {
-                let attachment = Attachment {
-                    call_id,
-                    origin,
-                    member: Some(call.entry.clone()),
-                    locked: call.locked.clone(),
-                    negotiated_input: call.unit.negotiated_input(),
-                };
-                lock(&call.calls).named(&call.id, attachment, now_ms)
-            }
-            _ => false,
-        };
-        call.clock.accept();
-        out.put_pod(
-            t::RESPOND,
-            &p::Respond {
-                status: if sideband { 201 } else { 200 },
-                flags: 0,
-            },
-        )?;
-        out.put_pair(gt::PAIR, "content-type", reply::SDP_CONTENT_TYPE.as_bytes())?;
-        if sideband {
-            out.put_pair(
-                gt::PAIR,
-                "location",
-                reply::call_location(&call.id).as_bytes(),
-            )?;
+        // The provider's call id binds sidebands to the call the browser's `Location` named.
+        if let (Some(call_id), Some(origin)) = (call.provider_call.take(), call.origin.take()) {
+            let attachment = Attachment {
+                call_id,
+                origin,
+                member: Some(call.entry.clone()),
+                locked: call.locked.clone(),
+                negotiated_input: call.unit.negotiated_input(),
+            };
+            lock(&call.calls).named(&call.id, attachment, now_ms);
         }
-        out.put(t::BODY, answer.as_bytes())?;
-        out.put(t::END, &[])?;
+        call.clock.accept();
         self.schedule_session_ceiling(h, out)?;
         let now = Told {
             accepted: true,
             ..Self::call_totals(call)
         };
         usage(out, &mut call.told, now)?;
-        call.answer = None;
         Ok(())
+    }
+
+    /// Core's answer to the browser's offer (its RV_ACCEPT description): the browser is answered
+    /// 201 `application/sdp` with it, `Location` naming busbar's own call, once.
+    fn answer_browser(call: &mut Call, out: &mut Out<'_>, answer: &str) -> Result<(), Full> {
+        if call.answered {
+            return Ok(());
+        }
+        call.answered = true;
+        out.put_pod(
+            t::RESPOND,
+            &p::Respond {
+                status: 201,
+                flags: 0,
+            },
+        )?;
+        out.put_pair(gt::PAIR, "content-type", reply::SDP_CONTENT_TYPE.as_bytes())?;
+        out.put_pair(
+            gt::PAIR,
+            "location",
+            reply::call_location(&call.id).as_bytes(),
+        )?;
+        out.put(t::BODY, answer.as_bytes())?;
+        out.put(t::END, &[])
     }
 
     fn call_totals(call: &Call) -> Told {

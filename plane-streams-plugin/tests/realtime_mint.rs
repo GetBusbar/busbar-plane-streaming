@@ -335,6 +335,7 @@ fn assert_upstream_mint(requested_ttl: u64, host_expiry: u64, public_expiry: u64
     ticket_req.identity = identity.as_bytes();
     let mut walked = None;
     let mut accepts = 0;
+    let mut location = None;
     let mut call = port
         .request(&ticket_req, b"v=0\r\n", &mut |out| match out {
             PlaneOut::Rendezvous {
@@ -351,10 +352,13 @@ fn assert_upstream_mint(requested_ttl: u64, host_expiry: u64, public_expiry: u64
         1,
         p::P_RENDEZVOUS,
         b"local answer",
-        &mut |out| {
-            if let PlaneOut::Want(p::W_MEMBER, value) = out {
-                walked = Some(format!("{value:?}"));
+        // The browser is answered here, before the provider call: `Location` names busbar's call.
+        &mut |out| match out {
+            PlaneOut::Want(p::W_MEMBER, value) => walked = Some(format!("{value:?}")),
+            PlaneOut::Header("location", value) => {
+                location = Some(std::str::from_utf8(value).unwrap().to_owned())
             }
+            _ => {}
         },
     )
     .expect("client leg");
@@ -409,18 +413,13 @@ fn assert_upstream_mint(requested_ttl: u64, host_expiry: u64, public_expiry: u64
         &mut |_| {},
     )
     .expect("provider call");
-    let mut location = None;
     port.piece(
         &mut call,
         p::FROM_UPSTREAM,
         1,
         p::P_BODY | p::P_END,
         b"v=0",
-        &mut |o| {
-            if let PlaneOut::Header("location", value) = o {
-                location = Some(std::str::from_utf8(value).unwrap().to_owned());
-            }
-        },
+        &mut |_| {},
     )
     .expect("SDP answer");
     let location = location.expect("call location");
