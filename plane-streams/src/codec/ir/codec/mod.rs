@@ -210,7 +210,7 @@ fn projected_openai_head(frame: &[u8]) -> Option<Head<'static>> {
         "session.updated",
         "error",
     ];
-    let raw = last_member(frame, "type")??;
+    let raw = crate::spans::last_member(frame, "type")??;
     let longest = KINDS.iter().map(|kind| kind.len()).max()?;
     if raw.len() > longest * 6 + 2 {
         return None;
@@ -243,25 +243,12 @@ fn valid_provider_document(frame: &[u8]) -> bool {
     }
 }
 
-/// Select the same last native member as Lite without decoding unrelated response output.
-fn last_member<'a>(object: &'a [u8], name: &str) -> Option<Option<&'a [u8]>> {
-    let mut selected = None;
-    crate::spans::scan(object, 0, |member| {
-        if member.raw_key.len() <= 2 + name.len() * 6
-            && crate::spans::text_of(member.raw_key).as_deref() == Some(name)
-        {
-            selected = Some(&object[member.value_start..member.value_end]);
-        }
-    })?;
-    Some(selected)
-}
-
 fn projected_usage(frame: &[u8]) -> Option<IrDuplexUsage> {
     if !valid_provider_document(frame) {
         return None;
     }
-    let response = last_member(frame, "response")??;
-    match last_member(response, "usage")? {
+    let response = crate::spans::last_member(frame, "response")??;
+    match crate::spans::last_member(response, "usage")? {
         None | Some(b"null") => Some(IrDuplexUsage::default()),
         Some(raw) => {
             let arena = bumpalo::Bump::new();

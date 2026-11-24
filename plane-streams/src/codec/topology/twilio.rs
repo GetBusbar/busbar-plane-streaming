@@ -14,10 +14,7 @@ use crate::media::{base64_decode, base64_encode};
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::codec::ir::codec::peek::{base64_shape, reset_frame_arena, Head, Lite};
-use crate::codec::ir::codec::{
-    openai_wire::{INPUT_AUDIO_APPEND, OUTPUT_ITEM_ADDED},
-    WireEvent,
-};
+use crate::codec::ir::codec::{openai_wire::INPUT_AUDIO_APPEND, WireEvent};
 use crate::codec::ir::media::AudioFormat;
 use crate::playback::{Cut, Mark, Playback, PlaybackLimit};
 use crate::session_unit::Carry;
@@ -201,6 +198,36 @@ enum Event<'l> {
     Stop {
         stream_sid: Option<&'l str>,
     },
+}
+
+/// Select playback identity from a validated event, even when its content exceeds the tree budget.
+fn playback_item_id(
+    frame: &[u8],
+    opened: bool,
+) -> Result<Option<std::borrow::Cow<'_, str>>, PlaybackLimit> {
+    use crate::spans::{last_member, text_of};
+    let Some(item) = last_member(frame, "item").flatten() else {
+        return Ok(None);
+    };
+    let matches = |name, expected: &str| {
+        last_member(item, name).flatten().is_some_and(|raw| {
+            raw.len() <= 2 + 6 * expected.len() && text_of(raw).as_deref() == Some(expected)
+        })
+    };
+    if opened && !(matches("type", "message") && matches("role", "assistant")) {
+        return Ok(None);
+    }
+    let Some(raw) = last_member(item, "id")
+        .flatten()
+        .filter(|raw| raw.first() == Some(&b'"'))
+    else {
+        return Ok(None);
+    };
+    if raw.len() > 2 + 6 * crate::playback::MAX_ID_BYTES {
+        // An oversized completed ID cannot match an entry we admitted.
+        return if opened { Err(PlaybackLimit) } else { Ok(None) };
+    }
+    Ok(text_of(raw))
 }
 
 /// The string member `key` of `v`; `None` where it is absent or no string.
@@ -706,24 +733,15 @@ impl TwilioBridge {
                     }
                 }
             }
-            Some(OUTPUT_ITEM_ADDED) if self.envelope.is_some() => {
-                let arena = bumpalo::Bump::new();
-                if let Some(top) = Lite::read_in(frame, &arena) {
-                    if let Some(item) = top.get("item").filter(|item| {
-                        text(item, "type") == Some("message")
-                            && text(item, "role") == Some("assistant")
-                    }) {
-                        if let Some(id) = text(item, "id") {
-                            playback.announced(id)?;
+            Some("response.output_item.added" | "response.output_item.done") => {
+                let opened = head.ty == Some("response.output_item.added");
+                if !opened || self.envelope.is_some() {
+                    if let Some(id) = playback_item_id(frame, opened)? {
+                        if opened {
+                            playback.announced(&id)?;
+                        } else {
+                            playback.item_done(&id);
                         }
-                    }
-                }
-            }
-            Some("response.output_item.done") => {
-                let arena = bumpalo::Bump::new();
-                if let Some(top) = Lite::read_in(frame, &arena) {
-                    if let Some(id) = top.get("item").and_then(|item| text(item, "id")) {
-                        playback.item_done(id);
                     }
                 }
             }
