@@ -880,9 +880,9 @@ fn gemini_setup_uses_the_wire_model_when_the_section_has_no_default() {
             br#"{"setup":{"model":"models/client-model"}}"#,
         ],
     );
-    assert_eq!(frames.len(), 3);
+    assert_eq!(frames.len(), 2);
     assert_eq!(frames[0]["setup"]["model"], "models/gemini-live");
-    assert_eq!(frames[2]["setup"]["model"], "models/gemini-live");
+    assert_eq!(frames[1]["clientContent"]["turnComplete"], true);
 }
 
 #[test]

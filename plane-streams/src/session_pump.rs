@@ -69,6 +69,8 @@ pub struct SessionPump<C> {
     audio_in: AudioFormat,
     /// Shared only by a negotiable SDP call and the sidebands following its provider events.
     pub(crate) negotiated_input: Option<Arc<CallInputFormat>>,
+    /// The initial configuration has been relayed by the session unit.
+    pub(crate) locked_told: bool,
     /// The governed splice of the object that configures the session, built once at the lock.
     configure: Option<Rule>,
     /// The governed splice of the object that asks for one response, built once at the lock.
@@ -105,6 +107,7 @@ where
         SessionPump {
             codec,
             mirrored: false,
+            locked_told: false,
             authored: bytes::BytesMut::new(),
             configure,
             response,
@@ -303,6 +306,11 @@ where
             self.dropped("it is not a JSON frame the meter reads");
             return None;
         };
+        if self.locked_told && C::INITIAL_ONLY_CONFIG.is_some_and(|field| read.get(field).is_some())
+        {
+            self.dropped("the provider accepts this configuration only as its first client frame");
+            return None;
+        }
         if self.mirrored {
             match read.only("type") {
                 Ok(Some(Lite::Str(ty))) if ty.as_ref() == "session.update" => {
