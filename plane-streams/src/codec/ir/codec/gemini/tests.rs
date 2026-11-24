@@ -733,7 +733,7 @@ fn audit_billing_parse_skips_payloads_and_bounds_nodes() {
         vec!["0"; super::super::peek::MAX_LITE_NODES].join(",")
     );
     assert!(
-        matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if u.floor)
+        matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::ToolEstimate(u)] if u.floor)
     );
 }
 

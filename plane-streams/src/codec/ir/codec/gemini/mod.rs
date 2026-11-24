@@ -324,14 +324,13 @@ fn realtime_audio(
     }
     for (index, chunk) in chunks.iter().enumerate() {
         let len = validate_blob(chunk)?;
-        if is_audio(chunk)? {
+        // The provider consumes only the first legacy element. Later elements still
+        // use Blob validation, but their MIME type cannot affect the consumed audio.
+        if index == 0 && is_audio(chunk)? {
             if audio.is_some() {
                 return Err(Unmeterable);
             }
-            // Gemini consumes only the first element of the legacy array.
-            if index == 0 {
-                count_blob(chunk, len, admit)?;
-            }
+            count_blob(chunk, len, admit)?;
         }
     }
     if let Some(audio) = audio {
