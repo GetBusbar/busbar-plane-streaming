@@ -1048,6 +1048,47 @@ fn a_socket_deadline_logs_once_when_it_renders_the_caller_frame() {
 }
 
 #[test]
+fn rejected_initial_media_offer_keeps_the_host_status() {
+    use busbar_plugin_abi::{
+        fail::refused,
+        plane as p,
+        records::{Reply, Writer},
+    };
+    use busbar_plugin_test::PlaneOut;
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).unwrap();
+    let plane = harness.open_plane("sdp-refused", SETTINGS).unwrap();
+    let input = case(Door::Sdp, "/v1/realtime/calls", &[], 400);
+    let mut session = plane.request(&input.req, b"v=0\r\n", &mut |_| {}).unwrap();
+    let mut refusal = Reply::new();
+    refusal
+        .put_pod_tail(
+            p::tag::REFUSAL,
+            &p::RefusalRec {
+                status: 400,
+                code: refused::R_INVALID,
+            },
+            b"the media session description was refused",
+        )
+        .unwrap();
+    let mut status = None;
+    plane
+        .piece(
+            &mut session,
+            p::FROM_CORE,
+            1,
+            p::P_RV_FAILED,
+            refusal.as_bytes(),
+            &mut |out| {
+                if let PlaneOut::Respond { status: code } = out {
+                    status = Some(code);
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(status, Some(400));
+}
+
+#[test]
 fn exhausted_socket_and_sdp_walks_return_the_dialect_quota_status() {
     use busbar_plugin_abi::{
         fail::refused,
