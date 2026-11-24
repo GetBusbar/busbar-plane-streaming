@@ -20,6 +20,15 @@ use std::fmt;
 /// memory before anything judges it. Far above any frame a dialect writes.
 pub const MAX_LITE_NODES: usize = 1 << 16;
 
+/// Maximum parser backing storage kept for the next frame, including chunk metadata.
+pub(crate) const MAX_RETAINED_ARENA_BYTES: usize = 4 * 1024;
+pub(crate) fn reset_frame_arena(arena: &mut Bump) {
+    arena.reset();
+    if arena.allocated_bytes_including_metadata() > MAX_RETAINED_ARENA_BYTES {
+        *arena = Bump::new();
+    }
+}
+
 /// One JSON value, read as a whole-frame `serde_json::Value` read takes it, with its strings
 /// borrowed from the frame where they hold no escape and from the read's arena where they do;
 /// its objects and arrays live in the arena. Nothing in it owns heap memory.
@@ -897,9 +906,20 @@ impl<'de> Visitor<'de> for NameIs<'_, '_> {
 /// without decoding or allocating the payload.
 #[must_use]
 pub fn base64_len(b64: &str) -> Option<usize> {
+    base64_shape(b64).map(|shape| shape.decoded_len)
+}
+
+pub(crate) struct Base64Shape {
+    pub decoded_len: usize,
+    pub has_whitespace: bool,
+    pub has_control: bool,
+}
+
+/// Count standard base64 and classify its whitespace while walking the payload once.
+pub(crate) fn base64_shape(b64: &str) -> Option<Base64Shape> {
     #[cfg(test)]
     crate::counts::bump(&crate::counts::BASE64_LENS);
-    digits_len(b64, &STANDARD_DIGITS)
+    digits_shape(b64, &STANDARD_DIGITS)
 }
 
 /// [`base64_len`] over either base64 alphabet, the standard one (`+`, `/`) and the URL-safe one (`-`, `_`).
@@ -907,7 +927,7 @@ pub fn base64_len(b64: &str) -> Option<usize> {
 pub fn base64_len_any_alphabet(b64: &str) -> Option<usize> {
     #[cfg(test)]
     crate::counts::bump(&crate::counts::BLOB_LENS);
-    digits_len(b64, &ANY_DIGITS)
+    digits_shape(b64, &ANY_DIGITS).map(|shape| shape.decoded_len)
 }
 
 /// How a byte reads in base64 text: a digit of the alphabet, whitespace (skipped), padding; any
@@ -946,19 +966,25 @@ const ANY_DIGITS: [u8; 256] = readings(b"+/-_");
 
 /// The decoded length of `b64` read under `readings`: its digits counted up to the first padding
 /// (whitespace skipped anywhere), after which only padding and whitespace may follow.
-fn digits_len(b64: &str, readings: &[u8; 256]) -> Option<usize> {
+fn digits_shape(b64: &str, readings: &[u8; 256]) -> Option<Base64Shape> {
     let mut digits = 0_usize;
-    let mut rest = b64.as_bytes().iter();
-    for &b in rest.by_ref() {
-        match readings[usize::from(b)] {
-            DIGIT => digits += 1,
-            SPACE => {}
-            PAD => break,
+    let mut padded = false;
+    let mut has_whitespace = false;
+    let mut has_control = false;
+    for byte in b64.bytes() {
+        match readings[usize::from(byte)] {
+            DIGIT if !padded => digits += 1,
+            SPACE => {
+                has_whitespace = true;
+                has_control |= byte < 0x20;
+            }
+            PAD => padded = true,
             _ => return None,
         }
     }
-    if rest.any(|&b| !matches!(readings[usize::from(b)], PAD | SPACE)) {
-        return None;
-    }
-    (digits % 4 != 1).then_some(digits / 4 * 3 + (digits % 4).saturating_sub(1))
+    (digits % 4 != 1).then_some(Base64Shape {
+        decoded_len: digits / 4 * 3 + (digits % 4).saturating_sub(1),
+        has_whitespace,
+        has_control,
+    })
 }
