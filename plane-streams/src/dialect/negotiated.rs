@@ -66,7 +66,10 @@ impl Negotiated {
             input: lock.input_audio_format.unwrap_or(AudioFormat::Pcm16),
             output: lock.output_audio_format.unwrap_or(AudioFormat::Pcm16),
             instructions: lock.instructions.clone(),
-            voice: lock.voice.clone(),
+            voice: lock
+                .voice
+                .as_ref()
+                .map(|voice| crate::cold::owned(voice.as_str())),
             modality: lock.modalities.first().cloned(),
             limit: match lock.max_output_tokens {
                 Some(MaxOutputTokens::Limit(n)) => Some(n),

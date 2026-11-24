@@ -273,8 +273,14 @@ fn session_end_frames_on_socket_doors() {
         ] {
             let mut unit = accepted(door, &StreamsCfg::default(), None);
             let mut plan = Plan::default();
-            each!(&mut unit, |u| u
-                .close_with_reason_into(reason, seconds, &mut plan));
+            // A protocol bridge states the window in whole seconds; a session unit takes the
+            // Duration core gave.
+            let window = std::time::Duration::from_secs(seconds);
+            match &mut unit {
+                Unit::Translated(b) => b.close_with_reason_into(reason, seconds, &mut plan),
+                Unit::Realtime(u) => u.close_with_reason_into(reason, window, &mut plan),
+                Unit::Gemini(u) => u.close_with_reason_into(reason, window, &mut plan),
+            }
             plan.end = each!(&unit, |u| u.closed());
             session_recording::unit_step(
                 reason,

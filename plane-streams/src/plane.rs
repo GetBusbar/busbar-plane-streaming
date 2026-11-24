@@ -1508,7 +1508,7 @@ impl Streaming {
         let mut base = self.cfg.session.clone();
         base.model = Some(crate::cold::owned(self.selection.wire_name(entry)));
         if let Some(voice) = self.selection.voice(door) {
-            base.voice = Some(crate::cold::owned(voice));
+            base.voice = Some(crate::cold::owned(voice).into());
         }
         admit_lock(door, &self.cfg, base)
     }
@@ -2788,7 +2788,10 @@ impl Plane for Streaming {
                 let far = crate::dialect::far_door(live.door, target.protocol.get());
                 live.far = far;
                 let mut lock = live.locked.clone();
-                lock.voice = self.selection.voice(far).map(crate::cold::owned);
+                lock.voice = self
+                    .selection
+                    .voice(far)
+                    .map(|voice| crate::cold::owned(voice).into());
                 if far != live.door {
                     crate::dialect::project_lock(&mut lock, far)?;
                 }
