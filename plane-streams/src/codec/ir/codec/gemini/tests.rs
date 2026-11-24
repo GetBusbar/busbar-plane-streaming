@@ -938,9 +938,18 @@ fn projection_validates_the_entire_frame_before_emitting_usage() {
         r#"{{"usageMetadata":{{"promptTokenCount":3}},"serverContent":{{"modelTurn":{{"parts":[{}]}}}},"extra":"#,
         large_parts()
     );
+    let paired = [prefix.as_bytes(), br#""\ud83d\ude00"}"#].concat();
+    assert!(matches!(GeminiLiveCodec.meter_down(&paired).as_slice(),
+        [Metered::Usage(u)] if !u.floor && u.text_in == 3));
     let depth = busbar_contract::json::MAX_JSON_DEPTH + 1;
     let too_deep = format!("{}0{}}}", "[".repeat(depth), "]".repeat(depth));
-    for suffix in [&b"[}"[..], b"true} {}", b"\"\xff\"}", too_deep.as_bytes()] {
+    for suffix in [
+        &b"[}"[..],
+        b"true} {}",
+        b"\"\xff\"}",
+        br#""\ud800"}"#,
+        too_deep.as_bytes(),
+    ] {
         let frame = [prefix.as_bytes(), suffix].concat();
         assert!(GeminiLiveCodec.meter_down(&frame).is_empty());
     }
