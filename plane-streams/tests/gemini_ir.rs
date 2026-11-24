@@ -782,3 +782,18 @@ fn direct_video_blob_without_payload_preserves_its_realtime_text() {
     gemini_live::write::up(&frame, &mut output).unwrap();
     assert_eq!(&output[..], bytes);
 }
+
+#[test]
+fn ignored_legacy_media_remains_on_the_wire_only() {
+    let source = json!({"realtimeInput":{"mediaChunks":[
+        {"mimeType":"audio/pcm;rate=16000","data":"AA=="},
+        {"mimeType":"audio/pcm;rate=24000","data":"AQ=="}
+    ]}});
+    let bytes = serde_json::to_vec(&source).unwrap();
+    let arena = Bump::new();
+    let frame = gemini_live::read::up(&bytes, &arena).unwrap();
+    assert!(
+        matches!(frame.event.kind, Up::Batch([Up::Audio(chunk)]) if chunk.format.rate == 16000)
+    );
+    roundtrip_bytes(&bytes, true);
+}

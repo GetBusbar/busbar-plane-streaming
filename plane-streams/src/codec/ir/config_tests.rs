@@ -35,10 +35,34 @@ fn a_voice_keeps_its_name_or_custom_shape() {
         assert_eq!(cfg.ga_session()["audio"]["output"]["voice"], wire);
         let setup = setup_from_session_config(&cfg);
         let speech = &setup["setup"]["generationConfig"]["speechConfig"];
+        let expected = if wire.is_object() {
+            json!({"voice":"voice_123"})
+        } else {
+            json!({"prebuiltVoiceConfig":{"voiceName":"voice_123"}})
+        };
+        assert_eq!(speech["voiceConfig"], expected);
+        let caller = br#"{"setup":{"generation_config":{"speech_config":{"language_code":"en-US","multi_speaker_voice_config":{},"voice_config":{"voice":"other","prebuilt_voice_config":{"voice_name":"other"}}}}}}"#;
+        let merged = crate::splice::splice(caller, &gemini_configure_rule(&cfg)).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&merged).unwrap();
+        let generation = value["setup"]
+            .get("generationConfig")
+            .or_else(|| value["setup"].get("generation_config"))
+            .unwrap();
+        let speech = generation
+            .get("speechConfig")
+            .or_else(|| generation.get("speech_config"))
+            .unwrap();
         assert_eq!(
-            speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"],
-            "voice_123",
+            speech
+                .get("voiceConfig")
+                .or_else(|| speech.get("voice_config")),
+            Some(&expected)
         );
+        assert!(
+            speech.get("multiSpeakerVoiceConfig").is_none()
+                && speech.get("multi_speaker_voice_config").is_none()
+        );
+        assert_eq!(speech["language_code"], "en-US");
     }
 }
 
@@ -281,5 +305,16 @@ fn locked_vad_thresholds_survive_settings_mint_and_projection() {
         let raw = format!(r#"{{"turn_detection":{{"type":"server_vad","threshold":{outside}}}}}"#);
         let cfg: SessionConfig = serde_json::from_str(&raw).unwrap();
         assert!(cfg.validate_openai().unwrap_err().contains("threshold"));
+    }
+}
+
+#[test]
+fn gemini_caps_fit_a_signed_wire_integer() {
+    for (limit, valid) in [(i32::MAX as u32, true), (i32::MAX as u32 + 1, false)] {
+        let cfg = SessionConfig {
+            max_output_tokens: Some(MaxOutputTokens::Limit(limit)),
+            ..Default::default()
+        };
+        assert_eq!(cfg.validate_gemini().is_ok(), valid);
     }
 }

@@ -52,5 +52,13 @@ pub fn read_count_u64(v: &crate::codec::ir::codec::peek::Lite<'_>) -> Option<u64
 /// Nonnegative ProtoJSON int32 count, widened only after checking the wire field.
 #[must_use]
 pub fn read_gemini_count(v: &crate::codec::ir::codec::peek::Lite<'_>) -> Option<u64> {
-    read_count_u64(v).filter(|&n| i32::try_from(n).is_ok())
+    use crate::codec::ir::codec::peek::{decimal::Decimal, Lite};
+    let n = match v {
+        Lite::Str(text) => text
+            .parse()
+            .ok()
+            .or_else(|| Decimal::parse(text)?.as_u64())?,
+        _ => read_count_u64(v)?,
+    };
+    i32::try_from(n).is_ok().then_some(n)
 }
