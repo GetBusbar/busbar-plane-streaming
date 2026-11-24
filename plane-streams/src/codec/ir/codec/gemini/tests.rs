@@ -907,3 +907,16 @@ fn gemini_requires_each_wire_count_to_fit_signed_int32_before_summing() {
         assert_eq!(full, projected, "{frame}");
     }
 }
+
+#[test]
+fn malformed_tool_entries_never_add_a_tool_call_fee() {
+    for filler in [String::new(), large_parts()] {
+        for invalid in ["null", "19", "[]"] {
+            let frame = format!(
+                r#"{{"unused":[{filler}],"toolCall":{{"functionCalls":[{{}},{invalid}]}},"usageMetadata":{{"responseTokenCount":9}}}}"#
+            );
+            let units = GeminiLiveCodec.meter_down(frame.as_bytes());
+            assert!(matches!(units.as_slice(), [Metered::Usage(u)] if !u.floor && u.text_out==9));
+        }
+    }
+}
