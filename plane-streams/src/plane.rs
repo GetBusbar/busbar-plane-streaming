@@ -484,6 +484,7 @@ const MESSAGE_BYTES: usize = (32 << 20) - 24;
 /// WebSockets use just stream zero. RTC normally supplies complete messages. Bound metadata
 /// as well as payloads if several RTC streams have unfinished messages in one direction.
 const PARTIAL_STREAMS: usize = 8;
+const RETAINED_FRAGMENT_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 struct DuplexMessages {
@@ -506,6 +507,7 @@ impl std::fmt::Debug for DuplexMessages {
 #[derive(Default)]
 struct MessageParts {
     streams: Vec<PartialMessage>,
+    spare: Vec<u8>,
 }
 
 struct PartialMessage {
@@ -515,6 +517,18 @@ struct PartialMessage {
 }
 
 impl MessageParts {
+    /// Keep one ordinary fragmented frame allocation after its synchronous relay.
+    fn recycle(&mut self, frame: Cow<'_, [u8]>) {
+        if let Cow::Owned(mut bytes) = frame {
+            if bytes.capacity() <= RETAINED_FRAGMENT_BYTES
+                && bytes.capacity() > self.spare.capacity()
+            {
+                bytes.clear();
+                self.spare = bytes;
+            }
+        }
+    }
+
     /// Buffer through FIN. A complete unfragmented event borrows the incoming bytes.
     /// Full cancels the session at the pinned host, so no discarded prefix can ever be
     /// mistaken for a complete event. Invalid complete binary text is skipped on its own.
@@ -543,7 +557,7 @@ impl MessageParts {
                     PartialMessage {
                         stream,
                         kind,
-                        bytes: Vec::new(),
+                        bytes: std::mem::take(&mut self.spare),
                     }
                 };
                 if part.kind != kind {
@@ -555,7 +569,12 @@ impl MessageParts {
                 let available = self.streams.iter().fold(MESSAGE_BYTES, |remaining, other| {
                     remaining.saturating_sub(other.bytes.capacity())
                 });
-                if !append_bounded(&mut part.bytes, piece, available) {
+                let mut limit = available.saturating_sub(self.spare.capacity());
+                if part.bytes.len().saturating_add(piece.len()) > limit {
+                    self.spare = Vec::new();
+                    limit = available;
+                }
+                if !append_bounded(&mut part.bytes, piece, limit) {
                     return Err(Full.into());
                 }
                 if !fin {
@@ -565,7 +584,11 @@ impl MessageParts {
                 Cow::Owned(part.bytes)
             }
         };
-        Ok((kind & p::P_BINARY == 0 || std::str::from_utf8(&frame).is_ok()).then_some(frame))
+        if kind & p::P_BINARY != 0 && std::str::from_utf8(&frame).is_err() {
+            self.recycle(frame);
+            return Ok(None);
+        }
+        Ok(Some(frame))
     }
 }
 
@@ -1700,6 +1723,7 @@ impl Streaming {
                         );
                         let ended =
                             each!(&mut call.unit, |u| u.caller_piece_into(&frame, &mut writer));
+                        call.messages.caller.recycle(frame);
                         writer.result?;
                         Self::call_usage(call, out)?;
                         if ended {
@@ -1732,6 +1756,7 @@ impl Streaming {
                         );
                         let ended = each!(&mut call.unit, |u| u
                             .far_end_piece_into(&frame, &mut writer));
+                        call.messages.provider.recycle(frame);
                         writer.result?;
                         Self::call_usage(call, out)?;
                         if ended {
@@ -1939,6 +1964,7 @@ impl Streaming {
                 };
                 let mut writer = PieceWriter::new(out, to_far, to_client);
                 let ended = each!(unit, |u| u.caller_piece_into(&frame, &mut writer));
+                live.messages.caller.recycle(frame);
                 writer.result?;
                 Self::live_usage(live, out)?;
                 if ended {
@@ -2017,6 +2043,7 @@ impl Streaming {
                 };
                 let mut writer = PieceWriter::new(out, to_far, to_client);
                 let ended = each!(unit, |u| u.far_end_piece_into(&frame, &mut writer));
+                live.messages.provider.recycle(frame);
                 writer.result?;
                 Self::live_usage(live, out)?;
                 if ended {
