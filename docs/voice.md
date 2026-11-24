@@ -304,7 +304,7 @@ What crosses, in each direction:
   `mark`; its echo confirms playback through that chunk. Busbar tracks each item separately,
   including when their chunks interleave.
 - The provider's `input_audio_buffer.speech_started` event clears the carrier's queue and
-  suppresses further audio for each interrupted item, including an announced assistant message
+  suppresses further audio for each interrupted item, including a named assistant message announced by the provider
   whose first audio chunk has yet to arrive. This carrier behavior also applies when
   `interrupt_response: false` lets the provider keep generating its response. For every item with unacknowledged audio
   in content part zero, Busbar requests `conversation.item.truncate` at the last acknowledged

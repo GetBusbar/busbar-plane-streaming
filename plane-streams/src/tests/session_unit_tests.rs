@@ -381,20 +381,18 @@ fn a_deferred_cut_survives_another_item_and_counts_only_the_first_content_part()
 }
 
 #[test]
-fn twilio_item_completion_changes_playback_only_within_the_node_budget() {
+fn twilio_item_completion_uses_the_named_id_past_the_node_budget() {
     use crate::codec::ir::codec::peek::MAX_LITE_NODES;
-
     let mut session = telephony();
     session.from_caller(&start("audio/x-mulaw"));
-    let audio = model_audio("pending", 16);
-    assert_eq!(session.from_far_end(&audio).to_caller.len(), 2);
-    let done = item_done("pending");
-    let mut over_budget: serde_json::Value = serde_json::from_slice(&done).unwrap();
-    over_budget["padding"] = serde_json::json!(vec![0; MAX_LITE_NODES]);
-    session.from_far_end(&json(over_budget));
-    assert_eq!(session.from_far_end(&audio).to_caller.len(), 2);
-    session.from_far_end(&done);
-    assert!(session.from_far_end(&audio).to_caller.is_empty());
+    for (id, width) in [("ordinary", 0), ("wide", MAX_LITE_NODES)] {
+        let audio = model_audio(id, 16);
+        assert_eq!(session.from_far_end(&audio).to_caller.len(), 2);
+        let mut done: serde_json::Value = serde_json::from_slice(&item_done(id)).unwrap();
+        done["padding"] = serde_json::json!(vec![0; width]);
+        session.from_far_end(&json(done));
+        assert!(session.from_far_end(&audio).to_caller.is_empty());
+    }
     assert!(!session.ended());
 }
 
@@ -498,7 +496,10 @@ fn an_assistant_item_announced_before_barge_in_cannot_resume_on_its_first_audio(
     let mut session = telephony();
     session.from_caller(&start("audio/x-mulaw"));
     let item = br#"{"type":"response.output_item.added","item":{"type":"message","role":"assistant","id":"it1","content":[]}}"#;
-    assert_eq!(session.from_far_end(item), Plan::default());
+    let mut wide: serde_json::Value = serde_json::from_slice(item).unwrap();
+    wide["item"]["content"] =
+        serde_json::json!(vec![0; crate::codec::ir::codec::peek::MAX_LITE_NODES]);
+    assert_eq!(session.from_far_end(&json(wide)), Plan::default());
     assert_eq!(session.from_far_end(&speech_started()).to_caller.len(), 1);
     // A repeated announcement cannot reopen an interrupted item.
     assert_eq!(session.from_far_end(item), Plan::default());
