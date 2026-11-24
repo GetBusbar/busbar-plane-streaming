@@ -970,6 +970,272 @@ fn the_admitted_describe_states_no_retired_plane_tag() {
     );
 }
 
+/// D-MEDIA-GENERIC-PATH: media sessions are a declared plane capability. The admitted describe states
+/// exactly one D_ROUTE_MEDIA (0x01C9), for the SDP door: one RV_ACCEPT per session (`accepts` 1), the
+/// dialled leg may take RV_REMOTE (MS_REMOTE) and opens by `mirror` only (MS_MIRROR_ONLY), `_r` 0. No
+/// other door states one, so no other route may state RENDEZVOUS.
+#[test]
+fn the_admitted_describe_declares_media_sessions_on_the_sdp_door_alone() {
+    use busbar_plugin_abi::plane::tag::{D_ROUTE, D_ROUTE_MEDIA};
+    use busbar_plugin_abi::plane::{MS_MIRROR_ONLY, MS_REMOTE};
+    assert_eq!(D_ROUTE_MEDIA, 0x01C9);
+    let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
+        Ok(harness) => harness,
+        Err(refusal) => panic!("the image was refused at admission: {refusal:?}"),
+    };
+    let described = harness
+        .registry()
+        .described(harness.identity())
+        .expect("the admitted image has a describe");
+    let words = |body: &[u8]| -> Vec<u32> {
+        body.chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().expect("a four-byte word")))
+            .collect()
+    };
+    let media: Vec<&[u8]> = described
+        .items
+        .iter()
+        .filter(|(tag, _)| *tag == D_ROUTE_MEDIA)
+        .map(|(_, body)| body.as_slice())
+        .collect();
+    assert_eq!(media.len(), 1, "one D_ROUTE_MEDIA item");
+    assert_eq!(media[0].len(), 16, "a RouteMediaRec, no tail");
+    assert_eq!(
+        words(media[0]),
+        [Door::Sdp.route(), 1, MS_REMOTE | MS_MIRROR_ONLY, 0],
+        "route, accepts, flags, _r"
+    );
+    assert!(
+        described
+            .items
+            .iter()
+            .any(|(tag, body)| *tag == D_ROUTE && words(&body[..4])[0] == Door::Sdp.route()),
+        "the media route is a declared D_ROUTE"
+    );
+}
+
+/// The bytes of a core-written stream head on a rendezvous exchange: the stream id (8 bytes LE), then
+/// STREAM_KIND (StreamKindRec + the opening's word), then the transport's own head pairs unchanged.
+fn stream_head(stream: u64, kind: u32, line: u32, word: &str, pairs: &[(&str, &str)]) -> Vec<u8> {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, Writer};
+    let mut records = Reply::new();
+    records
+        .put_pod_tail(
+            p::tag::STREAM_KIND,
+            &p::StreamKindRec { kind, line },
+            word.as_bytes(),
+        )
+        .expect("stream kind");
+    for (name, value) in pairs {
+        records
+            .put_pair(gt::PAIR, name, value.as_bytes())
+            .expect("transport pair");
+    }
+    [stream.to_le_bytes().as_slice(), records.as_bytes()].concat()
+}
+
+/// An SDP call tells a media line from its event channel by the core-written STREAM_KIND record alone
+/// (the first record after the stream id in the stream's one P_HEAD), never by which stream spoke first
+/// or by the transport's own head pairs. The browser's offer is accepted on the client exchange
+/// (RV_ACCEPT), the dialled leg opens by `mirror` = the client exchange only and takes RV_REMOTE on
+/// exchange 0. A frame on a media line reaches neither the session nor the other leg; the far end's
+/// channel events reach the browser's channel, and the browser's reach the far end's.
+#[test]
+fn an_sdp_call_routes_its_streams_by_the_core_written_stream_kind() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("stream-kind", SETTINGS).expect("open");
+    let offer = case(Door::Sdp, Door::Sdp.pattern(), &[], 201);
+    let mut call = port
+        .request(&offer.req, b"v=0\r\n", &mut |_| {})
+        .expect("request");
+    let mut rendezvous: Vec<(u32, u32)> = Vec::new();
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        0,
+        p::P_ENTITLE,
+        grant_answer().as_bytes(),
+        &mut |o| {
+            if let PlaneOut::Rendezvous {
+                exchange, flags, ..
+            } = o
+            {
+                rendezvous.push((exchange, flags));
+            }
+        },
+    )
+    .expect("admit offer");
+    assert_eq!(
+        rendezvous,
+        [(1, p::RV_ACCEPT)],
+        "the browser's offer is accepted on the client exchange"
+    );
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        1,
+        p::P_RENDEZVOUS,
+        b"busbar answer",
+        &mut |_| {},
+    )
+    .expect("client rendezvous");
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        protocol: "openai_realtime",
+        member: "realtime",
+        base_path: "",
+        upstream: "rt",
+        provider: "rt",
+        params: &[],
+        admission: &[],
+    };
+    let mut carriers = Vec::new();
+    let mut pairs: Vec<(String, Vec<u8>)> = Vec::new();
+    port.upstream(&mut call, &target, &mut |o| match o {
+        PlaneOut::UpCarrier { carrier, .. } => carriers.push(carrier),
+        PlaneOut::Header(name, value) => pairs.push((name.to_owned(), value.to_vec())),
+        _ => {}
+    })
+    .expect("dial the leg");
+    assert_eq!(carriers, [p::CARRIER_DATAGRAM]);
+    assert_eq!(
+        pairs,
+        [("mirror".to_owned(), b"1".to_vec())],
+        "the leg opens by mirror = the client exchange alone"
+    );
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        0,
+        p::P_RENDEZVOUS,
+        b"local offer",
+        &mut |_| {},
+    )
+    .expect("the leg's local offer");
+    let mut placed = Reply::new();
+    placed
+        .put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
+        .expect("status");
+    placed
+        .put_pair(gt::PAIR, "location", b"/v1/realtime/calls/rtc_provider")
+        .expect("location");
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        1,
+        p::P_HEAD,
+        placed.as_bytes(),
+        &mut |_| {},
+    )
+    .expect("the provider placed the call");
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        1,
+        p::P_BODY,
+        b"provider answer",
+        &mut |_| {},
+    )
+    .expect("remote description");
+    let mut remote = Vec::new();
+    port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, b"", &mut |o| {
+        if let PlaneOut::Rendezvous {
+            exchange,
+            flags,
+            description,
+        } = o
+        {
+            remote.push((exchange, flags, description.to_owned()));
+        }
+    })
+    .expect("answer the browser");
+    assert_eq!(
+        remote,
+        [(0, p::RV_REMOTE, "provider answer".to_owned())],
+        "RV_REMOTE on exchange 0 alone"
+    );
+
+    // The streams' heads, as core writes them: a media line first on each leg, then the channel. The
+    // transport's own pairs ride after STREAM_KIND and say nothing the plane routes by.
+    let heads = [
+        (
+            p::FROM_CLIENT,
+            1,
+            stream_head(2, p::SK_MEDIA, 0, "audio", &[("label", "oai-events")]),
+        ),
+        (
+            p::FROM_CLIENT,
+            1,
+            stream_head(5, p::SK_CHANNEL, 1, "oai-events", &[]),
+        ),
+        (
+            p::FROM_UPSTREAM,
+            0,
+            stream_head(4, p::SK_MEDIA, 0, "audio", &[]),
+        ),
+        (
+            p::FROM_UPSTREAM,
+            0,
+            stream_head(9, p::SK_CHANNEL, 1, "oai-events", &[]),
+        ),
+    ];
+    for (from, exchange, head) in &heads {
+        let mut said = 0;
+        port.piece(&mut call, *from, *exchange, p::P_HEAD, head, &mut |o| {
+            if matches!(o, PlaneOut::ExMsg { .. } | PlaneOut::Msg { .. }) {
+                said += 1;
+            }
+        })
+        .expect("a stream head");
+        assert_eq!(said, 0, "a head is no message");
+    }
+
+    let append = br#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#;
+    let on = |stream: u64, frame: &[u8]| [stream.to_le_bytes().as_slice(), frame].concat();
+    let mut sent = |from: u32, exchange: u32, flags: u32, bytes: &[u8]| {
+        let mut messages: Vec<(u32, u64)> = Vec::new();
+        port.piece(&mut call, from, exchange, flags, bytes, &mut |o| {
+            if let PlaneOut::ExMsg {
+                exchange, stream, ..
+            } = o
+            {
+                messages.push((exchange, stream));
+            }
+        })
+        .expect("a message");
+        messages
+    };
+    // A media line's frame is no channel event, even when its bytes read as one.
+    assert_eq!(
+        sent(p::FROM_CLIENT, 1, p::P_BINARY, &on(2, append)),
+        Vec::<(u32, u64)>::new(),
+        "the browser's media line reaches no channel"
+    );
+    assert_eq!(
+        sent(p::FROM_UPSTREAM, 0, p::P_BINARY, &on(4, append)),
+        Vec::<(u32, u64)>::new(),
+        "the far end's media line reaches no channel"
+    );
+    let created = br#"{"type":"session.created","event_id":"e1","session":{}}"#;
+    assert_eq!(
+        sent(p::FROM_UPSTREAM, 0, p::P_TEXT, &on(9, created)),
+        [(1, 5)],
+        "the far end's event reaches the browser's channel"
+    );
+    assert_eq!(
+        sent(p::FROM_CLIENT, 1, p::P_TEXT, &on(5, append)),
+        [(0, 9)],
+        "the browser's event reaches the far end's channel"
+    );
+    port.end(call, &mut |_| {}).expect("end");
+}
+
 /// A canonical bag is read as it is and written nowhere: no CONFIG, no CORE_CFG.
 #[test]
 fn a_canonical_bag_converts_nothing() {
@@ -1635,6 +1901,19 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 losses,
                 ["mark on openai_realtime", "dtmf on openai_realtime"]
             );
+        }
+        if is_call {
+            // Core states each rendezvous stream's kind before its first message (STREAM_KIND).
+            plane
+                .piece(
+                    &mut session,
+                    p::FROM_CLIENT,
+                    exchange,
+                    p::P_HEAD,
+                    &stream_head(1, p::SK_CHANNEL, 0, "oai-events", &[]),
+                    &mut |_| {},
+                )
+                .expect("the browser's channel opens");
         }
 
         let mut open_seconds = Vec::new();
