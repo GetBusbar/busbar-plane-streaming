@@ -132,7 +132,7 @@ pub enum Field<T> {
 }
 
 /// Borrowed session settings; protocol-specific settings remain raw members.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct SessionPatch<'f> {
     /// Model identifier when the protocol permits the caller to supply it.
     pub model: Field<&'f str>,
@@ -157,7 +157,7 @@ pub struct SessionPatch<'f> {
 }
 
 /// A function tool declaration.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Tool<'f> {
     /// Function name.
     pub name: &'f str,
@@ -168,7 +168,7 @@ pub struct Tool<'f> {
 }
 
 /// One item part; text and tool content are facts for the output gate.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Part<'f> {
     /// Text with its source part type (input/output text, for example).
     Text { text: &'f str, kind: &'f str },
@@ -188,7 +188,7 @@ pub enum Part<'f> {
 }
 
 /// A conversation item, not an owned copy of its JSON object.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Item<'f> {
     /// Item id if supplied.
     pub id: Option<&'f str>,
@@ -201,7 +201,7 @@ pub struct Item<'f> {
 }
 
 /// Function calls and argument deltas retain the name and arguments for hooks.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct ToolCall<'f> {
     /// The call's identifier, when present on this event.
     pub call_id: Option<&'f str>,
@@ -216,7 +216,7 @@ pub struct ToolCall<'f> {
 }
 
 /// A caller-supplied function result.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct ToolResult<'f> {
     /// Identifier of the originating function call.
     pub call_id: &'f str,
@@ -229,7 +229,7 @@ pub struct ToolResult<'f> {
 }
 
 /// Request to generate a response, including a bare greet-first trigger.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct ResponseCreate<'f> {
     /// An out-of-band response rather than the current conversation.
     pub out_of_band: bool,
@@ -255,7 +255,7 @@ pub struct Position<'f> {
 }
 
 /// Carrier control used by the separate Twilio dialect slice.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Carrier<'f> {
     /// A stream starts, carrying its dialect-specific settings as raw members.
     Start,
@@ -268,7 +268,7 @@ pub enum Carrier<'f> {
 }
 
 /// Caller-to-provider events. Each is carried in an Event with its origin.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Up<'f> {
     /// Several simultaneous facts carried by one source message, in wire order.
     Batch(&'f [Up<'f>]),
@@ -315,7 +315,7 @@ pub enum Up<'f> {
 }
 
 /// Provider-to-caller events. A frame can yield multiple Event<Down> values.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Down<'f> {
     /// Several simultaneous facts carried by one source message, in wire order.
     Batch(&'f [Down<'f>]),
