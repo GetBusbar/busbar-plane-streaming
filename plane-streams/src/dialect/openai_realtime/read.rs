@@ -210,12 +210,6 @@ pub fn down<'f>(
 // possibly missing delta. Unsupported or ambiguous content is unreadable, so a
 // gated caller must refuse it rather than project only the readable subset.
 fn output_item<'f>(value: &'f Lite<'f>, arena: &'f Bump, done: bool) -> Option<Item<'f>> {
-    let Lite::Obj(members) = value else {
-        return None;
-    };
-    for (name, _) in *members {
-        value.only(name).ok()?;
-    }
     let mut parts = ArenaVec::new_in(arena);
     match string(value, "type")? {
         "function_call" => parts.push(Part::ToolCall(ToolCall {
@@ -234,12 +228,6 @@ fn output_item<'f>(value: &'f Lite<'f>, arena: &'f Bump, done: bool) -> Option<I
                 return None;
             };
             for part in *content {
-                let Lite::Obj(members) = part else {
-                    return None;
-                };
-                for (name, _) in *members {
-                    part.only(name).ok()?;
-                }
                 let kind = string(part, "type")?;
                 let text = match kind {
                     "text" | "output_text" => string(part, "text")?,
@@ -385,6 +373,20 @@ fn build_envelope<'f, T>(
     })
 }
 
+/// Reject ambiguous keys once per modeled object, including extension names.
+fn unique_members(members: &[(std::borrow::Cow<'_, str>, Lite<'_>)], arena: &Bump) -> bool {
+    if members.len() <= 8 {
+        return members
+            .iter()
+            .enumerate()
+            .all(|(index, (key, _))| members[..index].iter().all(|(other, _)| other != key));
+    }
+    let mut names = ArenaVec::with_capacity_in(members.len(), arena);
+    names.extend(members.iter().map(|(name, _)| name.as_ref()));
+    names.sort_unstable();
+    names.windows(2).all(|pair| pair[0] != pair[1])
+}
+
 // Locate each original value once. Only the modeled object's children need a
 // deeper pass; unknown subtrees remain one borrowed raw span.
 fn collect_raw<'f>(
@@ -398,6 +400,9 @@ fn collect_raw<'f>(
     let Lite::Obj(members) = value else {
         return None;
     };
+    if !unique_members(members, arena) {
+        return None;
+    }
     let mut cursor = frame.iter().position(|b| !b.is_ascii_whitespace())? + 1;
     for (name, field) in *members {
         while frame
@@ -415,8 +420,6 @@ fn collect_raw<'f>(
         }
         let start = cursor;
         cursor = span_end(frame, start)?;
-        // Reject duplicates even for unknown members: no first/last ambiguity.
-        value.only(name).ok()?;
         if path.is_empty() && name == "item" && projection.modeled.contains(&"item") {
             item_extensions(
                 field,
@@ -476,9 +479,12 @@ fn item_extensions<'f>(
     let Lite::Obj(members) = value else {
         return None;
     };
+    if !unique_members(members, arena) {
+        return None;
+    }
     let mut cursor = frame.iter().position(|b| !b.is_ascii_whitespace())? + 1;
+    let ty = string(value, "type")?;
     for (name, member) in *members {
-        value.only(name).ok()?;
         while frame
             .get(cursor)
             .is_some_and(|b| b.is_ascii_whitespace() || *b == b',')
@@ -494,7 +500,6 @@ fn item_extensions<'f>(
         }
         let start = cursor;
         cursor = span_end(frame, start)?;
-        let ty = string(value, "type")?;
         let known = if path.len() == 1 {
             matches!(name.as_ref(), "type" | "id" | "role")
                 || (ty == "message" && name == "content")

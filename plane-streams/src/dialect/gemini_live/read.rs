@@ -20,42 +20,22 @@ struct Node<'f> {
     members: &'f [(&'f str, Node<'f>)],
 }
 
-// The JSON has already been validated by Lite. This walker only locates spans;
-// it never decodes or allocates a second representation of a value.
-fn end(bytes: &[u8], mut at: usize) -> usize {
-    match bytes[at] {
-        b'"' => {
-            at += 1;
-            while at < bytes.len() {
-                match bytes[at] {
-                    b'\\' => at += 2,
-                    b'"' => return at + 1,
-                    _ => at += 1,
-                }
-            }
-            at
+// Lite has validated structure and depth. Read each raw byte once while pairing
+// every typed value with its original span. Strings can contain escaped delimiters.
+fn string_end(bytes: &[u8], mut at: usize) -> usize {
+    at += 1;
+    loop {
+        match bytes[at] {
+            b'\\' => at += 2,
+            b'"' => return at + 1,
+            _ => at += 1,
         }
-        b'{' | b'[' => {
-            let close = if bytes[at] == b'{' { b'}' } else { b']' };
-            at += 1;
-            while bytes[at] != close {
-                if bytes[at].is_ascii_whitespace() || matches!(bytes[at], b',' | b':') {
-                    at += 1;
-                } else {
-                    at = end(bytes, at);
-                }
-            }
-            at + 1
-        }
-        _ => {
-            while at < bytes.len()
-                && !bytes[at].is_ascii_whitespace()
-                && !matches!(bytes[at], b',' | b'}' | b']')
-            {
-                at += 1;
-            }
-            at
-        }
+    }
+}
+
+fn skip(bytes: &[u8], at: &mut usize, separator: u8) {
+    while bytes[*at].is_ascii_whitespace() || bytes[*at] == separator {
+        *at += 1;
     }
 }
 
@@ -66,56 +46,46 @@ impl<'f> Node<'f> {
             _ => None,
         }
     }
-    fn index(mut self, arena: &'f Bump) -> Self {
-        let mut out = ArenaVec::new_in(arena);
-        let mut at = 1;
-        match self.value {
-            Lite::Obj(values) if self.value.as_number().is_none() => {
+    fn index(value: &'f Lite<'f>, bytes: &'f [u8], at: &mut usize, arena: &'f Bump) -> Self {
+        let offset = *at;
+        let mut children = ArenaVec::new_in(arena);
+        match value {
+            Lite::Obj(values) => {
+                *at += 1;
                 for (key, value) in *values {
-                    while self.raw[at].is_ascii_whitespace() || self.raw[at] == b',' {
-                        at += 1;
-                    }
-                    at = end(self.raw, at);
-                    while self.raw[at].is_ascii_whitespace() || self.raw[at] == b':' {
-                        at += 1;
-                    }
-                    let stop = end(self.raw, at);
-                    out.push((
-                        key.as_ref(),
-                        Self {
-                            value,
-                            raw: &self.raw[at..stop],
-                            offset: self.offset + at,
-                            members: &[],
-                        }
-                        .index(arena),
-                    ));
-                    at = stop;
+                    skip(bytes, at, b',');
+                    *at = string_end(bytes, *at);
+                    skip(bytes, at, b':');
+                    children.push((key.as_ref(), Self::index(value, bytes, at, arena)));
                 }
+                skip(bytes, at, b',');
+                *at += 1;
             }
             Lite::Arr(values) => {
+                *at += 1;
                 for value in *values {
-                    while self.raw[at].is_ascii_whitespace() || self.raw[at] == b',' {
-                        at += 1;
-                    }
-                    let stop = end(self.raw, at);
-                    out.push((
-                        "",
-                        Self {
-                            value,
-                            raw: &self.raw[at..stop],
-                            offset: self.offset + at,
-                            members: &[],
-                        }
-                        .index(arena),
-                    ));
-                    at = stop;
+                    skip(bytes, at, b',');
+                    children.push(("", Self::index(value, bytes, at, arena)));
+                }
+                skip(bytes, at, b',');
+                *at += 1;
+            }
+            Lite::Str(_) => *at = string_end(bytes, *at),
+            _ => {
+                while bytes
+                    .get(*at)
+                    .is_some_and(|b| !b.is_ascii_whitespace() && !matches!(b, b',' | b'}' | b']'))
+                {
+                    *at += 1;
                 }
             }
-            _ => {}
         }
-        self.members = out.into_bump_slice();
-        self
+        Self {
+            value,
+            raw: &bytes[offset..*at],
+            offset,
+            members: children.into_bump_slice(),
+        }
     }
     fn children(self) -> &'f [(&'f str, Self)] {
         self.members
@@ -517,18 +487,16 @@ impl<'f> Reader<'f> {
         let array = matches!(node.value, Lite::Arr(_));
         for (index, (key, child)) in node.children().iter().enumerate() {
             let stop = child.offset + child.raw.len();
-            if self
+            // Valid bindings are sorted and nonoverlapping. A zero-width
+            // insertion inside a child still makes that child's path modeled.
+            let first = self
                 .bound
-                .iter()
-                .any(|bound| bound.start <= child.offset && bound.end >= stop)
-            {
+                .partition_point(|bound| bound.end <= child.offset);
+            let overlap = self.bound.get(first).filter(|bound| bound.start < stop);
+            if overlap.is_some_and(|bound| bound.start <= child.offset && bound.end >= stop) {
                 continue;
             }
-            if self
-                .bound
-                .iter()
-                .any(|bound| bound.start < stop && bound.end > child.offset)
-            {
+            if overlap.is_some() {
                 path.push(if array {
                     PathPart::Index(index)
                 } else {
@@ -559,15 +527,19 @@ impl<'f> Reader<'f> {
         batch: impl FnOnce(&'f [T]) -> T,
     ) -> Option<Frame<'f, T>> {
         self.bound.sort_by_key(|bound| bound.start);
+        if self
+            .bound
+            .windows(2)
+            .any(|pair| pair[0].end > pair[1].start)
+        {
+            return None;
+        }
         self.unknown.clear();
         let mut path = ArenaVec::new_in(self.arena);
         self.collect_unknown(root, &mut path);
         let mut pieces = ArenaVec::new_in(self.arena);
         let mut at = 0;
         for bound in self.bound {
-            if bound.start < at {
-                return None;
-            }
             pieces.push(Piece::Raw(&bytes[at..bound.start]));
             pieces.push(Piece::Fact {
                 event: bound.event,
@@ -598,16 +570,8 @@ fn root<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Node<'f>> {
     if !matches!(value, Lite::Obj(_)) {
         return None;
     }
-    let start = bytes.iter().position(|b| !b.is_ascii_whitespace())?;
-    Some(
-        Node {
-            value,
-            raw: &bytes[start..end(bytes, start)],
-            offset: start,
-            members: &[],
-        }
-        .index(arena),
-    )
+    let mut at = bytes.iter().position(|b| !b.is_ascii_whitespace())?;
+    Some(Node::index(value, bytes, &mut at, arena))
 }
 
 /// Read caller facts in member/turn/part order. Unknown fields remain borrowed.
