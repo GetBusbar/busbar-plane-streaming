@@ -350,9 +350,9 @@ fn down_value<'f>(
         return Err(Unrepresentable);
     };
     match events.get(index).ok_or(Unrepresentable)? {
-        Down::TranscriptDelta { text, .. } if matches!(field, Fact::Text) => {
-            Ok(Value::String(text))
-        }
+        Down::TranscriptDelta {
+            text: Some(text), ..
+        } if matches!(field, Fact::Text) => Ok(Value::String(text)),
         Down::Interrupted | Down::GenerationComplete | Down::TurnComplete
             if matches!(field, Fact::Flag) =>
         {
@@ -431,10 +431,25 @@ fn render<'f>(
 /// Write caller facts using the original shape and borrowed unknown members.
 /// The session converts formats before calling the writer; no transcoding here.
 pub fn up(frame: &Frame<'_, Up<'_>>, output: &mut BytesMut) -> Result<(), Unrepresentable> {
+    let Up::Batch(events) = &frame.event.kind else {
+        return Err(Unrepresentable);
+    };
     let mut instructions = InstructionText::default();
-    render(frame.pieces, output, |index, field| {
+    let start = output.len();
+    let rendered = render(frame.pieces, output, |index, field| {
         up_value(&frame.event.kind, index, field, &mut instructions)
-    })
+    });
+    if rendered.is_err()
+        || (!std::ptr::eq(*events, frame.original_events) && {
+            let arena = bumpalo::Bump::new();
+            !super::read::up(&output[start..], &arena)
+                .is_some_and(|decoded| decoded.event.kind == frame.event.kind)
+        })
+    {
+        output.truncate(start);
+        return Err(Unrepresentable);
+    }
+    Ok(())
 }
 
 /// Write provider facts, including coexisting members, without Origin.bytes.
@@ -442,22 +457,22 @@ pub fn down(frame: &Frame<'_, Down<'_>>, output: &mut BytesMut) -> Result<(), Un
     let Down::Batch(events) = &frame.event.kind else {
         return Err(Unrepresentable);
     };
-    let reports = events
-        .iter()
-        .enumerate()
-        .filter_map(|(index, event)| matches!(event, Down::Usage(_)).then_some(index));
-    let slots = frame.pieces.iter().filter_map(|piece| match piece {
-        Piece::Fact {
-            event,
-            field: Fact::UsageObject(_),
-        } => Some(*event),
-        _ => None,
+    let mut instructions = InstructionText::default();
+    let start = output.len();
+    let rendered = render(frame.pieces, output, |index, field| {
+        down_value(&frame.event.kind, index, field, &mut instructions)
     });
-    if !reports.eq(slots) {
+    // Pieces can only replace existing native fields. Re-read a modified batch to catch
+    // absent slots, flags sharing the same wire value and unrepresented nested facts.
+    if rendered.is_err()
+        || (!std::ptr::eq(*events, frame.original_events) && {
+            let arena = bumpalo::Bump::new();
+            !super::read::down(&output[start..], &arena)
+                .is_some_and(|decoded| decoded.event.kind == frame.event.kind)
+        })
+    {
+        output.truncate(start);
         return Err(Unrepresentable);
     }
-    let mut instructions = InstructionText::default();
-    render(frame.pieces, output, |index, field| {
-        down_value(&frame.event.kind, index, field, &mut instructions)
-    })
+    Ok(())
 }
