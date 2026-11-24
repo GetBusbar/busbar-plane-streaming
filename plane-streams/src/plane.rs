@@ -2073,10 +2073,11 @@ impl Plane for Streaming {
         // dialects supply output transcripts: OpenAI intrinsically, Gemini by the forced
         // setup setting. A provider unable to honor that setup must refuse the session.
         if gated && door.provider() != Some(target.dialect.get()) {
-            return Err(Fail::refused_because(
-                refused::R_UNSUPPORTED,
+            decline(
+                out,
                 "the gated voice session requires a far end with output transcription",
-            ));
+            )?;
+            return Ok(());
         }
         if decline_foreign(door, target.dialect.get(), out)? {
             return Ok(());
