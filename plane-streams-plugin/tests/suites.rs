@@ -319,13 +319,19 @@ fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin(
     let mut call = port
         .request(&input.req, b"v=0\r\n", &mut |_| {})
         .expect("place the call using the ticket lock");
+    // The browser is answered at core's answer to its offer: `Location` names busbar's call.
+    let mut location = String::new();
     port.piece(
         &mut call,
         p::FROM_CORE,
         1,
         p::P_RENDEZVOUS,
         b"v=0\r\n",
-        &mut |_| {},
+        &mut |out| {
+            if let PlaneOut::Header("location", value) = out {
+                location = std::str::from_utf8(value).unwrap().to_owned();
+            }
+        },
     )
     .expect("client leg");
     let target = TargetIn {
@@ -373,13 +379,8 @@ fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin(
         &mut |_| {},
     )
     .expect("provider SDP answer");
-    let mut location = String::new();
-    port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, &[], &mut |out| {
-        if let PlaneOut::Header("location", value) = out {
-            location = std::str::from_utf8(value).unwrap().to_owned();
-        }
-    })
-    .expect("provider call accepted");
+    port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, &[], &mut |_| {})
+        .expect("provider call accepted");
     let call_id = location
         .strip_prefix("/v1/realtime/calls/")
         .expect("local call id");
@@ -405,6 +406,16 @@ fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin(
     }
 
     // The provider's RTC data channel reports a negotiable format before attachment.
+    // Core names the provider leg's event channel before its first message (STREAM_KIND).
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        0,
+        p::P_HEAD,
+        &stream_head(9, p::SK_CHANNEL, 0, "oai-events", &[]),
+        &mut |_| {},
+    )
+    .expect("the provider's channel opens");
     let observed = [
         9_u64.to_le_bytes().as_slice(),
         br#"{"type":"session.created","session":{"input_audio_format":"g711_ulaw"}}"#,
@@ -584,6 +595,10 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
             })
             .expect("timer before placement");
         assert_eq!(early_outputs, 0);
+        // The browser is answered as soon as core's answer to its offer arrives (201, busbar's
+        // call in `Location`), before the provider is dialled.
+        let mut answered = Vec::new();
+        let mut location = String::new();
         plane
             .piece(
                 &mut session,
@@ -591,9 +606,16 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
                 CLIENT_EXCHANGE,
                 p::P_RENDEZVOUS,
                 b"v=0\r\n",
-                &mut |_| {},
+                &mut |out| match out {
+                    PlaneOut::Respond { status } => answered.push(status),
+                    PlaneOut::Header("location", value) => {
+                        location = std::str::from_utf8(value).unwrap().to_owned()
+                    }
+                    _ => {}
+                },
             )
             .expect("browser SDP answer");
+        assert_eq!(answered, [201]);
 
         let mut head = Reply::new();
         head.put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
@@ -630,12 +652,44 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
                 )
                 .expect("place call");
         }
-        assert_eq!(replies, [200]);
+        assert!(replies.is_empty(), "the browser was answered once, already");
         assert_eq!(fees, [1]);
         assert_eq!(wakes.len(), 1);
         assert!(wakes[0] >= 3_000_000_000);
+        // A media-only call (the provider named no call of its own) publishes no sideband: the
+        // call the browser's `Location` names has nothing to attach to.
+        let call_id = location.rsplit('/').next().expect("busbar's call id");
+        let sideband_path = format!("/v1/realtime/sideband/{call_id}");
+        let attach = case(Door::Sideband, &sideband_path, &[], 404);
+        assert!(
+            matches!(
+                plane.request(&attach.req, b"", &mut |_| {}),
+                Err(busbar_plugin_test::PortError::Refused {
+                    code: busbar_plugin_abi::fail::refused::R_NOT_FOUND,
+                    ..
+                })
+            ),
+            "a media-only call has no sideband"
+        );
 
         if let Some(stream) = stream {
+            // Core names each leg's channels before their first message (STREAM_KIND); the
+            // dialled leg mirrors the browser's, so channel `stream` is line 0 and `stream + 1`
+            // line 1 on both legs.
+            for (source, exchange) in [(p::FROM_CLIENT, CLIENT_EXCHANGE), (p::FROM_UPSTREAM, 0)] {
+                for (line, channel) in [(0, stream), (1, stream + 1)] {
+                    plane
+                        .piece(
+                            &mut session,
+                            source,
+                            exchange,
+                            p::P_HEAD,
+                            &stream_head(channel, p::SK_CHANNEL, line, "oai-events", &[]),
+                            &mut |_| {},
+                        )
+                        .expect("a channel opens");
+                }
+            }
             let send = |session: &mut _, source, channel: u64| {
                 let (exchange, destination, body) = if source == p::FROM_CLIENT {
                     (
@@ -2054,9 +2108,12 @@ fn exhausted_socket_and_sdp_walks_return_the_dialect_quota_status() {
         )
         .expect("refusal");
 
-    for (door, path) in [
-        (Door::Realtime, "/v1/realtime"),
-        (Door::Sdp, "/v1/realtime/calls"),
+    // An SDP call whose browser already has its answer (core's RV_ACCEPT answer, sent at once)
+    // ends in-session instead: no second response, one FINISH.
+    for (door, path, answered) in [
+        (Door::Realtime, "/v1/realtime", false),
+        (Door::Sdp, "/v1/realtime/calls", false),
+        (Door::Sdp, "/v1/realtime/calls", true),
     ] {
         let input = case(door, path, &[], 429);
         let mut session = plane
@@ -2064,6 +2121,8 @@ fn exhausted_socket_and_sdp_walks_return_the_dialect_quota_status() {
             .expect("request");
         if door == Door::Sdp {
             approve_sdp!(plane, session);
+        }
+        if answered {
             plane
                 .piece(
                     &mut session,
@@ -2093,9 +2152,14 @@ fn exhausted_socket_and_sdp_walks_return_the_dialect_quota_status() {
                 },
             )
             .expect("exhausted walk");
-        assert_eq!(status, Some(429));
-        let body: serde_json::Value = serde_json::from_slice(&body).expect("quota response");
-        assert_eq!(body["error"]["code"], "insufficient_quota");
+        if answered {
+            assert_eq!(status, None, "the browser was answered once, already");
+            assert!(body.is_empty(), "{body:?}");
+        } else {
+            assert_eq!(status, Some(429));
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("quota response");
+            assert_eq!(body["error"]["code"], "insufficient_quota");
+        }
         assert_eq!(finishes, 1);
         plane.end(session, &mut |_| {}).expect("release session");
     }
