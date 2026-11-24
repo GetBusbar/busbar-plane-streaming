@@ -107,6 +107,41 @@ impl Output {
     }
 }
 
+/// Decode the provider request using its own Content-Type boundary.
+fn assert_call_form(output: &Output, model: &str, offer: &str) {
+    let boundary = output
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .and_then(|(_, value)| std::str::from_utf8(value).ok())
+        .and_then(|value| value.strip_prefix("multipart/form-data; boundary="))
+        .filter(|boundary| !boundary.is_empty())
+        .expect("multipart Content-Type with boundary");
+    let form = std::str::from_utf8(&output.up_body).expect("call form UTF-8");
+    let fields = form
+        .strip_prefix(&format!("--{boundary}\r\n"))
+        .and_then(|body| body.strip_suffix(&format!("\r\n--{boundary}--\r\n")))
+        .expect("form delimited by its Content-Type boundary");
+    let delimiter = format!("\r\n--{boundary}\r\n");
+    let parts: Vec<_> = fields
+        .split(&delimiter)
+        .map(|part| part.split_once("\r\n\r\n").expect("part headers and body"))
+        .collect();
+    assert_eq!(parts.len(), 2);
+    let body_of = |name: &str| {
+        let disposition = format!("Content-Disposition: form-data; name=\"{name}\"");
+        parts
+            .iter()
+            .find(|(headers, _)| headers.lines().any(|h| h == disposition))
+            .map(|(_, body)| *body)
+            .expect("named multipart field")
+    };
+    assert_eq!(body_of("sdp"), offer);
+    let session: serde_json::Value =
+        serde_json::from_str(body_of("session")).expect("session field");
+    assert_eq!(session["model"], model);
+}
+
 #[test]
 fn upstream_mint_preserves_native_metadata_and_seals_the_real_secret() {
     // Provider expiry is at 120 seconds. Exercise core expiry on each side of it.
@@ -162,6 +197,7 @@ fn assert_upstream_mint(requested_ttl: u64, host_expiry: u64, public_expiry: u64
     let sent: serde_json::Value = serde_json::from_slice(&output.up_body).expect("mint request");
     assert_eq!(sent["session"]["model"], "gpt-realtime");
     assert_eq!(sent["expires_after"]["seconds"], requested_ttl);
+    assert_eq!(sent["expires_after"]["anchor"], "created_at");
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
@@ -286,8 +322,7 @@ fn assert_upstream_mint(requested_ttl: u64, host_expiry: u64, public_expiry: u64
             .map(|(_, v)| v.as_slice()),
         Some(format!("Bearer {PROVIDER_SECRET}").as_bytes())
     );
-    let form = std::str::from_utf8(&redemption.up_body).expect("form");
-    assert!(form.contains(r#""model":"gpt-realtime""#), "{form}");
+    assert_call_form(&redemption, "gpt-realtime", "local offer");
     assert!(redemption.body.is_empty());
     port.end(call, &mut |_| {}).expect("end call");
 
@@ -349,8 +384,7 @@ fn direct_sdp_calls_use_each_attempts_wire_model() {
             &mut |o| output.take(o),
         )
         .expect("provider leg");
-        let form = std::str::from_utf8(&output.up_body).expect("form");
-        assert!(form.contains(&format!(r#""model":"{expected}""#)), "{form}");
+        assert_call_form(&output, expected, "local offer");
 
         let mut head = Reply::new();
         head.put_pod(gt::H_STATUS, &U32Rec { value: 200, _r: 0 })

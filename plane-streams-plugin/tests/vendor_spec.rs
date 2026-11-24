@@ -66,6 +66,16 @@ struct Case {
     message: Value,
 }
 
+fn transcript_event(record: &Value) -> Result<Option<(&str, &Value)>, &'static str> {
+    match (record["dir"].as_str(), record.get("event")) {
+        (Some("meta"), None) => Ok(None),
+        (Some(dir @ ("client" | "server")), Some(event)) if event.is_object() => {
+            Ok(Some((dir, event)))
+        }
+        _ => Err("expected a meta note or a client/server event"),
+    }
+}
+
 /// Every message of a dialect's fixtures: each single-message file, and each transcript record that
 /// carries an `event`.
 fn cases(dialect: &str) -> Vec<Case> {
@@ -78,11 +88,14 @@ fn cases(dialect: &str) -> Vec<Case> {
                 .enumerate()
             {
                 let record: Value = serde_json::from_str(line).expect("a transcript line is JSON");
-                if let Some(event) = record.get("event") {
+                let at = format!("{dialect}/{name}:{}", n + 1);
+                if let Some((dir, event)) =
+                    transcript_event(&record).unwrap_or_else(|why| panic!("{at}: {why}"))
+                {
                     found.push(Case {
-                        at: format!("{dialect}/{name}:{}", n + 1),
+                        at,
                         file: name.clone(),
-                        dir: record["dir"].as_str().map(str::to_owned),
+                        dir: Some(dir.to_owned()),
                         message: event.clone(),
                     });
                 }
@@ -121,6 +134,18 @@ mod vendor_spec {
     // ---------------------------------------------------------------------------------------------
     // OpenAI Realtime
     // ---------------------------------------------------------------------------------------------
+
+    #[test]
+    fn transcript_events_need_a_recorded_direction() {
+        let event = json!({"type": "input_audio_buffer.append", "audio": "AQID"});
+        for bad in [
+            json!({"event":event}),
+            json!({"dir":1,"event":event}),
+            json!({"dir":"meta","event":event}),
+        ] {
+            assert!(transcript_event(&bad).is_err());
+        }
+    }
 
     #[test]
     fn every_openai_fixture_is_an_instance_of_its_documented_event() {
