@@ -274,6 +274,24 @@ fn provider_errors_and_unreadable_audio_each_warn_once_and_keep_the_carrier_open
     );
 }
 
+#[test]
+fn live_stream_identity_uses_a_byte_budget() {
+    use super::{CallerStep, TwilioBridge, MAX_STREAM_SID_BYTES};
+
+    let at_limit = "é".repeat(MAX_STREAM_SID_BYTES / 2);
+    let mut bridge = TwilioBridge::default();
+    assert_eq!(
+        bridge.read_caller(&start_of(&at_limit, "audio/x-mulaw", 8000)),
+        CallerStep::Nothing
+    );
+    let mut over = TwilioBridge::default();
+    assert_eq!(
+        over.read_caller(&start_of(&(at_limit + "a"), "audio/x-mulaw", 8000)),
+        CallerStep::Refused
+    );
+    assert!(!over.started());
+}
+
 /// A second start frame cannot rebind the call's stream.
 #[test]
 fn a_second_start_does_not_rebind_the_calls_stream() {

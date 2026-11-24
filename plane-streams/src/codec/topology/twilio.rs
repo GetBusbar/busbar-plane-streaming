@@ -22,6 +22,9 @@ use crate::session_unit::Carry;
 /// The most characters of a carrier-chosen string a log line repeats.
 const LOGGED_CHARS: usize = 64;
 
+/// The plane's UTF-8 storage budget for the carrier identifier of a live call.
+const MAX_STREAM_SID_BYTES: usize = 8 * 1024;
+
 /// `text` as a log line may carry it: escaped (no line break or control character the carrier
 /// wrote reaches the log as itself) and cut at [`LOGGED_CHARS`] characters.
 struct Loggable<'a>(&'a str);
@@ -529,7 +532,7 @@ impl TwilioBridge {
                 channels,
                 ..
             }) => {
-                if stream_sid.is_empty() {
+                if stream_sid.is_empty() || stream_sid.len() > MAX_STREAM_SID_BYTES {
                     return refused(&TwilioError::Malformed);
                 }
                 if !is_g711_ulaw(encoding, sample_rate, channels) {
@@ -623,24 +626,11 @@ impl TwilioBridge {
     fn envelope(&mut self, stream_sid: &str) -> Option<Envelope> {
         #[cfg(test)]
         crate::counts::bump(&crate::counts::SID_ESCAPES);
-        self.out.put_slice(br#"{"event":"media","streamSid":"#);
-        let sid_at = self.out.len();
+        self.out.put_slice(CLEAR_HEAD);
         serde_json::to_writer((&mut self.out).writer(), stream_sid).ok()?;
-        let sid_end = self.out.len();
-        self.out.put_slice(br#","media":{"payload":""#);
-        let media_prefix = self.out.split().freeze();
-        self.out.put_slice(br#"{"event":"clear","streamSid":"#);
-        self.out.put_slice(&media_prefix[sid_at..sid_end]);
         self.out.put_slice(b"}");
-        let clear = self.out.split().freeze();
-        self.out.put_slice(br#"{"event":"mark","streamSid":"#);
-        self.out.put_slice(&media_prefix[sid_at..sid_end]);
-        self.out.put_slice(br#","mark":{"name":""#);
-        let mark_prefix = self.out.split().freeze();
         Some(Envelope {
-            media_prefix,
-            clear,
-            mark_prefix,
+            clear: self.out.split().freeze(),
         })
     }
 
@@ -761,9 +751,13 @@ impl TwilioBridge {
             },
             None => None,
         };
-        self.out
-            .reserve(envelope.media_prefix.len() + audio.len() + MEDIA_SUFFIX.len());
-        self.out.put_slice(&envelope.media_prefix);
+        let sid = envelope.quoted_sid();
+        self.out.reserve(
+            MEDIA_HEAD.len() + sid.len() + MEDIA_PAYLOAD.len() + audio.len() + MEDIA_SUFFIX.len(),
+        );
+        self.out.put_slice(MEDIA_HEAD);
+        self.out.put_slice(sid);
+        self.out.put_slice(MEDIA_PAYLOAD);
         // The base64 reader accepts folded data. The carrier payload is plain base64.
         if audio.bytes().any(|b| b.is_ascii_whitespace()) {
             for digit in audio.bytes().filter(|b| !b.is_ascii_whitespace()) {
@@ -776,7 +770,9 @@ impl TwilioBridge {
         to.caller(&self.out);
         self.out.clear();
         if let Some(mark) = mark {
-            self.out.put_slice(&envelope.mark_prefix);
+            self.out.put_slice(MARK_HEAD);
+            self.out.put_slice(sid);
+            self.out.put_slice(MARK_NAME);
             if write!(self.out, "{mark}").is_ok() {
                 self.out.put_slice(MARK_SUFFIX);
                 to.caller(&self.out);
@@ -791,13 +787,21 @@ impl TwilioBridge {
 /// JSON-escaped once.
 #[derive(Debug)]
 struct Envelope {
-    /// `{"event":"media","streamSid":<sid>,"media":{"payload":"`: a media frame up to its audio.
-    media_prefix: Bytes,
-    /// The whole `clear` frame.
+    /// The complete clear frame, including the only retained escaped copy of the identifier.
     clear: Bytes,
-    /// `{"event":"mark","streamSid":<sid>,"mark":{"name":"`: a mark frame up to its name.
-    mark_prefix: Bytes,
 }
+
+impl Envelope {
+    fn quoted_sid(&self) -> &[u8] {
+        &self.clear[CLEAR_HEAD.len()..self.clear.len() - 1]
+    }
+}
+
+const CLEAR_HEAD: &[u8] = br#"{"event":"clear","streamSid":"#;
+const MEDIA_HEAD: &[u8] = br#"{"event":"media","streamSid":"#;
+const MEDIA_PAYLOAD: &[u8] = br#","media":{"payload":""#;
+const MARK_HEAD: &[u8] = br#"{"event":"mark","streamSid":"#;
+const MARK_NAME: &[u8] = br#","mark":{"name":""#;
 
 /// The tail a media frame closes its payload, `media` object and frame with.
 const MEDIA_SUFFIX: &[u8] = br#""}}"#;
