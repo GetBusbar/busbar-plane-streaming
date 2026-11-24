@@ -258,7 +258,11 @@ fn tool_calls_and_tool_responses_cross_the_bridge() {
         "the turn continues with the caller's response"
     );
     assert_eq!(end[0]["usageMetadata"]["totalTokenCount"], 30);
-    assert_eq!(u.units().totals[5], 1, "one tool call, counted at the member");
+    assert_eq!(
+        u.units().totals[5],
+        1,
+        "one tool call, counted at the member"
+    );
 
     let p = send(
         &mut u,
