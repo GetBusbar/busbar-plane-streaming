@@ -10,7 +10,29 @@
 //! record and attach: no tick runs for it. Calls beyond [`MAX_CALLS_PER_SUBJECT`] are refused without
 //! evicting live work, and at [`MAX_BROKERED_CALLS`] unexpired rows a new offer is refused instead.
 
+use crate::codec::ir::media::AudioFormat;
 use foldhash::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Input format last accepted on the primary call; sidebands sample it per audio frame.
+#[derive(Debug, Default)]
+pub(crate) struct CallInputFormat(AtomicBool);
+
+impl CallInputFormat {
+    pub(crate) fn observe(&self, format: AudioFormat) {
+        if format.session_negotiable() {
+            self.0
+                .store(format == AudioFormat::G711Ulaw, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn current(&self) -> AudioFormat {
+        if self.0.load(Ordering::Relaxed) {
+            AudioFormat::G711Ulaw
+        } else {
+            AudioFormat::Pcm16
+        }
+    }
+}
 
 /// The most live calls busbar has placed for its SDP door that an instance keeps the owner of.
 pub const MAX_BROKERED_CALLS: usize = 4096;
@@ -25,6 +47,7 @@ pub const REALTIME_CALL_MAX_MS: u64 = crate::config::SESSION_CEILING_SECS as u64
 /// Immutable route and accepted policy of a brokered call.
 #[derive(Clone, Debug)]
 pub(crate) struct Binding {
+    pub negotiated_input: Option<std::sync::Arc<CallInputFormat>>,
     pub locked: crate::codec::ir::config::SessionConfig,
     pub member: Option<String>,
     pub provider: String,

@@ -35,6 +35,8 @@ pub trait TurnSink {
 #[derive(Debug)]
 pub struct SessionPump<C> {
     codec: C,
+    /// A sideband controls responses on an existing call, never its session configuration.
+    pub(crate) mirrored: bool,
     /// Authored control frames are written here and frozen without an intermediate Vec copy.
     authored: bytes::BytesMut,
     turn: TurnCounters,
@@ -43,6 +45,7 @@ pub struct SessionPump<C> {
     /// The format uplink audio is counted in when a frame's wire states none: the locked config's
     /// input format, else the one the caller's session update states, else PCM16.
     audio_in: AudioFormat,
+    pub(crate) negotiated_input: Option<std::sync::Arc<crate::calls::CallInputFormat>>,
     /// The governed splice of the object that configures the session, built once at the lock.
     configure: Option<Rule>,
     /// The governed splice of the object that asks for one response, built once at the lock.
@@ -74,6 +77,7 @@ where
         };
         SessionPump {
             codec,
+            mirrored: false,
             authored: bytes::BytesMut::new(),
             configure,
             response,
@@ -81,6 +85,7 @@ where
             turn: TurnCounters::default(),
             locked_config,
             audio_in,
+            negotiated_input: None,
             told_unmeterable: false,
             told_dropped: false,
         }
@@ -127,6 +132,20 @@ where
         if frame.is_empty() {
             return false;
         }
+        if let (Some(input), Some("session.created" | "session.updated")) =
+            (&self.negotiated_input, head.and_then(|head| head.ty))
+        {
+            let arena = bumpalo::Bump::new();
+            if let Some(read) = Lite::read_in(frame, &arena) {
+                if read.only("type").is_ok()
+                    && matches!(read.only("session"), Ok(Some(Lite::Obj(_))))
+                {
+                    if let Ok(Some(format)) = self.codec.uplink_format(frame, &read) {
+                        input.observe(format);
+                    }
+                }
+            }
+        }
         let mut unreadable = false;
         self.codec
             .meter_head(head, frame, &mut |event| match event {
@@ -152,6 +171,14 @@ where
             self.dropped("it is not a JSON frame the meter reads");
             return None;
         };
+        // Reuse the parsed event before format detection or any other session mutation.
+        // README and docs/voice.md: the sideband cannot rewrite the existing call.
+        if self.mirrored {
+            match read.only("type") {
+                Ok(Some(Lite::Str("session.update"))) | Err(_) => return None,
+                _ => {}
+            }
+        }
         let plain =
             Lite::keys(&read).is_some_and(|mut keys| !keys.any(|k| C::GOVERNED.contains(&k)));
         if !plain {
@@ -213,7 +240,13 @@ where
 
         // One read of the frame's audio: counted only once all of it is known to be countable.
         let mut counted = self.turn;
-        let audio_in = switch.unwrap_or(self.audio_in);
+        let audio_in = if self.mirrored {
+            self.negotiated_input
+                .as_ref()
+                .map_or(self.audio_in, |input| input.current())
+        } else {
+            switch.unwrap_or(self.audio_in)
+        };
         if self
             .codec
             .uplink_audio(&read, &mut |format, len| {
