@@ -401,8 +401,22 @@ pub struct Session {
 #[derive(Debug)]
 enum State {
     Mint(Box<Mint>),
+    CallGrant(Option<Box<PendingCall>>),
     Call(Box<Call>),
     Live(Box<Live>),
+}
+
+/// The named principal's offer while core decides its member grant. No call row or media peer exists.
+struct PendingCall {
+    subject: String,
+    locked: SessionConfig,
+    offer: Vec<u8>,
+}
+
+impl std::fmt::Debug for PendingCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingCall").finish_non_exhaustive()
+    }
 }
 
 /// The check id the plane's one `ENTITLE`, `I_ISSUE_FOR_RESOURCE` or `RENDEZVOUS` intent carries.
@@ -1201,9 +1215,8 @@ fn ask_issue(
     )
 }
 
-/// The intent that asks core whether the presenting key is granted `entry`, the member the mint's
-/// ticket will be bound to, under the plane's one grant kind (its root term): the same grant the
-/// session the ticket sells is walked under.
+/// Ask core whether the presenting principal may use this public session member. Minting a
+/// ticket and reserving a direct SDP call use the same root grant as the socket walk.
 fn ask_entitle(out: &mut impl Writer, entry: &str) -> Result<(), Full> {
     out.put_pod_tail(
         t::ENTITLE,
@@ -1349,14 +1362,46 @@ impl Streaming {
         }
         let offer = std::str::from_utf8(body.get())
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
+        if req.auth == p::AUTH_PRINCIPAL && grant.is_none() {
+            if let Some(member) = self.cfg.session.model.as_deref() {
+                // Core has already bounded this body by the configured request limit. It must
+                // also fit the u32 body length of the eventual rendezvous record.
+                if offer.len() > u32::MAX as usize - std::mem::size_of::<p::RendezvousRec>() {
+                    return Err(Full.into());
+                }
+                ask_entitle(out, member)?;
+                let mut held = Vec::new();
+                held.try_reserve_exact(offer.len()).map_err(|_| Full)?;
+                held.extend_from_slice(offer.as_bytes());
+                return Ok(Session {
+                    state: State::CallGrant(Some(Box::new(PendingCall {
+                        subject,
+                        locked,
+                        offer: held,
+                    }))),
+                });
+            }
+        }
+        self.start_call(h, &subject, locked, grant, offer.as_bytes(), out)
+    }
+
+    fn start_call(
+        &self,
+        h: &Host,
+        subject: &str,
+        locked: SessionConfig,
+        grant: Option<reply::ProviderGrant>,
+        offer: &[u8],
+        out: &mut Out<'_>,
+    ) -> Result<Session, Fail> {
         let random = h.random::<16>().map_err(|_| internal())?;
         Self::accept_call(
             &self.calls,
             reply::call_id(&random),
-            &subject,
+            subject,
             Self::now_ms(h),
             (locked, grant),
-            offer.as_bytes(),
+            offer,
             out,
         )
     }
@@ -2125,7 +2170,7 @@ impl Plane for Streaming {
     ) -> Result<(), Fail> {
         let door = match &s.state {
             State::Live(live) => live.door,
-            State::Call(_) => Door::Sdp,
+            State::CallGrant(_) | State::Call(_) => Door::Sdp,
             State::Mint(_) => Door::Mint,
         };
         if let State::Live(live) = &s.state {
@@ -2153,6 +2198,7 @@ impl Plane for Streaming {
             return Ok(());
         }
         match &mut s.state {
+            State::CallGrant(_) => Err(Fail::refused(refused::R_DENIED)),
             State::Live(live) => {
                 let wire = Some(target.model.get()).filter(|m| !m.is_empty());
                 let locked = if live.attach.is_some() {
@@ -2278,6 +2324,39 @@ impl Plane for Streaming {
     ) -> Result<(), Fail> {
         let bytes = bytes.get();
         tracing::dispatcher::with_default(&self.log, || match &mut s.state {
+            State::CallGrant(pending) => {
+                if from != p::FROM_CORE || exchange != 0 || flags & p::P_ENTITLE == 0 {
+                    return Ok(());
+                }
+                let Some(pending) = pending.take() else {
+                    return Ok(());
+                };
+                let mut records = Records::new(bytes);
+                let granted = records
+                    .next()
+                    .and_then(Result::ok)
+                    .filter(|record| record.tag == t::ENTITLE_ANS)
+                    .and_then(|record| record.pod_tail::<p::EntitleAns>().ok())
+                    .is_some_and(|(answer, tail)| {
+                        answer.check == CHECK && answer.granted == 1 && tail.is_empty()
+                    })
+                    && records.next().is_none();
+                if !granted {
+                    return Err(Fail::refused_because(
+                        refused::R_DENIED,
+                        "the key is not granted the session's member",
+                    ));
+                }
+                *s = self.start_call(
+                    h,
+                    &pending.subject,
+                    pending.locked,
+                    None,
+                    &pending.offer,
+                    out,
+                )?;
+                Ok(())
+            }
             State::Mint(m) => Self::piece_mint(m, from, flags, bytes, h.now_s(), out),
             State::Call(call) => {
                 if from == p::FROM_CORE
@@ -2316,7 +2395,7 @@ impl Plane for Streaming {
 
     fn end(&self, _h: &Host, s: Session, out: &mut Out<'_>) -> Result<(), Fail> {
         tracing::dispatcher::with_default(&self.log, || match s.state {
-            State::Mint(_) => Ok(()),
+            State::Mint(_) | State::CallGrant(_) => Ok(()),
             // The session's last word states its totals whole, whatever core was told before.
             State::Live(mut live) => {
                 if let Some(unit) = live.unit.as_mut() {

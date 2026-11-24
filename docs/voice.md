@@ -212,6 +212,11 @@ granted the session's model under the same grant (`streams:<model>`); a key that
 (`403` on the mint) before any lease or dial. A key carried over from 1.5.5 holds `allowed_pools`
 only, so it opens no stream until the operator grants it `allowed_streams`.
 
+For a direct SDP call with an explicit `session.model`, the plane asks core to confirm the
+principal's grant of that member before it reserves a call slot or requests a browser media peer.
+A redeemed ticket carries its own member binding. With an implicit default member, the public
+member name is unavailable at this point and the host resolves it through its walk.
+
 ### Twilio request signatures and replay
 
 Twilio authenticates its Media Streams WebSocket upgrade with a request signature. The telephony door's caller class

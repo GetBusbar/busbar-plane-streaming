@@ -19,7 +19,11 @@ fn request(door: Door, record: &[u8]) -> PlaneIn<'_> {
     PlaneIn {
         route: door.route(),
         flags: 0,
-        auth: 1,
+        auth: if record.is_empty() {
+            p::AUTH_PRINCIPAL
+        } else {
+            p::AUTH_TICKET
+        },
         method: "POST",
         path: door.pattern(),
         query: "",
@@ -287,9 +291,21 @@ fn assert_upstream_mint(requested_ttl: u64, host_expiry: u64, public_expiry: u64
     assert!(!format!("{:?}", harness.logs()).contains(PROVIDER_SECRET));
     port.end(session, &mut |_| {}).expect("end mint");
 
+    let mut accepts = 0;
     let mut call = port
-        .request(&request(Door::Sdp, &output.record), b"v=0\r\n", &mut |_| {})
+        .request(
+            &request(Door::Sdp, &output.record),
+            b"v=0\r\n",
+            &mut |out| match out {
+                PlaneOut::Rendezvous {
+                    flags: p::RV_ACCEPT,
+                    ..
+                } => accepts += 1,
+                _ => panic!("the redeemed ticket already binds the member"),
+            },
+        )
         .expect("record round-trip");
+    assert_eq!(accepts, 1);
     port.piece(
         &mut call,
         p::FROM_CORE,
@@ -355,6 +371,15 @@ fn direct_sdp_calls_use_each_attempts_wire_model() {
     let mut call = port
         .request(&request(Door::Sdp, &[]), b"v=0\r\n", &mut |_| {})
         .expect("request");
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        0,
+        p::P_ENTITLE,
+        entitled(1).as_bytes(),
+        &mut |_| {},
+    )
+    .unwrap();
     port.piece(
         &mut call,
         p::FROM_CORE,
