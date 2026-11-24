@@ -152,7 +152,7 @@ fn emit_usage_and_tools(
         Ok(0) => {}
         Ok(count) => out.push(Metered::ToolOpens(count as u64)),
         Err(error) if matches!(usage, Ok(None)) => {
-            out.push(Metered::Usage(usage_floor(len, error)));
+            out.push(Metered::ToolEstimate(usage_floor(len, error)));
             return;
         }
         Err(error) => tracing::warn!(delivered = len, "{error}: Gemini tool calls are unreadable"),
@@ -329,11 +329,9 @@ fn realtime_audio(
                 return Err(Unmeterable);
             }
             // Gemini consumes only the first element of the legacy array.
-            count_blob(chunk, len, &mut |format, len| {
-                if index == 0 {
-                    admit(format, len);
-                }
-            })?;
+            if index == 0 {
+                count_blob(chunk, len, admit)?;
+            }
         }
     }
     if let Some(audio) = audio {
