@@ -163,3 +163,24 @@ fn example() {
     foreign_paths(source.parse().unwrap(), own, false, &mut lines);
     assert_eq!(lines, BTreeSet::from([1, 2, 4]));
 }
+
+/// The production OpenAI Realtime writer is the translated-audio append alone. Whole-event
+/// reconstruction (`up`/`down`) has no production caller, so it is compiled for tests only.
+#[test]
+fn the_production_openai_writer_is_the_audio_append_alone() {
+    let source = include_str!("../src/dialect/openai_realtime/write.rs");
+    let public: Vec<&str> = source
+        .lines()
+        .filter_map(|line| line.strip_prefix("pub fn "))
+        .map(|rest| rest.split(['(', '<']).next().unwrap_or(rest))
+        .collect();
+    assert_eq!(
+        public,
+        ["append_audio"],
+        "a writer only tests call ships in product src"
+    );
+    assert!(
+        source.contains("#[cfg(test)]\nmod reconstruct;"),
+        "the reconstruction writer is compiled for tests only"
+    );
+}
