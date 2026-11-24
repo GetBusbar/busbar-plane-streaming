@@ -852,7 +852,7 @@ fn the_class_indices_name_the_classes_a_turn_counts() {
     );
     let mut counters = crate::session::TurnCounters::default();
     counters.admit_audio(AudioFormat::Pcm16, 48_000);
-    counters.open_tool_call();
+    counters.open_tool_calls(1);
     let usage = IrDuplexUsage {
         audio_in: 1,
         audio_out: 1,

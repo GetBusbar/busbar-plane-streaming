@@ -166,7 +166,7 @@ where
     match pump.client_frame(frame) {
         None => return false,
         Some(None) => to.far_end(frame),
-        Some(Some(edited)) => to.far_end(edited),
+        Some(Some(edited)) => to.far_end(&edited),
     }
     true
 }
@@ -255,7 +255,7 @@ where
                 to.far_end(&lock.0);
             }
         }
-        to.far_end(relayed.unwrap_or(bytes));
+        to.far_end(relayed.as_deref().unwrap_or(bytes));
         self.lock_owed = false;
         self.locked_told = true;
     }

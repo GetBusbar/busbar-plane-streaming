@@ -1203,3 +1203,21 @@ fn large_caller_parse_chunks_are_released_on_acceptance_and_refusal() {
         assert_eq!(p.caller_arena.allocated_bytes_including_metadata(), 0);
     }
 }
+
+#[test]
+fn an_oversized_governed_rewrite_is_released_after_delivery() {
+    let mut pump = locked_pump();
+    let value = "a".repeat(MAX_RETAINED_SPLICE_BYTES + 1);
+    let frame = wire(serde_json::json!({"type":"response.create","response":{
+        "instructions":"replace","metadata":{"value":value}
+    }}));
+    let edited = pump.client_frame(&frame.0).unwrap().unwrap();
+    assert!(matches!(edited, Cow::Owned(_)));
+    let output: serde_json::Value = serde_json::from_slice(&edited).unwrap();
+    assert_eq!(output["response"]["metadata"]["value"], value);
+    drop(edited);
+    assert!(pump
+        .spliced
+        .iter()
+        .all(|buffer| buffer.capacity() <= MAX_RETAINED_SPLICE_BYTES));
+}

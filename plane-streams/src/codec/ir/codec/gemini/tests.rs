@@ -155,7 +155,7 @@ fn each_call_a_tool_call_delivers_is_one_opened_call() {
             { "id": "fc_2", "name": "get_time", "args": {} }
         ] }
     });
-    assert_eq!(down(&src), vec![Metered::ToolOpen, Metered::ToolOpen]);
+    assert_eq!(down(&src), vec![Metered::ToolOpens(2)]);
 }
 
 #[test]
@@ -607,10 +607,9 @@ fn proto_usage_and_tool_aliases_keep_all_billable_classes() {
         "response_tokens_details":[{"modality":"AUDIO","token_count":6}]
     }});
     let got = down(&src);
-    assert_eq!(got.len(), 3);
-    assert!(matches!(got[0], Metered::ToolOpen));
-    assert!(matches!(got[1], Metered::ToolOpen));
-    let Metered::Usage(u) = got[2] else {
+    assert_eq!(got.len(), 2);
+    assert!(matches!(got[0], Metered::ToolOpens(2)));
+    let Metered::Usage(u) = got[1] else {
         panic!("usage: {got:?}");
     };
     assert_eq!(
@@ -681,7 +680,7 @@ fn downlink_distinct_oneof_members_floor_but_aliases_keep_wire_order() {
         GeminiLiveCodec.meter_down(
             br#"{"tool_call":{"function_calls":[{},{}]},"toolCall":{"functionCalls":[{}]}}"#
         ),
-        vec![Metered::ToolOpen]
+        vec![Metered::ToolOpens(1)]
     );
 }
 
@@ -792,7 +791,7 @@ fn usage_and_tool_counts_survive_each_others_errors() {
     );
     assert!(
         matches!(down(&json!({"usageMetadata":bad_usage,"toolCall":good_tools})).as_slice(),
-        [Metered::ToolOpen, Metered::ToolOpen, Metered::Usage(u)] if u.floor)
+        [Metered::ToolOpens(2), Metered::Usage(u)] if u.floor)
     );
     for frame in [
         json!({"toolCall":bad_tools}),
