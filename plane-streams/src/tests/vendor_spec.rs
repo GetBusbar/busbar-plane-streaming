@@ -72,8 +72,8 @@ fn locked_sessions() -> Vec<SessionConfig> {
             output_audio_format: Some(AudioFormat::Pcm16),
             turn_detection: Some(Some(IrVad::SemanticVad {
                 eagerness: Eagerness::Auto,
-                create_response: true,
-                interrupt_response: true,
+                create_response: false,
+                interrupt_response: false,
                 idle_timeout_ms: None,
             })),
             tools: vec![tool],
@@ -122,6 +122,31 @@ fn the_locked_openai_session_update_is_a_documented_client_event() {
                 .locked_frame(locked)
                 .expect("a realtime session is told its locked session"),
         );
+        assert!(frame.pointer("/session/model").is_none());
+        let vad = frame.pointer("/session/audio/input/turn_detection");
+        match &locked.turn_detection {
+            None => assert!(vad.is_none()),
+            Some(None) => assert_eq!(vad, Some(&Value::Null)),
+            Some(Some(
+                IrVad::ServerVad {
+                    create_response,
+                    interrupt_response,
+                    ..
+                }
+                | IrVad::SemanticVad {
+                    create_response,
+                    interrupt_response,
+                    ..
+                },
+            )) => {
+                let vad = vad.expect("configured turn detector");
+                assert_eq!(vad["create_response"].as_bool(), Some(*create_response));
+                assert_eq!(
+                    vad["interrupt_response"].as_bool(),
+                    Some(*interrupt_response)
+                );
+            }
+        }
         let side = openai
             .side_of("session.update")
             .expect("the document gives session.update one side");
@@ -130,6 +155,32 @@ fn the_locked_openai_session_update_is_a_documented_client_event() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn the_openai_session_lock_sets_the_configured_history_threshold() {
+    let settings = crate::config::StreamsCfg {
+        context_window_tokens: 16_384,
+        max_output_tokens: 1_024,
+        ..Default::default()
+    };
+    let locked = crate::plane::with_ceilings(settings.session.clone(), &settings);
+    let frame = parsed(
+        &OpenAiRealtimeCodec
+            .locked_frame(&locked)
+            .expect("locked session"),
+    );
+    assert_eq!(
+        frame["session"]["truncation"],
+        json!({
+            "type": "retention_ratio",
+            "retention_ratio": 1.0,
+            "token_limits": {"post_instructions": 15_360},
+        })
+    );
+    OpenAi::new()
+        .check(check::Side::Client, &frame)
+        .expect("GA session update");
 }
 
 #[test]
