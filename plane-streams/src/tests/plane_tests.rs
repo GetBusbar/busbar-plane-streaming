@@ -164,26 +164,69 @@ fn the_plane_states_the_providers_session_ceiling() {
 #[test]
 fn a_door_dials_its_own_socket_under_the_members_base_path() {
     assert_eq!(
-        dial_target("", Door::Realtime, Some("gpt realtime"), None),
+        dial_target("", None, Door::Realtime, Some("gpt realtime"), None),
         "/v1/realtime?model=gpt+realtime"
     );
     assert_eq!(
-        dial_target("/proxy/", Door::Twilio, Some("m"), None),
+        dial_target("/proxy/", None, Door::Twilio, Some("m"), None),
         "/proxy/v1/realtime?model=m"
     );
     assert_eq!(
-        dial_target("", Door::Sideband, Some("m"), Some("rtc_abc")),
+        dial_target("", None, Door::Sideband, Some("m"), Some("rtc_abc")),
         "/v1/realtime?call_id=rtc_abc",
         "a sideband attaches to the call, never names a model"
     );
     assert_eq!(
-        dial_target("/g", Door::Gemini, Some("m"), None),
+        dial_target("/g", None, Door::Gemini, Some("m"), None),
         "/g/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     );
-    assert_eq!(dial_target("", Door::Realtime, None, None), "/v1/realtime");
     assert_eq!(
-        dial_target("", Door::Realtime, Some(""), None),
+        dial_target("", None, Door::Realtime, None, None),
         "/v1/realtime"
+    );
+    assert_eq!(
+        dial_target("", None, Door::Realtime, Some(""), None),
+        "/v1/realtime"
+    );
+}
+
+#[test]
+fn fixed_paths_preserve_provider_query_and_use_the_approved_socket_binding() {
+    assert_eq!(
+        provider_path("", Some("/custom path/ä:%2f?key=a b&f=#&bare=%"), "unused"),
+        "/custom%20path/%C3%A4:%2f?key=a%20b&f=%23&bare=%25"
+    );
+    for raw in ["/native?", "/native?a&&b%2Fc&", "/native?&"] {
+        assert_eq!(dial_target("", Some(raw), Door::Realtime, None, None), raw);
+    }
+    assert_eq!(
+        dial_target("", Some("/native?"), Door::Sideband, None, Some("id")),
+        "/native?call_id=id"
+    );
+    assert_eq!(
+        dial_target("", Some("/native?a&&"), Door::Sideband, None, Some("id")),
+        "/native?a&&&call_id=id"
+    );
+    let fixed = Some("/native?version=vendor%2Fv1&model=static&call_id=static&tag=a+b");
+    assert_eq!(
+        dial_target("/unused", fixed, Door::Sideband, None, Some("current call")),
+        "/native?version=vendor%2Fv1&tag=a+b&call_id=current+call"
+    );
+    assert_eq!(
+        dial_target("/unused", fixed, Door::Realtime, Some("selected"), None),
+        "/native?version=vendor%2Fv1&tag=a+b&model=selected"
+    );
+    assert_eq!(
+        provider_path("/unused", fixed, Door::Mint.pattern()),
+        fixed.unwrap()
+    );
+    assert_eq!(
+        provider_path("/unused", fixed, crate::door::CALLS_PATH),
+        fixed.unwrap()
+    );
+    assert_eq!(
+        dial_target("/unused", fixed, Door::Gemini, None, None),
+        fixed.unwrap()
     );
 }
 

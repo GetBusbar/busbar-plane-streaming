@@ -103,7 +103,8 @@ mod tests {
                     origin: MintTarget {
                         provider: "rt".into(),
                         upstream: "original-upstream".into(),
-                        base_path: "/v1".into()
+                        base_path: "/v1".into(),
+                        path: None,
                     },
                     member: Some("original-member".into()),
                     negotiated_input: Some(Arc::clone(&format)),
