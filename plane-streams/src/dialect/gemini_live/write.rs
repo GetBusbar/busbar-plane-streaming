@@ -3,7 +3,8 @@
 
 //! Reconstruct Live frames into the session's reusable output buffer.
 
-use super::{Fact, Frame, Piece, SourceMime, UsageCount};
+use super::{Fact, Frame, Piece, SourceMime, UsageCount, UsageShape};
+use crate::codec::ir::codec::gemini::usage::UsageMetadata;
 use crate::codec::ir::usage::IrDuplexUsage;
 use crate::ir::event::*;
 use bytes::{BufMut, BytesMut};
@@ -141,59 +142,80 @@ fn report_total(usage: &IrDuplexUsage) -> Option<u64> {
     .try_fold(0u64, u64::checked_add)
 }
 
-fn usage_value<'f>(usage: &IrDuplexUsage, field: Fact<'f>) -> Result<Value<'f>, Unrepresentable> {
-    match field {
-        Fact::UsageObject(shape) => {
-            let original = shape.original;
-            let input_changed = usage.text_in != original.text_in;
-            let cached_changed = usage.cached != original.cached;
-            // A writable input replaces the native prompt or its total-only residual.
-            // Otherwise its original bound excludes tool-use tokens.
-            if input_changed || cached_changed {
-                let prompt_limit = if input_changed {
-                    usage.text_in
-                } else {
-                    shape.prompt_limit
-                };
-                let retained_cache = shape.cache_detail_count.ok_or(Unrepresentable)?;
-                if usage.cached.max(retained_cache) > prompt_limit {
-                    return Err(Unrepresentable);
-                }
-            }
-            if usage.floor != original.floor
-                || (
-                    usage.audio_in,
-                    usage.audio_out,
-                    usage.image_in,
-                    usage.video_in,
-                ) != (
-                    original.audio_in,
-                    original.audio_out,
-                    original.image_in,
-                    original.video_in,
-                )
-                || (input_changed && !shape.editable_input)
-                || (usage.text_out != original.text_out && !shape.editable_output)
-                || (cached_changed && !shape.editable_cached)
+impl UsageShape {
+    /// Replace only native scalars that can encode an edit. Reproject them with the
+    /// retained modality rows so a change to one scalar cannot silently change another class.
+    fn edited(&self, usage: &IrDuplexUsage) -> Result<UsageMetadata, Unrepresentable> {
+        let mut native = self.native;
+        if usage == &self.original {
+            return Ok(native);
+        }
+        let input_changed = usage.text_in != self.original.text_in;
+        let output_changed = usage.text_out != self.original.text_out;
+        let cached_changed = usage.cached != self.original.cached;
+        let input = [usage.audio_in, usage.image_in, usage.video_in]
+            .into_iter()
+            .try_fold(usage.text_in, u64::checked_add)
+            .ok_or(Unrepresentable)?;
+        let new_prompt = input_changed && self.editable_input;
+        if input_changed || cached_changed {
+            let limit = if new_prompt { input } else { self.prompt_limit };
+            if usage
+                .cached
+                .max(self.cache_detail_count.ok_or(Unrepresentable)?)
+                > limit
             {
                 return Err(Unrepresentable);
             }
-            Ok(Value::Raw(b"{"))
         }
+        if cached_changed {
+            if !self.editable_cached {
+                return Err(Unrepresentable);
+            }
+            native.cached_count = Some(usage.cached);
+        }
+        if new_prompt && native.prompt_count.is_some() {
+            native.prompt_count = Some(input);
+        }
+        if input_changed && !new_prompt && !cached_changed {
+            return Err(Unrepresentable);
+        }
+        if output_changed {
+            if !self.editable_output {
+                return Err(Unrepresentable);
+            }
+            if native.response_count.is_some() {
+                native.response_count = Some(usage.text_out);
+            }
+        }
+        if native.total_count.is_some() && (input_changed || output_changed) {
+            native.total_count = Some(report_total(usage).ok_or(Unrepresentable)?);
+        }
+        if native.classes() != *usage {
+            return Err(Unrepresentable);
+        }
+        Ok(native)
+    }
+}
+
+fn usage_value<'f>(usage: &IrDuplexUsage, field: Fact<'f>) -> Result<Value<'f>, Unrepresentable> {
+    match field {
+        Fact::UsageObject(shape) => shape.edited(usage).map(|_| Value::Raw(b"{")),
         Fact::UsageCount(shape, field, raw) => {
-            let original = &shape.original;
-            let (before, after) = match field {
-                UsageCount::Prompt => (Some(original.text_in), Some(usage.text_in)),
-                UsageCount::Response => (Some(original.text_out), Some(usage.text_out)),
-                UsageCount::Cached => (Some(original.cached), Some(usage.cached)),
-                UsageCount::Total => (report_total(original), report_total(usage)),
+            let edited = shape.edited(usage)?;
+            let count = |native: &UsageMetadata| match field {
+                UsageCount::Prompt => native.prompt_count,
+                UsageCount::Response => native.response_count,
+                UsageCount::Cached => native.cached_count,
+                UsageCount::Total => native.total_count,
             };
-            if before == after {
+            let after = count(&edited);
+            if count(&shape.native) == after {
                 Ok(Value::Raw(raw))
             } else {
-                let count =
+                let n =
                     i32::try_from(after.ok_or(Unrepresentable)?).map_err(|_| Unrepresentable)?;
-                Ok(Value::Count(count))
+                Ok(Value::Count(n))
             }
         }
         Fact::UsageSource(raw) => Ok(Value::Raw(raw)),

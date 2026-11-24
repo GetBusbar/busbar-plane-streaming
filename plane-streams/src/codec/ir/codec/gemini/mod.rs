@@ -4,6 +4,9 @@
 //! The second dialect, Google **Gemini Live** (`BidiGenerateContent`): what a session meters off each frame.
 
 mod projection;
+pub(crate) mod usage;
+
+use usage::{Split, UsageMetadata};
 
 use super::peek::{base64_len_any_alphabet, Head, Lite};
 use super::{usage_floor, usage_object, DuplexReader, Metered, Unreadable};
@@ -43,20 +46,6 @@ pub fn audio_format_from_mime(mime: &str) -> Option<AudioFormat> {
     }
 }
 
-/// The modality split of a Gemini `*TokensDetails` array (`[{modality, tokenCount}]`): its AUDIO,
-/// IMAGE and VIDEO entries, and the sum of every entry. BILLED COUNTS, read through
-/// [`billed_count`]: an absent array, modality or count is zero, a present but unreadable count is
-/// an `Err` the caller turns into a refusal.
-#[derive(Default)]
-struct Split {
-    audio: u64,
-    image: u64,
-    video: u64,
-    all: u64,
-}
-
-/// The `*TokensDetails` entries of a usage report, each its `modality` and `tokenCount` (in
-/// either spelling), read as a usage report's canonical form names them.
 fn modality_split<'l, 'a>(um: &'l Lite<'a>, names: &[&str]) -> Result<Split, Unreadable<'l, 'a>> {
     let Some(details) = proto_value(um, names)? else {
         return Ok(Split::default());
@@ -67,44 +56,38 @@ fn modality_split<'l, 'a>(um: &'l Lite<'a>, names: &[&str]) -> Result<Split, Unr
     let mut split = Split::default();
     for d in details.iter() {
         usage_object(d, "token detail")?;
-        let n = billed_count(d, "tokenCount", "token_count")?;
-        split.all = split.all.saturating_add(n);
+        let n = reported_count(d, "tokenCount", "token_count")?.unwrap_or_default();
         let modality = match proto_value(d, &["modality"])? {
             Some(Lite::Str(m)) => m.as_ref(),
             _ => "",
         };
-        let class = if modality.eq_ignore_ascii_case("AUDIO") {
-            &mut split.audio
-        } else if modality.eq_ignore_ascii_case("IMAGE") {
-            &mut split.image
-        } else if modality.eq_ignore_ascii_case("VIDEO") {
-            &mut split.video
-        } else {
-            continue;
-        };
-        *class = class.saturating_add(n);
+        split.record(modality, n);
     }
     Ok(split)
 }
 
-/// Read a count in either ProtoJSON spelling. Absent and null counts are zero.
-fn billed_count<'l, 'a>(
+/// Preserve scalar presence so an explicitly reported zero still establishes a direction.
+fn reported_count<'l, 'a>(
     object: &'l Lite<'a>,
     camel: &'static str,
     snake: &str,
-) -> Result<u64, Unreadable<'l, 'a>> {
-    match proto_value(object, &[camel, snake])? {
-        None => Ok(0),
-        Some(value) => crate::codec::ir::usage::read_gemini_count(value)
-            .ok_or(Unreadable::NotCount(camel, value)),
-    }
+) -> Result<Option<u64>, Unreadable<'l, 'a>> {
+    proto_value(object, &[camel, snake])?
+        .map(|value| {
+            crate::codec::ir::usage::read_gemini_count(value)
+                .ok_or(Unreadable::NotCount(camel, value))
+        })
+        .transpose()
 }
 
-/// Extract the split token classes from a Gemini `usageMetadata` object (audio vs text are attributed separately).
 fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l, 'a>> {
     usage_object(um, wire::USAGE_METADATA)?;
-    let count = |camel, snake| billed_count(um, camel, snake);
+    let count = |camel, snake| reported_count(um, camel, snake);
     let prompt = modality_split(um, &["promptTokensDetails", "prompt_tokens_details"])?;
+    // Cached rows refine attribution. An unreadable optional breakdown leaves the
+    // independently reported prompt and cached scalars usable.
+    let cache =
+        modality_split(um, &["cacheTokensDetails", "cache_tokens_details"]).unwrap_or_default();
     let tool = modality_split(
         um,
         &[
@@ -113,31 +96,20 @@ fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unread
         ],
     )?;
     let response = modality_split(um, &["responseTokensDetails", "response_tokens_details"])?;
-    let audio_in = prompt.audio.saturating_add(tool.audio);
-    let image_in = prompt.image.saturating_add(tool.image);
-    let video_in = prompt.video.saturating_add(tool.video);
-    let input = count("promptTokenCount", "prompt_token_count")?
-        .max(prompt.all)
-        .saturating_add(
-            count("toolUsePromptTokenCount", "tool_use_prompt_token_count")?.max(tool.all),
-        );
-    let output = count("responseTokenCount", "response_token_count")?
-        .max(response.all)
-        .saturating_add(count("thoughtsTokenCount", "thoughts_token_count")?);
-    let input = input.max(count("totalTokenCount", "total_token_count")?.saturating_sub(output));
-    Ok(IrDuplexUsage {
-        audio_in,
-        text_in: input
-            .saturating_sub(audio_in)
-            .saturating_sub(image_in)
-            .saturating_sub(video_in),
-        audio_out: response.audio,
-        text_out: output.saturating_sub(response.audio),
-        image_in,
-        video_in,
-        cached: count("cachedContentTokenCount", "cached_content_token_count")?,
-        floor: false,
-    })
+    Ok(UsageMetadata {
+        prompt_count: count("promptTokenCount", "prompt_token_count")?,
+        response_count: count("responseTokenCount", "response_token_count")?,
+        cached_count: count("cachedContentTokenCount", "cached_content_token_count")?,
+        total_count: count("totalTokenCount", "total_token_count")?,
+        prompt,
+        cache,
+        tool,
+        tool_count: count("toolUsePromptTokenCount", "tool_use_prompt_token_count")?
+            .unwrap_or_default(),
+        response,
+        thoughts: count("thoughtsTokenCount", "thoughts_token_count")?.unwrap_or_default(),
+    }
+    .classes())
 }
 
 /// Usage metadata is independent of the message kind. A malformed tool list with no
