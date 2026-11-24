@@ -710,3 +710,94 @@ fn a_frame_with_invalid_utf8_inside_a_string_is_not_json_and_is_not_billed_a_flo
     frame.extend_from_slice(br#""}"#);
     assert!(GeminiLiveCodec.meter_down(&frame).is_empty());
 }
+
+/// Unrepresentable VAD knobs retain admission and OpenAI policy; Gemini keeps its supported fields.
+#[test]
+fn gemini_vad_fallback_preserves_admission_and_supported_settings() {
+    for vad in [
+        json!({"type":"server_vad"}),
+        json!({"type":"server_vad","threshold":0.8,"create_response":false,
+            "prefix_padding_ms":120,"silence_duration_ms":700,"interrupt_response":false}),
+        json!({"type":"semantic_vad","eagerness":"high"}),
+        Value::Null,
+    ] {
+        let cfg: SessionConfig = serde_json::from_value(json!({"turn_detection":vad})).unwrap();
+        assert!(cfg.validate_gemini().is_ok());
+        let setup = setup_from_session_config(&cfg);
+        let detection = &setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
+        assert_eq!(detection["disabled"], vad.is_null());
+        let ga = cfg.ga_session();
+        let openai = &ga["audio"]["input"]["turn_detection"];
+        if vad["create_response"] == false {
+            assert_eq!(openai["create_response"], false);
+            assert_eq!(openai["threshold"], json!(0.8_f32));
+            assert_eq!(detection["prefixPaddingMs"], 120);
+            assert_eq!(detection["silenceDurationMs"], 700);
+            assert_eq!(
+                setup["setup"]["realtimeInputConfig"]["activityHandling"],
+                "NO_INTERRUPTION"
+            );
+        }
+        if vad["type"] == "semantic_vad" {
+            assert_eq!(openai["eagerness"], "high");
+        }
+    }
+    let absent = SessionConfig::default();
+    assert!(setup_from_session_config(&absent)["setup"]
+        .get("realtimeInputConfig")
+        .is_none());
+}
+
+#[test]
+fn gemini_admission_warns_once_for_unsupported_vad_knobs() {
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = std::sync::Arc::clone(&output);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || Log(std::sync::Arc::clone(&writer)))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        for vad in [Value::Null, json!({"type":"server_vad"})] {
+            let cfg: SessionConfig = serde_json::from_value(json!({"turn_detection":vad})).unwrap();
+            assert!(cfg.validate_gemini().is_ok());
+        }
+        assert!(SessionConfig::default().validate_gemini().is_ok());
+        assert!(
+            output.lock().unwrap().is_empty(),
+            "default and disabled policies are quiet"
+        );
+        for vad in [
+            json!({"type":"server_vad","threshold":0.8,"create_response":false}),
+            json!({"type":"semantic_vad","eagerness":"high"}),
+            json!({"type":"semantic_vad"}),
+        ] {
+            let cfg: SessionConfig = serde_json::from_value(json!({"turn_detection":vad,
+                "instructions":"private-instructions"}))
+            .unwrap();
+            assert!(cfg.validate_gemini().is_ok());
+        }
+    });
+    let lines = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    assert_eq!(
+        lines.lines().count(),
+        3,
+        "one warning per affected admission: {lines}"
+    );
+    for knob in ["threshold", "create_response", "semantic_vad", "eagerness"] {
+        assert!(lines.contains(knob), "{lines}");
+    }
+    assert!(!lines.contains("private-instructions"), "{lines}");
+    assert!(lines.len() < 1024, "{lines}");
+}

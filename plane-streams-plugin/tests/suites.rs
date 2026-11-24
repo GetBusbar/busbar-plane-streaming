@@ -384,7 +384,7 @@ fn a_sideband_inherits_its_accepted_calls_route_and_policy() {
         .expect("opened plane");
     let mut offer = case(Door::Sdp, "/v1/realtime/calls", &[], 201);
     offer.req.ticket_record =
-        br#"{"model":"ticket-route","instructions":"Keep the accepted policy"}"#;
+        br#"{"model":"ticket-route","instructions":"Keep the accepted policy","voice":"cedar"}"#;
     let mut call = port
         .request(&offer.req, b"browser offer", &mut |_| {})
         .expect("owned offer");
@@ -442,6 +442,20 @@ fn a_sideband_inherits_its_accepted_calls_route_and_policy() {
         }
     })
     .expect("accepted call");
+    let observed = [
+        9_u64.to_le_bytes().as_slice(),
+        br#"{"type":"session.created","session":{"audio":{"input":{"format":{"type":"audio/pcmu"}}}}}"#,
+    ]
+    .concat();
+    port.piece(
+        &mut call,
+        p::FROM_UPSTREAM,
+        0,
+        p::P_TEXT,
+        &observed,
+        &mut |_| {},
+    )
+    .expect("primary negotiates before attachment");
     let id = location.rsplit('/').next().expect("call id");
     let path = format!("/v1/realtime/sideband/{id}");
     let sideband = case(Door::Sideband, &path, &[], 101);
@@ -461,6 +475,49 @@ fn a_sideband_inherits_its_accepted_calls_route_and_policy() {
     );
     port.upstream(&mut attached, &target, &mut |_| {})
         .expect("original target");
+    // Three seconds of G.711, then one second of PCM after the primary changes format.
+    for (format, encoded_bytes) in [(None, 32_000), (Some("pcm16"), 64_000)] {
+        if format.is_some() {
+            let event = serde_json::to_vec(&serde_json::json!({
+                "type": "session.updated", "session": {"audio": {"input": {"format": {"type": "audio/pcm", "rate": 24000}}}}
+            }))
+            .unwrap();
+            let observed = [9_u64.to_le_bytes().as_slice(), &event].concat();
+            port.piece(
+                &mut call,
+                p::FROM_UPSTREAM,
+                0,
+                p::P_TEXT,
+                &observed,
+                &mut |_| {},
+            )
+            .expect("primary negotiates after attachment");
+        }
+        let audio = serde_json::to_vec(&serde_json::json!({
+            "type": "input_audio_buffer.append", "audio": "A".repeat(encoded_bytes)
+        }))
+        .unwrap();
+        let mut seconds = Vec::new();
+        port.piece(
+            &mut attached,
+            p::FROM_CLIENT,
+            0,
+            p::P_TEXT,
+            &audio,
+            &mut |out| {
+                if let PlaneOut::Usage {
+                    class: "audio_seconds_in",
+                    amount,
+                    ..
+                } = out
+                {
+                    seconds.push(amount);
+                }
+            },
+        )
+        .expect("meter sideband audio in the accepted primary format");
+        assert_eq!(seconds, [if format.is_none() { 3 } else { 4 }]);
+    }
     let mut updates = Vec::new();
     port.piece(
         &mut attached,
@@ -475,5 +532,23 @@ fn a_sideband_inherits_its_accepted_calls_route_and_policy() {
         },
     )
     .expect("session update");
-    assert!(String::from_utf8_lossy(&updates).contains("Keep the accepted policy"));
+    assert!(
+        updates.is_empty(),
+        "the sideband consumes session configuration locally"
+    );
+    port.piece(
+        &mut attached,
+        p::FROM_CLIENT,
+        0,
+        p::P_TEXT,
+        br#"{"type":"response.create","response":{}}"#,
+        &mut |out| {
+            if let PlaneOut::UpMsg { bytes, .. } = out {
+                updates.extend_from_slice(bytes);
+            }
+        },
+    )
+    .expect("response request");
+    let response: serde_json::Value = serde_json::from_slice(&updates).expect("response request");
+    assert_eq!(response["response"]["audio"]["output"]["voice"], "cedar");
 }
