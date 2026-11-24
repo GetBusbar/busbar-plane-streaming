@@ -229,6 +229,10 @@ where
         for fact in self.metered.drain(..) {
             match fact {
                 Metered::Usage(usage) => report = Some(usage),
+                Metered::ToolEstimate(estimate) => {
+                    // A tool-only event has no report to attribute to a preceding turn.
+                    self.report.get_or_insert(estimate);
+                }
                 Metered::TurnEnd => ends_turn = true,
                 Metered::ToolOpens(count) => self.turn.open_tool_calls(count),
             }

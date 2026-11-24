@@ -96,7 +96,7 @@ fn realtime_input_audio_counts_the_dedicated_blob_or_first_legacy_chunk() {
     assert_eq!(
         up(&json!({ "realtimeInput": { "mediaChunks": [
             { "mimeType": "audio/pcm;rate=16000", "data": b64(payload) },
-            { "mimeType": "audio/pcm;rate=24000", "data": b64(b"b") },
+            { "mimeType": "audio/pcm;rate=48000", "data": b64(b"b") },
             { "mimeType": "image/png", "data": b64(b"c") }
         ] } })),
         vec![(Some(AudioFormat::Pcm16At16k), payload.len())]
@@ -793,12 +793,12 @@ fn usage_and_tool_counts_survive_each_others_errors() {
         matches!(down(&json!({"usageMetadata":bad_usage,"toolCall":good_tools})).as_slice(),
         [Metered::ToolOpens(2), Metered::Usage(u)] if u.floor)
     );
-    for frame in [
-        json!({"toolCall":bad_tools}),
-        json!({"toolCall":bad_tools,"usageMetadata":bad_usage}),
-    ] {
-        assert!(matches!(down(&frame).as_slice(), [Metered::Usage(u)] if u.floor));
-    }
+    assert!(
+        matches!(down(&json!({"toolCall":bad_tools})).as_slice(), [Metered::ToolEstimate(u)] if u.floor)
+    );
+    assert!(
+        matches!(down(&json!({"toolCall":bad_tools,"usageMetadata":bad_usage})).as_slice(), [Metered::Usage(u)] if u.floor)
+    );
 }
 
 fn large_parts() -> String {
