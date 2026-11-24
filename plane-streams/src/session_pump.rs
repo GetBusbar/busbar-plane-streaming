@@ -412,7 +412,7 @@ where
     pub fn on_server_frame(&mut self, frame: WireEvent, sink: &mut dyn TurnSink) -> Outbound {
         let mut out = Outbound::default();
         self.server_frame(
-            Head::read_naming(&frame.0, C::METERED_MEMBERS).as_ref(),
+            C::provider_head(&frame.0, &bumpalo::Bump::new()).as_ref(),
             &frame.0,
             sink,
         );
