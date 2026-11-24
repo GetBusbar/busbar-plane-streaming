@@ -398,12 +398,12 @@ fn a_stream_head_states_its_kind_by_the_core_written_record_alone() {
         kind(p::SK_CHANNEL, "oai-events")(r)?;
         r.put_pair(gt::PAIR, "kind", b"media")
     });
-    assert_eq!(stream_kind(&channel), Some((5, p::SK_CHANNEL)));
+    assert_eq!(stream_kind(&channel), Some((5, p::SK_CHANNEL, 1)));
     let media = head(2, &|r| {
         kind(p::SK_MEDIA, "audio")(r)?;
         r.put_pair(gt::PAIR, "label", b"oai-events")
     });
-    assert_eq!(stream_kind(&media), Some((2, p::SK_MEDIA)));
+    assert_eq!(stream_kind(&media), Some((2, p::SK_MEDIA, 1)));
     let pairs_first = head(3, &|r| {
         r.put_pair(gt::PAIR, "label", b"oai-events")?;
         kind(p::SK_CHANNEL, "oai-events")(r)
