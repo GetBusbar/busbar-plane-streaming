@@ -137,6 +137,11 @@ pub trait DuplexReader {
     /// a frame that names one is one [`Self::meter_head`] may meter.
     const METERED_MEMBERS: &'static [&'static str] = &[];
 
+    /// Read the provider frame's header, including any dialect-specific control classification.
+    fn provider_head<'a>(frame: &'a [u8], arena: &'a bumpalo::Bump) -> Option<Head<'a>> {
+        Head::read_naming_in(frame, Self::METERED_MEMBERS, arena)
+    }
+
     /// Whether a usage report closes its turn (OpenAI's `response.done` reports one response,
     /// once). `false`: a report states the open turn's usage so far, and the turn closes on the
     /// far end's [`Metered::TurnEnd`], billing the turn's last report.
@@ -167,11 +172,8 @@ pub(crate) trait MeterDown {
 impl<R: DuplexReader + ?Sized> MeterDown for R {
     fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
         let mut out = Vec::new();
-        self.meter_head(
-            Head::read_naming(frame, Self::METERED_MEMBERS).as_ref(),
-            frame,
-            &mut out,
-        );
+        let arena = bumpalo::Bump::new();
+        self.meter_head(Self::provider_head(frame, &arena).as_ref(), frame, &mut out);
         out
     }
 }
@@ -180,8 +182,90 @@ impl<R: DuplexReader + ?Sized> MeterDown for R {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OpenAiRealtimeCodec;
 
+fn projected_openai_head(frame: &[u8]) -> Option<Head<'static>> {
+    // Only these provider event kinds can change state or emit carrier output.
+    // Bound escape decoding by the longest recognized spelling.
+    const KINDS: &[&str] = &[
+        openai_wire::RATE_LIMITS_UPDATED,
+        openai_wire::RESPONSE_DONE,
+        openai_wire::OUTPUT_ITEM_ADDED,
+        "input_audio_buffer.speech_started",
+        "response.output_audio.delta",
+        "response.audio.delta",
+        "response.output_audio.done",
+        "response.audio.done",
+        "response.output_item.done",
+        "session.created",
+        "session.updated",
+        "error",
+    ];
+    let raw = last_member(frame, "type")??;
+    let longest = KINDS.iter().map(|kind| kind.len()).max()?;
+    if raw.len() > longest * 6 + 2 {
+        return None;
+    }
+    let decoded = crate::spans::text_of(raw)?;
+    let ty = KINDS
+        .iter()
+        .copied()
+        .find(|kind| *kind == decoded.as_ref())?;
+    if ty == openai_wire::RATE_LIMITS_UPDATED {
+        // Drop protected organization data even when its contents exceed normal limits.
+        let (_, close) = crate::spans::scan(frame, 0, |_| {})?;
+        if crate::spans::past_ws(frame, close + 1) != frame.len() {
+            return None;
+        }
+    } else if !valid_provider_document(frame) {
+        return None;
+    }
+    Some(Head {
+        ty: Some(ty),
+        named: false,
+    })
+}
+
+fn valid_provider_document(frame: &[u8]) -> bool {
+    if busbar_contract::json::exceeds_max_depth(frame, busbar_contract::json::MAX_JSON_DEPTH) {
+        crate::spans::valid_deep_document(frame)
+    } else {
+        crate::spans::valid_document(frame)
+    }
+}
+
+/// Select the same last native member as Lite without decoding unrelated response output.
+fn last_member<'a>(object: &'a [u8], name: &str) -> Option<Option<&'a [u8]>> {
+    let mut selected = None;
+    crate::spans::scan(object, 0, |member| {
+        if member.raw_key.len() <= 2 + name.len() * 6
+            && crate::spans::text_of(member.raw_key).as_deref() == Some(name)
+        {
+            selected = Some(&object[member.value_start..member.value_end]);
+        }
+    })?;
+    Some(selected)
+}
+
+fn projected_usage(frame: &[u8]) -> Option<IrDuplexUsage> {
+    if !valid_provider_document(frame) {
+        return None;
+    }
+    let response = last_member(frame, "response")??;
+    match last_member(response, "usage")? {
+        None | Some(b"null") => Some(IrDuplexUsage::default()),
+        Some(raw) => {
+            let arena = bumpalo::Bump::new();
+            extract_usage(&Lite::read_in(raw, &arena)?).ok()
+        }
+    }
+}
+
 impl DuplexReader for OpenAiRealtimeCodec {
     const KNOWN_APPEND: bool = true;
+
+    fn provider_head<'a>(frame: &'a [u8], arena: &'a bumpalo::Bump) -> Option<Head<'a>> {
+        Head::read_naming_in(frame, Self::METERED_MEMBERS, arena)
+            .or_else(|| projected_openai_head(frame))
+    }
 
     /// A `response.done` (its usage) and a `response.output_item.added` that adds a function call are the billable events.
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
@@ -197,10 +281,12 @@ impl DuplexReader for OpenAiRealtimeCodec {
         let arena = bumpalo::Bump::new();
         let Some(v) = Lite::read_in(frame, &arena) else {
             if head.is_some_and(|h| h.ty == Some(openai_wire::RESPONSE_DONE)) {
-                out.push(Metered::Usage(usage_floor(
-                    frame.len(),
-                    "the response exceeds the bounded JSON reader",
-                )));
+                let usage =
+                    projected_usage(frame).unwrap_or_else(|| {
+                        usage_floor(frame.len(),
+                    "the completion usage exceeds the bounded JSON reader or cannot be read")
+                    });
+                out.push(Metered::Usage(usage));
             }
             return;
         };

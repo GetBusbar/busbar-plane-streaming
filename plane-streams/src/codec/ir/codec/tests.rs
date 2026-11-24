@@ -347,10 +347,50 @@ fn audit_openai_audio_paths_and_duplicates() {
 }
 
 #[test]
-fn audit_openai_owned_meter_parse_enforces_node_budget() {
+fn openai_usage_projection_preserves_the_report_beyond_the_whole_frame_budget() {
     let frame = serde_json::to_vec(&serde_json::json!({"type":"response.done","response":{"usage":{"input_tokens":1},"output":vec![0; super::peek::MAX_LITE_NODES]}})).unwrap();
     let events = OpenAiRealtimeCodec.meter_down(&frame);
-    assert!(matches!(events.as_slice(), [Metered::Usage(usage)] if usage.floor));
+    assert!(
+        matches!(events.as_slice(), [Metered::Usage(usage)] if !usage.floor && usage.text_in == 1)
+    );
+}
+
+#[test]
+fn completion_projection_matches_escaped_native_field_names() {
+    let frame = br#"{"metadata":{"type":"other"},"t\u0079pe":"response.done"}"#;
+    assert_eq!(
+        super::projected_openai_head(frame).unwrap().ty,
+        Some("response.done")
+    );
+    assert!(super::projected_openai_head(br#"{"type":"vendor.extension"}"#).is_none());
+    assert!(super::projected_openai_head(br#"{"type":"response.done"} trailing"#).is_none());
+}
+
+#[test]
+fn deep_json_validator_accepts_mixed_containers_and_checks_closers() {
+    for valid in [
+        r#"{"a":[{},[],"x",false,3e2,null]}"#,
+        r#"["é",{"y":"\u0041"}]"#,
+    ] {
+        assert!(crate::spans::valid_deep_document(valid.as_bytes()));
+    }
+    for invalid in [
+        r#"{"a":[1,]}"#,
+        r#"{"a":[2}}"#,
+        r#"{"a":,"b":3}"#,
+        r#"[{"a":1},]"#,
+        r#"["\uD800"]"#,
+        r#"{"a":1} x"#,
+    ] {
+        assert!(!crate::spans::valid_deep_document(invalid.as_bytes()));
+    }
+    let depth = busbar_contract::json::MAX_JSON_DEPTH + 1;
+    let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+    let frame = format!(r#"{{"type":"response.done","extension":{nested}}}"#);
+    assert_eq!(
+        super::projected_openai_head(frame.as_bytes()).unwrap().ty,
+        Some("response.done")
+    );
 }
 
 #[test]
