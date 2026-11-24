@@ -23,20 +23,20 @@ Cross-references: [Circuit breaker](https://github.com/GetBusbar/busbar/blob/mai
 
 | Connection | Media or control path |
 | --- | --- |
-| Browser WebRTC media | The browser connects to Busbar. Busbar places a separate call to the provider and bridges media between the two calls. |
-| Browser call sideband | The application connects to Busbar’s sideband socket to exchange control messages for the existing provider call. |
+| Browser WebRTC media | On a host with a media carrier, the browser connects to Busbar. Busbar places a separate call to the provider and bridges media between the two calls. |
+| Browser call sideband | The application connects to Busbar’s sideband socket to exchange control messages for an existing brokered call. |
 | Native WebSocket session | The caller connects to Busbar. Busbar opens a WebSocket to the provider and relays messages, including audio, in both directions. |
 
-Each door below describes its session settings, metering and reconnection behavior.
+The core revision in `.busbar-ref` starts without a browser media carrier. See
+[SDP media and host support](#sdp-media-and-host-support) for the requirements for browser calls.
 
 ### Output gates and media
 
 The SDP call path does not yet support output screening. A call marked by core as
 requiring an output gate is refused before either media peer is opened, with policy
-reason `streams.output_gate_sdp_unsupported`. Calls without an output gate retain
-their existing media path. The plane does not advertise output projection support
-until session screening is complete, so core also refuses output-gate attachment
-at load rather than silently serving unscreened output.
+reason `streams.output_gate_sdp_unsupported`. On a host with a media carrier, calls without an
+output gate can use the media path. The plane does not advertise output projection support
+until session screening is complete, so core also refuses output-gate attachment at load.
 
 Session output screening must cover complete response items: text items, transcript
 items and whole tool calls. Audio plays before its transcript is available; it cannot
@@ -61,11 +61,14 @@ It dials the member of `streams.models` the session names. The OpenAI Realtime a
 need a provider whose `protocol` is `openai_realtime`; the Gemini door needs `gemini_live`. A member
 whose provider speaks the other realtime dialect is refused at the door before any dial.
 
-### A deployment with no `public_url` fronts nothing
+### Public origin
 
-The plane publishes its doors against the deployment's top-level `public_url`. With none (or an
-invalid one) the plane is not given a base to claim and mounts nothing. `streams:` content with no
-`public_url` is a posture nothing can reach.
+Set the deployment's top-level `public_url` to supply its public origin. Core accepts a bare HTTP(S)
+origin (`scheme://host[:port]`, with an optional trailing slash). Public hosts require HTTPS. HTTP
+is allowed for loopback or private hosts. Paths, queries, fragments and blocked metadata hosts are
+rejected. Core checks any configured value at boot, on configuration apply and under `--validate`.
+Core passes the origin to the plane when configured. An invalid value causes core to reject the
+entire configuration candidate.
 
 ---
 
@@ -77,7 +80,7 @@ invalid one) the plane is not given a base to claim and mounts nothing. `streams
 |---|---|---|---|
 | `models` | map | none | The plane's own members: each entry is one model (`provider`, optional `model` wire name, or an inline connection, in core's member grammar), served on this plane only. `session.model` must name one of them: a model declared only in another plane's block is refused at load, naming `streams.models`. |
 | `session` | object | the locked session defaults below | The session every live session opens with. It is the plane's flat session configuration with these keys only: `model`, `modalities`, `instructions`, `voice`, `input_audio_format`, `output_audio_format`, `turn_detection`, `tools`, `tool_choice`, `max_output_tokens`. The plane translates them into each provider's wire format. |
-| `session_max_secs` | integer (seconds) | 3600 (the plane ceiling) | Accepted range 1–3600 s. The listener enforces the plane's advertised 3600 s WebSocket limit (`D_SESSION_CEILING_S`). A shorter configured duration requests a host timer after provider acceptance. Pending socket I/O can delay that timer. |
+| `session_max_secs` | integer (seconds) | unset | Accepted range 1–3600 s. A configured duration requests a timer after provider acceptance. See [session deadlines](#session-deadlines) for how the host delivers it. |
 | `context_window_tokens` | integer | `32768` | Basis for the provider's history management threshold after reserving output tokens. |
 | `max_output_tokens` | integer | `4096` | Per-response output ceiling. Must be **below** `context_window_tokens`; `0` is refused. |
 
@@ -155,15 +158,35 @@ member names the realtime provider entry.
 How the key is presented upstream is that binding's, not the plane's: OpenAI Realtime takes a
 bearer, and a Gemini Live provider's binding names the `x-goog-api-key` header.
 
-The browser's WebRTC media listener is core route configuration (`routes.<id>.media`, the `ip:port`
-the browser's media arrives on), not part of `streams:`; with none configured the SDP door refuses
-every offer. A settings bag from an earlier release that carried `streams.media.listen` is converted
-once at load.
+Like every plane section, `streams:` accepts the reserved core-owned keys `hooks`, `rate_card` and
+`fees`. See [Reserved names](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#reserved-names).
 
-Like every plane section, `streams:` accepts the reserved core-owned keys (`hooks`, `rate_card`,
-`fees`): see [Reserved names](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#reserved-names). Its billable classes are
-`audio_tokens_in`, `audio_tokens_out`, `text_tokens_in`, `text_tokens_out`, `audio_seconds_in`,
-`tool_calls`, `image_tokens_in`, `video_tokens_in` and a per-session count (`session`).
+Its billable classes are `audio_tokens_in`, `audio_tokens_out`, `text_tokens_in`, `text_tokens_out`,
+`audio_seconds_in`, `tool_calls`, `image_tokens_in`, `video_tokens_in` and a per-session count
+(`session`).
+
+### SDP media and host support
+
+The SDP route needs a host media carrier to accept the browser's offer and bridge the call. The
+production bootstrap in the core revision pinned by `.busbar-ref` starts without that carrier, so
+the HTTP route can be present while SDP offers fail at media setup. The pinned route grammar
+rejects `streams.routes.<id>.media`.
+
+When converting legacy `streams.media.listen`, the plane removes the setting from its canonical
+settings and emits a `CORE_CFG(ROUTE_MEDIA)` migration record. The pinned migration reports that
+it has no key for the record and leaves the listener out of the settled configuration. Browser SDP
+and its sideband require a host that supplies the media carrier.
+
+### Session deadlines
+
+The listener applies the plane's advertised 3600-second WebSocket ceiling (`D_SESSION_CEILING_S`)
+from the upgrade request, including the dial and handshake. A configured `session_max_secs` also
+requests a timer after provider acceptance. Pending socket I/O can delay delivery of that timer.
+
+The plane includes the same timer request (`WAKE_AT`) in the HTTP response it generates after
+placing an SDP call. The pinned core drops that request on the HTTP response path. A host with
+the same response handling and a media carrier can therefore keep a live call beyond the configured
+duration. Its held-carrier loop has a separate 3600-second limit from the start of that loop.
 
 ---
 
@@ -190,19 +213,30 @@ only, so it opens no stream until the operator grants it `allowed_streams`.
 
 Twilio holds no Busbar key, so a request from Twilio (the Media Streams WebSocket upgrade, or a
 signed webhook) is authenticated by its request signature instead. The telephony door's caller class
-is a **signed sender**: the door is not served until core configuration binds it to the auth
-instances that verify the signature, and once bound core verifies every request before the plane sees
-a byte:
+is a **signed sender**. The door bills a unit and requires both a route binding to signature
+verifiers and a billing group for each verifier. Core leaves the route unmounted if any named
+instance lacks a role with a `group` under `auth.role_bindings.<instance>`.
+
+This example binds an already configured `twilio` verifier that asserts no roles to an existing
+`voice-telephony` group. The wildcard is the binding for callers that assert no roles. If your
+verifier asserts a named role, bind that role to the group. Grant the role access to the stream
+model it serves.
 
 ```yaml
+auth:
+  role_bindings:
+    twilio:
+      "*":
+        group: voice-telephony
+        allowed_streams: [my-realtime-model]
+
 streams:
   routes:
     "5": { auth_instances: [twilio] }   # GET /twilio/{call_id}
 ```
 
-A missing, wrong or re-targeted signature is refused before the request reaches the plane. Which auth
-plugin verifies it, the header it reads and how it is configured, is that plugin's own documentation.
-A session on the telephony door opens a unit and is billed like every other socket door.
+On a mounted route, core verifies each request before it reaches the plane. The verifier's own
+documentation specifies its settings and the signature header it reads.
 
 **A Twilio signature carries no replay protection.** It covers the URL and parameters only. It has no
 timestamp and no one-time value, so the same signed request stays valid for as long as the auth token
@@ -233,7 +267,7 @@ Five doors accept credential holders. The SDP door also accepts the single-use b
 | Route | Method | What it does |
 |---|---|---|
 | `/v1/realtime/client_secrets` | POST | Mints the provider credential and asks core for a single-use browser ticket. The requested lifetime defaults to 600 seconds, is capped at 600 seconds, and can be shortened by either issuer. |
-| `/v1/realtime/calls` | POST | Takes the browser's SDP offer (a key or the ticket core issued) and answers it; Busbar terminates the media and places its own call to the provider. Calls are tracked per caller, and a full table refuses new calls (`429`) rather than evicting live ones. |
+| `/v1/realtime/calls` | POST | With a host media carrier, accepts the browser's SDP offer under a key or a ticket issued by core, terminates the media and places a separate provider call. Calls are tracked per caller. A full table refuses new calls (`429`) and keeps live calls. |
 | `/v1/realtime/sideband/{call_id}` | GET (upgrade) | The browser session's control socket. It attaches only to a call the same caller's offer placed (otherwise `404`), inherits that call's lock and does not bill mirrored provider usage again. |
 | `/v1/realtime` | GET (upgrade) | Plain server-to-server OpenAI Realtime over a socket. |
 | `/v1/realtime/gemini/{call_id}` | GET (upgrade) | Gemini Live: a native full-duplex proxy, client socket on one side, the provider's on the other, Busbar metering and governing in the middle. Gemini has no mint or SDP concept, so it gains one route. |
@@ -245,8 +279,8 @@ Busbar reassembles socket messages through the final fragment before applying se
 
 The 24 bytes leave room for the largest message record header in the default 32 MiB plane output buffer. Rewritten events, additional records and a smaller configured `limits.request_body_max_bytes` can reduce the usable payload size. If a complete answer exceeds the host output limit, the host discards that answer and cancels the session.
 
-**Browser sideband.** Because the browser's media terminates at Busbar, the sideband carries control
-and mirrored events; audio injected directly on the sideband still contributes ingress seconds. A
+**Browser sideband.** On a host that can place the browser call, the sideband carries control and
+mirrored events. Audio injected directly on the sideband still contributes ingress seconds. A
 sideband exposes no new session parameters and cannot rewrite the existing call; ownership is checked
 when attaching. If the call allows input format negotiation, Busbar meters sideband audio as PCM16
 until the primary provider data channel reports a format in `session.created` or `session.updated`.
@@ -288,12 +322,13 @@ What crosses, in each direction:
   sending that chunk to the carrier.
 - A tool call the model makes on a telephony session is filtered, not relayed: the carrier speaks only media, mark and clear.
 
-### Every door runs the governed open
+### Admission and route hooks
 
-Core applies the route's access checks and any hooks attached through `streams.hooks`. Live
-sessions open a metered unit. The client-secret mint checks the caller's member grant before
-dialing the provider and asking core for a ticket. The mint opens no metered unit. Each live
-session retains the configuration it was admitted under across refreshes.
+Core applies access checks to mounted routes. The pinned core leaves WebSocket routes unmounted
+when a route hook is bound through `streams.hooks`. It logs the reason at boot and on apply.
+Live sessions that are admitted open a metered unit and retain their admission configuration across
+refreshes. The client-secret mint checks the caller's member grant before dialing the provider
+and asking core for a ticket. The mint opens no metered unit.
 
 ---
 
@@ -326,8 +361,8 @@ budget prevents admission. A caller with no applicable cap opens an uncapped ses
 live session, core records the priced cumulative usage the plane exposes. Admitted uplink
 audio seconds and opened tool calls contribute while the turn is open. Provider tokens contribute
 when their report settles. The pinned host lets an admitted session finish even if this usage
-exhausts its budget, so its final cost can exceed the remaining balance. `session_max_secs`
-requests a separate deadline as described above. See [group configuration](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#groups).
+exhausts its budget, so its final cost can exceed the remaining balance. See
+[group configuration](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#groups).
 
 Session-end control frames use the caller's dialect, including when the far end speaks another
 dialect. OpenAI Realtime receives an `error` event, Gemini Live receives `goAway`, and Twilio
