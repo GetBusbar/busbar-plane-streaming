@@ -211,8 +211,7 @@ only, so it opens no stream until the operator grants it `allowed_streams`.
 
 ### Twilio request signatures and replay
 
-Twilio holds no Busbar key, so a request from Twilio (the Media Streams WebSocket upgrade, or a
-signed webhook) is authenticated by its request signature instead. The telephony door's caller class
+Twilio authenticates its Media Streams WebSocket upgrade with a request signature. The telephony door's caller class
 is a **signed sender**. The door bills a unit and requires both a route binding to signature
 verifiers and a billing group for each verifier. Core leaves the route unmounted if any named
 instance lacks a role with a `group` under `auth.role_bindings.<instance>`.
@@ -240,21 +239,16 @@ documentation specifies its settings and the signature header it reads.
 
 **A Twilio signature carries no replay protection.** It covers the URL and parameters only. It has no
 timestamp and no one-time value, so the same signed request stays valid for as long as the auth token
-does. Anyone who captures one (the upgrade URL with its header, or a webhook body with its header)
-can send it again, and it verifies again. Busbar does not deduplicate Twilio requests: it does not
-refuse a second request with the same `CallSid` or `MessageSid`. A replayed connection is a new
-session of its own, and it is admitted and billed as one.
+does. The plane admits and bills each accepted connection as a separate session.
 
 What an operator can do about it:
 
-- **Keep requests from being captured.** Serve the Twilio routes over TLS only (`wss://` and
-  `https://` in the TwiML and the console), and never log the signature header or full request URLs
+- **Keep requests from being captured.** Use `wss://` for the Media Streams URL, and never log the signature header or full request URLs
   where others can read them.
 - **Allow-list at the network edge.** Where Twilio publishes the egress ranges for the product you
   use, admit only those sources on the Twilio routes, in your firewall or load balancer.
-- **Deduplicate on the call or message id.** If a replayed call or message would cost you money or
-  cause harm, reject a repeated `CallSid` / `MessageSid` in front of Busbar or in the application
-  Twilio calls. Busbar does not do this for you.
+- **Deduplicate calls where required.** Track the `CallSid` in the application that authorizes
+  streaming for the call.
 - **Rotate the auth token** if you think a signed request was exposed. Every signature made with the
   old token stops verifying.
 
