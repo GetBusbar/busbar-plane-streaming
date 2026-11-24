@@ -125,6 +125,8 @@ pub trait LockedKeys {
     /// Every top-level member a rule governs or a check below reads: a JSON object naming none of
     /// them passes every rule and every check as it came.
     const GOVERNED: &'static [&'static str];
+    /// A configuration member that may appear only in the first client frame.
+    const INITIAL_ONLY_CONFIG: Option<&'static str> = None;
     /// Discriminator required for a native configuration event, if the dialect has one.
     const CONFIGURE_TYPE: Option<&'static str> = None;
     /// The rule for the object that configures the session (`session.update`'s `session`, `setup`),
@@ -481,6 +483,7 @@ fn input_instructs(b: &[u8], at: usize) -> Option<bool> {
 }
 
 impl LockedKeys for GeminiLiveCodec {
+    const INITIAL_ONLY_CONFIG: Option<&'static str> = Some("setup");
     const GOVERNED: &'static [&'static str] = &["setup"];
 
     /// `setup`, locked to `locked`.
