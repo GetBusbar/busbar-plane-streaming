@@ -116,7 +116,7 @@ impl Object<'_> {
             object.out.extend_from_slice(b"[");
             // Callers may supply extensions in any order. Group each part's wire
             // members once and preserve the order supplied within that part.
-            let mut by_part = std::collections::HashMap::<usize, Vec<RawMember<'_>>>::new();
+            let mut by_part = foldhash::HashMap::<usize, Vec<RawMember<'_>>>::default();
             for member in extensions {
                 if let [PathPart::Member("item"), PathPart::Member("content"), PathPart::Index(index)] =
                     member.path
