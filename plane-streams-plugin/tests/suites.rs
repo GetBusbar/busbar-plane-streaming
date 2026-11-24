@@ -437,12 +437,13 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
     const CLIENT_EXCHANGE: u32 = 1;
     const PROVIDER_HTTP_EXCHANGE: u32 = 1;
 
-    for (end_flag, exchange, stream) in [
-        (p::P_TIMER, 0, None),
-        (p::P_TIMER, 0, Some(7u64)),
-        (p::P_RV_FAILED, 0, Some(7u64)),
-        (p::P_ERROR, CLIENT_EXCHANGE, Some(7u64)),
-        (p::P_ERROR, 0, Some(7u64)),
+    for (end_flag, exchange, stream, first_source) in [
+        (p::P_TIMER, 0, None, p::FROM_CLIENT),
+        (p::P_TIMER, 0, Some(7u64), p::FROM_CLIENT),
+        (p::P_TIMER, 0, Some(9u64), p::FROM_UPSTREAM),
+        (p::P_RV_FAILED, 0, Some(7u64), p::FROM_CLIENT),
+        (p::P_ERROR, CLIENT_EXCHANGE, Some(7u64), p::FROM_CLIENT),
+        (p::P_ERROR, 0, Some(7u64), p::FROM_UPSTREAM),
     ] {
         let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
         let plane = harness
@@ -511,21 +512,52 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
         assert!(wakes[0] >= 3_000_000_000);
 
         if let Some(stream) = stream {
-            let frame = [
-                stream.to_le_bytes().as_slice(),
-                br#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#,
-            ]
-            .concat();
-            plane
-                .piece(
-                    &mut session,
-                    p::FROM_CLIENT,
-                    CLIENT_EXCHANGE,
-                    p::P_TEXT | p::P_FIN,
-                    &frame,
-                    &mut |_| {},
-                )
-                .expect("browser data channel");
+            let send = |session: &mut _, source, channel: u64| {
+                let (exchange, destination, body) = if source == p::FROM_CLIENT {
+                    (
+                        CLIENT_EXCHANGE,
+                        0,
+                        br#"{"type":"input_audio_buffer.append","audio":"AAAA"}"#.as_slice(),
+                    )
+                } else {
+                    (
+                        0,
+                        CLIENT_EXCHANGE,
+                        br#"{"type":"response.created","response":{"id":"r"}}"#.as_slice(),
+                    )
+                };
+                let frame = [channel.to_le_bytes().as_slice(), body].concat();
+                let mut forwarded = Vec::new();
+                plane
+                    .piece(
+                        session,
+                        source,
+                        exchange,
+                        p::P_TEXT | p::P_FIN,
+                        &frame,
+                        &mut |out| {
+                            if let PlaneOut::ExMsg {
+                                exchange,
+                                stream,
+                                bytes,
+                                ..
+                            } = out
+                            {
+                                if exchange == destination && bytes == body {
+                                    forwarded.push(stream);
+                                }
+                            }
+                        },
+                    )
+                    .expect("relay data channel");
+                assert_eq!(forwarded, [channel]);
+            };
+            send(&mut session, first_source, stream);
+            if first_source == p::FROM_CLIENT {
+                send(&mut session, p::FROM_UPSTREAM, stream);
+                send(&mut session, p::FROM_CLIENT, stream + 1);
+                send(&mut session, p::FROM_UPSTREAM, stream + 1);
+            }
         }
         let mut controls = Vec::new();
         let mut finishes = 0;
