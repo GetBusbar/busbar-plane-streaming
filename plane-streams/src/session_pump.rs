@@ -3,6 +3,7 @@
 
 //! The session pump: what one live session does with each frame, in both directions, sans I/O.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use std::sync::Arc;
@@ -23,6 +24,8 @@ pub const SESSION_CEILING_REASON: &str = "session_expired";
 
 /// Maximum heap storage retained for parsing the next caller frame, including chunk metadata.
 const MAX_RETAINED_CALLER_ARENA_BYTES: usize = 4 * 1024;
+/// Reuse ordinary updates; release larger governed rewrites after their caller has sent them.
+const MAX_RETAINED_SPLICE_BYTES: usize = 64 * 1024;
 
 /// One frame's plan, each frame kept: the tests' reading of [`SessionPump::client_frame`] and
 /// [`SessionPump::server_frame`].
@@ -227,7 +230,7 @@ where
             match fact {
                 Metered::Usage(usage) => report = Some(usage),
                 Metered::TurnEnd => ends_turn = true,
-                Metered::ToolOpen => self.turn.open_tool_call(),
+                Metered::ToolOpens(count) => self.turn.open_tool_calls(count),
             }
         }
         if ends_turn || (C::REPORT_ENDS_TURN && report.is_some()) {
@@ -251,7 +254,7 @@ where
     /// A FRAME FROM THE CALLER: what the far end is sent for it. `None`: it is not relayed;
     /// `Some(None)`: the frame itself, as it came; `Some(Some(edited))`: its governed splice,
     /// written into the pump's reused buffer.
-    pub fn client_frame(&mut self, frame: &[u8]) -> Option<Option<&[u8]>> {
+    pub fn client_frame(&mut self, frame: &[u8]) -> Option<Option<Cow<'_, [u8]>>> {
         let mut arena = std::mem::take(&mut self.caller_arena);
         let last = self.prepare_client_frame(frame, &arena);
         // Reset releases all but the current chunk. Return that chunk only if it fits,
@@ -260,11 +263,21 @@ where
         if arena.allocated_bytes_including_metadata() <= MAX_RETAINED_CALLER_ARENA_BYTES {
             self.caller_arena = arena;
         }
-        Some(
-            last?
-                .map(|i| &self.spliced[i][..])
-                .filter(|bytes| **bytes != *frame),
-        )
+        let edited = last.flatten().filter(|&i| self.spliced[i] != frame);
+        for (i, buffer) in self.spliced.iter_mut().enumerate() {
+            if Some(i) != edited && buffer.capacity() > MAX_RETAINED_SPLICE_BYTES {
+                *buffer = Vec::new();
+            }
+        }
+        last?;
+        Some(edited.map(|i| {
+            let buffer = &mut self.spliced[i];
+            if buffer.capacity() > MAX_RETAINED_SPLICE_BYTES {
+                Cow::Owned(std::mem::take(buffer))
+            } else {
+                Cow::Borrowed(buffer.as_slice())
+            }
+        }))
     }
 
     /// Admit the frame and return the buffer index of its last splice, if any.
@@ -431,7 +444,7 @@ where
             Some(None) => out.upstream.push(frame),
             Some(Some(edited)) => out
                 .upstream
-                .push(WireEvent(bytes::Bytes::copy_from_slice(edited))),
+                .push(WireEvent(bytes::Bytes::copy_from_slice(&edited))),
         }
         out
     }

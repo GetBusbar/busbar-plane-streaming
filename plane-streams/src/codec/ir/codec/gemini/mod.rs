@@ -149,7 +149,8 @@ fn emit_usage_and_tools(
     out: &mut Vec<Metered>,
 ) {
     match tools {
-        Ok(count) => out.resize(out.len() + count, Metered::ToolOpen),
+        Ok(0) => {}
+        Ok(count) => out.push(Metered::ToolOpens(count as u64)),
         Err(error) if matches!(usage, Ok(None)) => {
             out.push(Metered::Usage(usage_floor(len, error)));
             return;
