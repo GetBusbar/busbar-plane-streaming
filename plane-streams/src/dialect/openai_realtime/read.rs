@@ -3,7 +3,7 @@
 
 //! Borrowed OpenAI event facts; protocol members outside the model retain raw spans.
 
-use crate::codec::ir::codec::peek::Lite;
+use crate::codec::ir::codec::peek::{decimal::Decimal, Lite, Num};
 use crate::ir::event::*;
 use bumpalo::{collections::Vec as ArenaVec, Bump};
 
@@ -319,7 +319,11 @@ fn string<'f>(value: &'f Lite<'f>, name: &str) -> Option<&'f str> {
 }
 
 fn number(value: &Lite<'_>, name: &str) -> Option<u64> {
-    value.only(name).ok()??.as_number()?.0
+    let value = value.only(name).ok()??;
+    match value {
+        Lite::Num(Num::Decimal(raw)) => Decimal::parse(raw)?.as_u64(),
+        _ => value.as_number()?.0,
+    }
 }
 
 fn position<'f>(value: &'f Lite<'f>) -> Position<'f> {

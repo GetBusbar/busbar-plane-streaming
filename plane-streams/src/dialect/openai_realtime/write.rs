@@ -167,6 +167,7 @@ impl std::io::Write for Buffer<'_> {
 fn render<T>(
     event: &Event<'_, T>,
     out: &mut BytesMut,
+    replaced_root: Option<&str>,
     supports_path: impl Fn(&[PathPart<'_>]) -> bool,
     fields: impl FnOnce(&mut Object<'_>) -> Option<()>,
 ) -> Option<()> {
@@ -196,7 +197,7 @@ fn render<T>(
         for member in event
             .unmodeled
             .iter()
-            .filter(|member| member.path.is_empty())
+            .filter(|member| member.path.is_empty() && Some(member.name) != replaced_root)
         {
             object.raw(member)?;
         }
@@ -215,6 +216,7 @@ pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
     render(
         event,
         out,
+        None,
         |_| false,
         |object| {
             match &event.kind {
@@ -262,7 +264,15 @@ pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
         ) => matches!(item.parts.get(*index), Some(Part::Text { .. })),
         _ => false,
     };
-    render(event, out, supports_path, |object| {
+    // A null predecessor is kept raw until the typed field supplies a replacement.
+    let replaced_root = match event.kind {
+        Down::Committed {
+            previous_id: Some(_),
+            ..
+        } => Some("previous_item_id"),
+        _ => None,
+    };
+    render(event, out, replaced_root, supports_path, |object| {
         match &event.kind {
             Down::Error {
                 class,
