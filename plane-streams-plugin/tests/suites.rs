@@ -331,8 +331,8 @@ fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin(
     let target = TargetIn {
         attempt: 0,
         flags: 0,
-        dialect: "openai_realtime",
-        model: "gpt-realtime",
+        protocol: "openai_realtime",
+        member: "gpt-realtime",
         base_path: "",
         upstream: "rt-upstream",
         provider: "rt",
@@ -424,7 +424,7 @@ fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin(
     let mut member = None;
     let mut sideband = port
         .request(&input.req, b"", &mut |out| {
-            if let PlaneOut::Want(p::W_MODEL, value) = out {
+            if let PlaneOut::Want(p::W_MEMBER, value) = out {
                 // The test SDK re-exports the intent but keeps its FactRef type private.
                 member = Some(format!("{value:?}"));
             }
@@ -530,7 +530,7 @@ fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin(
         .request(&gated.req, b"", &mut |_| {})
         .expect("reattach with a gate");
     let unspecified = TargetIn {
-        dialect: "",
+        protocol: "",
         ..target
     };
     let mut declines = 0;
@@ -1191,7 +1191,7 @@ fn gated_voice_declines_incompatible_candidates_without_aborting_the_walk() {
         .unwrap();
         assert!(declined);
         let mut eligible = target;
-        eligible.dialect = "gemini_live";
+        eligible.protocol = "gemini_live";
         let mut dialled = false;
         port.upstream(&mut session, &eligible, &mut |out| {
             if let PlaneOut::UpPath(_) = out {
@@ -1301,8 +1301,8 @@ fn a_socket_deadline_logs_once_when_it_renders_the_caller_frame() {
         let target = TargetIn {
             attempt: 0,
             flags: 0,
-            dialect: "openai_realtime",
-            model: "gpt-realtime",
+            protocol: "openai_realtime",
+            member: "gpt-realtime",
             base_path: "",
             upstream: "voice",
             provider: "rt",
@@ -3172,8 +3172,8 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
     let target = TargetIn {
         attempt: 0,
         flags: 0,
-        dialect: "gemini_live",
-        model: "gemini-live",
+        protocol: "gemini_live",
+        member: "gemini-live",
         base_path: "",
         upstream: "voice",
         provider: "{}",

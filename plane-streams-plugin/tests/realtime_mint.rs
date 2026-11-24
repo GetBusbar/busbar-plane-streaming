@@ -85,8 +85,9 @@ struct Output {
     status: Option<u16>,
 }
 
-/// The carrier numbers 1.6.0 retires (E01 phase 2): HTTP 1, GRPC 2, WEBSOCKET 3. A plane names a
-/// protocol by its T_PROTOCOL word on CARRIER_DEFAULT instead.
+/// The carrier numbers 1.6.0 retires from plugins (E01 phase 2), now core's own `core_carrier` numbers:
+/// HTTP 1, FRAMED_MESSAGES 2, FRAMED_DUPLEX 3. A plane names a protocol by its T_PROTOCOL word on
+/// CARRIER_DEFAULT instead.
 const RETIRED_CARRIERS: [u32; 3] = [1, 2, 3];
 
 impl Output {
@@ -449,7 +450,7 @@ fn assert_upstream_mint(requested_ttl: u64, host_expiry: u64, public_expiry: u64
     port.end(call, &mut |_| {}).expect("end call");
 
     let mut changed = target();
-    changed.model = "different-wire-model";
+    changed.member = "different-wire-model";
     let mut call = port
         .request(&request(Door::Sdp, &output.record), b"v=0", &mut |_| {})
         .expect("sealed record");
@@ -510,7 +511,7 @@ fn direct_sdp_calls_are_bound_to_the_selected_wire_model() {
 
     // An attempt naming another wire model than the selected member's is refused.
     let mut other = target();
-    other.model = "gpt-realtime-other";
+    other.member = "gpt-realtime-other";
     assert!(matches!(
         port.upstream(&mut call, &other, &mut |_| {}),
         Err(PortError::Refused {
