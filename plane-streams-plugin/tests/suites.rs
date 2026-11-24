@@ -2141,6 +2141,8 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
             admission: &[],
         };
         if is_call {
+            // The browser is answered as soon as core's answer to its offer arrives.
+            let mut answered = None;
             plane
                 .piece(
                     &mut session,
@@ -2148,9 +2150,14 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     exchange,
                     p::P_RENDEZVOUS,
                     b"client answer",
-                    &mut |_| {},
+                    &mut |out| {
+                        if let PlaneOut::Respond { status: code } = out {
+                            answered = Some(code);
+                        }
+                    },
                 )
                 .expect("client rendezvous");
+            assert_eq!(answered, Some(201));
         }
         plane
             .upstream(&mut session, &target, &mut |_| {})
@@ -2211,8 +2218,8 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                         }
                     },
                 )
-                .expect("answer the caller");
-            assert_eq!(status, Some(201));
+                .expect("the provider placed the call");
+            assert_eq!(status, None, "the browser was answered already");
         }
         // 375 ms per frame in each door's wire format. Two open-turn frames bill one
         // second, then one more frame crosses the next billing boundary.
@@ -2561,7 +2568,17 @@ fn socket_pieces_to(
             1,
             p::P_RENDEZVOUS,
             b"browser answer",
-            &mut |_| {},
+            // The browser is answered here, before the call is placed: `Location` names busbar's call.
+            &mut |out| {
+                if let PlaneOut::Header("location", value) = out {
+                    let id = std::str::from_utf8(value)
+                        .unwrap()
+                        .rsplit('/')
+                        .next()
+                        .unwrap();
+                    path = door.pattern().replace("{call_id}", id);
+                }
+            },
         )
         .unwrap();
         port.upstream(&mut call, &target, &mut |_| {}).unwrap();
@@ -2599,17 +2616,8 @@ fn socket_pieces_to(
             &mut |_| {},
         )
         .unwrap();
-        port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, b"", &mut |out| {
-            if let PlaneOut::Header("location", value) = out {
-                let id = std::str::from_utf8(value)
-                    .unwrap()
-                    .rsplit('/')
-                    .next()
-                    .unwrap();
-                path = door.pattern().replace("{call_id}", id);
-            }
-        })
-        .unwrap();
+        port.piece(&mut call, p::FROM_UPSTREAM, 1, p::P_END, b"", &mut |_| {})
+            .unwrap();
         brokered = Some(call);
     }
     let headers = [line("x-twilio-signature", "c2lnbmF0dXJl")];
