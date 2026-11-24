@@ -842,7 +842,26 @@ fn static_path<'a>(target: &'a p::Target<'_>) -> Option<&'a str> {
 
 fn provider_path(base: &str, fixed: Option<&str>, default: &str) -> String {
     match fixed {
-        Some(path) => crate::cold::owned(path),
+        Some(path) => {
+            let bytes = path.as_bytes();
+            let mut encoded = String::with_capacity(bytes.len());
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            for (at, &byte) in bytes.iter().enumerate() {
+                let escape = byte == b'%'
+                    && bytes
+                        .get(at + 1..at + 3)
+                        .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit));
+                if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(&byte) || escape
+                {
+                    encoded.push(char::from(byte));
+                } else {
+                    encoded.push('%');
+                    encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+                    encoded.push(char::from(HEX[usize::from(byte & 15)]));
+                }
+            }
+            encoded
+        }
         None => crate::cold::words(format_args!("{}{default}", base.trim_end_matches('/'))),
     }
 }
