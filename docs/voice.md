@@ -77,6 +77,12 @@ server-side voice-activity detection, threshold `0.5`, 300 ms prefix padding, **
 `modalities` is `[audio]` or `[text]` (a realtime session answers in one). Gemini Live has no
 tool-choice policy field: omit `tool_choice` for a Gemini model (an explicit policy is refused rather
 than silently ignored).
+Gemini maps server VAD padding, silence duration, interruption, and explicit `null` (disabled)
+to its activity detection controls. It cannot express a custom numeric `threshold`,
+`create_response: false`, or OpenAI `semantic_vad` mode and its `eagerness`. Sessions using these
+options remain admitted with Gemini automatic activity detection; one operator warning per
+admission names the unsupported settings. Use OpenAI Realtime when those policies are required.
+The default server VAD settings produce no warning.
 
 ```yaml
 public_url: https://gateway.example.com

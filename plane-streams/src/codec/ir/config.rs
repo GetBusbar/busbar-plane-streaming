@@ -176,14 +176,40 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
-    /// Refuse policies Gemini Live cannot express rather than silently dropping the lock.
-    /// Its setup has a tool list but no tool-choice policy field.
+    /// Validate Gemini admission and name VAD policies its setup cannot express.
+    /// Keep established VAD fallback behavior, with one bounded operator warning per admission.
     pub fn validate_gemini(&self) -> Result<(), &'static str> {
         if self.tool_choice.is_some() {
-            Err("streams.session.tool_choice is not supported by Gemini Live; omit it")
-        } else {
-            Ok(())
+            return Err("streams.session.tool_choice is not supported by Gemini Live; omit it");
         }
+        let mut dropped = Vec::new();
+        match &self.turn_detection {
+            Some(Some(IrVad::ServerVad {
+                threshold,
+                create_response,
+                ..
+            })) => {
+                if *threshold != default_threshold() {
+                    dropped.push("threshold");
+                }
+                if !*create_response {
+                    dropped.push("create_response");
+                }
+            }
+            Some(Some(IrVad::SemanticVad { eagerness })) => {
+                // Automatic activity detection does not promise OpenAI semantic turn detection.
+                dropped.push("semantic_vad");
+                if *eagerness != default_eagerness() {
+                    dropped.push("eagerness");
+                }
+            }
+            _ => {}
+        }
+        if !dropped.is_empty() {
+            tracing::warn!(unsupported_vad = ?dropped,
+                "Gemini Live cannot express these locked VAD settings; using automatic activity detection");
+        }
+        Ok(())
     }
 
     /// The locked session in the GA `session` shape, the shape the GA `/v1/realtime` socket reads on session updates.
