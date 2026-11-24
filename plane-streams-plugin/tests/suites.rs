@@ -940,9 +940,9 @@ fn gated_voice_authors_transcription_in_the_initial_setup() {
 }
 
 #[test]
-fn gated_voice_refuses_a_far_end_without_transcription_capability() {
-    use busbar_plugin_abi::fail::refused;
-    use busbar_plugin_test::{PortError, TargetIn};
+fn gated_voice_declines_incompatible_candidates_without_aborting_the_walk() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_test::{PlaneOut, TargetIn};
     for dialect in ["", "unknown_voice", "openai_realtime"] {
         let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
         let port = harness
@@ -962,16 +962,23 @@ fn gated_voice_refuses_a_far_end_without_transcription_capability() {
             params: &[],
             admission: &[],
         };
+        let mut declined = false;
+        port.upstream(&mut session, &target, &mut |out| match out {
+            PlaneOut::Attempt { verdict, .. } => declined = verdict == p::ATT_DECLINE,
+            _ => panic!("unexpected dial for an incompatible candidate"),
+        })
+        .unwrap();
+        assert!(declined);
+        let mut eligible = target;
+        eligible.dialect = "gemini_live";
         let mut dialled = false;
-        let result = port.upstream(&mut session, &target, &mut |_| dialled = true);
-        assert!(matches!(
-            result,
-            Err(PortError::Refused {
-                code: refused::R_UNSUPPORTED,
-                ..
-            })
-        ));
-        assert!(!dialled);
+        port.upstream(&mut session, &eligible, &mut |out| {
+            if let PlaneOut::UpPath(_) = out {
+                dialled = true;
+            }
+        })
+        .unwrap();
+        assert!(dialled);
     }
 }
 

@@ -99,14 +99,15 @@ fn unknown_session_key(session: &serde_json::Value) -> Option<String> {
 fn strict_session<'de, D: Deserializer<'de>>(d: D) -> Result<SessionConfig, D::Error> {
     use serde::de::Error as _;
     let value = serde_json::Value::deserialize(d)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| D::Error::custom("streams.session: expected an object"))?;
     if let Some(path) = unknown_session_key(&value) {
         return Err(D::Error::custom(format!(
             "streams.{path}: not a key of the locked session"
         )));
     }
-    let default_vad = value
-        .as_object()
-        .is_some_and(|v| !v.contains_key("turn_detection"));
+    let default_vad = !object.contains_key("turn_detection");
     let authored_vad = value
         .get("turn_detection")
         .and_then(serde_json::Value::as_object)
