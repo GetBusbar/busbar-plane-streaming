@@ -338,7 +338,7 @@ fn the_telephony_lock_projects_onto_a_live_member() {
         Some("gemini-live-test"),
     );
     assert!(
-        crate::dialect::project_lock(&mut lock, far).is_ok(),
+        crate::dialect::project_lock(&mut lock, Door::Twilio, far).is_ok(),
         "the carrier's lock dials a Live member"
     );
     assert_eq!(lock.input_audio_format, Some(AudioFormat::G711Ulaw));

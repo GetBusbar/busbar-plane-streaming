@@ -226,7 +226,7 @@ impl Rig {
         let mut lock = lock_for(upstream);
         if far != door {
             assert!(
-                crate::dialect::project_lock(&mut lock, far).is_ok(),
+                crate::dialect::project_lock(&mut lock, door, far).is_ok(),
                 "the replay lock projects onto {upstream}"
             );
         }

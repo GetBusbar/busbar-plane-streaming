@@ -2994,7 +2994,7 @@ impl Plane for Streaming {
                     .voice(far)
                     .map(|voice| crate::cold::owned(voice).into());
                 if far != live.door {
-                    crate::dialect::project_lock(&mut lock, far)?;
+                    crate::dialect::project_lock(&mut lock, live.door, far)?;
                 }
                 // The caller socket survives a provider retry. Drop just that provider's partial message.
                 live.messages.replace_provider();
