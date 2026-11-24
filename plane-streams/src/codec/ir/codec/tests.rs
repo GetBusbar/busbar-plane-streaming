@@ -69,7 +69,7 @@ fn an_added_function_call_item_opens_a_tool_call_and_no_other_item_does() {
     let added = |item: Value| down(&json!({ "type": "response.output_item.added", "item": item }));
     assert_eq!(
         added(json!({ "type": "function_call", "call_id": "call_1", "name": "get_weather" })),
-        vec![Metered::ToolOpen]
+        vec![Metered::ToolOpens(1)]
     );
     assert!(added(json!({ "type": "message", "role": "assistant" })).is_empty());
     assert!(
@@ -120,6 +120,47 @@ fn response_done_usage_extracts_split_token_classes() {
     assert_eq!(u.cached, 5);
     assert_eq!(u.audio_out, 40);
     assert_eq!(u.text_out, 10);
+}
+
+#[test]
+fn aggregate_usage_attributes_only_the_remainder_to_text() {
+    for (usage, expected) in [
+        (json!({"total_tokens": 21}), (21, 0)),
+        (
+            json!({"total_tokens": 21, "input_tokens": 0, "output_tokens": null}),
+            (0, 21),
+        ),
+        (json!({"total_tokens": 21, "output_tokens": 4}), (17, 4)),
+        (
+            json!({"total_tokens": 21, "input_tokens": 4, "output_tokens": 0}),
+            (21, 0),
+        ),
+        (
+            json!({"total_tokens": 5, "input_tokens": 4, "output_tokens": 3}),
+            (4, 3),
+        ),
+    ] {
+        let src = json!({"type": "response.done", "response": {"usage": usage}});
+        let u = usage_of(&src);
+        assert_eq!((u.text_in, u.text_out), expected, "{src}");
+        assert!(!u.floor, "{src}");
+    }
+
+    let src = json!({
+        "type": "response.done",
+        "response": {"usage": {
+            "total_tokens": 25,
+            "input_tokens": 10,
+            "input_token_details": {"audio_tokens": 6, "image_tokens": 2, "cached_tokens": 3},
+            "output_token_details": {"audio_tokens": 7, "text_tokens": 1}
+        }}
+    });
+    let u = usage_of(&src);
+    assert_eq!(
+        (u.audio_in, u.image_in, u.cached, u.audio_out),
+        (6, 2, 3, 7)
+    );
+    assert_eq!((u.text_in, u.text_out), (2, 8));
 }
 
 /// Realtime image input tokens are billed.
@@ -306,8 +347,69 @@ fn audit_openai_audio_paths_and_duplicates() {
 }
 
 #[test]
-fn audit_openai_owned_meter_parse_enforces_node_budget() {
+fn openai_usage_projection_preserves_the_report_beyond_the_whole_frame_budget() {
     let frame = serde_json::to_vec(&serde_json::json!({"type":"response.done","response":{"usage":{"input_tokens":1},"output":vec![0; super::peek::MAX_LITE_NODES]}})).unwrap();
     let events = OpenAiRealtimeCodec.meter_down(&frame);
-    assert!(matches!(events.as_slice(), [Metered::Usage(usage)] if usage.floor));
+    assert!(
+        matches!(events.as_slice(), [Metered::Usage(usage)] if !usage.floor && usage.text_in == 1)
+    );
+}
+
+#[test]
+fn completion_projection_matches_escaped_native_field_names() {
+    let frame = br#"{"metadata":{"type":"other"},"t\u0079pe":"response.done"}"#;
+    assert_eq!(
+        super::projected_openai_head(frame).unwrap().ty,
+        Some("response.done")
+    );
+    assert!(super::projected_openai_head(br#"{"type":"vendor.extension"}"#).is_none());
+    assert!(super::projected_openai_head(br#"{"type":"response.done"} trailing"#).is_none());
+}
+
+#[test]
+fn deep_json_validator_accepts_mixed_containers_and_checks_closers() {
+    for valid in [
+        r#"{"a":[{},[],"x",false,3e2,null]}"#,
+        r#"["é",{"y":"\u0041"}]"#,
+    ] {
+        assert!(crate::spans::valid_deep_document(valid.as_bytes()));
+    }
+    for invalid in [
+        r#"{"a":[1,]}"#,
+        r#"{"a":[2}}"#,
+        r#"{"a":,"b":3}"#,
+        r#"[{"a":1},]"#,
+        r#"["\uD800"]"#,
+        r#"{"a":1} x"#,
+    ] {
+        assert!(!crate::spans::valid_deep_document(invalid.as_bytes()));
+    }
+    let depth = busbar_contract::json::MAX_JSON_DEPTH + 1;
+    let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+    let frame = format!(r#"{{"type":"response.done","extension":{nested}}}"#);
+    assert_eq!(
+        super::projected_openai_head(frame.as_bytes()).unwrap().ty,
+        Some("response.done")
+    );
+}
+
+#[test]
+fn cache_details_bound_each_input_modality_without_counting_twice() {
+    let src = json!({"type":"response.done","response":{"usage":{"input_tokens":100,
+      "input_token_details":{"audio_tokens":60,"cached_tokens":80,"cached_tokens_details":{"audio_tokens":45,"image_tokens":30,"text_tokens":5}}
+    }}});
+    assert!(
+        matches!(down(&src).as_slice(),[Metered::Usage(u)] if !u.floor && (u.audio_in,u.image_in,u.text_in,u.cached)==(60,30,10,80))
+    );
+}
+
+#[test]
+fn saturated_aggregates_keep_readable_text_subtotals() {
+    let src = json!({"type":"response.done","response":{"usage":{
+       "input_token_details":{"audio_tokens":u64::MAX,"text_tokens":6},
+       "output_token_details":{"audio_tokens":u64::MAX,"text_tokens":7}
+    }}});
+    assert!(
+        matches!(down(&src).as_slice(), [Metered::Usage(u)] if !u.floor && (u.audio_in,u.text_in,u.audio_out,u.text_out)==(u64::MAX,6,u64::MAX,7))
+    );
 }

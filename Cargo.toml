@@ -8,8 +8,8 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: plane` plugin
-# (crate `busbar-plane-streams-plugin`). Its only runtime busbar dependency is busbar-plugin-abi (IF 15 rule 1a); busbar-plugin-test
-# is dev-only (rule 1b: the safe test host, MemIo, FakeNeeds and the plane suite). All Git dependencies on
+# (crate `busbar-plane-streams-plugin`). Runtime dependencies include busbar-plugin-abi and busbar-contract.
+# busbar-plugin-test is dev-only (rule 1b: the safe test host, MemIo, FakeNeeds and the plane suite). All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below holds only the rows this
@@ -70,6 +70,7 @@ bumpalo = "3"
 bytes = "1"
 foldhash = "0.2"
 jsonschema = { version = "0.49", default-features = false }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

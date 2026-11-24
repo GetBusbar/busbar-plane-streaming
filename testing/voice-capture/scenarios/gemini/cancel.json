@@ -6,6 +6,5 @@
 {"wait_for":"serverContent.modelTurn","timeout_ms":20000},
 {"wait_ms":800},
 {"send":{"clientContent":{}}},
-{"wait_for":"serverContent.interrupted","timeout_ms":5000},
-{"wait_ms":4000}
+{"wait_ms":9000}
 ]}

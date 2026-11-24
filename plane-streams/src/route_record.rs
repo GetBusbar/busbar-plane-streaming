@@ -74,19 +74,27 @@ impl Admission {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::door::Door;
+    use busbar_plugin_abi::plane as wire;
 
     #[test]
-    fn the_admission_item_is_four_words_and_the_walk_kind() {
-        let body = Admission::walk("member").item(7);
-        assert_eq!(&body[..4], &7u32.to_le_bytes());
-        assert_eq!(&body[4..8], &SCOPE_WALK.to_le_bytes());
-        assert_eq!(&body[8..12], &MONEY_UNIT.to_le_bytes());
-        assert_eq!(&body[12..16], &CALLERS_SHARED.to_le_bytes());
-        assert_eq!(&body[16..], b"member");
-        let principal = Admission::principal().item(1);
-        assert_eq!(principal.len(), 16);
-        assert_eq!(&principal[4..8], &SCOPE_NONE.to_le_bytes());
-        assert_eq!(&principal[8..12], &MONEY_UNIT.to_le_bytes());
+    fn the_session_and_mint_admission_records_use_the_host_wire_words() {
+        for (door, scope, money, kind) in [
+            (
+                Door::Realtime,
+                wire::SCOPE_WALK,
+                wire::MONEY_UNIT,
+                crate::settings::ROOT_TERM,
+            ),
+            (Door::Sdp, wire::SCOPE_NONE, wire::MONEY_UNIT, ""),
+            (Door::Mint, wire::SCOPE_NONE, wire::MONEY_UNIT, ""),
+        ] {
+            let mut expected = Vec::new();
+            for word in [door.route(), scope, money, wire::CALLERS_SHARED] {
+                expected.extend_from_slice(&word.to_le_bytes());
+            }
+            expected.extend_from_slice(kind.as_bytes());
+            assert_eq!(door.admission().item(door.route()), expected, "{door:?}");
+        }
     }
 }

@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// relays can live. The plane states it to the engine (`D_SESSION_CEILING_S`), which enforces it.
 pub const SESSION_CEILING_SECS: u32 = 3600;
 
-/// Context-window ceiling default — 32768 tokens.
+/// Default basis for the provider's history management threshold (32768 tokens).
 fn default_context_window_tokens() -> u32 {
     32_768
 }
@@ -27,14 +27,7 @@ fn default_max_output_tokens() -> u32 {
 /// The locked session defaults an absent `streams.session:` opens with.
 fn default_session() -> SessionConfig {
     SessionConfig {
-        turn_detection: Some(Some(IrVad::ServerVad {
-            threshold: 0.5,
-            prefix_padding_ms: 300,
-            silence_duration_ms: 500,
-            create_response: true,
-            interrupt_response: true,
-            idle_timeout_ms: None,
-        })),
+        turn_detection: Some(Some(IrVad::default())),
         ..SessionConfig::default()
     }
 }
@@ -85,6 +78,13 @@ fn unknown_session_key(session: &serde_json::Value) -> Option<String> {
     if let Some(key) = session.keys().find(|k| !SESSION_KEYS.contains(&k.as_str())) {
         return Some(format!("session.{key}"));
     }
+    if let Some(key) = session
+        .get("voice")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|voice| voice.keys().find(|key| key.as_str() != "id"))
+    {
+        return Some(format!("session.voice.{key}"));
+    }
     let vad = session.get("turn_detection")?.as_object()?;
     let ty = vad.get("type")?.as_str()?;
     let (_, keys) = VAD_KEYS.iter().find(|(t, _)| *t == ty)?;
@@ -98,14 +98,15 @@ fn unknown_session_key(session: &serde_json::Value) -> Option<String> {
 fn strict_session<'de, D: Deserializer<'de>>(d: D) -> Result<SessionConfig, D::Error> {
     use serde::de::Error as _;
     let value = serde_json::Value::deserialize(d)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| D::Error::custom("streams.session: expected an object"))?;
     if let Some(path) = unknown_session_key(&value) {
         return Err(D::Error::custom(format!(
             "streams.{path}: not a key of the locked session"
         )));
     }
-    let default_vad = value
-        .as_object()
-        .is_some_and(|v| !v.contains_key("turn_detection"));
+    let default_vad = !object.contains_key("turn_detection");
     let authored_vad = value
         .get("turn_detection")
         .and_then(serde_json::Value::as_object)
@@ -179,7 +180,9 @@ pub struct StreamsCfg {
     /// Per-session bridge bounds and configure timer.
     #[serde(default)]
     pub bridge: crate::ir::bridge::Limits,
-    /// Context-window ceiling. Default 32768.
+    /// Basis for provider history management after reserving tokens for output. Default 32768.
+    /// OpenAI Realtime limits the conversation after instructions and tool definitions. Gemini Live
+    /// uses a compression trigger checked before a turn.
     #[serde(default = "default_context_window_tokens")]
     pub context_window_tokens: u32,
     /// Output-token ceiling per response. Default 4096.
@@ -197,10 +200,8 @@ pub struct MediaCfg {
 }
 
 impl StreamsCfg {
-    /// Why the section's two token ceilings cannot both hold, if they cannot: a per-response output
-    /// cap at or above the context window leaves no room for the conversation (the locked session's
-    /// context limit after its output, `context_window_tokens - max_output_tokens`, would be 0), so
-    /// such a section is refused at load, naming both settings and their values.
+    /// Why the configured limits are invalid, if any. Require a positive output cap and a
+    /// positive history management threshold after reserving that cap.
     #[must_use]
     pub fn ceilings_conflict(&self) -> Option<String> {
         if let Some(secs) = self

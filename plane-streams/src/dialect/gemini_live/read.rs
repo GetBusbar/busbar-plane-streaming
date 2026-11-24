@@ -3,9 +3,12 @@
 
 //! Read once into Lite; all payloads and unknown spans borrow the frame/arena.
 
-use super::{Fact, Frame, Piece};
-use crate::codec::ir::codec::peek::Lite;
-use crate::codec::ir::usage::{read_count_u64, IrDuplexUsage};
+use super::{Fact, Frame, Piece, SourceMime, UsageCount, UsageShape};
+use crate::codec::ir::codec::{
+    gemini::usage::{Split, UsageMetadata},
+    peek::{proto_field_matches as field_matches, Lite},
+};
+use crate::codec::ir::usage::{read_gemini_count, IrDuplexUsage};
 use crate::ir::event::*;
 use bumpalo::{collections::Vec as ArenaVec, Bump};
 
@@ -17,42 +20,22 @@ pub(crate) struct Node<'f> {
     members: &'f [(&'f str, Node<'f>)],
 }
 
-// The JSON has already been validated by Lite. This walker only locates spans;
-// it never decodes or allocates a second representation of a value.
-fn end(bytes: &[u8], mut at: usize) -> usize {
-    match bytes[at] {
-        b'"' => {
-            at += 1;
-            while at < bytes.len() {
-                match bytes[at] {
-                    b'\\' => at += 2,
-                    b'"' => return at + 1,
-                    _ => at += 1,
-                }
-            }
-            at
+// Lite has validated structure and depth. Read each raw byte once while pairing
+// every typed value with its original span. Strings can contain escaped delimiters.
+fn string_end(bytes: &[u8], mut at: usize) -> usize {
+    at += 1;
+    loop {
+        match bytes[at] {
+            b'\\' => at += 2,
+            b'"' => return at + 1,
+            _ => at += 1,
         }
-        b'{' | b'[' => {
-            let close = if bytes[at] == b'{' { b'}' } else { b']' };
-            at += 1;
-            while bytes[at] != close {
-                if bytes[at].is_ascii_whitespace() || matches!(bytes[at], b',' | b':') {
-                    at += 1;
-                } else {
-                    at = end(bytes, at);
-                }
-            }
-            at + 1
-        }
-        _ => {
-            while at < bytes.len()
-                && !bytes[at].is_ascii_whitespace()
-                && !matches!(bytes[at], b',' | b'}' | b']')
-            {
-                at += 1;
-            }
-            at
-        }
+    }
+}
+
+fn skip(bytes: &[u8], at: &mut usize, separator: u8) {
+    while bytes[*at].is_ascii_whitespace() || bytes[*at] == separator {
+        *at += 1;
     }
 }
 
@@ -63,59 +46,49 @@ impl<'f> Node<'f> {
             _ => None,
         }
     }
-    fn index(mut self, arena: &'f Bump) -> Self {
-        let mut out = ArenaVec::new_in(arena);
-        let mut at = 1;
-        match self.value {
+    fn index(value: &'f Lite<'f>, bytes: &'f [u8], at: &mut usize, arena: &'f Bump) -> Self {
+        let offset = *at;
+        let mut children = ArenaVec::new_in(arena);
+        match value {
             // Arbitrary-precision numbers use an object inside Lite. Only the
             // wire delimiter distinguishes that representation from a real object
             // with a similarly named member.
-            Lite::Obj(values) if self.raw.first() == Some(&b'{') => {
+            Lite::Obj(values) if bytes[*at] == b'{' => {
+                *at += 1;
                 for (key, value) in *values {
-                    while self.raw[at].is_ascii_whitespace() || self.raw[at] == b',' {
-                        at += 1;
-                    }
-                    at = end(self.raw, at);
-                    while self.raw[at].is_ascii_whitespace() || self.raw[at] == b':' {
-                        at += 1;
-                    }
-                    let stop = end(self.raw, at);
-                    out.push((
-                        key.as_ref(),
-                        Self {
-                            value,
-                            raw: &self.raw[at..stop],
-                            offset: self.offset + at,
-                            members: &[],
-                        }
-                        .index(arena),
-                    ));
-                    at = stop;
+                    skip(bytes, at, b',');
+                    *at = string_end(bytes, *at);
+                    skip(bytes, at, b':');
+                    children.push((key.as_ref(), Self::index(value, bytes, at, arena)));
                 }
+                skip(bytes, at, b',');
+                *at += 1;
             }
             Lite::Arr(values) => {
+                *at += 1;
                 for value in *values {
-                    while self.raw[at].is_ascii_whitespace() || self.raw[at] == b',' {
-                        at += 1;
-                    }
-                    let stop = end(self.raw, at);
-                    out.push((
-                        "",
-                        Self {
-                            value,
-                            raw: &self.raw[at..stop],
-                            offset: self.offset + at,
-                            members: &[],
-                        }
-                        .index(arena),
-                    ));
-                    at = stop;
+                    skip(bytes, at, b',');
+                    children.push(("", Self::index(value, bytes, at, arena)));
+                }
+                skip(bytes, at, b',');
+                *at += 1;
+            }
+            Lite::Str(_) => *at = string_end(bytes, *at),
+            _ => {
+                while bytes
+                    .get(*at)
+                    .is_some_and(|b| !b.is_ascii_whitespace() && !matches!(b, b',' | b'}' | b']'))
+                {
+                    *at += 1;
                 }
             }
-            _ => {}
         }
-        self.members = out.into_bump_slice();
-        self
+        Self {
+            value,
+            raw: &bytes[offset..*at],
+            offset,
+            members: children.into_bump_slice(),
+        }
     }
     pub(crate) fn children(self) -> &'f [(&'f str, Self)] {
         self.members
@@ -123,20 +96,64 @@ impl<'f> Node<'f> {
     pub(crate) fn get(self, name: &str) -> Option<Self> {
         self.children()
             .iter()
-            .find(|(key, _)| *key == name)
+            .rfind(|(key, _)| field_matches(key, name))
             .map(|(_, node)| *node)
+    }
+    // Blob fields follow the native ProtoJSON string rule: any non-string value
+    // other than a single null invalidates the field, even before a later alias.
+    fn blob_string(self, name: &str) -> Option<Option<Self>> {
+        let mut last: Option<Self> = None;
+        for (_, node) in self
+            .children()
+            .iter()
+            .filter(|(key, _)| field_matches(key, name))
+        {
+            let null = matches!(node.value, Lite::Null);
+            if !(null || matches!(node.value, Lite::Str(_)))
+                || last.is_some_and(|previous| null || matches!(previous.value, Lite::Null))
+            {
+                return None;
+            }
+            last = Some(*node);
+        }
+        Some(last.filter(|node| !matches!(node.value, Lite::Null)))
+    }
+    // Dispatch the last spelling of each schema field in source order. Distinct fields
+    // may coexist. A null and a second occurrence are ambiguous to the native decoder.
+    fn fields<const N: usize>(
+        self,
+        names: [&'static str; N],
+    ) -> Option<impl Iterator<Item = (&'static str, Self)>> {
+        let mut selected = [None::<(&'static str, Self)>; N];
+        for (key, node) in self.children() {
+            if let Some(i) = names.iter().position(|name| field_matches(key, name)) {
+                if selected[i].is_some_and(|(_, old)| {
+                    matches!(old.value, Lite::Null) || matches!(node.value, Lite::Null)
+                }) {
+                    return None;
+                }
+                selected[i] = Some((names[i], *node));
+            }
+        }
+        selected.sort_unstable_by_key(|entry| entry.map(|(_, node)| node.offset));
+        Some(
+            selected
+                .into_iter()
+                .flatten()
+                .filter(|(_, node)| !matches!(node.value, Lite::Null)),
+        )
     }
 }
 
-struct Bound {
+struct Bound<'f> {
     start: usize,
     end: usize,
     event: usize,
-    field: Fact,
+    field: Fact<'f>,
 }
 struct Reader<'f> {
     arena: &'f Bump,
-    bound: ArenaVec<'f, Bound>,
+    bound: ArenaVec<'f, Bound<'f>>,
     unknown: ArenaVec<'f, RawMember<'f>>,
 }
 impl<'f> Reader<'f> {
@@ -160,7 +177,7 @@ impl<'f> Reader<'f> {
         })
     }
 
-    fn bind(&mut self, node: Node<'f>, event: usize, field: Fact) {
+    fn bind(&mut self, node: Node<'f>, event: usize, field: Fact<'f>) {
         self.bound.push(Bound {
             start: node.offset,
             end: node.offset + node.raw.len(),
@@ -168,28 +185,77 @@ impl<'f> Reader<'f> {
             field,
         });
     }
-    fn text(&mut self, node: Node<'f>, event: usize, field: Fact) -> Option<&'f str> {
+    fn bind_open(&mut self, node: Node<'f>, event: usize, field: Fact<'f>) {
+        self.bound.push(Bound {
+            start: node.offset,
+            end: node.offset + 1,
+            event,
+            field,
+        });
+    }
+    fn text(&mut self, node: Node<'f>, event: usize, field: Fact<'f>) -> Option<&'f str> {
         let text = node.string()?;
         self.bind(node, event, field);
         Some(text)
     }
-    fn chunk(&mut self, node: Node<'f>, event: usize, field: Fact) -> Option<Chunk<'f>> {
-        let mime = node.get("mimeType")?.string()?;
-        let mut parameters = mime.split(';');
-        if !parameters.next()?.trim().eq_ignore_ascii_case("audio/pcm") {
-            return None;
-        }
-        let rate = parameters
-            .find_map(|part| part.trim().strip_prefix("rate="))
-            .map_or(Some(16000), |rate| rate.trim_matches('"').parse().ok())?;
-        let data = node.get("data")?;
+    fn chunk(&mut self, node: Node<'f>, event: usize, field: Fact<'f>) -> Option<Chunk<'f>> {
+        let mime = node.blob_string("mimeType")??;
+        let text = mime.string()?;
+        let rate = crate::codec::ir::media::pcm_rate_parameter(text)?
+            .parse::<u32>()
+            .ok()
+            .filter(|rate| *rate != 0)?;
+        let (payload, has_data) = match node.blob_string("data")? {
+            None => ("", false),
+            Some(data) => (self.text(data, event, field)?, true),
+        };
+        let source = SourceMime {
+            text,
+            rate,
+            has_data,
+        };
+        let mime_field = match field {
+            Fact::Audio => Fact::AudioMime(source),
+            Fact::PartAudio(i) => Fact::PartAudioMime(i, source),
+            _ => return None,
+        };
+        self.bind(mime, event, mime_field);
         Some(Chunk {
             format: AudioFormat {
                 encoding: "pcm_s16le",
                 rate,
                 channels: 1,
             },
-            payload: Payload::Base64(self.text(data, event, field)?),
+            payload: Payload::Base64(payload),
+        })
+    }
+    fn media(&mut self, node: Node<'f>, event: usize, part: Option<usize>) -> Option<Blob<'f>> {
+        let mime = node.blob_string("mimeType")??;
+        let mime_type = mime.string()?;
+        if super::is_audio(mime_type) {
+            return None;
+        }
+        let payload = match node.blob_string("data")? {
+            None => None,
+            Some(data) => Some(Payload::Base64(self.text(
+                data,
+                event,
+                part.map_or(Fact::Video, Fact::PartMedia),
+            )?)),
+        };
+        let has_data = payload.is_some();
+        self.bind(
+            mime,
+            event,
+            match part {
+                Some(i) => Fact::PartMediaMime(i, has_data),
+                None => Fact::VideoMime { has_data },
+            },
+        );
+        Some(Blob {
+            mime_type,
+            payload,
+            uri: None,
         })
     }
     fn call(&mut self, node: Node<'f>, index: usize, part: Option<usize>) -> Option<ToolCall<'f>> {
@@ -248,8 +314,16 @@ impl<'f> Reader<'f> {
         if let Some(array) = node.get("parts") {
             for (_, part) in array.children() {
                 for (key, value) in part.children() {
+                    let canonical = ["text", "inlineData", "functionCall", "functionResponse"]
+                        .into_iter()
+                        .find(|name| field_matches(key, name));
+                    if canonical.is_some_and(|name| {
+                        part.get(name).is_some_and(|n| n.offset != value.offset)
+                    }) {
+                        continue;
+                    }
                     let at = parts.len();
-                    let fact = match *key {
+                    let fact = match canonical.unwrap_or(key) {
                         "text" => Part::Text {
                             text: self.text(*value, index, Fact::PartText(at))?,
                             kind: "text",
@@ -259,14 +333,7 @@ impl<'f> Reader<'f> {
                                 chunk,
                                 transcript: None,
                             },
-                            None => Part::Media(Blob {
-                                mime_type: value.get("mimeType")?.string()?,
-                                payload: value
-                                    .get("data")
-                                    .and_then(|n| n.string())
-                                    .map(Payload::Base64),
-                                uri: None,
-                            }),
+                            None => Part::Media(self.media(*value, index, Some(at))?),
                         },
                         "functionCall" => Part::ToolCall(self.call(*value, index, Some(at))?),
                         "functionResponse" => {
@@ -289,6 +356,49 @@ impl<'f> Reader<'f> {
             parts: parts.into_bump_slice(),
             previous_id: Field::Absent,
         })
+    }
+    fn instructions(&mut self, setup: Node<'f>, event: usize) -> Field<&'f str> {
+        let mut paragraphs = ArenaVec::new_in(self.arena);
+        if let Some(parts) = setup.get("systemInstruction").and_then(|n| n.get("parts")) {
+            for (_, part) in parts.children() {
+                if let Some((node, text)) = part.get("text").and_then(|n| Some((n, n.string()?))) {
+                    paragraphs.push((node, text));
+                }
+            }
+        }
+        let joined = match paragraphs.as_slice() {
+            [] => {
+                if setup.raw.first() == Some(&b'{') {
+                    self.bind_open(setup, event, Fact::AbsentInstructions);
+                }
+                return Field::Absent;
+            }
+            [(_, text)] => *text,
+            _ => {
+                let mut joined = bumpalo::collections::String::new_in(self.arena);
+                for (i, (_, text)) in paragraphs.iter().enumerate() {
+                    if i > 0 {
+                        joined.push_str("\n\n");
+                    }
+                    joined.push_str(text);
+                }
+                joined.into_bump_str()
+            }
+        };
+        let len = paragraphs.len();
+        for (i, (node, _)) in paragraphs.into_iter().enumerate() {
+            self.bind(
+                node,
+                event,
+                Fact::Instructions {
+                    joined,
+                    raw: node.raw,
+                    first: i == 0,
+                    last: i + 1 == len,
+                },
+            );
+        }
+        Field::Value(joined)
     }
     fn patch(&mut self, node: Node<'f>, index: usize) -> SessionPatch<'f> {
         let model = node.get("model").map_or(Field::Absent, |n| {
@@ -316,8 +426,10 @@ impl<'f> Reader<'f> {
             if let Some(n) = generation
                 .get("speechConfig")
                 .and_then(|n| n.get("voiceConfig"))
-                .and_then(|n| n.get("prebuiltVoiceConfig"))
-                .and_then(|n| n.get("voiceName"))
+                .and_then(|n| {
+                    n.get("voice")
+                        .or_else(|| n.get("prebuiltVoiceConfig")?.get("voiceName"))
+                })
             {
                 voice = self
                     .text(n, index, Fact::Voice)
@@ -328,13 +440,7 @@ impl<'f> Reader<'f> {
                 max_output_tokens = Field::Value(RawJson(n.raw));
             }
         }
-        let instructions = node
-            .get("systemInstruction")
-            .and_then(|n| n.get("parts"))
-            .and_then(|n| n.children().first().map(|(_, n)| *n))
-            .and_then(|n| n.get("text"))
-            .and_then(|n| self.text(n, index, Fact::Instructions))
-            .map_or(Field::Absent, Field::Value);
+        let instructions = self.instructions(node, index);
         let turn_detection = node.get("realtimeInputConfig").map_or(Field::Absent, |n| {
             self.bind(n, index, Fact::TurnDetection);
             Field::Value(RawJson(n.raw))
@@ -390,18 +496,16 @@ impl<'f> Reader<'f> {
         let array = matches!(node.value, Lite::Arr(_));
         for (index, (key, child)) in node.children().iter().enumerate() {
             let stop = child.offset + child.raw.len();
-            if self
+            // Valid bindings are sorted and nonoverlapping. A zero-width
+            // insertion inside a child still makes that child's path modeled.
+            let first = self
                 .bound
-                .iter()
-                .any(|bound| bound.start <= child.offset && bound.end >= stop)
-            {
+                .partition_point(|bound| bound.end <= child.offset);
+            let overlap = self.bound.get(first).filter(|bound| bound.start < stop);
+            if overlap.is_some_and(|bound| bound.start <= child.offset && bound.end >= stop) {
                 continue;
             }
-            if self
-                .bound
-                .iter()
-                .any(|bound| bound.start < stop && bound.end > child.offset)
-            {
+            if overlap.is_some() {
                 path.push(if array {
                     PathPart::Index(index)
                 } else {
@@ -410,25 +514,41 @@ impl<'f> Reader<'f> {
                 self.collect_unknown(*child, path);
                 path.pop();
             } else {
+                if array {
+                    path.push(PathPart::Index(index));
+                }
                 self.unknown.push(RawMember {
                     path: self.arena.alloc_slice_copy(path),
                     name: key,
                     value: RawJson(child.raw),
                 });
+                if array {
+                    path.pop();
+                }
             }
         }
     }
-    fn finish<T>(mut self, bytes: &'f [u8], root: Node<'f>, kind: T) -> Option<Frame<'f, T>> {
+    fn finish<T>(
+        mut self,
+        bytes: &'f [u8],
+        root: Node<'f>,
+        original_events: &'f [T],
+        batch: impl FnOnce(&'f [T]) -> T,
+    ) -> Option<Frame<'f, T>> {
         self.bound.sort_by_key(|bound| bound.start);
+        if self
+            .bound
+            .windows(2)
+            .any(|pair| pair[0].end > pair[1].start)
+        {
+            return None;
+        }
         self.unknown.clear();
         let mut path = ArenaVec::new_in(self.arena);
         self.collect_unknown(root, &mut path);
         let mut pieces = ArenaVec::new_in(self.arena);
         let mut at = 0;
         for bound in self.bound {
-            if bound.start < at {
-                return None;
-            }
             pieces.push(Piece::Raw(&bytes[at..bound.start]));
             pieces.push(Piece::Fact {
                 event: bound.event,
@@ -445,10 +565,11 @@ impl<'f> Reader<'f> {
                 },
                 wire_kind: "batch",
                 event_id: None,
-                kind,
+                kind: batch(original_events),
                 unmodeled: self.unknown.into_bump_slice(),
             },
             pieces: pieces.into_bump_slice(),
+            original_events,
         })
     }
 }
@@ -458,16 +579,8 @@ pub(crate) fn root<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Node<'f>> {
     if !matches!(value, Lite::Obj(_)) {
         return None;
     }
-    let start = bytes.iter().position(|b| !b.is_ascii_whitespace())?;
-    Some(
-        Node {
-            value,
-            raw: &bytes[start..end(bytes, start)],
-            offset: start,
-            members: &[],
-        }
-        .index(arena),
-    )
+    let mut at = bytes.iter().position(|b| !b.is_ascii_whitespace())?;
+    Some(Node::index(value, bytes, &mut at, arena))
 }
 
 /// Read caller facts in member/turn/part order. Unknown fields remain borrowed.
@@ -475,22 +588,22 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
     let root = root(bytes, arena)?;
     let mut reader = Reader::new(arena);
     let mut events = ArenaVec::new_in(arena);
-    for (key, node) in root.children() {
-        match *key {
+    for (key, node) in root.fields(["setup", "clientContent", "realtimeInput", "toolResponse"])? {
+        match key {
             "setup" => {
-                let patch = reader.patch(*node, events.len());
+                let patch = reader.patch(node, events.len());
                 events.push(Up::Configure(patch));
             }
             "clientContent" => {
-                for (key, node) in node.children() {
-                    match *key {
+                for (key, node) in node.fields(["turns", "turnComplete"])? {
+                    match key {
                         "turns" => {
                             for (_, turn) in node.children() {
                                 events.push(Up::Item(reader.item(*turn, events.len())?));
                             }
                         }
                         "turnComplete" if matches!(node.value, Lite::Bool(true)) => {
-                            reader.bind(*node, events.len(), Fact::Flag);
+                            reader.bind(node, events.len(), Fact::Flag);
                             events.push(Up::Respond(ResponseCreate {
                                 out_of_band: false,
                                 overrides: None,
@@ -503,46 +616,46 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
                 }
             }
             "realtimeInput" => {
-                for (key, node) in node.children() {
+                for (key, node) in node.fields([
+                    "text",
+                    "audio",
+                    "mediaChunks",
+                    "video",
+                    "activityStart",
+                    "activityEnd",
+                    "audioStreamEnd",
+                    "mediaResolution",
+                ])? {
                     let index = events.len();
-                    match *key {
-                        "text" => events.push(Up::Text(reader.text(*node, index, Fact::Text)?)),
+                    match key {
+                        "text" => events.push(Up::Text(reader.text(node, index, Fact::Text)?)),
                         "audio" => {
-                            events.push(Up::Audio(reader.chunk(*node, index, Fact::Audio)?))
+                            events.push(Up::Audio(reader.chunk(node, index, Fact::Audio)?))
                         }
                         "mediaChunks" => {
-                            for (_, blob) in node.children() {
+                            // Only the first legacy chunk reaches the provider. Preserve the
+                            // remaining wire entries as extensions during reconstruction.
+                            if let Some((_, blob)) = node.children().first() {
                                 if let Some(chunk) = reader.chunk(*blob, events.len(), Fact::Audio)
                                 {
                                     events.push(Up::Audio(chunk));
                                 } else {
-                                    events.push(Up::Video(Blob {
-                                        mime_type: blob.get("mimeType")?.string()?,
-                                        payload: blob
-                                            .get("data")
-                                            .and_then(Node::string)
-                                            .map(Payload::Base64),
-                                        uri: None,
-                                    }));
+                                    events.push(Up::Video(reader.media(
+                                        *blob,
+                                        events.len(),
+                                        None,
+                                    )?));
                                 }
                             }
                         }
                         "video" => {
-                            let data = node.get("data")?;
-                            events.push(Up::Video(Blob {
-                                mime_type: node.get("mimeType")?.string()?,
-                                payload: Some(Payload::Base64(reader.text(
-                                    data,
-                                    index,
-                                    Fact::Video,
-                                )?)),
-                                uri: None,
-                            }));
+                            let video = reader.media(node, index, None)?;
+                            events.push(Up::Video(video));
                         }
                         "activityStart" => events.push(Up::ActivityStart),
                         "activityEnd" => events.push(Up::ActivityEnd),
                         "audioStreamEnd" if matches!(node.value, Lite::Bool(true)) => {
-                            reader.bind(*node, index, Fact::Flag);
+                            reader.bind(node, index, Fact::Flag);
                             events.push(Up::AudioStreamEnd);
                         }
                         "mediaResolution" => {
@@ -566,7 +679,7 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
             _ => {}
         }
     }
-    reader.finish(bytes, root, Up::Batch(events.into_bump_slice()))
+    reader.finish(bytes, root, events.into_bump_slice(), Up::Batch)
 }
 
 const POSITION: Position<'static> = Position {
@@ -581,9 +694,19 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
     let root = root(bytes, arena)?;
     let mut reader = Reader::new(arena);
     let mut events = ArenaVec::new_in(arena);
-    for (key, node) in root.children() {
+    for (key, node) in root.fields([
+        "error",
+        "setupComplete",
+        "serverContent",
+        "toolCall",
+        "toolCallCancellation",
+        "goAway",
+        "voiceActivity",
+        "sessionResumptionUpdate",
+        "usageMetadata",
+    ])? {
         let index = events.len();
-        match *key {
+        match key {
             "error" => events.push(Down::Error {
                 class: None,
                 code: None,
@@ -594,35 +717,47 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
                 client_event_id: None,
             }),
             "setupComplete" => {
-                let patch = reader.patch(*node, index);
+                let patch = reader.patch(node, index);
                 events.push(Down::Ready(patch));
             }
             "serverContent" => {
-                for (key, node) in node.children() {
+                for (key, node) in node.fields([
+                    "modelTurn",
+                    "inputTranscription",
+                    "interimInputTranscription",
+                    "outputTranscription",
+                    "generationComplete",
+                    "turnComplete",
+                    "interrupted",
+                    "groundingMetadata",
+                    "urlContextMetadata",
+                    "waitingForInput",
+                    "interactionStatus",
+                ])? {
                     let index = events.len();
-                    match *key {
-                        "modelTurn" => events.push(Down::ItemAdded(reader.item(*node, index)?)),
+                    match key {
+                        "modelTurn" => events.push(Down::ItemAdded(reader.item(node, index)?)),
                         "inputTranscription"
                         | "interimInputTranscription"
                         | "outputTranscription" => {
                             if node.get("text").is_some() {
                                 events.push(reader.transcript(
-                                    *node,
+                                    node,
                                     index,
-                                    *key != "outputTranscription",
+                                    key != "outputTranscription",
                                 )?);
                             }
                         }
                         "generationComplete" if matches!(node.value, Lite::Bool(true)) => {
-                            reader.bind(*node, index, Fact::Flag);
+                            reader.bind(node, index, Fact::Flag);
                             events.push(Down::GenerationComplete);
                         }
                         "turnComplete" if matches!(node.value, Lite::Bool(true)) => {
-                            reader.bind(*node, index, Fact::Flag);
+                            reader.bind(node, index, Fact::Flag);
                             events.push(Down::TurnComplete);
                         }
                         "interrupted" if matches!(node.value, Lite::Bool(true)) => {
-                            reader.bind(*node, index, Fact::Flag);
+                            reader.bind(node, index, Fact::Flag);
                             events.push(Down::Interrupted);
                         }
                         "groundingMetadata" => {
@@ -681,70 +816,167 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
                 _ => {}
             },
             "sessionResumptionUpdate" => events.push(Down::Native("sessionResumptionUpdate")),
-            "usageMetadata" => events.push(Down::Usage(usage(node.value)?)),
+            "usageMetadata" => events.push(Down::Usage(reader.usage(node, index)?)),
             _ => {}
         }
     }
-    reader.finish(bytes, root, Down::Batch(events.into_bump_slice()))
+    reader.finish(bytes, root, events.into_bump_slice(), Down::Batch)
 }
 
-fn count(node: &Lite<'_>, name: &str) -> Option<u64> {
-    match node.get(name) {
-        None | Some(Lite::Null) => Some(0),
-        Some(n) => read_count_u64(n),
-    }
+fn count(node: Node<'_>) -> Option<u64> {
+    read_gemini_count(node.value)
 }
-fn split(node: &Lite<'_>, key: &str) -> Option<(u64, u64, u64, u64)> {
-    let mut out = (0u64, 0u64, 0u64, 0u64);
-    let details = match node.get(key) {
-        None | Some(Lite::Null) => return Some(out),
-        Some(Lite::Arr(details)) => details,
-        _ => return None,
-    };
-    for detail in *details {
-        let n = count(detail, "tokenCount")?;
-        out.3 = out.3.saturating_add(n);
-        let modality = detail.str_at("modality");
-        if modality.eq_ignore_ascii_case("AUDIO") {
-            out.0 = out.0.saturating_add(n);
-        } else if modality.eq_ignore_ascii_case("IMAGE") {
-            out.1 = out.1.saturating_add(n);
-        } else if modality.eq_ignore_ascii_case("VIDEO") {
-            out.2 = out.2.saturating_add(n);
-        }
-    }
-    Some(out)
-}
-fn usage(node: &Lite<'_>) -> Option<IrDuplexUsage> {
-    if !matches!(node, Lite::Obj(_)) || node.as_number().is_some() {
+
+// A same-dialect edit must be bounded by every count retained in the native cache rows.
+fn cache_detail_count(array: Node<'_>) -> Option<u64> {
+    if !matches!(array.value, Lite::Arr(_)) {
         return None;
     }
-    let prompt = split(node, "promptTokensDetails")?;
-    let tool = split(node, "toolUsePromptTokensDetails")?;
-    let response = split(node, "responseTokensDetails")?;
-    let output = count(node, "responseTokenCount")?
-        .max(response.3)
-        .saturating_add(count(node, "thoughtsTokenCount")?);
-    let input = count(node, "promptTokenCount")?
-        .max(prompt.3)
-        .saturating_add(count(node, "toolUsePromptTokenCount")?.max(tool.3))
-        .max(count(node, "totalTokenCount")?.saturating_sub(output));
-    let audio_in = prompt.0.saturating_add(tool.0);
-    let image_in = prompt.1.saturating_add(tool.1);
-    let video_in = prompt.2.saturating_add(tool.2);
-    Some(IrDuplexUsage {
-        audio_in,
-        audio_out: response.0,
-        text_in: input
-            .saturating_sub(audio_in)
-            .saturating_sub(image_in)
-            .saturating_sub(video_in),
-        text_out: output.saturating_sub(response.0),
-        image_in,
-        video_in,
-        cached: count(node, "cachedContentTokenCount")?,
-        floor: false,
+    array.children().iter().try_fold(0u64, |sum, (_, row)| {
+        let (_, tokens) = row.fields(["tokenCount"])?.next()?;
+        sum.checked_add(count(tokens)?)
     })
+}
+
+fn detail_counts<'f>(array: Node<'f>, mut bind: impl FnMut(Node<'f>)) -> Option<Split> {
+    if !matches!(array.value, Lite::Arr(_)) {
+        return None;
+    }
+    let mut split = Split::default();
+    for (_, row) in array.children() {
+        if !matches!(row.value, Lite::Obj(_)) || row.value.as_number().is_some() {
+            return None;
+        }
+        let mut modality = "";
+        let mut tokens = 0;
+        for (key, node) in row.fields(["modality", "tokenCount"])? {
+            bind(node);
+            if key == "modality" {
+                modality = node.string().unwrap_or("");
+            } else {
+                tokens = count(node)?;
+            }
+        }
+        split.record(modality, tokens);
+    }
+    Some(split)
+}
+
+impl<'f> Reader<'f> {
+    fn usage(&mut self, report: Node<'f>, event: usize) -> Option<IrDuplexUsage> {
+        if !matches!(report.value, Lite::Obj(_)) || report.value.as_number().is_some() {
+            return None;
+        }
+        let mut native = UsageMetadata::default();
+        let mut has_prompt_details = false;
+        let (mut input_breakdown, mut output_breakdown) = (false, false);
+        let mut scalars = ArenaVec::new_in(self.arena);
+        for (key, node) in report.fields([
+            "promptTokenCount",
+            "responseTokenCount",
+            "cachedContentTokenCount",
+            "totalTokenCount",
+            "toolUsePromptTokenCount",
+            "thoughtsTokenCount",
+            "promptTokensDetails",
+            "toolUsePromptTokensDetails",
+            "responseTokensDetails",
+        ])? {
+            let field = match key {
+                "promptTokensDetails" | "toolUsePromptTokensDetails" | "responseTokensDetails" => {
+                    let split = detail_counts(node, |value| {
+                        self.bind(value, event, Fact::UsageSource(value.raw))
+                    })?;
+                    match key {
+                        "promptTokensDetails" => {
+                            has_prompt_details = true;
+                            input_breakdown = true;
+                            native.prompt = split;
+                        }
+                        "toolUsePromptTokensDetails" => {
+                            input_breakdown = true;
+                            native.tool = split;
+                        }
+                        _ => {
+                            output_breakdown = true;
+                            native.response = split;
+                        }
+                    }
+                    continue;
+                }
+                "toolUsePromptTokenCount" => {
+                    input_breakdown = true;
+                    native.tool_count = count(node)?;
+                    self.bind(node, event, Fact::UsageSource(node.raw));
+                    continue;
+                }
+                "thoughtsTokenCount" => {
+                    output_breakdown = true;
+                    native.thoughts = count(node)?;
+                    self.bind(node, event, Fact::UsageSource(node.raw));
+                    continue;
+                }
+                "promptTokenCount" => (&mut native.prompt_count, UsageCount::Prompt),
+                "responseTokenCount" => (&mut native.response_count, UsageCount::Response),
+                "cachedContentTokenCount" => (&mut native.cached_count, UsageCount::Cached),
+                _ => (&mut native.total_count, UsageCount::Total),
+            };
+            *field.0 = Some(count(node)?);
+            scalars.push((node, field.1));
+        }
+        let (cache_detail_count, editable_cached) = match report
+            .fields(["cacheTokensDetails"])
+            .map(|mut fields| fields.next())
+        {
+            Some(None) => (Some(0), native.cached_count.is_some()),
+            Some(Some((_, array))) => {
+                native.cache = detail_counts(array, |_| {}).unwrap_or_default();
+                (cache_detail_count(array), false)
+            }
+            None => (None, false),
+        };
+        let original = native.classes();
+        let input = original.text_in + original.audio_in + original.image_in + original.video_in;
+        let output = original.text_out + original.audio_out;
+        let consistent_total =
+            native.total_count.is_none() || native.total_count == input.checked_add(output);
+        // New cache counts need independent prompt evidence. A cache-only report
+        // can lower its scalar, along with the corresponding input class.
+        let residual_prompt = native.total_count.map(|n| {
+            n.saturating_sub(output)
+                .saturating_sub(native.tool_tokens())
+        });
+        let reported_prompt = native
+            .prompt_count
+            .or(has_prompt_details.then_some(native.prompt.total));
+        let prompt_limit = match (reported_prompt, residual_prompt) {
+            (Some(prompt), Some(residual)) => prompt.min(residual),
+            (Some(limit), None) | (None, Some(limit)) => limit,
+            (None, None) => original.cached,
+        };
+        let shape = self.arena.alloc(UsageShape {
+            original,
+            native,
+            prompt_limit,
+            cache_detail_count,
+            editable_input: !input_breakdown
+                && consistent_total
+                && (native.prompt_count == Some(input)
+                    || (native.prompt_count.is_none() && native.total_count.is_some())),
+            editable_output: !output_breakdown
+                && consistent_total
+                && (native.response_count == Some(output)
+                    || (native.response_count.is_none()
+                        && native.prompt_count.is_some()
+                        && native.total_count.is_some())),
+            editable_cached,
+        });
+        self.bind_open(report, event, Fact::UsageObject(shape));
+        for (node, field) in scalars {
+            self.bind(node, event, Fact::UsageCount(shape, field, node.raw));
+        }
+        Some(original)
+    }
 }
 
 /// Borrow the same item and call facts for selective socket delivery.

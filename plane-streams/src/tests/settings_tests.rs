@@ -27,6 +27,16 @@ fn an_output_cap_at_or_above_the_context_window_is_refused_naming_both_settings(
     }
 }
 
+#[test]
+fn a_written_session_requires_an_object_on_the_lifecycle_path() {
+    for bag in [
+        br#"{"session":[]}"#.as_slice(),
+        br#"{"streams":{"session":[]}}"#.as_slice(),
+    ] {
+        assert!(read(bag).unwrap_err().contains("streams.session"));
+    }
+}
+
 /// An empty bag, `{}` and a null or empty wrapped section load the defaults, with the section's
 /// two ceilings applied to the locked session.
 #[test]
@@ -80,6 +90,54 @@ fn the_wrapped_section_is_lifted_and_handed_back_canonical() {
         Some("realtime")
     );
     assert!(!canonical.contains("providers"), "{canonical}");
+}
+
+#[test]
+fn a_converted_bag_preserves_the_public_url_at_its_canonical_path() {
+    for (bag, url) in [
+        (
+            r#"{"streams":{"public_url":"https://gw.example"}}"#,
+            r#""https://gw.example""#,
+        ),
+        (
+            r#"{"streams":null,"public_url":"https://gw.example"}"#,
+            r#""https://gw.example""#,
+        ),
+        (
+            r#"{"streams":{"public_url":null},"public_url":null}"#,
+            "null",
+        ),
+        (r#"{"streams":{"public_url":null}}"#, "null"),
+        (
+            r#"{"media":{"listen":"203.0.113.5:4000"},"public_url":null}"#,
+            "null",
+        ),
+    ] {
+        let canonical = read(bag.as_bytes()).unwrap().canonical.expect("converted");
+        assert_eq!(canonical, format!(r#"{{"public_url":{url}}}"#), "{bag}");
+        assert!(read(canonical.as_bytes()).unwrap().canonical.is_none());
+    }
+}
+
+#[test]
+fn public_url_copies_are_validated_independently_and_must_agree() {
+    for (bag, message) in [
+        (
+            r#"{"streams":{"public_url":3},"public_url":"https://gw.example"}"#,
+            "`streams.public_url` must be a string or null",
+        ),
+        (
+            r#"{"streams":{"public_url":"https://gw.example"},"public_url":[]}"#,
+            "`public_url` must be a string or null",
+        ),
+        (
+            r#"{"streams":{"public_url":"https://gw.example"},"public_url":null}"#,
+            "`streams.public_url` conflicts with `public_url`",
+        ),
+    ] {
+        let error = read(bag.as_bytes()).expect_err(bag);
+        assert!(error.contains(message), "{error}");
+    }
 }
 
 /// The media listener leaves the bag for core's route config.
@@ -148,6 +206,9 @@ fn the_schema_and_the_reader_agree() {
             true,
         ),
         (r#"{"streams":null}"#, true),
+        (r#"{"streams":{"public_url":"https://gw.example"}}"#, true),
+        (r#"{"streams":{"public_url":null}}"#, true),
+        (r#"{"streams":{"public_url":3}}"#, false),
         (r#"{"media":{"listen":"203.0.113.5:4000"}}"#, true),
         // The section's member map is core's: a map (or null) of any members, never a scalar.
         (
@@ -235,4 +296,14 @@ fn defaults_and_aliases_are_checked_at_load() {
         assert!(read(bag.as_bytes()).is_err(), "{bag}");
     }
     assert!(read(br#"{"models":{"a":{"provider":"p","protocol":"gemini_live","upstream_model":"m"},"b":{"provider":"q","protocol":"openai_realtime","upstream_model":"m"}}}"#).is_ok());
+}
+
+#[test]
+fn legacy_media_requires_an_object_or_null() {
+    for wrong in [
+        r#"{"media":[]}"#,
+        r#"{"streams":{"media":["127.0.0.1:4000"]}}"#,
+    ] {
+        assert!(read(wrong.as_bytes()).unwrap_err().contains("media"));
+    }
 }

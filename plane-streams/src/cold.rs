@@ -32,6 +32,33 @@ pub fn owned(text: &str) -> String {
 /// or the words a failed mint is told in. Once per mint.
 #[cold]
 pub fn locked_record<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(value)
-        .map_err(|e| words(format_args!("the locked session did not serialize: {e}")))
+    let mut output = TicketBytes(Vec::new());
+    match serde_json::to_writer(&mut output, value) {
+        Ok(()) => Ok(output.0),
+        Err(error) if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) => {
+            Err(owned(crate::reply::RECORD_TOO_LARGE_TEXT))
+        }
+        Err(error) => Err(words(format_args!(
+            "the locked session did not serialize: {error}"
+        ))),
+    }
+}
+
+struct TicketBytes(Vec<u8>);
+
+impl std::io::Write for TicketBytes {
+    #[cold]
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        const LIMIT: usize = busbar_plugin_abi::plane::MAX_ISSUED_RECORD as usize;
+        if bytes.len() > LIMIT - self.0.len() {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    #[cold]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }

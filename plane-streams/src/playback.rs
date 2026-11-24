@@ -1,132 +1,272 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! How much of the model's audio the caller heard: call state, measured by the marks a caller's
-//! carrier echoes as it plays what it was sent. It holds no frame shape: the carrier's envelope
-//! writes the marks it names and reads their echoes, and the far end's dialect writes the cut.
+//! Carrier playback measured by the marks echoed before a clear. Provider items can interleave.
 
 use std::fmt;
 
 use crate::codec::ir::media::AudioFormat;
 
-/// The model audio item last relayed toward the caller on a call, as far as the caller heard it,
-/// measured by the marks the carrier echoes.
+/// Bound both the per-call ledger and the number and size of truncate requests on one clear.
+pub(crate) const MAX_ITEMS: usize = 32;
+/// Shared budget for all stored provider identifiers and their portion of a truncate batch.
+pub(crate) const MAX_ID_BYTES: usize = 8 * 1024;
+
+/// A further named delta could not be tracked. The call ends before relaying it.
+#[derive(Debug)]
+pub struct PlaybackLimit;
+
+/// Named items with unfinished generation, unresolved marks or an outstanding truncate.
 #[derive(Debug, Default)]
 pub struct Playback {
-    /// The item's id, as the far end named it: one buffer for the call, rewritten per item.
-    item_id: String,
-    /// The item's number on the call (0: no item yet): its marks name it, so an earlier item's
-    /// echo is told apart.
-    item: u64,
-    /// The bytes of the item relayed toward the caller.
-    sent: u64,
-    /// The bytes of the item the carrier's newest echoed mark says it played.
-    played: u64,
-    /// The item was cut at a barge-in.
-    cut: bool,
+    items: Vec<Item>,
+    /// Never reuse mark names, even when an item's slot is reused.
+    serial: u64,
 }
 
-/// A mark sent after model audio: the item it follows (its number on the call) and the bytes of
-/// that item sent before it. Its display is the name the carrier is sent and echoes back.
+#[derive(Debug, Default)]
+struct Item {
+    id: Box<str>,
+    serial: u64,
+    sent: Position,
+    heard: Position,
+    /// The provider finished streaming the entire item.
+    finished: bool,
+    /// The provider finished streaming content part zero's audio.
+    audio_done: bool,
+    state: PlaybackState,
+}
+
+#[derive(Debug, Default)]
+enum PlaybackState {
+    #[default]
+    Playing,
+    /// The heard offset is frozen and all further media is suppressed.
+    Interrupted,
+    /// Some part-zero audio arrived after interruption. Request its cut on audio.done.
+    Withheld,
+    /// No further truncate is due for this item.
+    Settled,
+}
+
+impl Item {
+    fn reusable(&self) -> bool {
+        self.finished
+            && match self.state {
+                PlaybackState::Playing => self.heard == self.sent,
+                PlaybackState::Withheld => false,
+                PlaybackState::Interrupted | PlaybackState::Settled => true,
+            }
+    }
+
+    fn cut(&self, format: AudioFormat) -> Cut<'_> {
+        Cut {
+            item_id: &self.id,
+            audio_end_ms: self.heard.part_zero / format.bytes_per_ms(),
+        }
+    }
+}
+
+/// Bytes of an item before a mark. Only explicit content part zero can be truncated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Position {
+    part_zero: u64,
+    other: u64,
+}
+
+impl Position {
+    fn includes(self, earlier: Self) -> bool {
+        self.part_zero >= earlier.part_zero && self.other >= earlier.other
+    }
+}
+
+/// Opaque carrier mark naming the item and its cumulative position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mark {
     item: u64,
-    sent: u64,
+    position: Position,
 }
-
-/// Between the item a mark's name numbers and the bytes of it sent before the mark.
-const MARK_SEPARATOR: char = ':';
 
 impl fmt::Display for Mark {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}{MARK_SEPARATOR}{}", self.item, self.sent)
+        write!(f, "{}:{}", self.item, self.position.part_zero)?;
+        if self.position.other != 0 {
+            write!(f, ":{}", self.position.other)?;
+        }
+        Ok(())
     }
 }
 
 impl Mark {
-    /// The mark a carrier echoes by the name `name`; `None` for a name this plane never writes.
+    /// Parse a mark name returned by the carrier.
     #[must_use]
-    pub fn read(name: &str) -> Option<Mark> {
-        let (item, sent) = name.split_once(MARK_SEPARATOR)?;
-        Some(Mark {
+    pub fn read(name: &str) -> Option<Self> {
+        let (item, bytes) = name.split_once(':')?;
+        let (part_zero, other) = match bytes.split_once(':') {
+            Some((part_zero, other)) => (part_zero, other.parse().ok()?),
+            None => (bytes, 0),
+        };
+        Some(Self {
             item: item.parse().ok()?,
-            sent: sent.parse().ok()?,
+            position: Position {
+                part_zero: part_zero.parse().ok()?,
+                other,
+            },
         })
     }
 }
 
-/// The item a barge-in cut, and where: the far end's conversation keeps only what was heard.
+/// A request to truncate an item at the last confirmed mark before interruption.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cut<'a> {
-    /// The item's id, as the far end named it.
+    /// Provider identifier of the assistant message.
     pub item_id: &'a str,
-    /// The milliseconds of the item's audio the caller heard.
+    /// Milliseconds confirmed in the first content part.
     pub audio_end_ms: u64,
 }
 
 impl Playback {
-    /// A checkpoint after all audio relayed so far. Repeating the position on
-    /// an item boundary has the same playback semantics as its original mark.
+    /// Retire settled identities and admit the new one within the shared byte and entry limits.
+    fn start(&mut self, id: &str) -> Result<&mut Item, PlaybackLimit> {
+        if id.len() > MAX_ID_BYTES {
+            return Err(PlaybackLimit);
+        }
+        let mut bytes = id.len();
+        let mut index = 0;
+        while let Some(item) = self.items.get(index) {
+            if item.reusable() {
+                self.items.swap_remove(index);
+            } else {
+                bytes += item.id.len();
+                index += 1;
+            }
+        }
+        if bytes > MAX_ID_BYTES || self.items.len() >= MAX_ITEMS {
+            return Err(PlaybackLimit);
+        }
+        self.serial = self.serial.checked_add(1).ok_or(PlaybackLimit)?;
+        let index = self.items.len();
+        self.items.push(Item {
+            id: Box::from(id),
+            serial: self.serial,
+            ..Item::default()
+        });
+        Ok(&mut self.items[index])
+    }
+
+    /// Register an assistant message before its first audio, so a clear can interrupt it.
+    pub(crate) fn announced(&mut self, id: &str) -> Result<(), PlaybackLimit> {
+        if !self.items.iter().any(|item| item.id.as_ref() == id) {
+            self.start(id)?;
+        }
+        Ok(())
+    }
+
+    /// Return the mark for relayed audio, or suppress empty and interrupted deltas.
+    pub fn relay(
+        &mut self,
+        id: &str,
+        bytes: usize,
+        part_zero: bool,
+    ) -> Result<Option<Mark>, PlaybackLimit> {
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let item = match self.items.iter().position(|item| item.id.as_ref() == id) {
+            Some(index) => &mut self.items[index],
+            None => self.start(id)?,
+        };
+        match item.state {
+            PlaybackState::Playing if !item.finished => {
+                let sent = if part_zero {
+                    &mut item.sent.part_zero
+                } else {
+                    &mut item.sent.other
+                };
+                *sent = sent.checked_add(bytes as u64).ok_or(PlaybackLimit)?;
+                Ok(Some(Mark {
+                    item: item.serial,
+                    position: item.sent,
+                }))
+            }
+            PlaybackState::Interrupted if part_zero && !item.audio_done && !item.finished => {
+                item.state = PlaybackState::Withheld;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// A checkpoint after all audio relayed so far of the newest item. Its echo acknowledges that
+    /// item's playback position; with no item yet it names none, so its echo moves nothing.
     pub(crate) fn checkpoint(&self) -> Mark {
-        Mark {
-            item: self.item,
-            sent: self.sent,
-        }
-    }
-    /// `bytes` more audio of the item `item_id` go toward the caller: the mark to send after
-    /// them, or `None` where the item was cut at a barge-in, so its audio is not relayed. Another
-    /// item's audio starts that item's measure from nothing.
-    pub fn relay(&mut self, item_id: &str, bytes: usize) -> Option<Mark> {
-        if self.item == 0 || self.item_id != item_id {
-            self.item_id.clear();
-            self.item_id.push_str(item_id);
-            self.item += 1;
-            self.sent = 0;
-            self.played = 0;
-            self.cut = false;
-        }
-        if self.cut {
-            return None;
-        }
-        self.sent = self.sent.saturating_add(bytes as u64);
-        Some(Mark {
-            item: self.item,
-            sent: self.sent,
-        })
+        self.items.iter().max_by_key(|item| item.serial).map_or(
+            Mark {
+                item: 0,
+                position: Position::default(),
+            },
+            |item| Mark {
+                item: item.serial,
+                position: item.sent,
+            },
+        )
     }
 
-    /// Media without provider item ids still gets a distinct mark after every
-    /// frame. A clear starts a new sequence so its discarded echoes are stale.
-    pub fn relay_unnamed(&mut self, bytes: usize) -> Mark {
-        if self.cut {
-            self.item += 1;
-            self.sent = 0;
-            self.played = 0;
-            self.cut = false;
+    /// Media without provider item ids still gets a distinct mark after every frame. After a
+    /// clear the anonymous item starts a new sequence, so its discarded echoes are stale.
+    pub fn relay_unnamed(&mut self, bytes: usize) -> Result<Option<Mark>, PlaybackLimit> {
+        if let Some(index) = self
+            .items
+            .iter()
+            .position(|item| item.id.is_empty() && !matches!(item.state, PlaybackState::Playing))
+        {
+            self.items.swap_remove(index);
         }
-        self.relay("", bytes).expect("the anonymous item is active")
+        self.relay("", bytes, true)
     }
 
-    /// The carrier played (or, at a clear, discarded) the audio sent before `mark`: where the
-    /// mark follows the item still playing, that much of it was heard. An earlier item's mark,
-    /// a cut item's, or one past what was sent moves nothing.
+    /// Finish the first content part and release a deferred truncate once.
+    pub fn audio_done(&mut self, id: &str, format: AudioFormat) -> Option<Cut<'_>> {
+        let item = self.items.iter_mut().find(|item| item.id.as_ref() == id)?;
+        item.audio_done = true;
+        if matches!(item.state, PlaybackState::Withheld) {
+            item.state = PlaybackState::Settled;
+            return Some(item.cut(format));
+        }
+        None
+    }
+
+    /// The output item stopped streaming. Its queued marks can still be echoed or cleared.
+    pub fn item_done(&mut self, id: &str) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.id.as_ref() == id) {
+            item.finished = true;
+        }
+    }
+
+    /// An echoed mark after a clear may describe discarded audio.
     pub fn echoed(&mut self, mark: Mark) {
-        if self.item != 0 && !self.cut && mark.item == self.item && mark.sent <= self.sent {
-            self.played = self.played.max(mark.sent);
+        let Some(item) = self.items.iter_mut().find(|item| item.serial == mark.item) else {
+            return;
+        };
+        if matches!(item.state, PlaybackState::Playing)
+            && item.sent.includes(mark.position)
+            && mark.position.includes(item.heard)
+        {
+            item.heard = mark.position;
         }
     }
 
-    /// The caller started to speak over the item playing, its audio in `format`: where the caller
-    /// had not yet heard all of it, it is cut at what they heard. An item is cut once; none of its
-    /// later audio is relayed.
-    pub fn barge_in(&mut self, format: AudioFormat) -> Option<Cut<'_>> {
-        if self.item == 0 || self.cut || self.played >= self.sent {
-            return None;
+    /// Freeze every active item and request a cut for each known unplayed part-zero tail.
+    pub fn barge_in(&mut self, format: AudioFormat, mut truncate: impl FnMut(Cut<'_>)) {
+        for item in &mut self.items {
+            if matches!(item.state, PlaybackState::Playing) {
+                if item.heard.part_zero < item.sent.part_zero {
+                    item.state = PlaybackState::Settled;
+                    truncate(item.cut(format));
+                } else {
+                    item.state = PlaybackState::Interrupted;
+                }
+            }
         }
-        self.cut = true;
-        Some(Cut {
-            item_id: &self.item_id,
-            audio_end_ms: self.played / format.bytes_per_ms(),
-        })
     }
 }

@@ -7,8 +7,8 @@
 {"wait_for":"response.output_audio.delta","timeout_ms":20000},
 {"wait_ms":800},
 {"send":{"type":"response.cancel"}},
-{"wait_for":"response.done","timeout_ms":10000},
+{"wait_for":"response.done:cancelled","timeout_ms":10000},
 {"send":{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"Just say done."}]}}},
 {"send":{"type":"response.create"}},
-{"wait_for":"response.done","timeout_ms":20000}
+{"wait_for":"response.done:completed","timeout_ms":20000}
 ]}

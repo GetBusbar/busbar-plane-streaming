@@ -352,6 +352,7 @@ dependencies = [
  "bytes",
  "foldhash",
  "jsonschema",
+ "proc-macro2",
  "ring",
  "serde",
  "serde_json",

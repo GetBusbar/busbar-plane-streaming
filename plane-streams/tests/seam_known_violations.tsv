@@ -1,3 +1,4 @@
+codec/topology/twilio.rs	Self::new(crate::provider::OPENAI_REALTIME)
 config.rs	{SESSION_CEILING_SECS} s (the longest session OpenAI Realtime allows)"
 door.rs	Door::Gemini => "/v1/realtime/gemini/{call_id}",
 door.rs	Door::Gemini => GEMINI_SOCKET_PATH,
@@ -14,24 +15,31 @@ door.rs	_ => Some(crate::provider::OPENAI_REALTIME),
 door.rs	assert_eq!(Door::Twilio.admission().money, Money::Unit);
 door.rs	assert_eq!(Door::Twilio.caller(), CALLER_SIGNED);
 door.rs	const GEMINI_SOCKET_PATH: &str =
+ir/mod.rs	pub use crate::dialect::{gemini_live, openai_realtime};
 plane.rs	(crate::provider::GEMINI_LIVE, Some("x-goog-api-key")),
 plane.rs	(crate::provider::OPENAI_REALTIME, None),
+plane.rs	Door::Gemini => locked.validate_gemini(),
 plane.rs	Gemini(SessionUnit<GeminiLiveCodec>),
 plane.rs	Realtime(SessionUnit<OpenAiRealtimeCodec>),
 plane.rs	Unit::Gemini($u) => $body,
+plane.rs	Unit::Gemini(u) => u.close_with_reason_into(code, window, to),
+plane.rs	Unit::Gemini(u) => u.far_end_piece_into(bytes, to),
+plane.rs	Unit::Gemini(u) => u.follow_call_input(input),
+plane.rs	Unit::Gemini(u) => u.negotiated_input(),
+plane.rs	_ => locked.validate_openai(),
 plane.rs	crate::provider::GEMINI_LIVE,
 plane.rs	crate::provider::OPENAI_REALTIME,
 plane.rs	if door == Door::Gemini {
 plane.rs	if door == Door::Twilio {
-plane.rs	if let Err(why) = locked.validate_gemini() {
 plane.rs	if matches!(live.door, Door::Realtime | Door::Gemini) {
 plane.rs	use crate::codec::ir::codec::OpenAiRealtimeCodec;
 plane.rs	use crate::codec::ir::codec::gemini::GeminiLiveCodec;
-plane.rs	} else if door != Door::Gemini {
 reply.rs	pub const GEMINI_EGRESS: &str = "gemini_live";
+session_unit.rs	== Some(crate::codec::ir::codec::openai_wire::RATE_LIMITS_UPDATED)
+session_unit.rs	tracing::warn!("Twilio playback accounting limit reached; ending the call");
 splice.rs	config::gemini_configure_rule(locked)
 splice.rs	config::gemini_locked_frame_into(locked, (&mut *out).writer())?;
 splice.rs	impl LockedKeys for GeminiLiveCodec {
 splice.rs	impl LockedKeys for OpenAiRealtimeCodec {
-splice.rs	use crate::codec::ir::codec::OpenAiRealtimeCodec;
 splice.rs	use crate::codec::ir::codec::gemini::GeminiLiveCodec;
+splice.rs	use crate::codec::ir::codec::{openai_wire::ITEM_TRUNCATE, OpenAiRealtimeCodec};

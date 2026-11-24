@@ -3,16 +3,16 @@
 
 //! The governed splice: the one edit a same-dialect relay makes to a caller's bytes.
 
-use std::borrow::Cow;
 use std::io::Write as _;
+use std::time::Duration;
 
-use crate::spans::{self, past_ws, value_end};
+use crate::spans::{self, each_element, past_ws, text_of, value_end};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::Serialize;
 
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
-use crate::codec::ir::codec::wire;
-use crate::codec::ir::codec::OpenAiRealtimeCodec;
+use crate::codec::ir::codec::peek::Lite;
+use crate::codec::ir::codec::{openai_wire::ITEM_TRUNCATE, OpenAiRealtimeCodec};
 use crate::codec::ir::config::{self, SessionConfig};
 use crate::codec::ir::media::AudioFormat;
 
@@ -94,15 +94,17 @@ pub struct CapMember {
     pub key: &'static str,
     /// The key as written, then its colon.
     pub head: Vec<u8>,
+    /// The minimum numeric value.
+    pub floor: u64,
     /// The ceiling.
     pub ceiling: u64,
     /// The member is written at `ceiling` where the caller wrote none.
     pub when_absent: bool,
 }
 
-/// A numeric member a rule caps: written once, as the lower of the caller's own value and
-/// `ceiling`, and as `ceiling` where the caller wrote one that is not a whole number (`"inf"`) or
-/// one above it.
+/// A numeric member a rule clamps to `floor..=ceiling`. When the caller gives several
+/// values, the lowest whole number is used. A value that is not a whole number, such as
+/// `"inf"`, is treated as `ceiling`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cap {
     /// The objects, from the governed one down, the member sits in (`[]`: the governed object's
@@ -110,6 +112,8 @@ pub struct Cap {
     pub path: &'static [&'static str],
     /// The member's key.
     pub key: &'static str,
+    /// The minimum numeric value (at most `ceiling`).
+    pub floor: u64,
     /// The ceiling.
     pub ceiling: u64,
     /// Whether the member is written at `ceiling` where the caller wrote none; otherwise a frame
@@ -122,6 +126,10 @@ pub trait LockedKeys {
     /// Every top-level member a rule governs or a check below reads: a JSON object naming none of
     /// them passes every rule and every check as it came.
     const GOVERNED: &'static [&'static str];
+    /// A configuration member that may appear only in the first client frame.
+    const INITIAL_ONLY_CONFIG: Option<&'static str> = None;
+    /// Discriminator required for a native configuration event, if the dialect has one.
+    const CONFIGURE_TYPE: Option<&'static str> = None;
     /// The rule for the object that configures the session (`session.update`'s `session`, `setup`),
     /// locked to `locked`.
     fn configure_rule(&self, locked: &SessionConfig) -> Rule;
@@ -137,18 +145,18 @@ pub trait LockedKeys {
     fn locked_frame(&self, locked: &SessionConfig) -> Option<Bytes> {
         self.locked_frame_into(locked, &mut BytesMut::new())
     }
-    /// The caller's session-end frame. `ceiling_secs` is the configured ceiling for
+    /// The caller's session-end frame. `window` is the configured ceiling for
     /// `session_expired`, or the remaining drain window for `server_draining`.
-    fn ceiling_frame_into(
-        &self,
-        code: &str,
-        ceiling_secs: u64,
-        out: &mut BytesMut,
-    ) -> Option<Bytes>;
+    fn ceiling_frame_into(&self, code: &str, window: Duration, out: &mut BytesMut)
+        -> Option<Bytes>;
     /// The tests' owned reading of the ceiling frame.
     #[cfg(test)]
     fn ceiling_frame(&self, code: &str, ceiling_secs: u64) -> Option<Bytes> {
-        self.ceiling_frame_into(code, ceiling_secs, &mut BytesMut::new())
+        self.ceiling_frame_into(
+            code,
+            Duration::from_secs(ceiling_secs),
+            &mut BytesMut::new(),
+        )
     }
     /// The frame that tells the far end the caller heard only the first `audio_end_ms` of the
     /// model audio item `item_id` before speaking over it, so its conversation keeps only what was
@@ -163,15 +171,47 @@ pub trait LockedKeys {
     /// per-response input item, in a role that instructs the model (`system`, `developer`). Such a
     /// frame goes nowhere. A frame whose bytes cannot be read here is answered `true`.
     fn authors_instructions(&self, frame: &[u8]) -> bool;
+    /// Check the already parsed caller frame. By default the dialect checks its original bytes.
+    fn authors_instructions_in(&self, frame: &[u8], _read: &Lite<'_>) -> bool {
+        self.authors_instructions(frame)
+    }
     /// The uplink audio format `frame` configures the session to (`Ok(None)`: it names none), read
     /// from every key the dialect's far end reads one from. `Err` when it names one the plane
     /// cannot meter, or names two that disagree: such a frame goes nowhere, because the far end
     /// would read audio at a rate the plane does not count it at.
     fn uplink_format(&self, frame: &[u8]) -> Result<Option<AudioFormat>, Unmeterable>;
+    /// Read a format from the parsed caller frame, preserving the dialect's raw reader by default.
+    fn uplink_format_in(
+        &self,
+        frame: &[u8],
+        _read: &Lite<'_>,
+    ) -> Result<Option<AudioFormat>, Unmeterable> {
+        self.uplink_format(frame)
+    }
 }
 
 /// The roles an item instructs the model in: never the caller's to author.
 const INSTRUCTING_ROLES: &[&str] = &["system", "developer"];
+
+/// Every occurrence of a decoded object key, including duplicates and escaped spellings.
+fn members_named<'r, 'f>(
+    value: &'r Lite<'f>,
+    key: &'static str,
+) -> impl Iterator<Item = &'r Lite<'f>> {
+    let fields = match value {
+        Lite::Obj(fields) => *fields,
+        _ => &[],
+    };
+    fields
+        .iter()
+        .filter_map(move |(name, value)| (name == key).then_some(value))
+}
+
+fn instructing_role(role: &str) -> bool {
+    INSTRUCTING_ROLES
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(role.trim()))
+}
 
 /// The OpenAI Realtime `error` event, its members in name order. The document requires an
 /// `event_id` of every server event; the plane writes one such event per session, so the id
@@ -204,6 +244,7 @@ struct TruncateEvent<'a> {
 }
 
 impl LockedKeys for OpenAiRealtimeCodec {
+    const CONFIGURE_TYPE: Option<&'static str> = Some("session.update");
     const GOVERNED: &'static [&'static str] = &["session", "response", "item"];
 
     /// The locked keys in the GA `session` shape the GA socket reads; each locked key's pre-GA
@@ -229,10 +270,11 @@ impl LockedKeys for OpenAiRealtimeCodec {
     fn ceiling_frame_into(
         &self,
         code: &str,
-        ceiling_secs: u64,
+        window: Duration,
         out: &mut BytesMut,
     ) -> Option<Bytes> {
         out.clear();
+        let ceiling_secs = window.as_secs();
         let mut write_event = |message: std::fmt::Arguments<'_>| {
             serde_json::to_writer(
                 (&mut *out).writer(),
@@ -252,7 +294,7 @@ impl LockedKeys for OpenAiRealtimeCodec {
             )
         };
         match code {
-            "session_expired" => write_event(format_args!(
+            crate::session_pump::SESSION_CEILING_REASON => write_event(format_args!(
                 "the session reached its configured ceiling of {ceiling_secs} s (streams.session_max_secs)"
             )),
             _ => write_event(format_args!("the session ends: {code}")),
@@ -273,7 +315,7 @@ impl LockedKeys for OpenAiRealtimeCodec {
         serde_json::to_writer(
             (&mut *out).writer(),
             &TruncateEvent {
-                kind: wire::ITEM_TRUNCATE,
+                kind: ITEM_TRUNCATE,
                 item_id,
                 content_index: 0,
                 audio_end_ms,
@@ -297,6 +339,42 @@ impl LockedKeys for OpenAiRealtimeCodec {
             Ok::<(), Unmeterable>(())
         });
         read.is_none() || instructs_model
+    }
+
+    fn authors_instructions_in(&self, _frame: &[u8], read: &Lite<'_>) -> bool {
+        if !matches!(read, Lite::Obj(_)) {
+            return true;
+        }
+        let instructs = |item: &Lite<'_>| {
+            members_named(item, "role")
+                .any(|role| matches!(role, Lite::Str(s) if instructing_role(s)))
+        };
+        members_named(read, "item").any(instructs)
+            || members_named(read, "response")
+                .flat_map(|response| members_named(response, "input"))
+                .any(|input| matches!(input, Lite::Arr(items) if items.iter().any(instructs)))
+    }
+
+    fn uplink_format_in(
+        &self,
+        frame: &[u8],
+        read: &Lite<'_>,
+    ) -> Result<Option<AudioFormat>, Unmeterable> {
+        if !matches!(read, Lite::Obj(_)) {
+            return Err(Unmeterable);
+        }
+        let has_format = members_named(read, "session").any(|session| {
+            session.get("input_audio_format").is_some()
+                || members_named(session, "audio")
+                    .flat_map(|audio| members_named(audio, "input"))
+                    .any(|input| input.get("format").is_some())
+        });
+        if has_format {
+            // The raw reader compares exact decimal rate spellings and all duplicate values.
+            self.uplink_format(frame)
+        } else {
+            Ok(None)
+        }
     }
 
     /// The legacy `session.input_audio_format` and the GA `session.audio.input.format`, every
@@ -359,13 +437,20 @@ fn nested(
     each_member(b, open, |k, m| if k == key { f(m.at) } else { Ok(()) }).ok_or(Unmeterable)?
 }
 
+fn whole_number(raw: &[u8]) -> Option<u64> {
+    crate::codec::ir::codec::peek::decimal::Decimal::parse(std::str::from_utf8(raw).ok()?)?.as_u64()
+}
+
 /// A legacy format token (`"pcm16"`, `"g711_ulaw"`); `null` names none.
 fn legacy_format(value: &[u8]) -> Result<Option<AudioFormat>, Unmeterable> {
     if value == b"null" {
         return Ok(None);
     }
     let token = text_of(value).ok_or(Unmeterable)?;
-    AudioFormat::from_wire(&token).map(Some).ok_or(Unmeterable)
+    AudioFormat::from_wire(&token)
+        .filter(|format| format.session_negotiable())
+        .map(Some)
+        .ok_or(Unmeterable)
 }
 
 /// A GA format object (`{"type":"audio/pcm","rate":24000}`, `{"type":"audio/pcmu"}`), or a
@@ -396,8 +481,7 @@ fn ga_format(b: &[u8], at: usize) -> Result<Option<AudioFormat>, Unmeterable> {
             if key != "rate" {
                 return Ok(());
             }
-            let rate: u64 = serde_json::from_slice(&b[m.at..m.end]).map_err(|_| Unmeterable)?;
-            if rate != 24_000 {
+            if whole_number(&b[m.at..m.end]) != Some(24_000) {
                 return Err(Unmeterable);
             }
             Ok(())
@@ -423,9 +507,7 @@ fn instructs(b: &[u8], at: usize) -> Option<bool> {
     each_member(b, at, |key, m| {
         if key == "role" {
             if let Some(role) = text_of(&b[m.at..m.end]) {
-                instructing |= INSTRUCTING_ROLES
-                    .iter()
-                    .any(|r| r.eq_ignore_ascii_case(role.trim()));
+                instructing |= instructing_role(&role);
             }
         }
         Ok::<(), Unmeterable>(())
@@ -467,34 +549,8 @@ fn input_instructs(b: &[u8], at: usize) -> Option<bool> {
     }
 }
 
-/// Each element of the array at `b[open]`, where it starts, handed to `f` in order until `f`
-/// answers `Err(e)` (answered `Err(Some(e))`); nothing when `b[open]` is not an array, and
-/// `Err(None)` when it is one that cannot be read.
-fn each_element<E>(
-    b: &[u8],
-    open: usize,
-    mut f: impl FnMut(usize) -> Result<(), E>,
-) -> Result<(), Option<E>> {
-    if b.get(open) != Some(&b'[') {
-        return Ok(());
-    }
-    let mut i = past_ws(b, open + 1);
-    if b.get(i) == Some(&b']') {
-        return Ok(());
-    }
-    loop {
-        let end = value_end(b, i).ok_or(None)?;
-        f(i).map_err(Some)?;
-        let next = past_ws(b, end);
-        match b.get(next).ok_or(None)? {
-            b',' => i = past_ws(b, next + 1),
-            b']' => return Ok(()),
-            _ => return Err(None),
-        }
-    }
-}
-
 impl LockedKeys for GeminiLiveCodec {
+    const INITIAL_ONLY_CONFIG: Option<&'static str> = Some("setup");
     const GOVERNED: &'static [&'static str] = &["setup"];
 
     /// `setup`, locked to `locked`.
@@ -513,19 +569,19 @@ impl LockedKeys for GeminiLiveCodec {
         Some(out.split().freeze())
     }
 
-    /// Gemini Live has no in-band error message; the server says it ends the session with
-    /// `goAway`, here with no time left, so the cut reads as the server's end, not a drop.
+    /// A Gemini `goAway` carries the remaining drain window for a draining server,
+    /// and zero time for an immediate session ending.
     fn ceiling_frame_into(
         &self,
         code: &str,
-        ceiling_secs: u64,
+        window: Duration,
         out: &mut BytesMut,
     ) -> Option<Bytes> {
         out.clear();
         let remaining = if code == "server_draining" {
-            ceiling_secs
+            window
         } else {
-            0
+            Duration::ZERO
         };
         #[derive(Serialize)]
         struct GoAway<'a> {
@@ -537,14 +593,21 @@ impl LockedKeys for GeminiLiveCodec {
             #[serde(rename = "goAway")]
             go_away: GoAway<'a>,
         }
-        serde_json::to_writer(
-            (&mut *out).writer(),
-            &Event {
-                go_away: GoAway {
-                    time_left: format_args!("{remaining}s"),
+        let seconds = remaining.as_secs();
+        let millis = remaining.subsec_millis();
+        let mut write = |time_left: std::fmt::Arguments<'_>| {
+            serde_json::to_writer(
+                (&mut *out).writer(),
+                &Event {
+                    go_away: GoAway { time_left },
                 },
-            },
-        )
+            )
+        };
+        if millis == 0 {
+            write(format_args!("{seconds}s"))
+        } else {
+            write(format_args!("{seconds}.{millis:03}s"))
+        }
         .ok()?;
         Some(out.split().freeze())
     }
@@ -572,10 +635,9 @@ impl LockedKeys for GeminiLiveCodec {
     }
 }
 
-/// `frame` with `rule` applied to its top-level `rule.at` object, written into `out` (which the
-/// caller has emptied): `Some(true)`. A frame that holds no such object is unchanged and nothing
-/// is written, no copy of it made: `Some(false)`. `None` when the frame is not one JSON object,
-/// or names the governed object more than once, or the object cannot be read.
+/// Apply the rule to a previously validated JSON object. The caller supplies an
+/// empty output buffer. Return true when a governed object was rewritten, false
+/// when absent, and None for ambiguous members or an unreadable governed shape.
 #[must_use]
 pub fn splice_into(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Option<bool> {
     let open = past_ws(frame, 0);
@@ -599,7 +661,8 @@ pub fn splice_into(frame: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Option<bool>
     };
     #[cfg(test)]
     crate::counts::bump(&crate::counts::SPLICE_COPIES);
-    out.reserve(frame.len() + 64);
+    // Only the bytes outside the governed object are certain to survive this rewrite.
+    out.reserve(frame.len() - (end - start));
     out.extend_from_slice(&frame[..start]);
     object(frame, start, &rule.node, rule.proto_names, out)?;
     out.extend_from_slice(&frame[end..]);
@@ -618,37 +681,12 @@ pub fn splice(frame: &[u8], rule: &Rule) -> Option<Vec<u8>> {
     }
 }
 
-/// `key` as a protobuf JSON reader resolves it when `proto` (its lowerCamelCase JSON name: an
-/// underscore is dropped and the letter after it raised), else as written, is `name`.
+/// Match an ordinary JSON name or a declared ProtoJSON field spelling.
 fn named(key: &str, proto: bool, name: &str) -> bool {
-    if !proto || !key.contains('_') {
-        return key == name;
-    }
-    let mut want = name.chars();
-    let mut raise = false;
-    for c in key.chars() {
-        if c == '_' {
-            raise = true;
-        } else if raise {
-            raise = false;
-            for upper in c.to_uppercase() {
-                if want.next() != Some(upper) {
-                    return false;
-                }
-            }
-        } else if want.next() != Some(c) {
-            return false;
-        }
-    }
-    want.next().is_none()
-}
-
-/// The JSON string `raw` (quotes included), unescaped: borrowed from the frame where it holds no
-/// escape; `None` when it is no JSON string.
-fn text_of(raw: &[u8]) -> Option<Cow<'_, str>> {
-    match serde_json::from_slice::<&str>(raw) {
-        Ok(text) => Some(Cow::Borrowed(text)),
-        Err(_) => serde_json::from_slice::<String>(raw).ok().map(Cow::Owned),
+    if proto {
+        crate::codec::ir::codec::peek::proto_field_matches(key, name)
+    } else {
+        key == name
     }
 }
 
@@ -728,8 +766,8 @@ fn object(b: &[u8], open: usize, node: &Node, proto: bool, out: &mut Vec<u8>) ->
         each_member(b, open, |key, m| {
             if named(key, proto, c.key) {
                 written = true;
-                asked =
-                    asked.min(serde_json::from_slice::<u64>(&b[m.at..m.end]).unwrap_or(c.ceiling));
+                let cap = whole_number(&b[m.at..m.end]);
+                asked = asked.min(cap.unwrap_or(c.ceiling));
             }
             Ok::<(), Unmeterable>(())
         })?
@@ -737,7 +775,7 @@ fn object(b: &[u8], open: usize, node: &Node, proto: bool, out: &mut Vec<u8>) ->
         if c.when_absent || written {
             sep(out, &mut first);
             out.extend_from_slice(&c.head);
-            write!(out, "{asked}").ok()?;
+            write!(out, "{}", asked.max(c.floor)).ok()?;
         }
     }
     out.push(b'}');
@@ -749,8 +787,8 @@ fn object(b: &[u8], open: usize, node: &Node, proto: bool, out: &mut Vec<u8>) ->
 fn last_object(b: &[u8], open: usize, key: &str, proto: bool) -> Option<usize> {
     let mut last = None;
     each_member(b, open, |k, m| {
-        if named(k, proto, key) && b.get(m.at) == Some(&b'{') {
-            last = Some(m.at);
+        if named(k, proto, key) {
+            last = (b.get(m.at) == Some(&b'{')).then_some(m.at);
         }
         Ok::<(), Unmeterable>(())
     })?
@@ -776,16 +814,6 @@ struct Member {
     end: usize,
 }
 
-/// Whether `frame` is one JSON object whose top-level member `key` holds an object.
-pub fn holds_object(frame: &[u8], key: &str) -> bool {
-    let mut found = false;
-    let read = each_member(frame, past_ws(frame, 0), |k, m| {
-        found |= k == key && frame.get(m.at) == Some(&b'{');
-        Ok::<(), ()>(())
-    });
-    matches!(read, Some(Ok(()))) && found
-}
-
 /// Each member of the object at `b[open]` (the contract's scanner, each key read as JSON), its
 /// key and where it sits handed to `f` in order until `f` answers `Err`. `None` when `b[open]` is
 /// not one object whose every key reads as JSON: nothing is handed `f` then.
@@ -806,6 +834,8 @@ fn members_to_close<E>(
     if b.get(open) != Some(&b'{') {
         return None;
     }
+    #[cfg(test)]
+    crate::counts::bump(&crate::counts::GOVERNED_OBJECT_SCANS);
     let mut keys = true;
     spans::scan(b, open, |m| keys &= text_of(m.raw_key).is_some())?;
     if !keys {

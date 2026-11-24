@@ -4,7 +4,7 @@
 //! Same-dialect reconstruction into the session's reusable output buffer.
 
 use crate::ir::event::*;
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 use serde::Serialize;
 
 struct Object<'a> {
@@ -17,7 +17,7 @@ impl Object<'_> {
         self.serial(value)
     }
     fn serial(&mut self, value: impl Serialize) -> Option<()> {
-        serde_json::to_writer(Buffer(self.out), &value).ok()
+        serde_json::to_writer((&mut *self.out).writer(), &value).ok()
     }
     fn verbatim(&mut self, value: RawJson<'_>) -> Option<()> {
         self.out.extend_from_slice(value.0);
@@ -52,7 +52,7 @@ impl Object<'_> {
             self.out.extend_from_slice(b",");
         }
         self.first = false;
-        serde_json::to_writer(Buffer(self.out), key).ok()?;
+        serde_json::to_writer((&mut *self.out).writer(), key).ok()?;
         self.out.extend_from_slice(b":");
         Some(())
     }
@@ -68,7 +68,7 @@ impl Object<'_> {
         &mut self,
         name: &str,
         members: &[RawMember<'_>],
-        replaced: &[&str],
+        replaced: &[Option<&str>],
         fields: impl FnOnce(&mut Object<'_>) -> Option<()>,
     ) -> Option<()> {
         self.key(name)?;
@@ -79,7 +79,7 @@ impl Object<'_> {
         };
         fields(&mut object)?;
         for member in members {
-            if member.path == [PathPart::Member(name)] && !replaced.contains(&member.name) {
+            if member.path == [PathPart::Member(name)] && !replaced.contains(&Some(member.name)) {
                 object.key(member.name)?;
                 object.out.extend_from_slice(member.value.0);
             }
@@ -111,7 +111,7 @@ impl Object<'_> {
     }
 
     fn extensions(&mut self, members: &[RawMember<'_>], path: &[PathPart<'_>]) -> Option<()> {
-        self.extensions_except(members, path, None)
+        self.extensions_checked(members, path, &[], None)
     }
 
     fn extensions_except(
@@ -120,10 +120,33 @@ impl Object<'_> {
         path: &[PathPart<'_>],
         skip: Option<&str>,
     ) -> Option<()> {
+        self.extensions_checked(members, path, &[], skip)
+    }
+
+    /// Extensions at `path`, refusing any that collides with a `modeled` member just written.
+    fn extensions_modeled(
+        &mut self,
+        members: &[RawMember<'_>],
+        path: &[PathPart<'_>],
+        modeled: &[&str],
+    ) -> Option<()> {
+        self.extensions_checked(members, path, modeled, None)
+    }
+
+    fn extensions_checked(
+        &mut self,
+        members: &[RawMember<'_>],
+        path: &[PathPart<'_>],
+        modeled: &[&str],
+        skip: Option<&str>,
+    ) -> Option<()> {
         for member in members
             .iter()
             .filter(|m| m.path == path && Some(m.name) != skip)
         {
+            if modeled.contains(&member.name) {
+                return None;
+            }
             self.key(member.name)?;
             self.out.extend_from_slice(member.value.0);
         }
@@ -143,17 +166,28 @@ impl Object<'_> {
         if let Some(role) = item.role {
             object.field("role", role)?;
         }
-        if let [Part::ToolCall(call)] = item.parts {
+        let modeled: &[&str] = if let [Part::ToolCall(call)] = item.parts {
             object.field("type", "function_call")?;
             object.field("call_id", call.call_id?)?;
             object.field("name", call.name?)?;
             if let Some(arguments) = call.arguments {
                 object.field("arguments", arguments)?;
             }
+            &["type", "id", "role", "call_id", "name", "arguments"]
         } else {
             object.field("type", "message")?;
             object.key("content")?;
             object.out.extend_from_slice(b"[");
+            // Callers may supply extensions in any order. Group each part's wire
+            // members once and preserve the order supplied within that part.
+            let mut by_part = foldhash::HashMap::<usize, Vec<RawMember<'_>>>::default();
+            for member in extensions {
+                if let [PathPart::Member("item"), PathPart::Member("content"), PathPart::Index(index)] =
+                    member.path
+                {
+                    by_part.entry(*index).or_default().push(*member);
+                }
+            }
             for (index, part) in item.parts.iter().enumerate() {
                 if index != 0 {
                     object.out.extend_from_slice(b",");
@@ -174,38 +208,30 @@ impl Object<'_> {
                     _ => return None,
                 };
                 content.field(key, text)?;
-                content.extensions(
-                    extensions,
+                content.extensions_modeled(
+                    by_part.get(&index).map_or(&[], Vec::as_slice),
                     &[
                         PathPart::Member("item"),
                         PathPart::Member("content"),
                         PathPart::Index(index),
                     ],
+                    &["type", key],
                 )?;
                 content.out.extend_from_slice(b"}");
             }
             object.out.extend_from_slice(b"]");
-        }
-        object.extensions(extensions, &[PathPart::Member("item")])?;
+            &["type", "id", "role", "content"]
+        };
+        object.extensions_modeled(extensions, &[PathPart::Member("item")], modeled)?;
         object.out.extend_from_slice(b"}");
         Some(())
     }
 }
-struct Buffer<'a>(&'a mut BytesMut);
-impl std::io::Write for Buffer<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn render<T>(
     event: &Event<'_, T>,
     out: &mut BytesMut,
-    nested: Option<&str>,
+    replaced_root: Option<&str>,
+    supports_path: impl Fn(&[PathPart<'_>]) -> bool,
     fields: impl FnOnce(&mut Object<'_>) -> Option<()>,
 ) -> Option<()> {
     if event.origin.dialect != Dialect("openai_realtime") {
@@ -215,10 +241,10 @@ fn render<T>(
         out.extend_from_slice(event.origin.bytes);
         return Some(());
     }
-    if !event
+    if event
         .unmodeled
         .iter()
-        .all(|member| writable_path(nested, member.path))
+        .any(|member| !member.path.is_empty() && !supports_path(member.path))
     {
         return None;
     }
@@ -234,7 +260,7 @@ fn render<T>(
         for member in event
             .unmodeled
             .iter()
-            .filter(|member| member.path.is_empty())
+            .filter(|member| member.path.is_empty() && Some(member.name) != replaced_root)
         {
             object.raw(member)?;
         }
@@ -286,7 +312,8 @@ pub fn append_audio(chunk: &Chunk<'_>, out: &mut BytesMut) -> Option<()> {
 /// Append a caller event, or refuse a variant this dialect cannot represent.
 pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
     let nested = matches!(event.kind, Up::Configure(_)).then_some("session");
-    render(event, out, nested, |object| {
+    let supports_path = |path: &[PathPart<'_>]| writable_path(nested, path);
+    render(event, out, None, supports_path, |object| {
         match &event.kind {
             Up::Configure(patch) => session(object, patch, event.unmodeled)?,
             Up::Commit | Up::Clear => {}
@@ -314,14 +341,26 @@ pub fn up(event: &Event<'_, Up<'_>>, out: &mut BytesMut) -> Option<()> {
 
 /// Append a provider event, preserving unknown root members as borrowed spans.
 pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
-    let nested = match event.kind {
-        Down::Ready(_) => Some("session"),
-        Down::Error { .. } => Some("error"),
-        Down::RespStart { .. } => Some("response"),
-        Down::ItemAdded(_) | Down::ItemDone(_) => Some("item"),
+    let supports_path = |path: &[PathPart<'_>]| match (&event.kind, path) {
+        (Down::Ready(_), path) => writable_path(Some("session"), path),
+        (Down::Error { .. }, [PathPart::Member("error")])
+        | (Down::RespStart { .. }, [PathPart::Member("response")])
+        | (Down::ItemAdded(_) | Down::ItemDone(_), [PathPart::Member("item")]) => true,
+        (
+            Down::ItemAdded(item) | Down::ItemDone(item),
+            [PathPart::Member("item"), PathPart::Member("content"), PathPart::Index(index)],
+        ) => matches!(item.parts.get(*index), Some(Part::Text { .. })),
+        _ => false,
+    };
+    // A null predecessor is kept raw until the typed field supplies a replacement.
+    let replaced_root = match event.kind {
+        Down::Committed {
+            previous_id: Some(_),
+            ..
+        } => Some("previous_item_id"),
         _ => None,
     };
-    render(event, out, nested, |object| {
+    render(event, out, replaced_root, supports_path, |object| {
         match &event.kind {
             Down::Ready(patch) => session(object, patch, event.unmodeled)?,
             Down::Error {
@@ -334,14 +373,10 @@ pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
                     "error",
                     event.unmodeled,
                     &[
-                        "type",
-                        "message",
-                        if code.is_some() { "code" } else { "" },
-                        if client_event_id.is_some() {
-                            "event_id"
-                        } else {
-                            ""
-                        },
+                        Some("type"),
+                        Some("message"),
+                        code.map(|_| "code"),
+                        client_event_id.map(|_| "event_id"),
                     ],
                     |nested| {
                         if let Some(class) = class {
@@ -359,17 +394,12 @@ pub fn down(event: &Event<'_, Down<'_>>, out: &mut BytesMut) -> Option<()> {
                 )?;
             }
             Down::RespStart { id } => {
-                object.nested(
-                    "response",
-                    event.unmodeled,
-                    &[if id.is_some() { "id" } else { "" }],
-                    |nested| {
-                        if let Some(id) = id {
-                            nested.field("id", id)?;
-                        }
-                        Some(())
-                    },
-                )?;
+                object.nested("response", event.unmodeled, &[id.map(|_| "id")], |nested| {
+                    if let Some(id) = id {
+                        nested.field("id", id)?;
+                    }
+                    Some(())
+                })?;
             }
             Down::ItemAdded(item) | Down::ItemDone(item) => object.item(item, event.unmodeled)?,
             Down::TextDelta { position, text } => {

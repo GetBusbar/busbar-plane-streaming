@@ -84,7 +84,7 @@ mod c41 {
     /// The section's session with the operator's voice, instructions and `tools`, as `door` locks it.
     fn locked(door: Door, tools: serde_json::Value) -> SessionConfig {
         let mut cfg = StreamsCfg::default();
-        cfg.session.voice = Some(LOCKED_VOICE.to_owned());
+        cfg.session.voice = Some(LOCKED_VOICE.into());
         cfg.session.instructions = Some(LOCKED_INSTRUCTIONS.to_owned());
         cfg.session.tools = vec![tools];
         locked_for(door, &cfg, cfg.session.clone(), None)
@@ -256,6 +256,21 @@ mod c55 {
             !CLASSES.iter().any(|c| c.contains("cached")),
             "cached input is attribution, never a class"
         );
+    }
+
+    #[test]
+    fn a_sideband_preserves_the_placed_calls_session_settings() {
+        let update = br#"{"type":"session.update","session":{"type":"realtime"}}"#;
+        let mut sideband = session(Door::Sideband);
+        assert!(sideband.from_caller(update).to_far_end.is_empty());
+
+        let cancel = br#"{"type":"response.cancel"}"#;
+        let control = sideband.from_caller(cancel);
+        assert_eq!(control.to_far_end.len(), 1);
+        assert_eq!(control.to_far_end[0].as_ref(), cancel.as_slice());
+
+        let mut socket = session(Door::Realtime);
+        assert_eq!(socket.from_caller(update).to_far_end.len(), 1);
     }
 
     /// MONEY: a sideband attached to the browser call receives the provider's mirror of the

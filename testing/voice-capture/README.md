@@ -11,10 +11,14 @@ fails without them (nothing skips and reports success). No key is ever printed o
 
 ## Scenarios (`scenarios/<dialect>/<name>.json`)
 `{scenario, dialect, about, setup (gemini only; the capture adds model), steps[]}`; a step is exactly one of `send`
-(frame; the string `"$tool_call_id"` becomes the last call id seen), `silence_ms`, `wait_ms`,
-`wait_for` + `timeout_ms` (an OpenAI `type`, or a dotted path in a Gemini frame).
+(frame; the string `"$tool_call_id"` becomes the last call id seen), `silence_ms` (Gemini 16 kHz PCM), `wait_ms`,
+`wait_for` + `timeout_ms` (an OpenAI `type`, a terminal outcome such as `response.done:cancelled`, or a dotted path in a Gemini frame).
+An `observe` array with `window_ms` records through the end of the window or a normal server close and requires all named observations. The final Gemini turn uses this to retain usage updates before, with or after turn completion.
 Gemini: `tools`, `cancel`, `greet-first`, `barge-in`, run once per family (2.5 and 3).
-OpenAI GA through busbar: `tools`, `barge-in`.
+OpenAI GA through busbar: `tools`, `barge-in`. For `tools`, configure the target streaming
+session with a function named `get_weather` whose parameters require a string `city`. Busbar
+supplies the tool from the operator's locked session. The Gemini cancel scenario records nine
+seconds after the cancellation request so that continued generation is visible too.
 
 ## Run (operator, with keys)
 The driver is the `voice-capture` binary example in `busbar-plane-streams-plugin`, using the pinned core's

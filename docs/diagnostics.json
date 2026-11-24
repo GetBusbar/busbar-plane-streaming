@@ -1,23 +1,23 @@
 [
   {
-    "code": "BUSBAR-busbar-plane-streaming-7110",
+    "code": "BUSBAR-busbar-plane-streams-7110",
     "number": 7110,
-    "plugin": "busbar-plane-streaming",
+    "plugin": "busbar-plane-streams",
     "slug": "field-dropped",
     "title": "A field or event was dropped at the session translation seam",
-    "summary": "A source event or operator-written session setting has no peer in the destination dialect. Twilio mark/dtmf and locked tools/tool_choice, carrier envelope fields omitted upstream and provider content the carrier cannot render, Gemini Live VAD settings, and the events and settings an OpenAI Realtime or Gemini Live caller sends that a member of the other dialect cannot carry (docs/voice.md, Translation losses), are served without that member or approximated. The first loss of each type per session raises this coded warning and one streams.request_unrepresentable audit row. Response losses use streams.response_unrepresentable. Omitted settings never raise it.",
+    "summary": "A source event or operator-written session setting has no peer in the destination dialect. Unrecognized Twilio marks, DTMF, locked tools/tool_choice, carrier envelope fields omitted upstream and provider content the carrier cannot render, unsupported Gemini Live VAD settings, and the events and settings an OpenAI Realtime or Gemini Live caller sends that a member of the other dialect cannot carry (docs/voice.md, Translation losses), are served without that member or approximated. The first loss of each type per session raises this coded warning and one streams.request_unrepresentable audit row. Response losses use streams.response_unrepresentable. Omitted settings never raise it.",
     "action": "Remove the setting from the session configuration, or serve the session on a backend that carries it. The session itself is unaffected otherwise.",
     "since": "1.6.0",
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-streaming-7113",
+    "code": "BUSBAR-busbar-plane-streams-7113",
     "number": 7113,
-    "plugin": "busbar-plane-streaming",
+    "plugin": "busbar-plane-streams",
     "slug": "session-end-rendered",
     "title": "A session-end control frame was rendered to the caller",
-    "summary": "Core ended a live voice session (budget exhausted, server draining, credential revoked, session deadline or policy block) and the plane told the caller in its own dialect: an OpenAI Realtime error event or a Gemini Live goAway naming the reason and the drain window.",
-    "action": "None: informational. The reason names why core ended the session.",
+    "summary": "The plane rendered a session-end frame into its response to core. The OpenAI Realtime frame is an error event with the reason. The Gemini Live frame is goAway with the remaining drain time, or zero seconds for an immediate close.",
+    "action": "Informational. Consult the core session record for the ending reason.",
     "since": "1.6.0",
     "retired": false
   },

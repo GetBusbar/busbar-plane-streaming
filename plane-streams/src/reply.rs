@@ -14,8 +14,9 @@ pub const TTL_SECS: u64 = 600;
 const MINT_BODY_UNREAD_TEXT: &str =
     "the client secret request body is not a JSON object with expires_after and session";
 
-/// The mint's refusal of a lifetime of no time at all.
-const MINT_NO_LIFETIME_TEXT: &str = "expires_after.seconds must be greater than 0";
+/// The mint's refusal of an invalid lifetime or an unsupported anchor.
+const MINT_SECONDS_TEXT: &str = "expires_after.seconds must be an integer from 10 to 7200";
+const MINT_ANCHOR_TEXT: &str = "expires_after.anchor must be created_at";
 
 /// The mint's refusal of a body session the locked session does not say.
 const MINT_SESSION_CONFLICT_TEXT: &str =
@@ -25,15 +26,8 @@ const MINT_SESSION_CONFLICT_TEXT: &str =
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct MintAsk {
-    expires_after: Option<ExpiresAfter>,
+    expires_after: serde_json::Map<String, serde_json::Value>,
     session: Option<serde_json::Map<String, serde_json::Value>>,
-}
-
-/// The lifetime the body asks for, counted from the mint (its `anchor` is the creation time, the
-/// only one the specification names).
-#[derive(serde::Deserialize)]
-struct ExpiresAfter {
-    seconds: u64,
 }
 
 /// The lifetime the mint asks core for, read from the mint's request `body` against the `locked`
@@ -48,12 +42,20 @@ pub fn mint_ttl(body: &[u8], locked: &SessionConfig) -> Result<u64, &'static str
     MintAsk::read(body)?.ttl(locked)
 }
 
+/// A request whose structure and lifetime can be validated before its member grant arrives.
+pub(crate) struct MintRequest {
+    pub ttl_s: u64,
+    session: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
 impl MintAsk {
+    /// The request body: empty, or a JSON object.
     pub(crate) fn read(body: &[u8]) -> Result<Self, &'static str> {
-        if body.iter().all(u8::is_ascii_whitespace) {
-            return Ok(Self::default());
+        match body.trim_ascii_start().first().copied() {
+            None => Ok(Self::default()),
+            Some(b'{') => serde_json::from_slice(body).map_err(|_| MINT_BODY_UNREAD_TEXT),
+            _ => Err(MINT_BODY_UNREAD_TEXT),
         }
-        serde_json::from_slice(body).map_err(|_| MINT_BODY_UNREAD_TEXT)
     }
 
     pub(crate) fn take_model(&mut self) -> Result<Option<String>, &'static str> {
@@ -68,19 +70,55 @@ impl MintAsk {
         }
     }
 
+    /// The lifetime asked for, once the body session is checked against the `locked` session.
     pub(crate) fn ttl(self, locked: &SessionConfig) -> Result<u64, &'static str> {
+        let request = self.request()?;
+        request.validate_session(locked)?;
+        Ok(request.ttl_s)
+    }
+
+    /// The validated lifetime and the body session, still to be checked against a lock.
+    pub(crate) fn request(self) -> Result<MintRequest, &'static str> {
         if self
-            .session
-            .as_ref()
-            .is_some_and(|s| !said_by(s, &locked.ga_session()))
+            .expires_after
+            .get("anchor")
+            .is_some_and(|anchor| anchor.as_str() != Some("created_at"))
         {
-            return Err(MINT_SESSION_CONFLICT_TEXT);
+            return Err(MINT_ANCHOR_TEXT);
         }
-        match self.expires_after {
-            None => Ok(TTL_SECS),
-            Some(ExpiresAfter { seconds: 0 }) => Err(MINT_NO_LIFETIME_TEXT),
-            Some(ExpiresAfter { seconds }) => Ok(seconds.min(TTL_SECS)),
+        let ttl_s = match self.expires_after.get("seconds") {
+            None => TTL_SECS,
+            Some(seconds) => seconds
+                .as_u64()
+                .filter(|seconds| (10..=7200).contains(seconds))
+                .ok_or(MINT_SECONDS_TEXT)?
+                .min(TTL_SECS),
+        };
+        Ok(MintRequest {
+            ttl_s,
+            session: self.session,
+        })
+    }
+}
+
+impl MintRequest {
+    pub fn parse(body: &[u8]) -> Result<Self, &'static str> {
+        MintAsk::read(body)?.request()
+    }
+
+    pub fn validate_session(&self, locked: &SessionConfig) -> Result<(), &'static str> {
+        if let Some(session) = &self.session {
+            if !session.is_empty()
+                && !said_by(
+                    session,
+                    &locked.ga_session(),
+                    &["audio", "input", "turn_detection", "threshold"],
+                )
+            {
+                return Err(MINT_SESSION_CONFLICT_TEXT);
+            }
         }
+        Ok(())
     }
 }
 
@@ -88,11 +126,18 @@ impl MintAsk {
 fn said_by(
     asked: &serde_json::Map<String, serde_json::Value>,
     locked: &serde_json::Map<String, serde_json::Value>,
+    threshold_path: &[&str],
 ) -> bool {
     asked.iter().all(|(key, value)| {
         locked.get(key).is_some_and(|held| match (value, held) {
             (serde_json::Value::Object(asked), serde_json::Value::Object(held)) => {
-                said_by(asked, held)
+                let tail = threshold_path.strip_prefix(&[key.as_str()]).unwrap_or(&[]);
+                said_by(asked, held, tail)
+            }
+            (serde_json::Value::Number(asked), serde_json::Value::Number(held))
+                if threshold_path == [key.as_str()] =>
+            {
+                crate::codec::ir::codec::peek::decimal::Decimal::equivalent(asked, held)
             }
             _ => value == held,
         })
@@ -359,10 +404,20 @@ pub(crate) struct ProviderMint {
 }
 
 impl ProviderMint {
-    /// Read only a complete native mint. The nested legacy credential is not metadata and cannot
-    /// leave with the session; the GA endpoint's credential is the top-level `value`.
+    /// Read a realtime mint with its credential in the top-level `value`. An older wrapper may
+    /// omit the session type if its object is exactly `realtime.session`. A present type must
+    /// explicitly identify a realtime session. A nested credential cannot leave as metadata.
     pub fn read(bytes: &[u8], now_s: u64) -> Result<Self, &'static str> {
-        let minted: Self = serde_json::from_slice(bytes).map_err(|_| "invalid provider mint")?;
+        const INVALID_MINT: &str = "invalid provider mint";
+        if bytes.trim_ascii_start().first() != Some(&b'{') {
+            return Err(INVALID_MINT);
+        }
+        let mut minted: Self = serde_json::from_slice(bytes).map_err(|_| INVALID_MINT)?;
+        // Older provider wrappers identify their session only by its object.
+        // Our GA response also requires the corresponding type discriminator.
+        if !minted.session.contains_key("type") {
+            minted.session.insert("type".into(), "realtime".into());
+        }
         if !valid_secret(&minted.value)
             || minted.expires_at <= now_s
             || !minted
@@ -370,11 +425,15 @@ impl ProviderMint {
                 .get("id")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|s| !s.is_empty())
-            || !minted
+            || minted
                 .session
                 .get("object")
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| !s.is_empty())
+                != Some("realtime.session")
+            || minted
+                .session
+                .get("type")
+                .is_some_and(|kind| kind.as_str() != Some("realtime"))
             || minted
                 .session
                 .get("client_secret")
@@ -383,7 +442,7 @@ impl ProviderMint {
                 key.contains(&minted.value) || contains_secret(value, &minted.value)
             })
         {
-            return Err("invalid provider mint");
+            return Err(INVALID_MINT);
         }
         Ok(minted)
     }
@@ -416,6 +475,8 @@ pub(crate) struct MintTarget {
     pub provider: String,
     pub upstream: String,
     pub base_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// Version two of the plane's opaque record, stored only through core's sealed ticket service.
@@ -424,6 +485,8 @@ pub(crate) struct MintTarget {
 pub(crate) struct TicketRecord {
     version: u32,
     pub locked: SessionConfig,
+    /// Stored outside the public session grammar so callers cannot set this policy field.
+    context_window_tokens: Option<u32>,
     #[serde(flatten)]
     pub grant: ProviderGrant,
 }
@@ -437,6 +500,8 @@ pub(crate) struct ProviderGrant {
     pub provider_secret: String,
     pub expires_at: u64,
     pub target: MintTarget,
+    /// Public catalog member approved at issue. Earlier version-two records omit it.
+    pub member: Option<String>,
 }
 
 impl std::fmt::Debug for ProviderGrant {
@@ -447,13 +512,14 @@ impl std::fmt::Debug for ProviderGrant {
 
 impl TicketRecord {
     pub fn read(bytes: &[u8]) -> Result<Self, &'static str> {
-        // Decode through Value for the locked session's tagged floating-point VAD settings.
-        let ticket: Self = serde_json::from_slice::<serde_json::Value>(bytes)
+        // Decode through Value for the locked session's tagged VAD settings.
+        let mut ticket: Self = serde_json::from_slice::<serde_json::Value>(bytes)
             .and_then(serde_json::from_value)
             .map_err(|_| TICKET_UNREAD_TEXT)?;
         if ticket.version != 2 || !valid_secret(&ticket.grant.provider_secret) {
             return Err(TICKET_UNREAD_TEXT);
         }
+        ticket.locked.context_window_tokens = ticket.context_window_tokens;
         Ok(ticket)
     }
 }
@@ -463,6 +529,7 @@ impl TicketRecord {
 pub(crate) fn ticket_record(
     entry: &str,
     locked: &SessionConfig,
+    member: &str,
     minted: &ProviderMint,
     target: &MintTarget,
 ) -> Result<Vec<u8>, String> {
@@ -471,6 +538,8 @@ pub(crate) fn ticket_record(
         version: u32,
         entry: &'a str,
         locked: &'a SessionConfig,
+        context_window_tokens: Option<u32>,
+        member: &'a str,
         provider_secret: &'a str,
         expires_at: u64,
         target: &'a MintTarget,
@@ -479,6 +548,8 @@ pub(crate) fn ticket_record(
         version: 2,
         entry,
         locked,
+        context_window_tokens: locked.context_window_tokens,
+        member,
         provider_secret: &minted.value,
         expires_at: minted.expires_at,
         target,

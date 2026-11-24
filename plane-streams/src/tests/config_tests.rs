@@ -32,6 +32,10 @@ fn an_unknown_key_inside_the_locked_session_is_refused_with_its_path() {
             "streams.session.instruction",
         ),
         (
+            r#"{"session":{"voice":{"id":"verse","speed":2}}}"#,
+            "streams.session.voice.speed",
+        ),
+        (
             r#"{"session":{"turn_detection":{"type":"server_vad","silence_ms":300}}}"#,
             "streams.session.turn_detection.silence_ms",
         ),
@@ -43,6 +47,15 @@ fn an_unknown_key_inside_the_locked_session_is_refused_with_its_path() {
         serde_json::from_str(r#"{"session":{"instructions":"be terse","voice":"verse"}}"#)
             .expect("every modelled key reads");
     assert_eq!(ok.session.instructions.as_deref(), Some("be terse"));
+    let object: StreamsCfg = serde_json::from_str(r#"{"session":{"voice":{"id":"verse"}}}"#)
+        .expect("a voice object can name its id");
+    assert_eq!(
+        object.session.voice.as_ref().map(|voice| voice.as_str()),
+        Some("verse")
+    );
+    let disabled: StreamsCfg =
+        serde_json::from_str(r#"{"session":{"voice":null}}"#).expect("voice may be null");
+    assert!(disabled.session.voice.is_none());
 }
 
 /// The strict key lists name exactly the members the session object serializes: a field added
@@ -84,7 +97,7 @@ fn the_strict_key_lists_are_the_session_objects_own_members() {
         sorted(SESSION_KEYS)
     );
     let server = IrVad::ServerVad {
-        threshold: 0.5,
+        threshold: crate::codec::ir::config::default_threshold(),
         prefix_padding_ms: 1,
         silence_duration_ms: 1,
         create_response: true,

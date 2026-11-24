@@ -5,6 +5,8 @@
 //! member's key and value sit in the frame, without building a tree. It reads positions only; every key
 //! is read as JSON by the caller. (The plugin owns this reader: a plane crate names no core crate for it.)
 
+use std::borrow::Cow;
+
 /// `i` moved past the JSON whitespace (space, tab, line feed, carriage return) at it.
 #[must_use]
 pub fn past_ws(b: &[u8], mut i: usize) -> usize {
@@ -87,9 +89,8 @@ pub struct RawMember<'a> {
     pub value_end: usize,
 }
 
-/// SCAN the object whose opening brace is the first significant byte at or after `at`, meeting each
-/// member in order. Answers the positions of the opening and closing braces, or `None` when the bytes
-/// are not one well-formed object.
+/// Visit members of an already validated JSON object in wire order. Return the brace positions
+/// so a caller scanning a complete document can check the bytes after the closing brace.
 pub fn scan<'a>(
     b: &'a [u8],
     at: usize,
@@ -127,6 +128,204 @@ pub fn scan<'a>(
         match comma {
             Some(c) => i = past_ws(b, c + 1),
             None => return Some((open, i)),
+        }
+    }
+}
+
+/// Select the same last native member as Lite without decoding unrelated response output.
+pub(crate) fn last_member<'a>(object: &'a [u8], name: &str) -> Option<Option<&'a [u8]>> {
+    let mut selected = None;
+    scan(object, 0, |member| {
+        if member.raw_key.len() <= 2 + name.len() * 6
+            && text_of(member.raw_key).as_deref() == Some(name)
+        {
+            selected = Some(&object[member.value_start..member.value_end]);
+        }
+    })?;
+    Some(selected)
+}
+
+/// The JSON string `raw` (quotes included), unescaped: borrowed from the frame where it holds no
+/// escape; `None` when it is no JSON string.
+pub(crate) fn text_of(raw: &[u8]) -> Option<Cow<'_, str>> {
+    match serde_json::from_slice::<&str>(raw) {
+        Ok(text) => Some(Cow::Borrowed(text)),
+        Err(_) => serde_json::from_slice::<String>(raw).ok().map(Cow::Owned),
+    }
+}
+
+/// Each element of the array at `b[open]`, where it starts, handed to `f` in order until `f`
+/// answers `Err(e)` (answered `Err(Some(e))`); nothing when `b[open]` is not an array, and
+/// `Err(None)` when it is one that cannot be read.
+pub(crate) fn each_element<E>(
+    b: &[u8],
+    open: usize,
+    mut f: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), Option<E>> {
+    if b.get(open) != Some(&b'[') {
+        return Ok(());
+    }
+    let mut i = past_ws(b, open + 1);
+    if b.get(i) == Some(&b']') {
+        return Ok(());
+    }
+    loop {
+        let end = value_end(b, i).ok_or(None)?;
+        f(i).map_err(Some)?;
+        let next = past_ws(b, end);
+        match b.get(next).ok_or(None)? {
+            b',' => i = past_ws(b, next + 1),
+            b']' => return Ok(()),
+            _ => return Err(None),
+        }
+    }
+}
+
+fn hex_quad(bytes: &mut impl Iterator<Item = u8>) -> Option<u16> {
+    let mut value = 0u16;
+    for _ in 0..4 {
+        let digit = char::from(bytes.next()?).to_digit(16)?;
+        value = (value << 4) | digit as u16;
+    }
+    Some(value)
+}
+
+/// The host's skipped-value reader checks raw UTF-8 and structure. Validate the
+/// contents of skipped strings without allocating a decoded copy of opaque data.
+fn valid_strings(frame: &[u8]) -> bool {
+    let mut bytes = frame.iter().copied();
+    let mut quoted = false;
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'"' => quoted = !quoted,
+            b'\\' if quoted => match bytes.next() {
+                Some(b'u') => match hex_quad(&mut bytes) {
+                    Some(0xd800..=0xdbff) => {
+                        if bytes.next() != Some(b'\\')
+                            || bytes.next() != Some(b'u')
+                            || !matches!(hex_quad(&mut bytes), Some(0xdc00..=0xdfff))
+                        {
+                            return false;
+                        }
+                    }
+                    Some(0xdc00..=0xdfff) | None => return false,
+                    Some(_) => {}
+                },
+                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {}
+                _ => return false,
+            },
+            0..=31 if quoted => return false,
+            _ => {}
+        }
+    }
+    !quoted
+}
+
+/// Validate a skipped-value projection, including UTF-8, escaped scalars and nesting.
+pub(crate) fn valid_document(frame: &[u8]) -> bool {
+    busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(frame).is_ok()
+        && valid_strings(frame)
+}
+
+/// Check opaque JSON beyond the ordinary tree-depth limit without recursion. A bit per open
+/// container records whether its closer must be a brace. The normal parser checks each scalar.
+pub(crate) fn valid_deep_document(frame: &[u8]) -> bool {
+    if std::str::from_utf8(frame).is_err() || !valid_strings(frame) {
+        return false;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Next {
+        Value,
+        FirstValue,
+        Key,
+        FirstKey,
+        Colon,
+        After,
+    }
+    let mut next = Next::Value;
+    let mut depth = 0usize;
+    let mut objects: Vec<u8> = Vec::new();
+    let mut at = 0;
+    loop {
+        at = past_ws(frame, at);
+        let Some(&byte) = frame.get(at) else {
+            return depth == 0 && next == Next::After;
+        };
+        if matches!(byte, b'}' | b']') {
+            let Some(parent) = depth.checked_sub(1) else {
+                return false;
+            };
+            let object = objects[parent / 8] & (1 << (parent % 8)) != 0;
+            if object != (byte == b'}')
+                || !(next == Next::After
+                    || (object && next == Next::FirstKey)
+                    || (!object && next == Next::FirstValue))
+            {
+                return false;
+            }
+            depth = parent;
+            next = Next::After;
+            at += 1;
+            continue;
+        }
+        match next {
+            Next::Value | Next::FirstValue => match byte {
+                b'{' | b'[' => {
+                    let index = depth / 8;
+                    if index == objects.len() {
+                        objects.push(0);
+                    }
+                    let mask = 1u8 << (depth % 8);
+                    if byte == b'{' {
+                        objects[index] |= mask;
+                        next = Next::FirstKey;
+                    } else {
+                        objects[index] &= !mask;
+                        next = Next::FirstValue;
+                    }
+                    depth += 1;
+                    at += 1;
+                }
+                b'"' => {
+                    let Some(end) = string_end(frame, at) else {
+                        return false;
+                    };
+                    at = end;
+                    next = Next::After;
+                }
+                _ => {
+                    let Some(end) = value_end(frame, at) else {
+                        return false;
+                    };
+                    // Pass only a scalar to the parser so it never allocates a nesting stack.
+                    if serde_json::from_slice::<serde::de::IgnoredAny>(&frame[at..end]).is_err() {
+                        return false;
+                    }
+                    at = end;
+                    next = Next::After;
+                }
+            },
+            Next::Key | Next::FirstKey => {
+                let Some(end) = string_end(frame, at) else {
+                    return false;
+                };
+                at = end;
+                next = Next::Colon;
+            }
+            Next::Colon if byte == b':' => {
+                at += 1;
+                next = Next::Value;
+            }
+            Next::After if byte == b',' && depth > 0 => {
+                let parent = depth - 1;
+                next = if objects[parent / 8] & (1 << (parent % 8)) != 0 {
+                    Next::Key
+                } else {
+                    Next::Value
+                };
+                at += 1;
+            }
+            _ => return false,
         }
     }
 }
