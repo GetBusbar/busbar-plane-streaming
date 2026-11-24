@@ -437,10 +437,12 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
     const CLIENT_EXCHANGE: u32 = 1;
     const PROVIDER_HTTP_EXCHANGE: u32 = 1;
 
-    for (end_flag, stream) in [
-        (p::P_TIMER, None),
-        (p::P_TIMER, Some(7u64)),
-        (p::P_RV_FAILED, Some(7u64)),
+    for (end_flag, exchange, stream) in [
+        (p::P_TIMER, 0, None),
+        (p::P_TIMER, 0, Some(7u64)),
+        (p::P_RV_FAILED, 0, Some(7u64)),
+        (p::P_ERROR, CLIENT_EXCHANGE, Some(7u64)),
+        (p::P_ERROR, 0, Some(7u64)),
     ] {
         let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
         let plane = harness
@@ -532,7 +534,7 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
                 .piece(
                     &mut session,
                     p::FROM_CORE,
-                    0,
+                    exchange,
                     end_flag,
                     &[],
                     &mut |out| match out {
