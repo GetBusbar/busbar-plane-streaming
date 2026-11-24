@@ -37,6 +37,8 @@ pub enum Metered {
     /// usage as reported so far, a later report of the same turn replaces it, and the turn's end
     /// ([`Metered::TurnEnd`]) settles the last one.
     Usage(IrDuplexUsage),
+    /// A fallback for malformed tool activity without a provider usage report.
+    ToolEstimate(IrDuplexUsage),
     /// The far end ended its turn: the turn closes with its last usage report.
     TurnEnd,
     /// The number of tool calls opened by this frame.
