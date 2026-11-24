@@ -14,7 +14,10 @@ use crate::media::{base64_decode, base64_encode};
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::codec::ir::codec::peek::{base64_shape, reset_frame_arena, Head, Lite};
-use crate::codec::ir::codec::{openai_wire::INPUT_AUDIO_APPEND, WireEvent};
+use crate::codec::ir::codec::{
+    openai_wire::{INPUT_AUDIO_APPEND, OUTPUT_ITEM_ADDED},
+    WireEvent,
+};
 use crate::codec::ir::media::AudioFormat;
 use crate::playback::{Cut, Mark, Playback, PlaybackLimit};
 use crate::session_unit::Carry;
@@ -700,6 +703,19 @@ impl TwilioBridge {
                         text(&top, "item_id").and_then(|id| playback.audio_done(id, Self::AUDIO))
                     {
                         truncate(cut, to);
+                    }
+                }
+            }
+            Some(OUTPUT_ITEM_ADDED) if self.envelope.is_some() => {
+                let arena = bumpalo::Bump::new();
+                if let Some(top) = Lite::read_in(frame, &arena) {
+                    if let Some(item) = top.get("item").filter(|item| {
+                        text(item, "type") == Some("message")
+                            && text(item, "role") == Some("assistant")
+                    }) {
+                        if let Some(id) = text(item, "id") {
+                            playback.announced(id)?;
+                        }
                     }
                 }
             }
