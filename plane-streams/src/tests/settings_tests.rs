@@ -27,6 +27,16 @@ fn an_output_cap_at_or_above_the_context_window_is_refused_naming_both_settings(
     }
 }
 
+#[test]
+fn a_written_session_requires_an_object_on_the_lifecycle_path() {
+    for bag in [
+        br#"{"session":[]}"#.as_slice(),
+        br#"{"streams":{"session":[]}}"#.as_slice(),
+    ] {
+        assert!(read(bag).unwrap_err().contains("streams.session"));
+    }
+}
+
 /// An empty bag, `{}` and a null or empty wrapped section load the defaults, with the section's
 /// two ceilings applied to the locked session.
 #[test]
