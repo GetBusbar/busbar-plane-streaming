@@ -647,8 +647,8 @@ const TRANSCRIPTION_PATH: &[&str] = &["audio", "input", "transcription"];
 /// The pre-GA spelling of the input transcription.
 const LEGACY_TRANSCRIPTION: &str = "input_audio_transcription";
 /// The members the lock writes whole. A partial merge can mix VAD variants or preserve
-/// undeclared properties on a custom voice object.
-const WHOLE: &[&str] = &["turn_detection", "voice"];
+/// undeclared properties on a custom voice or opaque tool choice.
+const WHOLE: &[&str] = &["turn_detection", "voice", "tool_choice"];
 /// Gemini Live: the `setup` members the caller cannot author.
 const LIVE_CUT: &[&str] = &["systemInstruction", "tools", "inputAudioTranscription"];
 

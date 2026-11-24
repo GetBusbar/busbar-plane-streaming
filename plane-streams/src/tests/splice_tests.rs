@@ -577,3 +577,42 @@ fn whole_decimal_response_caps_keep_the_callers_lower_ceiling() {
         assert_eq!(asked(frame.as_bytes(), 512), expected, "{raw}");
     }
 }
+
+#[test]
+fn configured_tool_choice_replaces_the_whole_caller_object() {
+    let choice = serde_json::json!({"type":"function", "name":"operator"});
+    let locked = SessionConfig {
+        tool_choice: Some(choice.clone()),
+        ..SessionConfig::default()
+    };
+    for (key, rule) in [
+        ("session", OpenAiRealtimeCodec.configure_rule(&locked)),
+        (
+            "response",
+            OpenAiRealtimeCodec.response_rule(&locked).unwrap(),
+        ),
+    ] {
+        let bytes = serde_json::to_vec(&serde_json::json!({(key): {
+            "tool_choice": {"type":"mcp", "server_label":"old", "name":"caller"}
+        }}))
+        .unwrap();
+        let output = splice(&bytes, &rule).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output).unwrap()[key]["tool_choice"],
+            choice
+        );
+    }
+}
+
+#[test]
+fn exact_integral_sample_rate_spellings_select_the_same_native_format() {
+    for rate in ["24000", "24000.00", "2.4e4"] {
+        let frame = format!(
+            r#"{{"session":{{"audio":{{"input":{{"format":{{"type":"audio/pcm","rate":{rate}}}}}}}}}}}"#
+        );
+        assert_eq!(
+            OpenAiRealtimeCodec.uplink_format(frame.as_bytes()),
+            Ok(Some(AudioFormat::Pcm16))
+        );
+    }
+}

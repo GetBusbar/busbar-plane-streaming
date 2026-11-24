@@ -816,6 +816,9 @@ fn an_update_naming_an_unmeterable_or_split_format_goes_nowhere() {
     let mut p = locked_pump();
     for frame in [
         r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":16000}}}}}"#,
+        r#"{"type":"session.update","session":{"input_audio_format":"pcm16_16khz"}}"#,
+        r#"{"type":"session.update","session":{"audio":{"input":{"format":"pcm16_16khz"}}}}"#,
+        r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":24000.0000000000001}}}}}"#,
         r#"{"type":"session.update","session":{"audio":{"input":{"format":{}}}}}"#,
         r#"{"type":"session.update","session":{"input_audio_format":"pcm16","audio":{"input":{"format":{"type":"audio/pcmu"}}}}}"#,
         r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcmu"},"format":{"type":"audio/pcm"}}}}}"#,
