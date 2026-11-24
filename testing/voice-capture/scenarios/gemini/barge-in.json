@@ -11,5 +11,5 @@
 {"wait_for":"serverContent.interrupted","timeout_ms":8000},
 {"wait_for":"serverContent.turnComplete","timeout_ms":20000},
 {"send":{"realtimeInput":{"text":"Now say goodbye in one short sentence."}}},
-{"wait_for":"serverContent.turnComplete","timeout_ms":20000}
+{"observe":["serverContent.turnComplete","usageMetadata"],"window_ms":20000}
 ]}

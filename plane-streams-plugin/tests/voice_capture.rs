@@ -18,6 +18,9 @@
 //! `client` or `server`, `t_ms` is a whole number of milliseconds that never goes back, a `meta` line carries a `note`
 //! string, and a `client` or `server` line carries the frame as the object `event`.
 
+#[path = "../../testing/voice-capture/src/scenario.rs"]
+mod scenario;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -34,9 +37,6 @@ const REQUIRED: [(&str, &[&str]); 2] = [
     ("gemini", &["tools", "cancel", "greet-first", "barge-in"]),
     ("openai", &["tools", "barge-in"]),
 ];
-
-/// The ops a scenario step may carry; a step names exactly one.
-const OPS: [&str; 4] = ["send", "silence_ms", "wait_ms", "wait_for"];
 
 /// What a transcript line must never contain: the spellings a provider key travels in.
 const CREDENTIAL_MARKS: [&str; 5] = [
@@ -110,31 +110,7 @@ fn check_scenario(stem: &str, dialect: &str, text: &str) -> Result<(), String> {
     if v.get("dialect").and_then(Value::as_str) != Some(dialect) {
         return Err(format!("dialect must be {dialect:?}"));
     }
-    let steps = v
-        .get("steps")
-        .and_then(Value::as_array)
-        .filter(|s| !s.is_empty())
-        .ok_or("steps must be a non-empty array")?;
-    for (i, s) in steps.iter().enumerate() {
-        let o = s
-            .as_object()
-            .ok_or_else(|| format!("step {i}: not an object"))?;
-        let ops: Vec<&str> = OPS.iter().copied().filter(|k| o.contains_key(*k)).collect();
-        if ops.len() != 1 {
-            return Err(format!(
-                "step {i}: needs exactly one of {OPS:?}, has {ops:?}"
-            ));
-        }
-        let ok = match ops[0] {
-            "send" => o["send"].is_object(),
-            "silence_ms" => dialect == "gemini" && is_ms(&o["silence_ms"]),
-            "wait_for" => o["wait_for"].is_string() && o.get("timeout_ms").is_some_and(is_ms),
-            _ => is_ms(&o[ops[0]]),
-        };
-        if !ok {
-            return Err(format!("step {i}: bad {}", ops[0]));
-        }
-    }
+    scenario::steps(&v, dialect)?;
     if dialect == "gemini" && v.get("setup").is_none_or(|s| !s.is_object()) {
         return Err("a gemini scenario needs a setup object".to_string());
     }
@@ -167,6 +143,33 @@ fn every_required_scenario_exists_and_is_well_formed() {
             }
         }
     }
+}
+
+#[test]
+fn barge_in_captures_require_the_observations_they_measure() {
+    let read = |dialect: &str| -> Value {
+        let path = kit().join("scenarios").join(dialect).join("barge-in.json");
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let openai = read("openai");
+    let steps = scenario::steps(&openai, "openai").unwrap();
+    let statuses: Vec<_> = steps
+        .iter()
+        .filter_map(|step| match step {
+            scenario::Step::WaitFor { spec, .. } => spec.strip_prefix("response.done"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses, [":cancelled", ":completed"]);
+
+    let gemini = read("gemini");
+    let steps = scenario::steps(&gemini, "gemini").unwrap();
+    let Some(scenario::Step::Observe { required, window }) = steps.last() else {
+        panic!("the final Gemini turn needs a usage observation window")
+    };
+    assert!(*window > 0);
+    assert!(required.contains(&"serverContent.turnComplete"));
+    assert!(required.contains(&"usageMetadata"));
 }
 
 #[test]
@@ -240,6 +243,9 @@ fn the_checker_rejects_each_kind_of_bad_scenario() {
         r#"{"scenario":"s","dialect":"openai","steps":[{"send":{},"wait_ms":1}]}"#,
         r#"{"scenario":"s","dialect":"openai","steps":[{"wait_for":"x"}]}"#,
         r#"{"scenario":"s","dialect":"openai","steps":[{"nap":1}]}"#,
+        r#"{"scenario":"s","dialect":"openai","steps":[{"wait_ms":"10"}]}"#,
+        r#"{"scenario":"s","dialect":"openai","steps":[{"send":{},"timeout_ms":5}]}"#,
+        r#"{"scenario":"s","dialect":"openai","steps":[{"observe":[],"window_ms":10}]}"#,
         r#"{"scenario":"s","dialect":"openai","steps":[{"silence_ms":96}]}"#,
     ];
     for text in bad {

@@ -7,7 +7,11 @@ use std::path::Path;
 const DIALECTS: [&str; 3] = ["openai", "gemini", "twilio"];
 
 fn dialect(relative: &str) -> Option<&str> {
-    if relative == "codec/ir/codec/mod.rs" || relative.starts_with("codec/ir/codec/openai/") {
+    if relative.starts_with("ir/") {
+        // Shared IR has no dialect whose wire types it may import.
+        Some("")
+    } else if relative == "codec/ir/codec/mod.rs" || relative.starts_with("codec/ir/codec/openai/")
+    {
         Some("openai")
     } else if relative.starts_with("codec/ir/codec/gemini/") {
         Some("gemini")
@@ -133,6 +137,17 @@ fn example() {
     let mut lines = BTreeSet::new();
     foreign_paths(source.parse().unwrap(), own, false, &mut lines);
     assert_eq!(lines, BTreeSet::from([3, 6, 8]));
+}
+
+#[test]
+fn shared_ir_cannot_reference_any_dialect() {
+    let own = dialect("ir/event.rs").expect("shared IR");
+    let source = "use crate::codec::ir::codec::openai_wire::RESPONSE_DONE;
+use crate::dialect::gemini_live;
+use crate::codec::topology::twilio;";
+    let mut lines = BTreeSet::new();
+    foreign_paths(source.parse().unwrap(), own, false, &mut lines);
+    assert_eq!(lines, BTreeSet::from([1, 2, 3]));
 }
 
 #[test]
