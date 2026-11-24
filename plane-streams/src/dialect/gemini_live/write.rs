@@ -431,6 +431,9 @@ fn render<'f>(
 /// Write caller facts using the original shape and borrowed unknown members.
 /// The session converts formats before calling the writer; no transcoding here.
 pub fn up(frame: &Frame<'_, Up<'_>>, output: &mut BytesMut) -> Result<(), Unrepresentable> {
+    if frame.event.event_id.is_some() || frame.event.wire_kind != "batch" {
+        return Err(Unrepresentable);
+    }
     let Up::Batch(events) = &frame.event.kind else {
         return Err(Unrepresentable);
     };
@@ -454,6 +457,9 @@ pub fn up(frame: &Frame<'_, Up<'_>>, output: &mut BytesMut) -> Result<(), Unrepr
 
 /// Write provider facts, including coexisting members, without Origin.bytes.
 pub fn down(frame: &Frame<'_, Down<'_>>, output: &mut BytesMut) -> Result<(), Unrepresentable> {
+    if frame.event.event_id.is_some() || frame.event.wire_kind != "batch" {
+        return Err(Unrepresentable);
+    }
     let Down::Batch(events) = &frame.event.kind else {
         return Err(Unrepresentable);
     };
