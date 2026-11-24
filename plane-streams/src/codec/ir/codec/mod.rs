@@ -29,7 +29,7 @@ pub(crate) mod openai_wire {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireEvent(pub bytes::Bytes);
 
-/// WHAT A FAR-END FRAME SAYS THAT A SESSION METERS, in the order the frame says it.
+/// One metering fact reported by a provider frame.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Metered {
     /// A usage report. Where the dialect's report closes its turn
@@ -148,8 +148,8 @@ pub trait DuplexReader {
     const REPORT_ENDS_TURN: bool = true;
 
     /// What a far-end frame whose head the caller already read as `head` (`None`: it is not a
-    /// JSON object) says that a session meters, pushed onto `out` in the order the frame says
-    /// it; nothing for a frame that says none of it.
+    /// JSON object) reports. Push usage before its turn boundary so the pump
+    /// settles the report on the correct turn. A frame can report no facts.
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>);
 
     /// Meter a frame using session-owned parser storage when the dialect needs it.

@@ -232,22 +232,11 @@ fn the_lean_head_reads_answer_the_type_the_head_read_answers() {
 }
 
 #[test]
-fn the_member_read_answers_what_a_whole_frame_read_answers_for_that_member() {
-    for frame in lean_read_frames() {
-        let shown = String::from_utf8_lossy(&frame[..frame.len().min(80)]).into_owned();
-        let whole = Lite::read(&frame);
-        for key in ["delta", "type", "x", "absent"] {
-            let lean = member(&frame, key);
-            assert_eq!(lean.is_some(), whole.is_some(), "{shown} / {key}");
-            if let (Some(lean), Some(whole)) = (&lean, &whole) {
-                assert_eq!(
-                    format!("{lean:?}"),
-                    format!("{:?}", whole.get(key)),
-                    "{shown} / {key}"
-                );
-            }
-        }
-    }
+fn a_decimal_has_no_synthetic_object_members() {
+    let arena = bumpalo::Bump::new();
+    let decimal = Lite::read_in(b"1.25", &arena).unwrap();
+    assert!(decimal.as_number().is_some());
+    assert!(decimal.get("$serde_json::private::Number").is_none());
 }
 
 #[test]

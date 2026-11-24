@@ -55,11 +55,9 @@ pub(crate) fn pcm_rate_parameter(mime: &str) -> Option<&str> {
     Some(rate.unwrap_or("16000"))
 }
 
-/// The negotiated PCM wire format. Two dialect-normalized shapes
-/// a session negotiates: signed-16-bit little-endian PCM at 24 kHz (the Realtime default) and G.711
-/// µ-law at 8 kHz (the telephony format); and a third a frame's own wire states: signed-16-bit PCM
-/// at 16 kHz (the Gemini Live uplink). The plane needs this to turn a byte count into a millisecond position — the
-/// barge-in truncate math — because raw PCM carries no timestamps.
+/// Audio layouts used to convert byte counts to playback time. OpenAI
+/// sessions negotiate 24 kHz PCM, µ-law or A-law. Gemini PCM input frames can
+/// state 16 kHz or 24 kHz in their MIME type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioFormat {
     /// Signed 16-bit little-endian PCM, 24 kHz, mono — the Realtime default (`pcm16`).
@@ -68,9 +66,8 @@ pub enum AudioFormat {
     G711Ulaw,
     /// G.711 A-law, 8 kHz, mono — the other telephony format (`g711_alaw`, GA `audio/pcma`).
     G711Alaw,
-    /// Signed 16-bit little-endian PCM, 16 kHz, mono — the rate Gemini Live requires on its uplink
-    /// (`audio/pcm;rate=16000`). No Realtime dialect names it, so no session config negotiates it:
-    /// it is the format a frame's own wire states, and uplink audio is metered at it.
+    /// Signed 16-bit little-endian PCM, 16 kHz, mono. This frame-level format
+    /// is the default rate for a Gemini uplink PCM blob.
     Pcm16At16k,
 }
 
