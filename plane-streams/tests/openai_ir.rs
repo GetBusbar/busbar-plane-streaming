@@ -154,9 +154,18 @@ fn openai_writer_uses_changed_hook_facts_and_borrowed_unknown_spans() {
     let frame = br#"  {"type":"response.output_text.delta","event_id":"e","response_id":"r","item_id":"i","output_index":0,"content_index":1,"delta":"a\nb","future":{"huge":18446744073709551616,"escaped":"\u0061"}} "#;
     let arena = Bump::new();
     let mut event = openai::read::down(frame, &arena, format()).expect("read text delta");
-    let Down::TextDelta { text, .. } = &mut event.kind else {
+    let Down::TextDelta { text, position } = &mut event.kind else {
         panic!("text fact");
     };
+    assert_eq!(
+        *position,
+        event::Position {
+            response_id: Some("r"),
+            item_id: Some("i"),
+            output_index: Some(0),
+            content_index: Some(1),
+        }
+    );
     assert_eq!(*text, "a\nb");
     *text = "changed";
     let raw = event

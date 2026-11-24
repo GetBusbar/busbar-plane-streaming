@@ -578,6 +578,23 @@ fn a_callers_response_create_cannot_override_the_locked_instructions_or_tools() 
     assert_eq!(v["response"]["metadata"]["k"], "v");
 }
 
+/// The pinned RealtimeResponseCreateParams prose documents both choices. Its
+/// conversation.oneOf overlaps for these two strings, so check the relayed value here.
+#[test]
+fn openai_keeps_the_callers_response_conversation() {
+    for conversation in ["auto", "none"] {
+        let mut pump = locked_pump();
+        let request =
+            serde_json::json!({"type":"response.create","response":{"conversation": conversation}});
+        let out = pump.on_client_frame(wire(request));
+        let [frame] = out.upstream.as_slice() else {
+            panic!("one response.create")
+        };
+        let event: serde_json::Value = serde_json::from_slice(&frame.0).expect("response.create");
+        assert_eq!(event["response"]["conversation"], conversation);
+    }
+}
+
 /// An unmodeled caller frame reaches the far end unchanged.
 #[test]
 fn an_unmodelled_caller_frame_reaches_the_far_end_unchanged() {
