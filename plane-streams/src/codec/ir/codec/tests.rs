@@ -122,27 +122,61 @@ fn response_done_usage_extracts_split_token_classes() {
     assert_eq!(u.text_out, 10);
 }
 
+/// The counts a turn ledgers outside the token classes: the part of OpenAI's stated total its
+/// itemized counts do not reach, as the class `unitemized_tokens` (A33A-R).
+fn unitemized(u: &IrDuplexUsage) -> Vec<(&'static str, u64)> {
+    crate::session::class_counts(Some(u), crate::session::TurnCounters::default())
+        .into_iter()
+        .filter(|(class, _)| *class == crate::meta::CLASS_UNITEMIZED_TOKENS)
+        .collect()
+}
+
+/// A partial report ledgers exactly the counts OpenAI stated (A33A-R, owner rule
+/// LEDGER-PLANE-DECIDES: never invent counts): a stated `total_tokens` above the itemized counts
+/// is its own class `unitemized_tokens`, never attributed to input or output. The reported
+/// `input_tokens` and `output_tokens` are the input and output counts, as 1.5.5's OpenAI readers
+/// counted them (the scalars verbatim, the stated total never billed into either).
 #[test]
-fn aggregate_usage_attributes_only_the_remainder_to_text() {
-    for (usage, expected) in [
-        (json!({"total_tokens": 21}), (21, 0)),
+fn aggregate_usage_ledgers_the_stated_counts_and_attributes_no_remainder() {
+    for (usage, expected, rest) in [
+        (json!({"total_tokens": 21}), (0, 0), 21),
         (
             json!({"total_tokens": 21, "input_tokens": 0, "output_tokens": null}),
-            (0, 21),
+            (0, 0),
+            21,
         ),
-        (json!({"total_tokens": 21, "output_tokens": 4}), (17, 4)),
+        (json!({"total_tokens": 21, "output_tokens": 4}), (0, 4), 17),
         (
             json!({"total_tokens": 21, "input_tokens": 4, "output_tokens": 0}),
-            (21, 0),
+            (4, 0),
+            17,
         ),
         (
             json!({"total_tokens": 5, "input_tokens": 4, "output_tokens": 3}),
             (4, 3),
+            0,
+        ),
+        (
+            json!({"total_tokens": 300, "input_tokens": 140, "output_tokens": 80}),
+            (140, 80),
+            80,
         ),
     ] {
         let src = json!({"type": "response.done", "response": {"usage": usage}});
         let u = usage_of(&src);
         assert_eq!((u.text_in, u.text_out), expected, "{src}");
+        assert_eq!(
+            (u.audio_in, u.image_in, u.video_in, u.audio_out),
+            (0, 0, 0, 0),
+            "{src}"
+        );
+        assert_eq!(u.unitemized, rest, "{src}");
+        let ledgered: &[(&str, u64)] = if rest == 0 {
+            &[]
+        } else {
+            &[("unitemized_tokens", rest)]
+        };
+        assert_eq!(unitemized(&u), ledgered, "{src}");
     }
 
     let src = json!({
@@ -159,7 +193,40 @@ fn aggregate_usage_attributes_only_the_remainder_to_text() {
         (u.audio_in, u.image_in, u.cached, u.audio_out),
         (6, 2, 3, 7)
     );
-    assert_eq!((u.text_in, u.text_out), (2, 8));
+    assert_eq!((u.text_in, u.text_out), (2, 1), "{u:?}");
+    assert_eq!(unitemized(&u), [("unitemized_tokens", 7)], "{u:?}");
+}
+
+/// OpenAI's reported counts are ledgered verbatim, never the larger of two related counts
+/// (A33A-R): a reported `input_tokens` / `output_tokens` below its breakdown stays the reported
+/// count (text is what the reported count leaves after the stated modalities), and an input
+/// modality row below the cached row of the same modality stays the input row.
+#[test]
+fn reported_counts_are_used_verbatim_never_the_larger_of_two() {
+    let u = usage_of(&json!({"type": "response.done", "response": {"usage": {
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "input_token_details": {"audio_tokens": 4, "text_tokens": 9},
+        "output_token_details": {"audio_tokens": 2, "text_tokens": 7}
+    }}}));
+    assert_eq!((u.audio_in, u.text_in), (4, 6), "{u:?}");
+    assert_eq!((u.audio_out, u.text_out), (2, 3), "{u:?}");
+    assert_eq!(u.unitemized, 0, "{u:?}");
+
+    let u = usage_of(&json!({"type": "response.done", "response": {"usage": {
+        "input_tokens": 100,
+        "input_token_details": {
+            "audio_tokens": 40,
+            "image_tokens": 10,
+            "cached_tokens": 60,
+            "cached_tokens_details": {"audio_tokens": 45, "image_tokens": 15}
+        }
+    }}}));
+    assert_eq!(
+        (u.audio_in, u.image_in, u.text_in, u.cached),
+        (40, 10, 50, 60),
+        "{u:?}"
+    );
 }
 
 /// Realtime image input tokens are billed.
