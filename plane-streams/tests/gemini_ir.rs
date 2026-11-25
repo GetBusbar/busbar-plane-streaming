@@ -699,6 +699,9 @@ fn gemini_cached_slice_with_no_prompt_count_is_unread() {
         br#"{"usageMetadata":{"promptTokenCount":10,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":4}],"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":6}]}}"#,
         br#"{"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":3,"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":5}]}}"#,
         br#"{"usageMetadata":{"promptTokenCount":10,"responseTokenCount":5,"totalTokenCount":12}}"#,
+        // c4: the full row sum, text rows included, above its scalar.
+        br#"{"usageMetadata":{"promptTokenCount":10,"promptTokensDetails":[{"modality":"TEXT","tokenCount":8},{"modality":"AUDIO","tokenCount":4}]}}"#,
+        br#"{"usageMetadata":{"responseTokenCount":5,"responseTokensDetails":[{"modality":"TEXT","tokenCount":6}]}}"#,
     ] {
         assert!(
             matches!(
