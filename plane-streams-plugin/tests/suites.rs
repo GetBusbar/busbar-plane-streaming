@@ -1097,7 +1097,8 @@ fn stream_head(stream: u64, kind: u32, line: u32, word: &str, pairs: &[(&str, &s
 
 /// MEDIA-ANSWER-FIRST (INTERFACE-MOVE row 25, MC2): an SDP call's accept answer is the one RV_ACCEPT
 /// followed at once by its walk, W_MEMBER = the call's member, and nothing else; the deferred FORWARD
-/// (stated after core's answer to the browser) restates exactly that walk, every want equal.
+/// is never beside the browser's answer (that answer asks core to wake the session), and the
+/// FROM_CORE P_TIMER wake states it alone, restating exactly that walk, every want equal.
 #[test]
 fn an_sdp_accept_states_its_walk_and_the_later_forward_restates_it() {
     use busbar_plugin_abi::plane as p;
@@ -1136,9 +1137,10 @@ fn an_sdp_accept_states_its_walk_and_the_later_forward_restates_it() {
         accepted[1].starts_with(&format!("want {:#x} ", p::W_MEMBER)),
         "W_MEMBER right after the accept: {accepted:?}"
     );
-    // Core's answer to the browser; the plane's FORWARD and the wants after it.
-    let mut forwarded = false;
-    let mut restated: Vec<String> = Vec::new();
+    // Core's answer to the browser: no FORWARD beside it (IF `piece`, MEDIA-ANSWER-FIRST: a
+    // FORWARD beside a to-client record is a FAULT); the answer asks core to wake the session.
+    let mut beside = 0;
+    let mut woken = 0;
     port.piece(
         &mut call,
         p::FROM_CORE,
@@ -1146,15 +1148,36 @@ fn an_sdp_accept_states_its_walk_and_the_later_forward_restates_it() {
         p::P_RENDEZVOUS,
         b"busbar answer",
         &mut |o| match o {
-            PlaneOut::Forward { .. } => forwarded = true,
-            PlaneOut::Want(key, value) if forwarded => {
-                restated.push(format!("want {key:#x} {value:?}"))
-            }
+            PlaneOut::Forward { .. } => beside += 1,
+            PlaneOut::WakeAt(_) => woken += 1,
             _ => {}
         },
     )
     .expect("client rendezvous");
-    assert!(forwarded, "the deferred FORWARD follows the answer");
+    assert_eq!(beside, 0, "no FORWARD beside the browser's answer");
+    assert_eq!(woken, 1, "the answer asks core to wake the session");
+    // The wake: the deferred FORWARD, alone, and the wants after it.
+    let mut forwarded = 0;
+    let mut restated: Vec<String> = Vec::new();
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        0,
+        p::P_TIMER,
+        &[],
+        &mut |o| match o {
+            PlaneOut::Forward { .. } => forwarded += 1,
+            PlaneOut::Want(key, value) if forwarded > 0 => {
+                restated.push(format!("want {key:#x} {value:?}"))
+            }
+            _ => restated.push("other".to_owned()),
+        },
+    )
+    .expect("the wake after the answer");
+    assert_eq!(
+        forwarded, 1,
+        "the deferred FORWARD is stated once, in the wake"
+    );
     assert_eq!(
         restated,
         accepted[1..].to_vec(),
