@@ -501,7 +501,7 @@ pub fn down(frame: &Frame<'_, Down<'_>>, output: &mut BytesMut) -> Result<(), Un
     if rendered.is_err()
         || (!std::ptr::eq(*events, frame.original_events) && {
             let arena = bumpalo::Bump::new();
-            !super::read::down(&output[start..], &arena)
+            !super::read::whole(&output[start..], &arena)
                 .is_some_and(|decoded| decoded.event.kind == frame.event.kind)
         })
     {
