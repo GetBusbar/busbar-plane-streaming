@@ -72,9 +72,9 @@ impl UsageMetadata {
     /// - a cached slice with no prompt count: an input of 0 would read the absent count as fact;
     /// - cached above the prompt count, a cached row above the stated prompt row of its modality,
     ///   or cache rows above `cachedContentTokenCount`;
-    /// - modality rows above the scalar they break down (the response's against
-    ///   `responseTokenCount` alone): billing them would exceed Google's own count, and text is
-    ///   never zeroed to make room;
+    /// - breakdown rows above the scalar they break down (the full row sum, text and unspecified
+    ///   rows included; the response's against `responseTokenCount` alone): billing them would
+    ///   exceed Google's own count, and text is never zeroed to make room;
     /// - a stated total below the itemized counts: never a saturating 0.
     pub(crate) fn classes(&self) -> Option<IrDuplexUsage> {
         // The prompt count Google reported, or its breakdown's when the scalar is absent. The cached
@@ -85,6 +85,10 @@ impl UsageMetadata {
         if cached != 0 && !prompt_stated
             || cached > input
             || self.cached_count.is_some_and(|n| self.cache.total > n)
+            // c4, one rule with the OpenAI reader's `exceeds`: a breakdown's FULL row sum (text and
+            // unspecified rows included) above the scalar it breaks down.
+            || self.prompt_count.is_some_and(|n| self.prompt.total > n)
+            || self.response_count.is_some_and(|n| self.response.total > n)
         {
             return None;
         }
