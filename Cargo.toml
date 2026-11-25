@@ -61,9 +61,9 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "b233684ed87b2e4916f297d76eaf14f8b1f5f1c2" }
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "b233684ed87b2e4916f297d76eaf14f8b1f5f1c2" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "b233684ed87b2e4916f297d76eaf14f8b1f5f1c2" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "be0bf85dbe605ac36e7c0e81a65b19aca9e7b548" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "be0bf85dbe605ac36e7c0e81a65b19aca9e7b548" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "be0bf85dbe605ac36e7c0e81a65b19aca9e7b548" }
 # busbar's root [workspace.dependencies], third-party rows the members use, at 767e236d8b98e04805366b11dac31446d7723dba
 base64 = "0.22"
 bumpalo = "3"
@@ -83,10 +83,10 @@ url = "2"
 
 # The one crypto backend: core's busbar-crypto names it by its github rev; the pinned core's own crates/busbar-crypto-backend replaces it (as core's root patch does).
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "b233684ed87b2e4916f297d76eaf14f8b1f5f1c2", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "be0bf85dbe605ac36e7c0e81a65b19aca9e7b548", version = "=1.6.0" }
 
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar f1266ac9d235f66090aaca043007d9d41dc8e618 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c1eac6b93269b3addd677b0b8cc49865e616c4ec Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "2530617844d44178c1cdf68b7e856146d7cd9eef" }
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
