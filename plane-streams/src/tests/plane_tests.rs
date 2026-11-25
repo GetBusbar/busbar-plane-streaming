@@ -1083,6 +1083,32 @@ fn a_session_states_its_duration_at_checkpoints_and_at_end() {
     assert!(T >= *seen.last().expect("a checkpoint"));
 }
 
+/// XD-SESSION-MS: a session that ended at a piece (the caller's close, as the relay hands it: the piece's
+/// reading, its measurement, the session ended) was timed at that piece. Its last word (`end`) comes later,
+/// once core has let the far end go and booked the unit, and that later reading is no time the caller had:
+/// the whole duration stated is the one measured where the session ended, never more (the e2e harness
+/// bounds it by the call it observed, 63 ms billed on a 62 ms call).
+#[test]
+fn a_session_ended_at_a_piece_states_the_duration_it_ended_with() {
+    const T0: u64 = 13_000_000_000;
+    const T: u64 = 62;
+    let mut live = accepted_live(Door::Realtime);
+    live.clock.read(T0);
+    live.clock.accept();
+    // The caller's close: the piece's reading, measured (P_END is measured on), the session ended.
+    live.clock.read(T0 + T * 1_000_000 + 400_000);
+    live.clock.measure();
+    live.ended = true;
+    // Core's `end`, after the far end was let go and the unit booked: a later reading.
+    let mut out = Reply::new();
+    assert!(Streaming::live_final_usage(&mut live, T0 + (T + 3) * 1_000_000, &mut out).is_ok());
+    assert_eq!(
+        session_ms_stated(&out),
+        [T],
+        "the whole duration is the one measured where the session ended"
+    );
+}
+
 /// A session whose fee is not owed states no time: a sideband's time is its call's (the call busbar placed
 /// counts it, as it pays the one fee), however long the sideband runs.
 #[test]
