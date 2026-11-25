@@ -69,6 +69,10 @@ mod voice_twilio_fixtures;
 /// The frames the plane writes, against the vendors' documents.
 mod vendor_spec;
 
+/// One Gemini usage report reads the same through the direct and the bridge door, a frame the
+/// bridge's bounded reader refuses included.
+mod gemini_usage_equal;
+
 /// The website's promises of the plane (C41 the session lock, C55 the meter), each proven.
 mod promised;
 
