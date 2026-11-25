@@ -40,6 +40,9 @@ pub struct Outbound {
 pub trait TurnSink {
     /// Apply these counters and any reported usage. A late report can arrive after its turn.
     fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters);
+    /// A far-end usage report of `dialect` could not be read (`reason`, a closed word): nothing is
+    /// stated for it (owner rule UNREADABLE USAGE: never estimated); the session is marked unread.
+    fn unread(&mut self, _reason: &'static str, _dialect: &'static str) {}
 }
 
 /// The session pump over the session's codec `C`.
@@ -58,10 +61,6 @@ pub struct SessionPump<C> {
     /// The last boundary had no usage. A standalone report can settle that turn's tokens.
     /// A report attached to another boundary belongs to the turn ending there.
     report_owed: bool,
-    /// Fallback for tool activity in the current turn, and in the immediately previous
-    /// turn while it can still receive an authoritative standalone usage report.
-    tool_estimate: Option<IrDuplexUsage>,
-    owed_estimate: Option<IrDuplexUsage>,
     /// The locked `session` config: its keys are spliced over a caller's own.
     locked_config: Option<SessionConfig>,
     /// The format uplink audio is counted in when a frame's wire states none: the locked config's
@@ -117,8 +116,6 @@ where
             turn: TurnCounters::default(),
             report: None,
             report_owed: false,
-            tool_estimate: None,
-            owed_estimate: None,
             locked_config,
             audio_in,
             negotiated_input: None,
@@ -230,10 +227,7 @@ where
         for fact in self.metered.drain(..) {
             match fact {
                 Metered::Usage(usage) => report = Some(usage),
-                Metered::ToolEstimate(estimate) => {
-                    // A tool-only event has no report to attribute to a preceding turn.
-                    self.tool_estimate.get_or_insert(estimate);
-                }
+                Metered::Unread(reason) => sink.unread(reason, C::DIALECT),
                 Metered::TurnEnd => ends_turn = true,
                 Metered::ToolOpens(count) => self.turn.open_tool_calls(count),
             }
@@ -241,11 +235,7 @@ where
         if ends_turn || (C::REPORT_ENDS_TURN && report.is_some()) {
             // A report on the closing frame supersedes any earlier report for this turn.
             let final_report = report.or(self.report.take());
-            if let Some(estimate) = self.owed_estimate.take() {
-                sink.turn_closed(Some(&estimate), TurnCounters::default());
-            }
             self.report_owed = final_report.is_none();
-            self.owed_estimate = self.tool_estimate.take().filter(|_| self.report_owed);
             let counters = self.turn.close();
             if final_report.is_some() || !counters.is_empty() {
                 sink.turn_closed(final_report.as_ref(), counters);
@@ -253,7 +243,6 @@ where
         } else if let Some(usage) = report {
             if std::mem::take(&mut self.report_owed) {
                 // The preceding boundary already settled its counters. This turn stays open.
-                self.owed_estimate = None;
                 sink.turn_closed(Some(&usage), TurnCounters::default());
             } else {
                 self.report = Some(usage);
@@ -491,10 +480,7 @@ where
     /// once.
     pub fn settle_open_turn(&mut self, sink: &mut dyn TurnSink) {
         self.report_owed = false;
-        if let Some(estimate) = self.owed_estimate.take() {
-            sink.turn_closed(Some(&estimate), TurnCounters::default());
-        }
-        let report = self.report.take().or(self.tool_estimate.take());
+        let report = self.report.take();
         if self.turn.is_empty() && report.is_none() {
             return;
         }

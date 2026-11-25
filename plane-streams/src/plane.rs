@@ -52,7 +52,7 @@ use crate::dialect::output::{Gate, SocketOutput};
 use crate::door::{sideband_call_id, Door};
 use crate::meta;
 use crate::reply;
-use crate::session_unit::{Carry, CumulativeUnits, SessionUnit, CLASSES, TEXT_TOKENS_OUT};
+use crate::session_unit::{Carry, CumulativeUnits, SessionUnit, CLASSES};
 use crate::settings;
 
 /// JSON Schema for the settings document, embedded in the describe answer. It still admits the
@@ -136,6 +136,10 @@ pub(crate) const PROVIDER_SCHEMA: &str =
     r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
 
 /// The unit and name of each billable class a session may report.
+/// `UsageClassRec.flags` of every class this plane states: none is `UC_PRICE_OPTIONAL` (each is a
+/// metered cost the operator prices; with no flag a class is price-required, judged at config apply).
+const USAGE_CLASS_FLAGS: u32 = 0;
+
 const USAGE_CLASSES: [(&str, u32); 10] = [
     (meta::CLASS_AUDIO_TOKENS_IN, p::UNIT_COUNT),
     (meta::CLASS_AUDIO_TOKENS_OUT, p::UNIT_COUNT),
@@ -884,6 +888,47 @@ fn finish(out: &mut Out<'_>) -> Result<(), Full> {
     out.put(t::FINISH, &[])
 }
 
+/// At most this many distinct (dialect, reason) pairs are remembered for the unread-usage WARN; both
+/// sets are closed and far smaller, so the bound only keeps the set finite.
+const UNREAD_WARN_KEYS: usize = 64;
+
+/// The session's one USAGE_UNREAD record (INTERFACE-MOVE row 11: THE one form of "this usage could
+/// not be read"; it replaces the interim `usage.unread` audit row), and its log line: WARN the first
+/// time this process sees the (dialect, reason) pair, debug after, so a provider format change across
+/// many sessions writes one WARN line per pair. Every reason the readers mark (`decode`: a report
+/// present but not readable) is UR_UNREADABLE on the wire; the dialect stays in the log only.
+fn unread_usage(out: &mut impl Writer, mark: crate::session_unit::UsageUnread) -> Result<(), Full> {
+    let (dialect, reason) = (mark.dialect, mark.reason);
+    if unread_warn_fresh(dialect, reason) {
+        tracing::warn!(
+            dialect,
+            reason,
+            "a far-end usage report could not be read; nothing is stated for it (never an \
+             estimate), the session states USAGE_UNREAD; later cases of this dialect and \
+             reason log at debug"
+        );
+    } else {
+        tracing::debug!(dialect, reason, "a far-end usage report could not be read");
+    }
+    out.put(t::USAGE_UNREAD, &[p::UR_UNREADABLE])
+}
+
+/// Whether the unread-usage pair is the first this process saw. Memory only: one short list of
+/// `&'static` pairs behind a lock, no store, no wait.
+fn unread_warn_fresh(dialect: &'static str, reason: &'static str) -> bool {
+    use std::sync::OnceLock;
+    static SEEN: OnceLock<Mutex<Vec<(&'static str, &'static str)>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.len() >= UNREAD_WARN_KEYS || seen.contains(&(dialect, reason)) {
+        return false;
+    }
+    seen.push((dialect, reason));
+    true
+}
+
 /// What a session last told core of its usage: its units by class and source, and whether it owes the fee.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Told {
@@ -909,24 +954,17 @@ fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> 
         let Some(class) = usize::try_from(index).ok().and_then(|i| CLASSES.get(i)) else {
             continue;
         };
-        let floor = if index == TEXT_TOKENS_OUT {
-            units.floor_text_out
-        } else {
-            0
-        };
-        for (source, subtotal) in [(p::SRC_REPORTED, amount - floor), (p::SRC_FLOOR, floor)] {
-            if subtotal != 0 {
-                out.put_pod_tail(
-                    t::USAGE,
-                    &p::UsageRec {
-                        amount: subtotal,
-                        scale: 0,
-                        source,
-                    },
-                    class.as_bytes(),
-                )?;
-            }
-        }
+        // INTERFACE-MOVE row 20: usage the plane read is SRC_REPORTED, its one source; usage it could
+        // not read is never floored or estimated, it is marked with USAGE_UNREAD below.
+        out.put_pod_tail(
+            t::USAGE,
+            &p::UsageRec {
+                amount,
+                scale: 0,
+                source: p::SRC_REPORTED,
+            },
+            class.as_bytes(),
+        )?;
     }
     if accepted {
         out.put_pod_tail(
@@ -949,6 +987,11 @@ fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> 
             },
             SESSION_MS.as_bytes(),
         )?;
+    }
+    // MONEY, owner rule UNREADABLE USAGE (INTERFACE-MOVE rows 11, 20): the session's first unreadable
+    // report is marked once, with USAGE_UNREAD in the answer that first sees it.
+    if let (None, Some(mark)) = (told.units.unread, units.unread) {
+        unread_usage(out, mark)?;
     }
     *told = now;
     Ok(())
@@ -1272,8 +1315,10 @@ impl Open for Streaming {
         }
         d.item(t::D_SESSION_CEILING_S, &session_ceiling_item());
         for (class, unit) in USAGE_CLASSES {
-            // No class states an expected amount: NaN leaves it out of candidate cost recipes.
-            let mut body = pod_tail(&[unit, 0], &[]);
+            // No class states an expected amount: NaN leaves it out of candidate cost recipes. The
+            // UsageClassRec flags word (INTERFACE-MOVE row 10) is 0: every class is price-required, so
+            // a lane whose rate card leaves one unpriced is refused at config apply (fail closed).
+            let mut body = pod_tail(&[unit, USAGE_CLASS_FLAGS], &[]);
             body.extend_from_slice(&f64::NAN.to_le_bytes());
             body.extend_from_slice(class.as_bytes());
             d.item(t::D_USAGE_CLASS, &body);
@@ -1832,6 +1877,8 @@ impl Streaming {
                 reply::CALLS_FULL_TEXT,
             ));
         }
+        // The walk's member, stated beside the accept (MEDIA-ANSWER-FIRST): kept before the session takes the entry.
+        let member = entry.clone();
         // The session owns the reservation before the fallible rendezvous write.
         let session = Session {
             state: State::Call(Box::new(Call {
@@ -1862,6 +1909,12 @@ impl Streaming {
             },
             offer,
         )?;
+        // MEDIA-ANSWER-FIRST (INTERFACE-MOVE row 25): the walk the call forwards after its answer is
+        // stated once, right after the one RV_ACCEPT of this answer, so core admits it (grant, money,
+        // an issued ticket's member) with the request; a ticketed call with no W_MEMBER here is refused.
+        // The one want is W_MEMBER = the entry; the deferred FORWARD (`forward_call`, `Call::member`)
+        // restates exactly this walk, nothing more.
+        out.put_fact_text(p::W_MEMBER, &member)?;
         Ok(session)
     }
 
@@ -2884,12 +2937,19 @@ impl Streaming {
             each!(unit, |u| u.end_session());
             live.clock.read(now_ns);
             live.clock.measure();
-            live.told = Told::default();
+            live.told = Told {
+                units: live.told.units.mark_only(),
+                ..Told::default()
+            };
             Self::live_usage(live, out)
         } else {
             // P_ENDING released the unit after settling its final counters (its duration measured
             // on that piece).
-            usage(out, &mut Told::default(), live.told)
+            let mut said = Told {
+                units: live.told.units.mark_only(),
+                ..Told::default()
+            };
+            usage(out, &mut said, live.told)
         }
     }
 }
@@ -3225,7 +3285,11 @@ impl Plane for Streaming {
                 each!(&mut call.unit, |u| u.end_session());
                 call.clock.read(h.mono_ns());
                 call.clock.measure();
-                usage(out, &mut Told::default(), Self::call_totals(&call)).map_err(Fail::from)
+                let mut said = Told {
+                    units: call.told.units.mark_only(),
+                    ..Told::default()
+                };
+                usage(out, &mut said, Self::call_totals(&call)).map_err(Fail::from)
             }
         })
     }

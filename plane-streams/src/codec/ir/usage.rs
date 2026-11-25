@@ -23,9 +23,6 @@ pub struct IrDuplexUsage {
     pub video_in: u64,
     /// Cached input attribution; already included in input classes and not billed separately.
     pub cached: u64,
-    /// The far end's report could not be read: these counts are the plane's FLOOR over the report's
-    /// bytes, never the far end's own (the llm plane's floor).
-    pub floor: bool,
 }
 
 /// Read an exact nonnegative count. Integer tokens span all of u64. Counts in decimal

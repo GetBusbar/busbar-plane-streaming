@@ -143,7 +143,6 @@ fn aggregate_usage_attributes_only_the_remainder_to_text() {
         let src = json!({"type": "response.done", "response": {"usage": usage}});
         let u = usage_of(&src);
         assert_eq!((u.text_in, u.text_out), expected, "{src}");
-        assert!(!u.floor, "{src}");
     }
 
     let src = json!({
@@ -351,7 +350,7 @@ fn openai_usage_projection_preserves_the_report_beyond_the_whole_frame_budget() 
     let frame = serde_json::to_vec(&serde_json::json!({"type":"response.done","response":{"usage":{"input_tokens":1},"output":vec![0; super::peek::MAX_LITE_NODES]}})).unwrap();
     let events = OpenAiRealtimeCodec.meter_down(&frame);
     assert!(
-        matches!(events.as_slice(), [Metered::Usage(usage)] if !usage.floor && usage.text_in == 1)
+        matches!(events.as_slice(), [Metered::Usage(usage)] if usage.text_in == 1)
     );
 }
 
@@ -399,7 +398,7 @@ fn cache_details_bound_each_input_modality_without_counting_twice() {
       "input_token_details":{"audio_tokens":60,"cached_tokens":80,"cached_tokens_details":{"audio_tokens":45,"image_tokens":30,"text_tokens":5}}
     }}});
     assert!(
-        matches!(down(&src).as_slice(),[Metered::Usage(u)] if !u.floor && (u.audio_in,u.image_in,u.text_in,u.cached)==(60,30,10,80))
+        matches!(down(&src).as_slice(),[Metered::Usage(u)] if (u.audio_in,u.image_in,u.text_in,u.cached)==(60,30,10,80))
     );
 }
 
@@ -410,6 +409,6 @@ fn saturated_aggregates_keep_readable_text_subtotals() {
        "output_token_details":{"audio_tokens":u64::MAX,"text_tokens":7}
     }}});
     assert!(
-        matches!(down(&src).as_slice(), [Metered::Usage(u)] if !u.floor && (u.audio_in,u.text_in,u.audio_out,u.text_out)==(u64::MAX,6,u64::MAX,7))
+        matches!(down(&src).as_slice(), [Metered::Usage(u)] if (u.audio_in,u.text_in,u.audio_out,u.text_out)==(u64::MAX,6,u64::MAX,7))
     );
 }

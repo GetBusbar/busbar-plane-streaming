@@ -50,7 +50,6 @@ pub(crate) struct LiveDuplex {
     up: Converter,
     turn: TurnCounters,
     settled: CumulativeUnits,
-    floored: bool,
     /// Lock values the member cannot take, noted at the 101.
     lost: Vec<&'static str>,
     /// The session's activity is signalled by the caller (`activityStart` / `activityEnd`).
@@ -108,7 +107,6 @@ impl LiveDuplex {
             up: Converter::widen(),
             turn: TurnCounters::default(),
             settled: CumulativeUnits::default(),
-            floored: false,
             lost,
             manual,
             active: false,
@@ -156,9 +154,6 @@ impl LiveDuplex {
         let mut units = self.settled;
         units.turn_closed(None, self.turn);
         units
-    }
-    pub fn floored(&self) -> bool {
-        self.floored
     }
     pub fn owes_session_fee(&self) -> bool {
         true
@@ -483,7 +478,12 @@ impl LiveDuplex {
         let arena = bumpalo::Bump::new();
         let Some(e) = member_reader(bytes, &arena, MEMBER_AUDIO) else {
             // The one event the reader leaves unmodelled that the bridge settles on.
-            if let Some((usage, cancelled)) = dial::response_done(bytes) {
+            if let Some((usage, unread, cancelled)) = dial::response_done(bytes) {
+                if let Some(reason) = unread {
+                    // Nothing is stated for an unreadable report; the turn still ends.
+                    self.settled
+                        .unread(reason, crate::provider::OPENAI_REALTIME);
+                }
                 self.done(usage, cancelled, to)
             } else if dial::session_updated(bytes) {
                 self.ready(to)
@@ -617,16 +617,15 @@ impl LiveDuplex {
         self.tooled = true;
         serve::tool_call(id, name, args, &mut self.buf, to);
     }
-    fn done(&mut self, usage: IrDuplexUsage, cancelled: bool, to: &mut dyn Carry) {
-        self.floored |= usage.floor;
-        self.settled.turn_closed(Some(&usage), self.turn.close());
+    fn done(&mut self, usage: Option<IrDuplexUsage>, cancelled: bool, to: &mut dyn Carry) {
+        self.settled.turn_closed(usage.as_ref(), self.turn.close());
         if self.phase == Phase::Ready {
             // A cancelled response the caller never heard interrupted ends its turn as Live's
             // does: the interruption, then the turn's end.
             if cancelled && !self.suppress && self.active {
                 to.caller(serve::INTERRUPTED)
             }
-            serve::turn_end(!self.tooled, Some(&usage), &mut self.buf, to);
+            serve::turn_end(!self.tooled, usage.as_ref(), &mut self.buf, to);
         }
         self.active = false;
         self.suppress = false;

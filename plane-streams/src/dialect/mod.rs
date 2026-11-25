@@ -170,9 +170,6 @@ impl Bridge {
     pub fn units(&self) -> crate::session_unit::CumulativeUnits {
         either!(self, |b| b.units())
     }
-    pub fn floored(&self) -> bool {
-        either!(self, |b| b.floored())
-    }
     pub fn owes_session_fee(&self) -> bool {
         either!(self, |b| b.owes_session_fee())
     }

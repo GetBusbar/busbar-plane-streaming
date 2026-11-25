@@ -22,7 +22,11 @@ use crate::session::{class_amounts, TurnCounters};
 use crate::session_pump::{SessionPump, TurnSink};
 use crate::splice::LockedKeys;
 
-/// The billable classes a session reports, in the tail's order (their index is the class a unit
+/// The billable classes a session         for (total, increment) in self.totals.iter_mut().zip(class_amounts(usage, counters)) {
+            let admitted = increment.min(MAX_WHOLE_UNITS - *total);
+            self.overflowed |= admitted < increment;
+            *total += admitted;
+        }s, in the tail's order (their index is the class a unit
 /// count names).
 pub const CLASSES: [&str; 8] = [
     meta::CLASS_AUDIO_TOKENS_IN,
@@ -35,25 +39,46 @@ pub const CLASSES: [&str; 8] = [
     meta::CLASS_VIDEO_TOKENS_IN,
 ];
 
-/// The index of the output text tokens in [`CLASSES`]: the class an unreadable usage report's
-/// floor bills.
+/// The index of the output text tokens in [`CLASSES`].
 pub const TEXT_TOKENS_OUT: u32 = 3;
 
 // A scale-zero USAGE is converted to signed 64-bit ledger micro-units.
 const MAX_WHOLE_UNITS: u64 = i64::MAX as u64 / 1_000_000;
 
-/// The session's units so far, per class. Each reported source must fit the host ledger.
+/// The session's units so far, per class, all SRC_REPORTED (INTERFACE-MOVE row 20: no floor source).
+/// Each class must fit the host ledger.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CumulativeUnits {
-    /// Cumulative amounts from all sources in declared class order.
+    /// Cumulative amounts in declared class order.
     pub totals: [u64; CLASSES.len()],
-    /// The portion of the output text total admitted from settled floor reports.
-    pub floor_text_out: u64,
+    /// A far-end usage report could not be read (owner rule UNREADABLE USAGE): nothing was stated for
+    /// it, and this is the session's one mark, the first such report's reason and dialect. The plane
+    /// states it as one USAGE_UNREAD record (INTERFACE-MOVE row 11).
+    pub unread: Option<UsageUnread>,
     /// A settled class exceeded the largest cumulative amount the host can record.
     overflowed: bool,
 }
 
+/// Why a session's usage could not be read: a closed reason word and the far dialect that sent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageUnread {
+    /// The reason, a closed word (`decode`).
+    pub reason: &'static str,
+    /// The far end's dialect.
+    pub dialect: &'static str,
+}
+
 impl CumulativeUnits {
+    /// No units, the session's unread mark kept: what core was already told when a final answer
+    /// restates the totals whole, so the one USAGE_UNREAD record is not stated again.
+    #[must_use]
+    pub fn mark_only(self) -> Self {
+        Self {
+            unread: self.unread,
+            ..Self::default()
+        }
+    }
+
     /// The units as the door reports them: (class index, amount), the zero classes left out.
     pub fn reported_counts(self) -> impl Iterator<Item = (u32, u64)> {
         (0u32..).zip(self.totals).filter(|&(_, n)| n != 0)
@@ -69,26 +94,20 @@ impl CumulativeUnits {
 
 impl TurnSink for CumulativeUnits {
     fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters) {
-        let is_floor = usage.is_some_and(|report| report.floor);
-        for (i, (total, increment)) in self
+        for (total, increment) in self
             .totals
             .iter_mut()
             .zip(class_amounts(usage, counters))
-            .enumerate()
         {
-            let output = i == TEXT_TOKENS_OUT as usize;
-            let floor = if output { self.floor_text_out } else { 0 };
-            let subtotal = if output && is_floor {
-                floor
-            } else {
-                *total - floor
-            };
-            let admitted = increment.min(MAX_WHOLE_UNITS - subtotal);
+            let admitted = increment.min(MAX_WHOLE_UNITS - *total);
             self.overflowed |= admitted < increment;
             *total += admitted;
-            if output && is_floor {
-                self.floor_text_out += admitted;
-            }
+        }
+    }
+
+    fn unread(&mut self, reason: &'static str, dialect: &'static str) {
+        if self.unread.is_none() {
+            self.unread = Some(UsageUnread { reason, dialect });
         }
     }
 }
@@ -394,13 +413,6 @@ where
     #[must_use]
     pub fn owes_session_fee(&self) -> bool {
         !self.pump.mirrored
-    }
-
-    /// Whether a turn of the session billed the plane's floor: its output tokens are the floor's.
-    #[cfg(test)]
-    #[must_use]
-    pub fn floored(&self) -> bool {
-        self.units.floor_text_out != 0
     }
 
     /// The session reached the wall-clock ceiling of `ceiling_secs` its host measured: it is

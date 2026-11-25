@@ -1,4 +1,5 @@
-//! Present but unreadable billed counts bill the usage floor.
+//! Present but unreadable billed counts state nothing and mark the report unread (owner rule
+//! UNREADABLE USAGE: never estimated).
 
 use super::gemini::GeminiLiveCodec;
 use super::*;
@@ -8,11 +9,15 @@ fn wire(v: &Value) -> Vec<u8> {
     v.to_string().into_bytes()
 }
 
-/// Whether `ir` is one usage report billing the floor over a report of `src`'s bytes.
-fn floored(ir: &[Metered], src: &Value) -> bool {
-    let floor = (src.to_string().len() as u64 / 4).max(1);
-    matches!(ir, [Metered::Usage(u)] if u.floor && u.text_out == floor
-        && (u.audio_in, u.audio_out, u.text_in, u.image_in, u.video_in, u.cached) == (0, 0, 0, 0, 0, 0))
+/// Whether `ir` states no usage and marks the report unread, exactly once, with its reason: a
+/// Gemini report does not end its turn.
+fn unread(ir: &[Metered]) -> bool {
+    matches!(ir, [Metered::Unread(UNREAD_DECODE)])
+}
+
+/// [`unread`] for an OpenAI `response.done`, whose turn still ends with it.
+fn unread_turn_ends(ir: &[Metered]) -> bool {
+    matches!(ir, [Metered::Unread(UNREAD_DECODE), Metered::TurnEnd])
 }
 
 #[test]
@@ -23,7 +28,9 @@ fn openai_done_requires_a_response_object_with_optional_usage() {
         json!({"type":"response.done","response":42}),
         json!({"type":"response.done","response":[]}),
     ] {
-        assert!(floored(&OpenAiRealtimeCodec.meter_down(&wire(&src)), &src));
+        assert!(unread_turn_ends(
+            &OpenAiRealtimeCodec.meter_down(&wire(&src))
+        ));
     }
     for response in [json!({}), json!({"usage":null})] {
         let src = json!({"type":"response.done","response":response});
@@ -35,7 +42,7 @@ fn openai_done_requires_a_response_object_with_optional_usage() {
 }
 
 #[test]
-fn openai_realtime_bills_the_floor_for_a_stringified_count() {
+fn openai_realtime_states_nothing_and_marks_unread_for_a_stringified_count() {
     for usage in [
         json!({"input_tokens": "1500", "output_tokens": 9}),
         json!({"input_tokens": 10, "output_tokens": 9, "input_token_details": {"audio_tokens": "8"}}),
@@ -44,8 +51,8 @@ fn openai_realtime_bills_the_floor_for_a_stringified_count() {
         let src = json!({"type": "response.done", "response": {"usage": usage}});
         let ir = OpenAiRealtimeCodec.meter_down(&wire(&src));
         assert!(
-            floored(&ir, &src),
-            "{usage} bills the floor, never zero: {ir:?}"
+            unread_turn_ends(&ir),
+            "{usage} states nothing and is marked unread: {ir:?}"
         );
     }
 }
@@ -61,18 +68,20 @@ fn openai_realtime_absent_counts_still_read_as_zero() {
 }
 
 #[test]
-fn openai_realtime_floors_an_unreadable_aggregate_even_with_valid_directional_counts() {
+fn openai_realtime_marks_an_unreadable_aggregate_unread_even_with_valid_directional_counts() {
     for total in [json!(-1), json!(2.5), json!("19")] {
         let src = json!({
             "type": "response.done",
             "response": {"usage": {"total_tokens": total, "input_tokens": 10, "output_tokens": 9}}
         });
-        assert!(floored(&OpenAiRealtimeCodec.meter_down(&wire(&src)), &src));
+        assert!(unread_turn_ends(
+            &OpenAiRealtimeCodec.meter_down(&wire(&src))
+        ));
     }
 }
 
 #[test]
-fn gemini_live_bills_the_floor_for_a_stringified_count() {
+fn gemini_live_states_nothing_and_marks_unread_for_a_stringified_count() {
     for um in [
         json!({"promptTokenCount": "95", "responseTokenCount": 50}),
         json!({"promptTokenCount": 95, "responseTokenCount": 50, "cachedContentTokenCount": "5"}),
@@ -81,8 +90,8 @@ fn gemini_live_bills_the_floor_for_a_stringified_count() {
         let src = json!({"usageMetadata": um});
         let ir = GeminiLiveCodec.meter_down(&wire(&src));
         assert!(
-            floored(&ir, &src),
-            "{um} bills the floor, never zero: {ir:?}"
+            unread(&ir),
+            "{um} states nothing and is marked unread: {ir:?}"
         );
     }
 }
@@ -105,7 +114,9 @@ fn openai_realtime_checks_the_consumed_usage_detail_objects() {
                 "type": "response.done",
                 "response": {"usage": {"input_tokens": 10, "output_tokens": 9, (member): details}}
             });
-            assert!(floored(&OpenAiRealtimeCodec.meter_down(&wire(&src)), &src));
+            assert!(unread_turn_ends(
+                &OpenAiRealtimeCodec.meter_down(&wire(&src))
+            ));
         }
     }
 
@@ -118,36 +129,36 @@ fn openai_realtime_checks_the_consumed_usage_detail_objects() {
         }}
     });
     let ir = OpenAiRealtimeCodec.meter_down(&wire(&src));
-    assert!(matches!(ir.as_slice(), [Metered::Usage(u)] if !u.floor && u.text_in == 10));
+    assert!(matches!(ir.as_slice(), [Metered::Usage(u)] if u.text_in == 10));
 }
 
-/// Present usage that is not an object bills the floor in both dialects.
+/// Present usage that is not an object states nothing and is marked unread in both dialects.
 #[test]
-fn a_present_usage_that_is_not_an_object_bills_the_floor_in_both_dialects() {
+fn a_present_usage_that_is_not_an_object_states_nothing_and_is_marked_in_both_dialects() {
     for usage in [json!("n/a"), json!(42), json!([1, 2])] {
         let src = json!({"type": "response.done", "response": {"usage": usage}});
         let ir = OpenAiRealtimeCodec.meter_down(&wire(&src));
         assert!(
-            floored(&ir, &src),
-            "OpenAI usage {usage} bills the floor: {ir:?}"
+            unread_turn_ends(&ir),
+            "OpenAI usage {usage} states nothing and is marked unread: {ir:?}"
         );
         let src = json!({"usageMetadata": usage});
         let ir = GeminiLiveCodec.meter_down(&wire(&src));
         assert!(
-            floored(&ir, &src),
-            "Gemini usageMetadata {usage} bills the floor: {ir:?}"
+            unread(&ir),
+            "Gemini usageMetadata {usage} states nothing and is marked unread: {ir:?}"
         );
     }
     let src = json!({"type": "response.done", "response": {"usage": null}});
     let ir = OpenAiRealtimeCodec.meter_down(&wire(&src));
     assert!(
-        matches!(ir.as_slice(), [Metered::Usage(u)] if !u.floor && *u == IrDuplexUsage::default()),
+        matches!(ir.as_slice(), [Metered::Usage(u)] if *u == IrDuplexUsage::default()),
         "a null OpenAI usage is no report: {ir:?}"
     );
     let ir = GeminiLiveCodec.meter_down(&wire(&json!({"usageMetadata": null})));
     assert!(
         ir.iter()
-            .all(|m| matches!(m, Metered::Usage(u) if !u.floor)),
+            .all(|m| matches!(m, Metered::Usage(_))),
         "a null Gemini usageMetadata bills no floor: {ir:?}"
     );
 }
@@ -172,9 +183,12 @@ fn openai_bills_only_exact_decimal_counts() {
             r#"{{"type":"response.done","response":{{"usage":{{"output_tokens":{raw}}}}}}}"#
         );
         let result = OpenAiRealtimeCodec.meter_down(frame.as_bytes());
-        let [Metered::Usage(usage)] = result.as_slice() else {
-            panic!("{raw}: {result:?}")
+        // An exact count is stated as read; an inexact one states nothing and is marked unread.
+        let read = match result.as_slice() {
+            [Metered::Usage(usage)] => Some(usage.text_out),
+            [Metered::Unread(UNREAD_DECODE), Metered::TurnEnd] => None,
+            _ => panic!("{raw}: {result:?}"),
         };
-        assert_eq!((!usage.floor).then_some(usage.text_out), expected, "{raw}");
+        assert_eq!(read, expected, "{raw}");
     }
 }

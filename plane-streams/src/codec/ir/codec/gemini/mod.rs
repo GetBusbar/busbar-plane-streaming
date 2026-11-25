@@ -9,7 +9,7 @@ pub(crate) mod usage;
 use usage::{Split, UsageMetadata};
 
 use super::peek::{base64_len_any_alphabet, Head, Lite};
-use super::{usage_floor, usage_object, DuplexReader, Metered, Unreadable};
+use super::{unread_usage, usage_object, DuplexReader, Metered, Unreadable};
 use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
 
@@ -156,8 +156,9 @@ fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unread
     .classes())
 }
 
-/// Usage metadata is independent of the message kind. A malformed tool list with no
-/// report uses the established frame floor. A readable report always keeps its own classes.
+/// Usage metadata is independent of the message kind. A malformed tool list with no report, or a
+/// report that cannot be read, states nothing and marks the session unread once (owner rule
+/// UNREADABLE USAGE: never estimated). A readable report always keeps its own classes.
 fn emit_usage_and_tools(
     usage: Result<Option<IrDuplexUsage>, Unreadable<'_, '_>>,
     tools: Result<usize, Unreadable<'_, '_>>,
@@ -168,7 +169,7 @@ fn emit_usage_and_tools(
         Ok(0) => {}
         Ok(count) => out.push(Metered::ToolOpens(count as u64)),
         Err(error) if matches!(usage, Ok(None)) => {
-            out.push(Metered::ToolEstimate(usage_floor(len, error)));
+            out.push(unread_usage(len, error));
             return;
         }
         Err(error) => tracing::warn!(delivered = len, "{error}: Gemini tool calls are unreadable"),
@@ -176,7 +177,7 @@ fn emit_usage_and_tools(
     match usage {
         Ok(Some(report)) => out.push(Metered::Usage(report)),
         Ok(None) => {}
-        Err(error) => out.push(Metered::Usage(usage_floor(len, error))),
+        Err(error) => out.push(unread_usage(len, error)),
     }
 }
 
@@ -201,7 +202,7 @@ fn emit_boundary(boundary: Option<bool>, len: usize, out: &mut Vec<Metered>) {
 /// What a Gemini server message `top` says that a session meters, pushed onto `out`.
 fn read_server(top: &Lite<'_>, len: usize, out: &mut Vec<Metered>) {
     let Ok(kind) = oneof(top, &SERVER_FIELDS[1..]) else {
-        out.push(Metered::Usage(usage_floor(len, INVALID_KIND)));
+        out.push(unread_usage(len, INVALID_KIND));
         return;
     };
     let tools = match kind {

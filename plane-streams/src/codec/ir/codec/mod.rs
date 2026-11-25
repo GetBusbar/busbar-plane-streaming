@@ -37,8 +37,10 @@ pub enum Metered {
     /// usage as reported so far, a later report of the same turn replaces it, and the turn's end
     /// ([`Metered::TurnEnd`]) settles the last one.
     Usage(IrDuplexUsage),
-    /// A fallback for malformed tool activity without a provider usage report.
-    ToolEstimate(IrDuplexUsage),
+    /// A usage report (or the tool activity a turn bills) that is present but cannot be read, named
+    /// by its reason (a closed word, `decode`). Owner rule UNREADABLE USAGE: nothing is stated for it,
+    /// never an estimate; the session is marked unread, once, and the turn it rides on still ends.
+    Unread(&'static str),
     /// The far end ended its turn: the turn closes with its last usage report.
     TurnEnd,
     /// The number of tool calls opened by this frame.
@@ -48,10 +50,12 @@ pub enum Metered {
 /// The most characters of an unreadable value a log line repeats.
 const SPELLED_CHARS: usize = 64;
 
-/// One output token per this many bytes of an unreadable usage report: the llm plane's floor conversion.
-const FLOOR_BYTES_PER_TOKEN: u64 = 4;
+/// The reason an unread usage report is marked with ([`Metered::Unread`]): the dialect's reader
+/// could not read it (a count that is no count, a member that is no object, a frame the reader
+/// cannot take whole and no projection reads). A closed word: no byte of the frame reaches the mark.
+pub(crate) const UNREAD_DECODE: &str = "decode";
 
-/// Why a usage report is unreadable, in the words the floor's log line says, the unreadable
+/// Why a usage report is unreadable, in the words the meter's log line says, the unreadable
 /// value named by its spelling (its first [`SPELLED_CHARS`] characters).
 #[derive(Clone, Copy)]
 pub(crate) enum Unreadable<'l, 'a> {
@@ -102,7 +106,8 @@ fn reported_count<'l, 'a>(
     }
 }
 
-/// A present usage report `u` that is not an object: unreadable, never an all-zero report. The error is handled by the caller through the billing floor.
+/// A present usage report `u` that is not an object: unreadable, never an all-zero report. The caller
+/// marks it unread ([`unread_usage`]).
 pub(crate) fn usage_object<'l, 'a>(
     u: &'l Lite<'a>,
     member: &'static str,
@@ -113,17 +118,15 @@ pub(crate) fn usage_object<'l, 'a>(
     Err(Unreadable::NotObject(member, u))
 }
 
-/// Estimate output text for an unreadable report. The turn bills this floor if the report settles.
-pub(crate) fn usage_floor(report_len: usize, message: impl fmt::Display) -> IrDuplexUsage {
-    tracing::warn!(
+/// An unreadable report (owner rule UNREADABLE USAGE): nothing is stated for it, never an estimate,
+/// and the session is marked unread. Logged here at debug with the reader's words; the plane warns
+/// once per (dialect, reason) when it writes the session's mark.
+pub(crate) fn unread_usage(report_len: usize, message: impl fmt::Display) -> Metered {
+    tracing::debug!(
         delivered = report_len,
-        "{message}: usage is unreadable, using an output-text floor estimate for this report"
+        "{message}: usage is unreadable; nothing is stated for this report"
     );
-    IrDuplexUsage {
-        text_out: (report_len as u64 / FLOOR_BYTES_PER_TOKEN).max(1),
-        floor: true,
-        ..IrDuplexUsage::default()
-    }
+    Metered::Unread(UNREAD_DECODE)
 }
 
 /// THE METER'S READS of one dialect, both directions. Stateless: nothing a frame says changes how another frame is interpreted.
@@ -277,12 +280,17 @@ impl DuplexReader for OpenAiRealtimeCodec {
         let arena = bumpalo::Bump::new();
         let Some(v) = Lite::read_in(frame, &arena) else {
             if head.is_some_and(|h| h.ty == Some(openai_wire::RESPONSE_DONE)) {
-                let usage =
-                    projected_usage(frame).unwrap_or_else(|| {
-                        usage_floor(frame.len(),
-                    "the completion usage exceeds the bounded JSON reader or cannot be read")
-                    });
-                out.push(Metered::Usage(usage));
+                // The response still ends its turn when its usage cannot be read.
+                match projected_usage(frame) {
+                    Some(usage) => out.push(Metered::Usage(usage)),
+                    None => {
+                        out.push(unread_usage(
+                            frame.len(),
+                            "the completion usage exceeds the bounded JSON reader or cannot be read",
+                        ));
+                        out.push(Metered::TurnEnd);
+                    }
+                }
             }
             return;
         };
@@ -294,11 +302,14 @@ impl DuplexReader for OpenAiRealtimeCodec {
                 out.push(Metered::ToolOpens(1));
             }
 
-            openai_wire::RESPONSE_DONE => {
-                let usage =
-                    response_usage(&v).unwrap_or_else(|error| usage_floor(frame.len(), error));
-                out.push(Metered::Usage(usage));
-            }
+            openai_wire::RESPONSE_DONE => match response_usage(&v) {
+                Ok(usage) => out.push(Metered::Usage(usage)),
+                // The response still ends its turn when its usage cannot be read.
+                Err(error) => {
+                    out.push(unread_usage(frame.len(), error));
+                    out.push(Metered::TurnEnd);
+                }
+            },
             _ => {}
         }
     }
@@ -443,7 +454,6 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
         image_in,
         video_in: 0,
         cached: billed_count(ind, "cached_tokens")?,
-        floor: false,
     })
 }
 

@@ -689,9 +689,12 @@ const POSITION: Position<'static> = Position {
     content_index: None,
 };
 
-/// Read server facts without selecting away coexisting usage or VAD messages.
+/// Read server facts without selecting away coexisting usage or VAD messages. A frame the bounded
+/// reader cannot take whole is read as the direct door reads it ([`projected`]).
 pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>> {
-    let root = root(bytes, arena)?;
+    let Some(root) = root(bytes, arena) else {
+        return projected(bytes, arena);
+    };
     let mut reader = Reader::new(arena);
     let mut events = ArenaVec::new_in(arena);
     for (key, node) in root.fields([
@@ -816,11 +819,64 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
                 _ => {}
             },
             "sessionResumptionUpdate" => events.push(Down::Native("sessionResumptionUpdate")),
-            "usageMetadata" => events.push(Down::Usage(reader.usage(node, index)?)),
+            // A report that cannot be read states nothing (owner rule UNREADABLE USAGE: never
+            // estimated) and is marked; the frame's other facts, its turn end included, still read.
+            "usageMetadata" if matches!(node.value, Lite::Null) => {}
+            "usageMetadata" => {
+                let bound = reader.bound.len();
+                match reader.usage(node, index) {
+                    Some(usage) => events.push(Down::Usage(usage)),
+                    None => {
+                        reader.bound.truncate(bound);
+                        events.push(Down::UsageUnread);
+                    }
+                }
+            }
             _ => {}
         }
     }
     reader.finish(bytes, root, events.into_bump_slice(), Down::Batch)
+}
+
+/// A server message the bounded whole-frame reader cannot take (too many nodes): what the direct
+/// door's meter reads of it (its selected-field projection), so the same Gemini report bills the same
+/// through either door. Its usage report (or the unread mark) and its turn end are read; nothing else
+/// of the frame is modelled, and it relays as its own bytes. A frame the meter reads nothing of (not
+/// JSON, not an object) is refused as before.
+fn projected<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>> {
+    use crate::codec::ir::codec::{gemini::GeminiLiveCodec, DuplexReader, Metered};
+    let mut metered = Vec::new();
+    let head = GeminiLiveCodec::provider_head(bytes, arena);
+    GeminiLiveCodec.meter_head(head.as_ref(), bytes, &mut metered);
+    let mut events = ArenaVec::new_in(arena);
+    for fact in metered {
+        match fact {
+            Metered::Usage(usage) => events.push(Down::Usage(usage)),
+            Metered::Unread(_) => events.push(Down::UsageUnread),
+            Metered::TurnEnd => events.push(Down::TurnComplete),
+            Metered::ToolOpens(_) => {}
+        }
+    }
+    if events.is_empty() {
+        return None;
+    }
+    let events = events.into_bump_slice();
+    let mut pieces = ArenaVec::new_in(arena);
+    pieces.push(Piece::Raw(bytes));
+    Some(Frame {
+        event: Event {
+            origin: Origin {
+                dialect: Dialect("gemini_live"),
+                bytes,
+            },
+            wire_kind: "batch",
+            event_id: None,
+            kind: Down::Batch(events),
+            unmodeled: &[],
+        },
+        pieces: pieces.into_bump_slice(),
+        original_events: events,
+    })
 }
 
 fn count(node: Node<'_>) -> Option<u64> {

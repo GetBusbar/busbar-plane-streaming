@@ -17,7 +17,7 @@
 # error: no row. Every row of the table is served (cells.tsv), so no refusal is held to an error document; the document a
 #   pre-101 refusal would be held to (OpenAI's REST error object, Google's error status, Twilio's handshake failure) is not
 #   pinned in vendor_spec/ (PLUGIN-NEEDS row xd4-error-documents) and is needed only once a row is refused.
-dialect	op	kind	document	sha256	reader	pointer
+protocol	op	kind	document	sha256	reader	pointer
 openai_realtime	session	request	openai-realtime-schemas.json	f6a13a4f10e39d834753563fe50fe506cdc019fce56795cf3c9067d2aec7a27d	schema	#/components/schemas/RealtimeClientEvent
 openai_realtime	session	event	openai-realtime-schemas.json	f6a13a4f10e39d834753563fe50fe506cdc019fce56795cf3c9067d2aec7a27d	schema	#/components/schemas/RealtimeServerEvent
 gemini_live	session	request	gemini-live-websockets-api.md	9064b020b88a8aca0e435761ece7ab740bc9a12191570a8033949e62bcce7689	members	BidiGenerateContentSetup; setup=BidiGenerateContentSetup; setup.generationConfig=*; setup.systemInstruction=*; setup.tools=*; setup.realtimeInputConfig=RealtimeInputConfig; setup.realtimeInputConfig.automaticActivityDetection=AutomaticActivityDetection; setup.sessionResumption=SessionResumptionConfig; setup.contextWindowCompression=ContextWindowCompressionConfig; setup.contextWindowCompression.slidingWindow=SlidingWindow; setup.inputAudioTranscription=AudioTranscriptionConfig; setup.outputAudioTranscription=AudioTranscriptionConfig; setup.proactivity=ProactivityConfig; setup.historyConfig=HistoryConfig; setup.labels=*

@@ -3,7 +3,7 @@
 use super::{caller::Caller, caller_reader, far, far_reader, negotiated::Negotiated};
 use crate::{
     codec::ir::{
-        codec::{peek::base64_len, usage_floor, OpenAiRealtimeCodec},
+        codec::{peek::base64_len, OpenAiRealtimeCodec, UNREAD_DECODE},
         config::SessionConfig,
         media::AudioFormat,
         usage::IrDuplexUsage,
@@ -38,7 +38,6 @@ pub(crate) struct Duplex {
     settled: CumulativeUnits,
     report: Option<IrDuplexUsage>,
     owed: bool,
-    floored: bool,
     audio_ticks: u64,
     pending_audio: bool,
     activity: bool,
@@ -74,7 +73,6 @@ impl Duplex {
             settled: CumulativeUnits::default(),
             report: None,
             owed: false,
-            floored: false,
             audio_ticks: 0,
             pending_audio: false,
             activity: false,
@@ -131,9 +129,6 @@ impl Duplex {
         let mut units = self.settled;
         units.turn_closed(self.report.as_ref(), self.turn);
         units
-    }
-    pub fn floored(&self) -> bool {
-        self.floored
     }
     pub fn owes_session_fee(&self) -> bool {
         true
@@ -514,8 +509,13 @@ impl Duplex {
         }
         let arena = bumpalo::Bump::new();
         let Some(frame) = far_reader(bytes, &arena) else {
-            let u = usage_floor(bytes.len(), "unreadable provider frame");
-            self.usage(u);
+            // A frame the reader cannot read states nothing (owner rule UNREADABLE USAGE: no byte
+            // floor); the unit is marked unread, once.
+            tracing::debug!(
+                delivered = bytes.len(),
+                "unreadable provider frame: nothing is stated for it"
+            );
+            self.settled.unread(UNREAD_DECODE, GEMINI_LIVE);
             if self.phase != Phase::Ready {
                 self.fail(
                     crate::reply::BRIDGE_UNAVAILABLE,
@@ -531,8 +531,11 @@ impl Duplex {
         };
         // A report carried beside turnComplete belongs to that turn, in either JSON member order.
         for e in es {
-            if let Down::Usage(u) = e {
-                self.usage(*u)
+            match e {
+                Down::Usage(u) => self.usage(*u),
+                // An unreadable report states nothing; its turn end is still read below.
+                Down::UsageUnread => self.settled.unread(UNREAD_DECODE, GEMINI_LIVE),
+                _ => {}
             }
         }
         let mut tools = false;
@@ -672,7 +675,6 @@ impl Duplex {
         self.caller.tool(id, name, args, to);
     }
     fn usage(&mut self, u: IrDuplexUsage) {
-        self.floored |= u.floor;
         self.report = Some(u);
         if self.owed {
             self.settle()
