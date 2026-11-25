@@ -452,6 +452,8 @@ struct Call {
     /// The browser has its answer (core's RV_ACCEPT description, sent as soon as it arrived):
     /// from then on the call ends in-session, never with a second response.
     answered: bool,
+    /// The deferred FORWARD was stated (in the wake after the browser's answer, never beside it).
+    forwarded: bool,
     ended: bool,
     /// The usage core was last told, including whether the provider accepted the call (the fee).
     told: Told,
@@ -1849,6 +1851,7 @@ impl Streaming {
                 client: Leg::default(),
                 far: Leg::default(),
                 answered: false,
+                forwarded: false,
                 ended: false,
                 told: Told::default(),
                 clock: SessionClock::default(),
@@ -2079,6 +2082,11 @@ impl Streaming {
             p::FROM_CORE if flags & p::P_ENDING != 0 => {
                 Self::finish_call(h, call, core_ending(bytes), out)?;
             }
+            // The wake asked beside the browser's answer: the deferred FORWARD, alone, once.
+            p::FROM_CORE if flags & p::P_TIMER != 0 && call.answered && !call.forwarded => {
+                call.forwarded = true;
+                forward_call(out, call.member())?;
+            }
             p::FROM_CORE if flags & p::P_TIMER != 0 && call.told.accepted => {
                 if let Some(secs) = self.cfg.session_max_secs {
                     Self::finish_call(
@@ -2120,7 +2128,17 @@ impl Streaming {
                     return Self::fail_call(call, 0, out);
                 };
                 Self::answer_browser(call, out, answer)?;
-                forward_call(out, call.member())?;
+                // The one deferred FORWARD never rides beside a to-client record (IF `piece`,
+                // MEDIA-ANSWER-FIRST: FAULT, the call refused 502): core is asked to wake the
+                // session now, and the FORWARD is stated alone in that FROM_CORE P_TIMER answer.
+                if !call.forwarded {
+                    out.put_pod(
+                        t::WAKE_AT,
+                        &p::WakeAt {
+                            mono_ns: h.mono_ns(),
+                        },
+                    )?;
+                }
             }
             p::FROM_CORE
                 if flags & p::P_RENDEZVOUS != 0
