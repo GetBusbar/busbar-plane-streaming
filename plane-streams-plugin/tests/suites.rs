@@ -4152,6 +4152,87 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
     }
 }
 
+/// CUT RULE (INTERFACE-MOVE row 11): a Gemini session cut with a turn open whose report never came
+/// states ONE USAGE_UNREAD, reason UR_TRUNCATED, in its final answer; the rows it read stand (the
+/// turn's tool call, the session fee), and never two marks in one answer.
+#[test]
+fn a_session_cut_with_its_turn_open_and_no_report_states_one_truncated_mark() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let plane = harness.open_plane("cut", SETTINGS).expect("open");
+    let input = case(Door::Gemini, "/v1/realtime/gemini/rtc_a", &[], 101);
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        protocol: "gemini_live",
+        member: "gemini-live",
+        base_path: "",
+        upstream: "voice",
+        provider: "{}",
+        params: &[],
+        admission: &[],
+    };
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .expect("status");
+    let mut session = plane
+        .request(&input.req, b"", &mut |_| {})
+        .expect("request");
+    plane
+        .upstream(&mut session, &target, &mut |_| {})
+        .expect("attempt");
+    let mut marks: Vec<u8> = Vec::new();
+    plane
+        .piece(
+            &mut session,
+            p::FROM_UPSTREAM,
+            0,
+            p::P_HEAD,
+            head.as_bytes(),
+            &mut |out| {
+                if let PlaneOut::UsageUnread { reason } = out {
+                    marks.push(reason);
+                }
+            },
+        )
+        .expect("accept");
+    plane
+        .piece(
+            &mut session,
+            p::FROM_UPSTREAM,
+            0,
+            p::P_TEXT | p::P_FIN,
+            br#"{"toolCall":{"functionCalls":[{"id":"f"}]}}"#,
+            &mut |out| {
+                if let PlaneOut::UsageUnread { reason } = out {
+                    marks.push(reason);
+                }
+            },
+        )
+        .expect("tool");
+    assert!(marks.is_empty(), "nothing is marked while the turn is open");
+    let mut stated: Vec<String> = Vec::new();
+    plane
+        .end(session, &mut |out| match out {
+            PlaneOut::UsageUnread { reason } => marks.push(reason),
+            PlaneOut::Usage { class, .. } => stated.push(class.to_owned()),
+            _ => {}
+        })
+        .expect("end");
+    assert_eq!(
+        marks,
+        [p::UR_TRUNCATED],
+        "one truncated mark: the open turn's report never came"
+    );
+    assert!(
+        stated.iter().any(|class| class == "tool_calls"),
+        "the rows read stand: {stated:?}"
+    );
+}
+
 #[test]
 fn the_plane_states_no_member_set_path_and_the_words_it_names_its_members_by() {
     let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {

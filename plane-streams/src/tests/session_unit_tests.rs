@@ -1570,3 +1570,50 @@ fn a_wide_provider_control_still_interrupts_carrier_playback() {
         ]
     );
 }
+
+/// CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED): a session cut with a turn open whose report never
+/// came is marked once, truncated; the rows it did read stand. A session whose open turn has its
+/// report, or that has no open turn, is not marked.
+#[test]
+fn a_session_cut_with_a_turn_open_and_no_report_is_marked_truncated_once() {
+    let gemini = || {
+        SessionUnit::open(
+            crate::codec::ir::codec::gemini::GeminiLiveCodec,
+            SessionConfig::default(),
+            false,
+        )
+    };
+    let tool = br#"{"toolCall":{"functionCalls":[{"id":"f"}]}}"#;
+    let mut s = gemini();
+    let _ = s.from_far_end(tool);
+    let _ = s.end();
+    assert_eq!(
+        s.units().unread,
+        Some(crate::session_unit::UsageUnread {
+            reason: crate::codec::ir::codec::UNREAD_TRUNCATED,
+            dialect: crate::provider::GEMINI_LIVE,
+        }),
+        "the open turn's report never came"
+    );
+    // CLASSES[5] is the tool calls.
+    assert_eq!(s.units().totals[5], 1, "the rows read stand");
+    let _ = s.end();
+    assert_eq!(
+        s.units().unread.map(|mark| mark.reason),
+        Some(crate::codec::ir::codec::UNREAD_TRUNCATED),
+        "one mark"
+    );
+
+    let mut s = gemini();
+    let _ = s.from_far_end(tool);
+    let _ = s.from_far_end(br#"{"usageMetadata":{"responseTokenCount":5}}"#);
+    let _ = s.end();
+    assert_eq!(s.units().unread, None, "the open turn's report came");
+
+    let mut s = gemini();
+    let _ = s.from_far_end(
+        br#"{"usageMetadata":{"responseTokenCount":5},"serverContent":{"turnComplete":true}}"#,
+    );
+    let _ = s.end();
+    assert_eq!(s.units().unread, None, "no turn was open");
+}
