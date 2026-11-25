@@ -384,6 +384,14 @@ fn reports_that_cannot_stand_as_stated_are_unread_never_zeroed() {
             "promptTokensDetails":[{"modality":"TEXT","tokenCount":9},{"modality":"AUDIO","tokenCount":4}],
             "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":6},{"modality":"IMAGE","tokenCount":5},{"modality":"VIDEO","tokenCount":3}]
         }),
+        // c4 (one rule with the OpenAI reader's `exceeds`): the FULL row sum, text and unspecified
+        // rows included, above promptTokenCount or responseTokenCount.
+        json!({"promptTokenCount":10,"promptTokensDetails":[
+            {"modality":"TEXT","tokenCount":8},{"modality":"AUDIO","tokenCount":4}]}),
+        json!({"promptTokenCount":10,"promptTokensDetails":[{"tokenCount":11}]}),
+        json!({"responseTokenCount":5,"responseTokensDetails":[
+            {"modality":"TEXT","tokenCount":4},{"modality":"AUDIO","tokenCount":2}]}),
+        json!({"responseTokenCount":5,"responseTokensDetails":[{"tokenCount":6}]}),
         // c3 (as the OpenAI reader): a stated total below the itemized counts.
         json!({"promptTokenCount":10,"responseTokenCount":5,"totalTokenCount":12}),
         json!({"promptTokenCount":10,"toolUsePromptTokenCount":3,"totalTokenCount":12}),
