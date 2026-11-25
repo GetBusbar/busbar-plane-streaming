@@ -55,6 +55,11 @@ const SPELLED_CHARS: usize = 64;
 /// cannot take whole and no projection reads). A closed word: no byte of the frame reaches the mark.
 pub(crate) const UNREAD_DECODE: &str = "decode";
 
+/// The reason a session cut before its final usage report arrived is marked with (INTERFACE-MOVE row
+/// 11, UR_TRUNCATED): it ended with a turn open whose report never came. A closed word.
+#[allow(dead_code)] // red stub: nothing states it yet.
+pub(crate) const UNREAD_TRUNCATED: &str = "truncated";
+
 /// Why a usage report is unreadable, in the words the meter's log line says, the unreadable
 /// value named by its spelling (its first [`SPELLED_CHARS`] characters).
 #[derive(Clone, Copy)]
