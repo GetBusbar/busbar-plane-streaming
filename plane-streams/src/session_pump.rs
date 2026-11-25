@@ -12,7 +12,7 @@ use bumpalo::Bump;
 
 use crate::calls::CallInputFormat;
 use crate::codec::ir::codec::peek::{reset_frame_arena, Head, Lite};
-use crate::codec::ir::codec::{DuplexReader, Metered, WireEvent};
+use crate::codec::ir::codec::{DuplexReader, Metered, WireEvent, UNREAD_TRUNCATED};
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
@@ -477,10 +477,16 @@ where
     }
 
     /// The session ends with a turn open: the turn's counters and its last usage report settle,
-    /// once.
+    /// once. CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED): where the session was cut before a
+    /// report came (its open turn counted something and has none, or a closed turn's report is still
+    /// owed) the sink is marked truncated, once; the counters it did read still settle. A mirrored
+    /// session meters no far-end report, so it owes none.
     pub fn settle_open_turn(&mut self, sink: &mut dyn TurnSink) {
-        self.report_owed = false;
+        let owed = std::mem::take(&mut self.report_owed);
         let report = self.report.take();
+        if !self.mirrored && report.is_none() && (owed || !self.turn.is_empty()) {
+            sink.unread(UNREAD_TRUNCATED, C::DIALECT);
+        }
         if self.turn.is_empty() && report.is_none() {
             return;
         }
