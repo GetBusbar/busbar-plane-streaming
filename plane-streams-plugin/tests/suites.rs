@@ -1418,13 +1418,19 @@ fn an_sdp_call_answers_the_browser_before_any_provider_dial() {
         )
         .expect("admit offer");
         let mut answered = Vec::new();
+        let mut woken = 0;
         port.piece(
             &mut call,
             p::FROM_CORE,
             1,
             p::P_RENDEZVOUS,
             b"busbar answer",
-            &mut |o| call_labels(o, &mut answered),
+            &mut |o| {
+                if matches!(o, busbar_plugin_test::PlaneOut::WakeAt(_)) {
+                    woken += 1;
+                }
+                call_labels(o, &mut answered)
+            },
         )
         .expect("core's answer to the browser's offer");
         let location = answered
@@ -1444,9 +1450,21 @@ fn an_sdp_call_answers_the_browser_before_any_provider_dial() {
                 format!("location: {location}"),
                 "body busbar answer".to_owned(),
                 "end".to_owned(),
-                "forward".to_owned(),
             ],
-            "the browser is answered at once, then the member is selected"
+            "the browser is answered at once, with no FORWARD beside it"
+        );
+        // A FORWARD beside a to-client record is a FAULT (IF `piece`, MEDIA-ANSWER-FIRST): the
+        // answer asks core to wake the session, and the member is selected alone in that wake.
+        assert_eq!(woken, 1, "the answer asks core to wake the session");
+        let mut selected = Vec::new();
+        port.piece(&mut call, p::FROM_CORE, 0, p::P_TIMER, &[], &mut |o| {
+            call_labels(o, &mut selected)
+        })
+        .expect("the wake after the answer");
+        assert_eq!(
+            selected,
+            ["forward".to_owned()],
+            "the member is selected alone, in the wake after the answer"
         );
         let target = busbar_plugin_test::TargetIn {
             attempt: 0,
@@ -1994,6 +2012,9 @@ fn a_committed_session_ends_its_output_before_finishing_a_requested_close() {
     for (reason, code) in [
         (p::END_DRAINING, "server_draining"),
         (p::END_REVOKED, "credential_revoked"),
+        // A budget cut is core's close too: without the producer END its answer ends in a body
+        // failure and core resets the feed holding the crossing report and this error.
+        (p::END_BUDGET_EXHAUSTED, "budget_exhausted"),
     ] {
         let input = case(Door::Realtime, "/v1/realtime", &[], 101);
         let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
