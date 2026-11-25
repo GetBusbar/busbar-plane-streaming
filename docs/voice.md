@@ -204,9 +204,10 @@ sum.
   server-side tool-use prompt tokens Google reports beside the prompt. busbar-plane-llm ledgers the
   same count under the same name. These tokens are never added to `text_tokens_in` or any other
   input class.
-- `unitemized_tokens` holds the part of Gemini Live's stated `totalTokenCount` that the itemized
-  counts (prompt, response with thinking, tool-use prompt) do not reach. The plane never assigns
-  this part to input or output.
+- `unitemized_tokens` holds the part of a stated total that the itemized counts do not reach. On
+  Gemini Live that is `totalTokenCount` above the prompt, response with thinking and tool-use
+  prompt counts. On OpenAI Realtime it is `response.done` `usage.total_tokens` above the input and
+  output counts. The plane never assigns this part to input or output.
 
 The plane uses every Gemini Live count exactly as Google reported it. It never takes the larger
 of two related counts, and it never invents a count Google did not state. Some reports cannot be
@@ -225,6 +226,21 @@ A cached row for a modality that the prompt breakdown has no row for names that 
 input tokens. The OpenAI Realtime reader applies the same rules. Any of these reports is
 unreadable. It is never read as an input of 0, and text is never zeroed to make
 room. Nothing is stated for it, and the session states its one `USAGE_UNREAD` mark.
+
+The plane uses every OpenAI Realtime count the same way. `input_tokens` is the input count and
+`output_tokens` is the output count. The stated audio and image rows of `input_token_details` and
+the audio row of `output_token_details` are their classes, and text is the rest of the reported
+count. When a reported count is missing, the breakdown's own rows are the counts. A cached row
+(`cached_tokens_details`) names the modality of input tokens only where `input_token_details`
+states no row for that modality.
+
+The plane never reads a missing OpenAI Realtime count as 0, and it never clamps one. A
+`response.done` usage report is unreadable when it states no input count (neither
+`input_tokens` nor an `input_token_details` row) or no output count. It is also unreadable when
+counts that itemize another count add up to more than it: breakdown rows above `input_tokens` or
+`output_tokens`, input and output above `total_tokens`, `cached_tokens` above the input, cached
+rows above `cached_tokens`, or a cached row above the input row of the same modality. An
+unreadable report states nothing and marks the session `USAGE_UNREAD` (see [Governance and billing](#governance-and-billing)).
 
 ### Upgrading to 1.6: Gemini Live counts
 
@@ -251,6 +267,26 @@ pre-releases counted some Gemini Live tokens in different classes:
   - a stated total below the itemized counts was ignored.
 
   All of these reports are now unread (`USAGE_UNREAD`), and nothing is billed for them.
+
+### Upgrading to 1.6: OpenAI Realtime counts
+
+1.5.5 had no realtime socket plane. Its `realtime` pool in the example configuration is an
+ordinary HTTP model pool with a short `attempt_timeout_ms`, so there is no earlier socket bill to
+match. Where 1.5.5 read OpenAI usage over HTTP, it billed the reported input and output counts
+exactly and never billed `total_tokens`. The plane now does the same for `response.done`. Before
+the A33A-R fix, 1.6 pre-releases counted some OpenAI Realtime tokens differently:
+
+- A `total_tokens` above the input and output counts was added to input text, or to output text
+  when OpenAI reported `input_tokens` but no `output_tokens`. It now goes to `unitemized_tokens`,
+  which your `streams.rate_card` prices by name like any other class.
+- A missing input or output count was read as 0. Now the report is unreadable and the session is
+  marked `USAGE_UNREAD`.
+- Where a breakdown added up to more than the count it itemizes, the larger was billed. Now the
+  report is unreadable and the session is marked `USAGE_UNREAD`.
+
+Reports that close exactly (`total_tokens` equal to `input_tokens` plus `output_tokens`, and each
+count at least its breakdown) bill the same as before. OpenAI's GA `response.done` states both
+counts, so a marked session points to a malformed report worth raising with OpenAI.
 
 ### SDP media and host support
 
