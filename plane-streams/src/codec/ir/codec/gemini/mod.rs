@@ -148,8 +148,7 @@ fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unread
         prompt,
         cache,
         tool,
-        tool_count: count("toolUsePromptTokenCount", "tool_use_prompt_token_count")?
-            .unwrap_or_default(),
+        tool_count: count("toolUsePromptTokenCount", "tool_use_prompt_token_count")?,
         response,
         thoughts: count("thoughtsTokenCount", "thoughts_token_count")?.unwrap_or_default(),
     }

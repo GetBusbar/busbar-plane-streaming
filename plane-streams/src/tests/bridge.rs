@@ -491,10 +491,10 @@ fn an_unreadable_member_report_states_nothing_ends_its_turn_and_marks_the_unit_o
         reason: crate::codec::ir::codec::UNREAD_DECODE,
         dialect: crate::provider::GEMINI_LIVE,
     });
-    assert_eq!(u.units().totals, [0; 8], "nothing is stated");
+    assert_eq!(u.units().totals, [0; 10], "nothing is stated");
     assert_eq!(u.units().unread, mark);
     send(&mut u, false, json!({"usageMetadata":"n/a"}));
-    assert_eq!(u.units().totals, [0; 8], "still nothing is stated");
+    assert_eq!(u.units().totals, [0; 10], "still nothing is stated");
     assert_eq!(u.units().unread, mark, "one mark");
     send(
         &mut u,
@@ -528,7 +528,7 @@ fn a_refused_member_frame_marks_the_unit_only_when_it_carried_a_usage_report() {
     let mut p = Plan::default();
     u.far_end_piece_into(b"not a json object", &mut p);
     assert_eq!(u.units().unread, None, "nor do bytes that are no object");
-    assert_eq!(u.units().totals, [0; 8], "nothing is stated");
+    assert_eq!(u.units().totals, [0; 10], "nothing is stated");
     send(
         &mut u,
         false,

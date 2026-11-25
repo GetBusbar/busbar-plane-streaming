@@ -137,6 +137,9 @@ fn report_total(usage: &IrDuplexUsage) -> Option<u64> {
         usage.audio_out,
         usage.image_in,
         usage.video_in,
+        // Google's total counts the tool-use prompt tokens and keeps any unitemized part it stated.
+        usage.tool_use_prompt,
+        usage.unitemized,
     ]
     .into_iter()
     .try_fold(0u64, u64::checked_add)

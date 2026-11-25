@@ -136,11 +136,25 @@ pub(crate) const PROVIDER_SCHEMA: &str =
     r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
 
 /// The unit and name of each billable class a session may report.
-/// `UsageClassRec.flags` of every class this plane states: none is `UC_PRICE_OPTIONAL` (each is a
-/// metered cost the operator prices; with no flag a class is price-required, judged at config apply).
-const USAGE_CLASS_FLAGS: u32 = 0;
+/// The declared classes a present rate card may leave unpriced (`UC_PRICE_OPTIONAL`): each is always
+/// counted and costs nothing until an operator writes a rate for it by name. Both are counts Google
+/// states beside the token classes (A33A-S, as busbar-plane-llm declares `tool_use_prompt_tokens`).
+/// Every other class is price-required (no flag, judged at config apply: fail closed).
+pub(crate) const PRICE_OPTIONAL_CLASSES: [&str; 2] = [
+    meta::CLASS_TOOL_USE_PROMPT_TOKENS,
+    meta::CLASS_UNITEMIZED_TOKENS,
+];
 
-const USAGE_CLASSES: [(&str, u32); 10] = [
+/// `UsageClassRec.flags` of a class this plane states (INTERFACE-MOVE row 10).
+pub(crate) fn usage_class_flags(class: &str) -> u32 {
+    if PRICE_OPTIONAL_CLASSES.contains(&class) {
+        p::UC_PRICE_OPTIONAL
+    } else {
+        0
+    }
+}
+
+const USAGE_CLASSES: [(&str, u32); 12] = [
     (meta::CLASS_AUDIO_TOKENS_IN, p::UNIT_COUNT),
     (meta::CLASS_AUDIO_TOKENS_OUT, p::UNIT_COUNT),
     (meta::CLASS_TEXT_TOKENS_IN, p::UNIT_COUNT),
@@ -151,6 +165,8 @@ const USAGE_CLASSES: [(&str, u32); 10] = [
     (meta::CLASS_VIDEO_TOKENS_IN, p::UNIT_COUNT),
     (PER_SESSION, p::UNIT_COUNT),
     (SESSION_MS, p::UNIT_MILLISECONDS),
+    (meta::CLASS_TOOL_USE_PROMPT_TOKENS, p::UNIT_COUNT),
+    (meta::CLASS_UNITEMIZED_TOKENS, p::UNIT_COUNT),
 ];
 
 /// The token classes a session reports (each a `UNIT_COUNT` class of [`USAGE_CLASSES`] named in [`TOKENS_SUM`]), in the order the plane
@@ -1358,9 +1374,10 @@ impl Open for Streaming {
         d.item(t::D_SESSION_CEILING_S, &session_ceiling_item());
         for (class, unit) in USAGE_CLASSES {
             // No class states an expected amount: NaN leaves it out of candidate cost recipes. The
-            // UsageClassRec flags word (INTERFACE-MOVE row 10) is 0: every class is price-required, so
-            // a lane whose rate card leaves one unpriced is refused at config apply (fail closed).
-            let mut body = pod_tail(&[unit, USAGE_CLASS_FLAGS], &[]);
+            // UsageClassRec flags word (INTERFACE-MOVE row 10) is 0 for every class but the
+            // price-optional ones (`PRICE_OPTIONAL_CLASSES`): a lane whose rate card leaves a
+            // price-required class unpriced is refused at config apply (fail closed).
+            let mut body = pod_tail(&[unit, usage_class_flags(class)], &[]);
             body.extend_from_slice(&f64::NAN.to_le_bytes());
             body.extend_from_slice(class.as_bytes());
             d.item(t::D_USAGE_CLASS, &body);

@@ -123,7 +123,10 @@ pub fn class_counts(
 }
 
 /// Counts in the one declared class order, without allocating an intermediate vector.
-pub fn class_amounts(usage: Option<&IrDuplexUsage>, counters: TurnCounters) -> [u64; 8] {
+pub fn class_amounts(
+    usage: Option<&IrDuplexUsage>,
+    counters: TurnCounters,
+) -> [u64; crate::session_unit::CLASSES.len()] {
     let reported = usage.copied().unwrap_or_default();
     [
         reported.audio_in,
@@ -134,6 +137,8 @@ pub fn class_amounts(usage: Option<&IrDuplexUsage>, counters: TurnCounters) -> [
         counters.tool_calls,
         reported.image_in,
         reported.video_in,
+        reported.tool_use_prompt,
+        reported.unitemized,
     ]
 }
 

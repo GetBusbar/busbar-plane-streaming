@@ -458,6 +458,7 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
         image_in,
         video_in: 0,
         cached: billed_count(ind, "cached_tokens")?,
+        ..IrDuplexUsage::default()
     })
 }
 

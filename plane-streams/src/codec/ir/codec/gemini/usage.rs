@@ -2,6 +2,12 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! Gemini's native token counts and their shared live and staged billing projection.
+//!
+//! Owner rule LEDGER-PLANE-DECIDES (A33A-S, as busbar-plane-llm ledgers the same `usageMetadata`):
+//! every count is the one Google reported, used verbatim, never the larger of two related counts
+//! and never a count Google did not state. `toolUsePromptTokenCount` is its own class
+//! (`tool_use_prompt_tokens`), never input; the part of a stated `totalTokenCount` the itemized
+//! counts do not reach is its own class (`unitemized_tokens`), never attributed to input or output.
 
 use crate::codec::ir::usage::IrDuplexUsage;
 
@@ -32,22 +38,9 @@ impl Split {
         *class += n;
     }
 
-    fn including_cache(self, cache: Self) -> Self {
-        let audio = self.audio.max(cache.audio);
-        let image = self.image.max(cache.image);
-        let video = self.video.max(cache.video);
-        let text = self.text.max(cache.text);
-        Self {
-            audio,
-            image,
-            video,
-            text,
-            // A row without an identified modality may overlap any cached modality.
-            total: self
-                .total
-                .max(cache.total)
-                .max(audio + image + video + text),
-        }
+    /// Whether the breakdown states a modality for any of its tokens.
+    fn states_a_modality(self) -> bool {
+        self.audio != 0 || self.image != 0 || self.video != 0 || self.text != 0
     }
 }
 
@@ -60,52 +53,59 @@ pub(crate) struct UsageMetadata {
     pub(crate) prompt: Split,
     pub(crate) cache: Split,
     pub(crate) tool: Split,
-    pub(crate) tool_count: u64,
+    pub(crate) tool_count: Option<u64>,
     pub(crate) response: Split,
     pub(crate) thoughts: u64,
 }
 
 impl UsageMetadata {
+    /// The tool-use prompt tokens Google reported: the scalar, or its breakdown when the scalar is
+    /// absent. Never the larger of the two.
     pub(crate) fn tool_tokens(&self) -> u64 {
-        self.tool_count.max(self.tool.total)
+        self.tool_count.unwrap_or(self.tool.total)
     }
 
     pub(crate) fn classes(&self) -> IrDuplexUsage {
-        let prompt = self.prompt.including_cache(self.cache);
-        let cached = self.cached_count.unwrap_or_default().max(self.cache.total);
-        let mut input = self
-            .prompt_count
-            .unwrap_or_default()
-            .max(prompt.total)
-            .max(cached)
-            .saturating_add(self.tool_tokens());
-        let mut output = self
+        // The prompt count Google reported, or its breakdown's when the scalar is absent. The cached
+        // slice is attribution inside the prompt, never a prompt count of its own.
+        let input = self.prompt_count.unwrap_or(self.prompt.total);
+        let cached = self.cached_count.unwrap_or(self.cache.total);
+        // Google prices output "including thinking tokens".
+        let output = self
             .response_count
-            .unwrap_or_default()
-            .max(self.response.total)
+            .unwrap_or(self.response.total)
             .saturating_add(self.thoughts);
-        let remainder = self
-            .total_count
-            .unwrap_or_default()
-            .saturating_sub(input.saturating_add(output));
-        // A prompt scalar fixes the input side when only the response scalar is missing.
-        // Otherwise retain the established input fallback for an unattributed remainder.
-        if self.prompt_count.is_some() && self.response_count.is_none() {
-            output = output.saturating_add(remainder);
+        // The prompt breakdown attributes the prompt; the cached breakdown (a slice of the prompt)
+        // does only when the prompt breakdown states no modality. Text is what the prompt leaves.
+        let modal = if self.prompt.states_a_modality() {
+            self.prompt
         } else {
-            input = input.saturating_add(remainder);
-        }
-        let audio_in = prompt.audio + self.tool.audio;
-        let image_in = prompt.image + self.tool.image;
-        let video_in = prompt.video + self.tool.video;
+            self.cache
+        };
+        let (audio_in, image_in, video_in) = (modal.audio, modal.image, modal.video);
+        let text_in = input
+            .saturating_sub(audio_in)
+            .saturating_sub(image_in)
+            .saturating_sub(video_in);
+        let audio_out = self.response.audio;
+        let text_out = output.saturating_sub(audio_out);
+        let tool_use_prompt = self.tool_tokens();
+        let itemized = [audio_in, image_in, video_in, audio_out, tool_use_prompt]
+            .into_iter()
+            .fold(text_in.saturating_add(text_out), u64::saturating_add);
         IrDuplexUsage {
             audio_in,
             image_in,
             video_in,
-            text_in: input - audio_in - image_in - video_in,
-            audio_out: self.response.audio,
-            text_out: output - self.response.audio,
+            text_in,
+            audio_out,
+            text_out,
             cached,
+            tool_use_prompt,
+            // A stated total above the itemized counts: counted, never attributed to a direction.
+            unitemized: self
+                .total_count
+                .map_or(0, |total| total.saturating_sub(itemized)),
         }
     }
 }

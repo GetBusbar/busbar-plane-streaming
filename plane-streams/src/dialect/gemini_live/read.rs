@@ -983,7 +983,7 @@ impl<'f> Reader<'f> {
                 }
                 "toolUsePromptTokenCount" => {
                     input_breakdown = true;
-                    native.tool_count = count(node)?;
+                    native.tool_count = Some(count(node)?);
                     self.bind(node, event, Fact::UsageSource(node.raw));
                     continue;
                 }
@@ -1015,8 +1015,13 @@ impl<'f> Reader<'f> {
         let original = native.classes();
         let input = original.text_in + original.audio_in + original.image_in + original.video_in;
         let output = original.text_out + original.audio_out;
-        let consistent_total =
-            native.total_count.is_none() || native.total_count == input.checked_add(output);
+        // The stated total closes against the itemized counts, the tool-use prompt tokens (their own
+        // class beside the prompt) among them: nothing is left unitemized.
+        let consistent_total = native.total_count.is_none()
+            || native.total_count
+                == input
+                    .checked_add(output)
+                    .and_then(|n| n.checked_add(original.tool_use_prompt));
         // New cache counts need independent prompt evidence. A cache-only report
         // can lower its scalar, along with the corresponding input class.
         let residual_prompt = native.total_count.map(|n| {
