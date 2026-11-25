@@ -689,12 +689,20 @@ const POSITION: Position<'static> = Position {
     content_index: None,
 };
 
-/// Read server facts without selecting away coexisting usage or VAD messages. A frame the bounded
-/// reader cannot take whole is read as the direct door's meter reads it ([`projected`]).
+/// Read server facts without selecting away coexisting usage or VAD messages. Every frame the
+/// whole-frame reader (`whole`) refuses, whatever the refusal's cause (its size: too many nodes for
+/// the bounded reader; or its shape: a `goAway` without `timeLeft`, an ambiguous or ill-typed member),
+/// is read as the direct door's meter reads it (`projected`): equality is the rule, not the
+/// refusal's cause (designer 1A, 24 Nov 22:15, p1).
 pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>> {
-    let Some(root) = root(bytes, arena) else {
-        return projected(bytes, arena);
-    };
+    whole(bytes, arena).or_else(|| projected(bytes, arena))
+}
+
+/// The whole-frame reader of a server message: every fact it models, bound to its wire span. `None`
+/// for a frame it refuses (too many nodes, or a shape it does not model); [`down`] reads those as the
+/// meter does. The writer re-reads its own output with this reader, never the meter's projection.
+pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>> {
+    let root = root(bytes, arena)?;
     let mut reader = Reader::new(arena);
     let mut events = ArenaVec::new_in(arena);
     for (key, node) in root.fields([
@@ -841,9 +849,9 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
 /// The Gemini Live member names a usage report rides under, in either spelling.
 const USAGE_MEMBERS: [&str; 2] = ["usageMetadata", "usage_metadata"];
 
-/// A server message the bounded whole-frame reader cannot take (too many nodes): what the direct
-/// door's meter reads of it (its selected-field projection), so the same Gemini report reads the same
-/// through either door. Its usage report is `Down::Usage`; a report the meter cannot read is
+/// A server message the whole-frame reader refuses, for any cause (its size or its shape): what the
+/// direct door's meter reads of it (the meter's own read, its selected-field projection for a frame
+/// too large), so the same Gemini report reads the same through either door. Its usage report is `Down::Usage`; a report the meter cannot read is
 /// `Down::UsageUnread` (owner rule UNREADABLE USAGE: nothing stated, never estimated), only when the
 /// frame names a usage member, so a refusal marks the unit only when a report was lost (s5); its turn
 /// end is `Down::TurnComplete`. Nothing else of the frame is modelled, and its one piece is the
