@@ -4233,6 +4233,88 @@ fn a_session_cut_with_its_turn_open_and_no_report_states_one_truncated_mark() {
     );
 }
 
+/// CUT RULE (INTERFACE-MOVE row 11), the bridge door (designer ruling 1A, 24 Nov 21:52, s6): an
+/// OpenAI Realtime caller bridged to a Live member, cut with a turn open whose report never came,
+/// states the same ONE USAGE_UNREAD, reason UR_TRUNCATED, in its final answer; the rows it read stand
+/// (the turn's tool call), and never two marks in one answer.
+#[test]
+fn a_bridged_session_cut_with_its_turn_open_and_no_report_states_one_truncated_mark() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::{PlaneOut, TargetIn};
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let plane = harness.open_plane("bridge-cut", SETTINGS).expect("open");
+    let mut input = case(Door::Realtime, "/v1/realtime", &[], 101);
+    input.req.query = "model=live";
+    let target = TargetIn {
+        attempt: 0,
+        flags: 0,
+        protocol: "gemini_live",
+        member: "gemini-live",
+        base_path: "",
+        upstream: "live",
+        provider: "g",
+        params: &[],
+        admission: &[],
+    };
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 101, _r: 0 })
+        .expect("status");
+    let mut session = plane
+        .request(&input.req, b"", &mut |_| {})
+        .expect("request");
+    plane
+        .upstream(&mut session, &target, &mut |_| {})
+        .expect("attempt");
+    let mut marks: Vec<u8> = Vec::new();
+    for (from, flags, bytes) in [
+        (p::FROM_UPSTREAM, p::P_HEAD, head.as_bytes()),
+        (
+            p::FROM_CLIENT,
+            p::P_TEXT,
+            br#"{"type":"session.update","event_id":"e1","session":{"type":"realtime","instructions":"hi"}}"#
+                .as_slice(),
+        ),
+        (
+            p::FROM_UPSTREAM,
+            p::P_TEXT,
+            br#"{"setupComplete":{}}"#.as_slice(),
+        ),
+        (
+            p::FROM_UPSTREAM,
+            p::P_TEXT,
+            br#"{"toolCall":{"functionCalls":[{"id":"c","name":"f","args":{}}]}}"#.as_slice(),
+        ),
+    ] {
+        plane
+            .piece(&mut session, from, 0, flags, bytes, &mut |out| {
+                if let PlaneOut::UsageUnread { reason } = out {
+                    marks.push(reason);
+                }
+            })
+            .expect("piece");
+    }
+    assert!(marks.is_empty(), "nothing is marked while the turn is open");
+    let mut stated: Vec<String> = Vec::new();
+    plane
+        .end(session, &mut |out| match out {
+            PlaneOut::UsageUnread { reason } => marks.push(reason),
+            PlaneOut::Usage { class, .. } => stated.push(class.to_owned()),
+            _ => {}
+        })
+        .expect("end");
+    assert_eq!(
+        marks,
+        [p::UR_TRUNCATED],
+        "one truncated mark: the open turn's report never came"
+    );
+    assert!(
+        stated.iter().any(|class| class == "tool_calls"),
+        "the rows read stand: {stated:?}"
+    );
+}
+
 #[test]
 fn the_plane_states_no_member_set_path_and_the_words_it_names_its_members_by() {
     let harness = match Harness::admit(&PLUGIN, FakeNeeds::new()) {
