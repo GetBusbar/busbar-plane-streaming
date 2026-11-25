@@ -216,8 +216,9 @@ counted as stated:
 - a cached count above the prompt count;
 - a cached row above the prompt row of the same modality;
 - cache rows that add up to more than `cachedContentTokenCount`;
-- modality rows that add up to more than the prompt count, or a response audio row above
-  `responseTokenCount` (thinking tokens never cover it);
+- breakdown rows (every row, text and unspecified rows included) that add up to more than
+  `promptTokenCount` or `responseTokenCount`, or a response audio row above `responseTokenCount`
+  (thinking tokens never cover it);
 - a stated `totalTokenCount` below the itemized counts.
 
 A cached row for a modality that the prompt breakdown has no row for names that modality's
