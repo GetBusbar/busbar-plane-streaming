@@ -140,7 +140,7 @@ fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unread
         ],
     )?;
     let response = modality_split(um, &["responseTokensDetails", "response_tokens_details"])?;
-    Ok(UsageMetadata {
+    UsageMetadata {
         prompt_count: count("promptTokenCount", "prompt_token_count")?,
         response_count: count("responseTokenCount", "response_token_count")?,
         cached_count: count("cachedContentTokenCount", "cached_content_token_count")?,
@@ -152,7 +152,8 @@ fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unread
         response,
         thoughts: count("thoughtsTokenCount", "thoughts_token_count")?.unwrap_or_default(),
     }
-    .classes())
+    .classes()
+    .ok_or(UNSTATABLE)
 }
 
 /// Usage metadata is independent of the message kind. A malformed tool list with no report, or a
@@ -179,6 +180,12 @@ fn emit_usage_and_tools(
         Err(error) => out.push(unread_usage(len, error)),
     }
 }
+
+/// A report whose counts cannot stand as Google stated them (A33A-S J1/J2, see
+/// [`UsageMetadata::classes`]): unread, never zeroed or estimated.
+const UNSTATABLE: Unreadable<'static, 'static> = Unreadable::Said(
+    "Gemini usageMetadata states a cached slice with no prompt count, or modality rows above their count",
+);
 
 const INVALID_TOOL_ENTRY: Unreadable<'static, 'static> =
     Unreadable::Said("Gemini functionCalls contains a non-object entry");

@@ -135,15 +135,12 @@ pub(crate) const WEBSOCKET_PROTOCOL: &str = "websocket";
 pub(crate) const PROVIDER_SCHEMA: &str =
     r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
 
-/// The unit and name of each billable class a session may report.
 /// The declared classes a present rate card may leave unpriced (`UC_PRICE_OPTIONAL`): each is always
-/// counted and costs nothing until an operator writes a rate for it by name. Both are counts Google
-/// states beside the token classes (A33A-S, as busbar-plane-llm declares `tool_use_prompt_tokens`).
-/// Every other class is price-required (no flag, judged at config apply: fail closed).
-pub(crate) const PRICE_OPTIONAL_CLASSES: [&str; 2] = [
-    meta::CLASS_TOOL_USE_PROMPT_TOKENS,
-    meta::CLASS_UNITEMIZED_TOKENS,
-];
+/// counted and costs nothing until an operator writes a rate for it by name. One: the tool-use prompt
+/// count Google states beside the prompt (A33A-S, as busbar-plane-llm declares it). Every other
+/// class is price-required (no flag, judged at config apply: fail closed), `unitemized_tokens`
+/// among them (one rule per class name across planes, as busbar-plane-llm declares it, J3).
+pub(crate) const PRICE_OPTIONAL_CLASSES: [&str; 1] = [meta::CLASS_TOOL_USE_PROMPT_TOKENS];
 
 /// `UsageClassRec.flags` of a class this plane states (INTERFACE-MOVE row 10).
 pub(crate) fn usage_class_flags(class: &str) -> u32 {
@@ -154,6 +151,7 @@ pub(crate) fn usage_class_flags(class: &str) -> u32 {
     }
 }
 
+/// The unit and name of each billable class a session may report.
 const USAGE_CLASSES: [(&str, u32); 12] = [
     (meta::CLASS_AUDIO_TOKENS_IN, p::UNIT_COUNT),
     (meta::CLASS_AUDIO_TOKENS_OUT, p::UNIT_COUNT),

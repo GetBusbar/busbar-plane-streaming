@@ -65,11 +65,20 @@ impl UsageMetadata {
         self.tool_count.unwrap_or(self.tool.total)
     }
 
-    pub(crate) fn classes(&self) -> IrDuplexUsage {
+    /// The report's classes, or `None` when its counts cannot stand as Google stated them (owner
+    /// rule UNREADABLE USAGE: the report is unread, nothing is stated, never estimated):
+    /// - a cached slice with no prompt count: an input of 0 would read the absent count as fact;
+    /// - modality rows above the scalar they break down: billing them would exceed Google's own
+    ///   prompt or response count, and text is never zeroed to make room.
+    pub(crate) fn classes(&self) -> Option<IrDuplexUsage> {
         // The prompt count Google reported, or its breakdown's when the scalar is absent. The cached
         // slice is attribution inside the prompt, never a prompt count of its own.
+        let prompt_stated = self.prompt_count.is_some() || self.prompt.total != 0;
         let input = self.prompt_count.unwrap_or(self.prompt.total);
         let cached = self.cached_count.unwrap_or(self.cache.total);
+        if cached != 0 && !prompt_stated {
+            return None;
+        }
         // Google prices output "including thinking tokens".
         let output = self
             .response_count
@@ -83,17 +92,14 @@ impl UsageMetadata {
             self.cache
         };
         let (audio_in, image_in, video_in) = (modal.audio, modal.image, modal.video);
-        let text_in = input
-            .saturating_sub(audio_in)
-            .saturating_sub(image_in)
-            .saturating_sub(video_in);
+        let text_in = input.checked_sub(audio_in.checked_add(image_in)?.checked_add(video_in)?)?;
         let audio_out = self.response.audio;
-        let text_out = output.saturating_sub(audio_out);
+        let text_out = output.checked_sub(audio_out)?;
         let tool_use_prompt = self.tool_tokens();
         let itemized = [audio_in, image_in, video_in, audio_out, tool_use_prompt]
             .into_iter()
             .fold(text_in.saturating_add(text_out), u64::saturating_add);
-        IrDuplexUsage {
+        Some(IrDuplexUsage {
             audio_in,
             image_in,
             video_in,
@@ -106,6 +112,6 @@ impl UsageMetadata {
             unitemized: self
                 .total_count
                 .map_or(0, |total| total.saturating_sub(itemized)),
-        }
+        })
     }
 }

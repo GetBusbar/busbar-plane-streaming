@@ -27,7 +27,7 @@ pub struct IrDuplexUsage {
     /// beside the prompt, never input; the price-optional class `tool_use_prompt_tokens` (A33A-S).
     pub tool_use_prompt: u64,
     /// The part of a provider's stated total its itemized counts do not reach: counted, never
-    /// attributed to input or output; the price-optional class `unitemized_tokens` (A33A-S).
+    /// attributed to input or output; the price-required class `unitemized_tokens` (A33A-S).
     pub unitemized: u64,
 }
 

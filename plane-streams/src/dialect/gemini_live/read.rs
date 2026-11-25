@@ -1012,7 +1012,8 @@ impl<'f> Reader<'f> {
             }
             None => (None, false),
         };
-        let original = native.classes();
+        // A report whose counts cannot stand as stated is unread, as the meter reads it (A33A-S).
+        let original = native.classes()?;
         let input = original.text_in + original.audio_in + original.image_in + original.video_in;
         let output = original.text_out + original.audio_out;
         // The stated total closes against the itemized counts, the tool-use prompt tokens (their own

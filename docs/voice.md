@@ -193,11 +193,12 @@ Its billable classes are `audio_tokens_in`, `audio_tokens_out`, `text_tokens_in`
 `unitemized_tokens` and a per-session count (`per_session`, core's fee unit priced by
 `fees.per_session`).
 
-`tool_use_prompt_tokens` and `unitemized_tokens` are the plane's two PRICE-OPTIONAL classes. They are
-always counted, and they can be limited and budgeted by count. A present rate card may leave them
-unpriced, and then they cost nothing. To charge one, write a rate for it by name in
-`streams.rate_card`. Neither class counts toward the `tokens` sum. Every other class is
-price-required.
+`tool_use_prompt_tokens` is the plane's one PRICE-OPTIONAL class. It is always counted, and it can
+be limited and budgeted by count. A present rate card may leave it unpriced, and then it costs
+nothing. To charge it, write a rate for it by name in `streams.rate_card`. Every other class is
+price-required, `unitemized_tokens` included, as in busbar-plane-llm: a present rate card that
+leaves one unpriced is refused at apply. Neither of these two classes counts toward the `tokens`
+sum.
 
 - `tool_use_prompt_tokens` holds Gemini Live's `usageMetadata.toolUsePromptTokenCount`: the
   server-side tool-use prompt tokens Google reports beside the prompt. busbar-plane-llm ledgers the
@@ -208,9 +209,14 @@ price-required.
   this part to input or output.
 
 The plane uses every Gemini Live count exactly as Google reported it. It never takes the larger
-of two related counts, and it never invents a count Google did not state. A cached count
-(`cachedContentTokenCount`) only describes part of the prompt. It is never used in place of a
-missing prompt count.
+of two related counts, and it never invents a count Google did not state. Some reports cannot be
+counted as stated:
+
+- a cached count (`cachedContentTokenCount` or `cacheTokensDetails`) with no prompt count;
+- modality rows that add up to more than the prompt or response count they break down.
+
+Such a report is unreadable. It is never read as an input of 0, and text is never zeroed to make
+room. Nothing is stated for it, and the session states its one `USAGE_UNREAD` mark.
 
 ### Upgrading to 1.6: Gemini Live counts
 
@@ -224,10 +230,14 @@ pre-releases counted some Gemini Live tokens in different classes:
   used tools, compared with that session's `usageMetadata`, would settle it. If your invoice bills
   them, price the class at your text input rate.
 - A stated total above the itemized counts was added to input, or to output when Google reported
-  only the prompt. It now goes to `unitemized_tokens`, which costs nothing until you price it.
+  only the prompt. It now goes to `unitemized_tokens`, which is price-required. A
+  `streams.rate_card` that does not price `unitemized_tokens` is refused at apply. Add it, for
+  example at your text input rate.
 - Where a count and its breakdown disagreed, the larger one was billed. Now the reported scalar is
   billed. Where a prompt modality row and the cached row for the same modality disagreed, the
   larger was billed. Now the prompt row is used.
+- A cached count with no prompt count was billed as input. Modality rows above their count were
+  billed in full. Both reports are now unread (`USAGE_UNREAD`), and nothing is billed for them.
 
 ### SDP media and host support
 
