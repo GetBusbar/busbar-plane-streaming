@@ -897,22 +897,34 @@ const UNREAD_WARN_KEYS: usize = 64;
 /// The session's one USAGE_UNREAD record (INTERFACE-MOVE row 11: THE one form of "this usage could
 /// not be read"; it replaces the interim `usage.unread` audit row), and its log line: WARN the first
 /// time this process sees the (dialect, reason) pair, debug after, so a provider format change across
-/// many sessions writes one WARN line per pair. Every reason the readers mark (`decode`: a report
-/// present but not readable) is UR_UNREADABLE on the wire; the dialect stays in the log only.
+/// many sessions writes one WARN line per pair. A report present but not readable (`decode`) is
+/// UR_UNREADABLE on the wire; a session cut before its report came (`truncated`) is UR_TRUNCATED; the
+/// dialect stays in the log only.
 fn unread_usage(out: &mut impl Writer, mark: crate::session_unit::UsageUnread) -> Result<(), Full> {
     let (dialect, reason) = (mark.dialect, mark.reason);
     if unread_warn_fresh(dialect, reason) {
         tracing::warn!(
             dialect,
             reason,
-            "a far-end usage report could not be read; nothing is stated for it (never an \
-             estimate), the session states USAGE_UNREAD; later cases of this dialect and \
-             reason log at debug"
+            "a far-end usage report could not be read or never came; nothing is stated for it \
+             (never an estimate), the session states USAGE_UNREAD; later cases of this dialect \
+             and reason log at debug"
         );
     } else {
-        tracing::debug!(dialect, reason, "a far-end usage report could not be read");
+        tracing::debug!(
+            dialect,
+            reason,
+            "a far-end usage report could not be read or never came"
+        );
     }
-    out.put(t::USAGE_UNREAD, &[p::UR_UNREADABLE])
+    // A session cut before its report came is UR_TRUNCATED (the CUT RULE); every other reason the
+    // readers mark is UR_UNREADABLE.
+    let wire = if reason == crate::codec::ir::codec::UNREAD_TRUNCATED {
+        p::UR_TRUNCATED
+    } else {
+        p::UR_UNREADABLE
+    };
+    out.put(t::USAGE_UNREAD, &[wire])
 }
 
 /// Whether the unread-usage pair is the first this process saw. Memory only: one short list of

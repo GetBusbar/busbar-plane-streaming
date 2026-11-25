@@ -58,7 +58,7 @@ pub struct CumulativeUnits {
 /// Why a session's usage could not be read: a closed reason word and the far dialect that sent it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UsageUnread {
-    /// The reason, a closed word (`decode`).
+    /// The reason, a closed word (`decode`; `truncated` for a session cut before its report came).
     pub reason: &'static str,
     /// The far end's dialect.
     pub dialect: &'static str,
