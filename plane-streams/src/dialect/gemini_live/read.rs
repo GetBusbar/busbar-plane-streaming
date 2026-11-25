@@ -689,9 +689,12 @@ const POSITION: Position<'static> = Position {
     content_index: None,
 };
 
-/// Read server facts without selecting away coexisting usage or VAD messages.
+/// Read server facts without selecting away coexisting usage or VAD messages. A frame the bounded
+/// reader cannot take whole is read as the direct door's meter reads it ([`projected`]).
 pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>> {
-    let root = root(bytes, arena)?;
+    let Some(root) = root(bytes, arena) else {
+        return projected(bytes, arena);
+    };
     let mut reader = Reader::new(arena);
     let mut events = ArenaVec::new_in(arena);
     for (key, node) in root.fields([
@@ -833,6 +836,60 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
         }
     }
     reader.finish(bytes, root, events.into_bump_slice(), Down::Batch)
+}
+
+/// The Gemini Live member names a usage report rides under, in either spelling.
+const USAGE_MEMBERS: [&str; 2] = ["usageMetadata", "usage_metadata"];
+
+/// A server message the bounded whole-frame reader cannot take (too many nodes): what the direct
+/// door's meter reads of it (its selected-field projection), so the same Gemini report reads the same
+/// through either door. Its usage report is `Down::Usage`; a report the meter cannot read is
+/// `Down::UsageUnread` (owner rule UNREADABLE USAGE: nothing stated, never estimated), only when the
+/// frame names a usage member, so a refusal marks the unit only when a report was lost (s5); its turn
+/// end is `Down::TurnComplete`. Nothing else of the frame is modelled, and its one piece is the
+/// frame's own bytes (the OpenAI caller's renderer writes only the events). A frame the meter reads
+/// nothing of is refused as before (the duplex marks it when it names a usage member, s5).
+fn projected<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>> {
+    use crate::codec::ir::codec::{gemini::GeminiLiveCodec, peek::Head, DuplexReader, Metered};
+    let mut metered = Vec::new();
+    let head = GeminiLiveCodec::provider_head(bytes, arena);
+    GeminiLiveCodec.meter_head(head.as_ref(), bytes, &mut metered);
+    let mut events = ArenaVec::new_in(arena);
+    for fact in metered {
+        match fact {
+            Metered::Usage(usage) => events.push(Down::Usage(usage)),
+            Metered::Unread(_)
+                if Head::read_naming_in(bytes, &USAGE_MEMBERS, arena)
+                    .is_some_and(|head| head.named) =>
+            {
+                events.push(Down::UsageUnread)
+            }
+            Metered::TurnEnd => events.push(Down::TurnComplete),
+            // Tool activity is the session's to count, not this reader's (as for a frame read
+            // whole); an unreadable kind or tool list that names no report loses no usage.
+            Metered::Unread(_) | Metered::ToolOpens(_) => {}
+        }
+    }
+    if events.is_empty() {
+        return None;
+    }
+    let events = events.into_bump_slice();
+    let mut pieces = ArenaVec::new_in(arena);
+    pieces.push(Piece::Raw(bytes));
+    Some(Frame {
+        event: Event {
+            origin: Origin {
+                dialect: Dialect("gemini_live"),
+                bytes,
+            },
+            wire_kind: "batch",
+            event_id: None,
+            kind: Down::Batch(events),
+            unmodeled: &[],
+        },
+        pieces: pieces.into_bump_slice(),
+        original_events: events,
+    })
 }
 
 fn count(node: Node<'_>) -> Option<u64> {
