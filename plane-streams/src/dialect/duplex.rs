@@ -3,7 +3,10 @@
 use super::{caller::Caller, caller_reader, far, far_reader, negotiated::Negotiated};
 use crate::{
     codec::ir::{
-        codec::{peek::base64_len, OpenAiRealtimeCodec, UNREAD_DECODE},
+        codec::{
+            peek::{base64_len, Head},
+            OpenAiRealtimeCodec, UNREAD_DECODE,
+        },
         config::SessionConfig,
         media::AudioFormat,
         usage::IrDuplexUsage,
@@ -52,6 +55,17 @@ impl std::fmt::Debug for Duplex {
             .finish_non_exhaustive()
     }
 }
+
+/// The Gemini Live member names a usage report rides under, in either spelling.
+const USAGE_MEMBERS: [&str; 2] = ["usageMetadata", "usage_metadata"];
+
+/// Whether a far frame the reader refused names a top-level usage report: the one case its refusal
+/// loses usage. A lenient head read: member names only, nothing of what they carry. A frame that is
+/// no JSON object names none.
+fn carries_usage(bytes: &[u8], arena: &bumpalo::Bump) -> bool {
+    Head::read_naming_in(bytes, &USAGE_MEMBERS, arena).is_some_and(|head| head.named)
+}
+
 impl Duplex {
     pub fn new(lock: SessionConfig, limits: Limits) -> Self {
         let cfg = Negotiated::new(lock);
@@ -510,12 +524,15 @@ impl Duplex {
         let arena = bumpalo::Bump::new();
         let Some(frame) = far_reader(bytes, &arena) else {
             // A frame the reader cannot read states nothing (owner rule UNREADABLE USAGE: no byte
-            // floor); the unit is marked unread, once.
+            // floor). The unit is marked unread, once, only when a usage report was lost with it:
+            // the frame names a top-level usage member (a lenient head read, nothing of it read).
             tracing::debug!(
                 delivered = bytes.len(),
                 "unreadable provider frame: nothing is stated for it"
             );
-            self.settled.unread(UNREAD_DECODE, GEMINI_LIVE);
+            if carries_usage(bytes, &arena) {
+                self.settled.unread(UNREAD_DECODE, GEMINI_LIVE);
+            }
             if self.phase != Phase::Ready {
                 self.fail(
                     crate::reply::BRIDGE_UNAVAILABLE,

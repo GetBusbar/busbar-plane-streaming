@@ -384,9 +384,12 @@ without a report, Busbar settles its audio and tool counts immediately. Busbar a
 usage report without a completion to that turn, unless another completion intervenes. At session
 end, Busbar settles any report still pending. Only the report selected for settlement contributes
 provider tokens. A usage report Busbar cannot read is never estimated: nothing is stated for it (the
-turn it rides on still ends, and its audio and tool counts still settle), and the session carries one
-`degraded` `usage.unread` audit row, `<reason> on <dialect>` (for example `decode on gemini_live`),
-with one WARN per dialect and reason per process. A session that states no usage class at all is
+turn it rides on still ends, and its audio and tool counts still settle), and the session states one
+`USAGE_UNREAD` record to core, reason `UR_UNREADABLE`, once, in the answer that first sees it (the
+usage the session does state stands); the plane logs one WARN per dialect and reason per process,
+naming both (for example `decode` on `gemini_live`). On a translated session a far frame the reader
+refuses marks the session only when it named a usage report (`usageMetadata`); a refused frame that
+carried none loses no usage and marks nothing. A session that states no usage class at all is
 marked and counted as unstated by core.
 
 Gemini's reference gives `usageMetadata` no turn identifier and does not specify whether successive
