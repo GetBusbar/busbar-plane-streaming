@@ -358,7 +358,8 @@ fn gemini_proto_names_project_the_last_spelling_and_keep_wire_order() {
             u.audio_out,
             u.cached
         ),
-        (4, 3, 3, 4, 2, 1)
+        // A33A-S: the tool-use VIDEO row is the tool-use class's, never input video.
+        (4, 3, 0, 4, 2, 1)
     );
     assert!(matches!(item.parts, [event::Part::Media(blob)] if blob.mime_type == "image/jpeg"));
     roundtrip_bytes(source, false);
@@ -435,8 +436,10 @@ fn gemini_usage_edits_update_native_scalars_preserving_aliases_and_extensions() 
     );
 }
 
+/// A33A-S: a total stated beside no prompt count is never read as input. The residual is its own
+/// unitemized class, so no input class carries it and an input edit has no native scalar to land in.
 #[test]
-fn gemini_total_alone_can_carry_a_replacement_residual() {
+fn gemini_total_alone_is_never_input() {
     let arena = Bump::new();
     let mut frame = gemini_live::read::down(
         br#"{"usageMetadata":{"totalTokenCount":7,"responseTokenCount":2}}"#,
@@ -446,20 +449,19 @@ fn gemini_total_alone_can_carry_a_replacement_residual() {
     let Down::Batch([Down::Usage(u)]) = frame.event.kind else {
         panic!("expected usage")
     };
-    assert_eq!(u.text_in, 5);
+    assert_eq!((u.text_in, u.text_out), (0, 2));
     let mut edited = *u;
     edited.text_in = 8;
     frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
-    let mut output = bytes::BytesMut::new();
-    gemini_live::write::down(&frame, &mut output).unwrap();
-    assert_eq!(
-        &output[..],
-        br#"{"usageMetadata":{"totalTokenCount":10,"responseTokenCount":2}}"#
-    );
+    let mut output = bytes::BytesMut::from(&b"prefix"[..]);
+    assert!(gemini_live::write::down(&frame, &mut output).is_err());
+    assert_eq!(&output[..], b"prefix");
 }
 
+/// A33A-S: the part of a stated total above the prompt is never output. A residual-carrying report
+/// has no native scalar an input or output edit can land in, so the edit is refused whole.
 #[test]
-fn gemini_edits_residual_output_and_prompt_around_retained_cached_media() {
+fn gemini_residual_is_never_output_and_refuses_edits_around_retained_cached_media() {
     let source = br#"{"usageMetadata":{"promptTokenCount":100,"total_token_count":125,"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":80,"native":true}]}}"#;
     let arena = Bump::new();
     let mut frame = gemini_live::read::down(source, &arena).unwrap();
@@ -473,18 +475,16 @@ fn gemini_edits_residual_output_and_prompt_around_retained_cached_media() {
             original.text_out,
             original.cached
         ),
-        (20, 80, 25, 80)
+        (20, 80, 0, 80)
     );
     let mut edited = *original;
     edited.text_in = 10;
     edited.text_out = 14;
     frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
     frame.event.origin.bytes = &[];
-    let mut output = bytes::BytesMut::new();
-    gemini_live::write::down(&frame, &mut output).unwrap();
-    assert_eq!(&output[..], br#"{"usageMetadata":{"promptTokenCount":90,"total_token_count":104,"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":80,"native":true}]}}"#);
-    let next = gemini_live::read::down(&output, &arena).unwrap();
-    assert!(matches!(next.event.kind,Down::Batch([Down::Usage(u)]) if *u == edited));
+    let mut output = bytes::BytesMut::from(&b"prefix"[..]);
+    assert!(gemini_live::write::down(&frame, &mut output).is_err());
+    assert_eq!(&output[..], b"prefix");
 }
 
 #[test]
@@ -582,7 +582,8 @@ fn gemini_cache_edits_stay_within_the_native_prompt() {
     let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
         panic!("expected usage")
     };
-    assert_eq!(original.text_in, 15);
+    // A33A-S: the tool-use prompt tokens are their own class, never input.
+    assert_eq!(original.text_in, 5);
     let mut edited = *original;
     edited.cached = 6;
     frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
@@ -681,25 +682,27 @@ fn gemini_cache_bounds_in_partial_native_reports() {
     }
 }
 
+/// A33A-S: a sole cache scalar is no prompt count (never invent counts): it states no input, the
+/// tool-use prompt tokens beside it are their own class, and no input edit has a scalar to land in.
 #[test]
-fn gemini_sole_cache_scalar_also_carries_the_prompt() {
+fn gemini_sole_cache_scalar_states_no_prompt() {
     let source = br#"{"usageMetadata":{"toolUsePromptTokenCount":5,"cachedContentTokenCount":2}}"#;
     let arena = Bump::new();
     let mut frame = gemini_live::read::down(source, &arena).unwrap();
     let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
         panic!("expected usage")
     };
-    assert_eq!((original.text_in, original.cached), (7, 2));
+    assert_eq!((original.text_in, original.cached), (0, 2));
     let mut edited = *original;
     let mut output = bytes::BytesMut::new();
-    for (input, cached) in [(7, 1), (8, 3)] {
+    for (input, cached) in [(7, 1), (8, 3), (6, 1), (0, 3)] {
         edited.text_in = input;
         edited.cached = cached;
         frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
         assert!(gemini_live::write::down(&frame, &mut output).is_err());
         assert!(output.is_empty());
     }
-    edited.text_in = 6;
+    edited.text_in = 0;
     edited.cached = 1;
     frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
     gemini_live::write::down(&frame, &mut output).unwrap();

@@ -745,6 +745,15 @@ fn the_billable_classes_are_the_declared_ones() {
     assert!(USAGE_CLASSES
         .iter()
         .any(|(declared, _)| *declared == PER_SESSION));
+    // A33A-S: Gemini Live's tool-use prompt tokens and the part of a stated total its itemized
+    // counts do not reach are each a declared count class of their own, turn counted.
+    for class in ["tool_use_prompt_tokens", "unitemized_tokens"] {
+        assert!(CLASSES.contains(&class), "{class} is a turn class");
+        assert!(
+            USAGE_CLASSES.contains(&(class, p::UNIT_COUNT)),
+            "{class} is a declared count class"
+        );
+    }
     assert_eq!(
         CLASSES[TEXT_TOKENS_OUT as usize],
         meta::CLASS_TEXT_TOKENS_OUT
@@ -779,7 +788,12 @@ fn the_tokens_sum_is_the_token_classes() {
     );
     let token_classes: Vec<&str> = USAGE_CLASSES
         .iter()
-        .filter(|(class, unit)| *unit == p::UNIT_COUNT && class.contains("tokens"))
+        .filter(|(class, unit)| {
+            // The tool-use prompt and unitemized counts are outside the sum (A33A-S, as plane-llm).
+            *unit == p::UNIT_COUNT
+                && class.contains("tokens")
+                && !["tool_use_prompt_tokens", "unitemized_tokens"].contains(class)
+        })
         .map(|(class, _)| *class)
         .collect();
     assert_eq!(

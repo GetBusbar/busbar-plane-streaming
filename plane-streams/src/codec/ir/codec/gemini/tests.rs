@@ -223,28 +223,48 @@ fn usage_metadata_extracts_split_token_classes() {
     assert_eq!(u.cached, 5);
 }
 
+/// The counts a turn ledgers beside the token classes: the tool-use prompt tokens and the part of
+/// Google's stated total its itemized counts do not reach, each its own class (A33A-S).
+fn apart(u: &IrDuplexUsage) -> Vec<(&'static str, u64)> {
+    crate::session::class_counts(Some(u), crate::session::TurnCounters::default())
+        .into_iter()
+        .filter(|(class, _)| ["tool_use_prompt_tokens", "unitemized_tokens"].contains(class))
+        .collect()
+}
+
+/// A partial report ledgers exactly the counts Google stated (A33A-S, owner rule
+/// LEDGER-PLANE-DECIDES: never invent counts): a stated total above the itemized counts is its own
+/// class `unitemized_tokens`, never attributed to input or output; the cached slice never stands in
+/// for a prompt count Google did not state; the prompt breakdown is the input attribution verbatim,
+/// and the cache breakdown attributes the prompt only when the prompt breakdown states no modality.
 #[test]
-fn partial_reports_attribute_the_missing_direction_and_cache_subset() {
-    for (metadata, expected) in [
+fn partial_reports_ledger_the_stated_counts_and_attribute_no_remainder() {
+    type Apart = &'static [(&'static str, u64)];
+    for (metadata, expected, extra) in [
         (
             json!({"promptTokenCount":80, "totalTokenCount":100}),
-            (80, 0, 0, 0, 20, 0, 0),
+            (80, 0, 0, 0, 0, 0, 0),
+            &[("unitemized_tokens", 20)] as Apart,
         ),
         (
             json!({"promptTokenCount":0, "totalTokenCount":10}),
-            (0, 0, 0, 0, 10, 0, 0),
+            (0, 0, 0, 0, 0, 0, 0),
+            &[("unitemized_tokens", 10)],
         ),
         (
             json!({"responseTokenCount":0, "totalTokenCount":10}),
-            (10, 0, 0, 0, 0, 0, 0),
+            (0, 0, 0, 0, 0, 0, 0),
+            &[("unitemized_tokens", 10)],
         ),
         (
             json!({"promptTokenCount":5,"responseTokenCount":2,"cacheTokensDetails":[{"modality":"TEXT","tokenCount":"future"}]}),
             (5, 0, 0, 0, 2, 0, 0),
+            &[],
         ),
         (
             json!({"cached_content_token_count":7}),
-            (7, 0, 0, 0, 0, 0, 7),
+            (0, 0, 0, 0, 0, 0, 7),
+            &[],
         ),
         (
             json!({
@@ -252,7 +272,8 @@ fn partial_reports_attribute_the_missing_direction_and_cache_subset() {
                 "cache_tokens_details":[{"modality":"AUDIO","token_count":80}],
                 "response_tokens_details":[{"modality":"AUDIO","token_count":6}]
             }),
-            (20, 80, 0, 0, 24, 6, 80),
+            (20, 80, 0, 0, 0, 6, 80),
+            &[("unitemized_tokens", 24)],
         ),
         (
             json!({
@@ -260,12 +281,14 @@ fn partial_reports_attribute_the_missing_direction_and_cache_subset() {
                 "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":6},{"modality":"IMAGE","tokenCount":5},{"modality":"VIDEO","tokenCount":3}],
                 "toolUsePromptTokensDetails":[{"modality":"AUDIO","tokenCount":2}]
             }),
-            (9, 8, 5, 3, 0, 0, 14),
+            (9, 4, 0, 0, 0, 0, 14),
+            &[("tool_use_prompt_tokens", 2)],
         ),
         (
             json!({"promptTokensDetails":[{"tokenCount":12}],
                 "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}),
             (5, 7, 0, 0, 0, 0, 7),
+            &[],
         ),
     ] {
         let frame = json!({"usageMetadata":metadata}).to_string();
@@ -286,10 +309,34 @@ fn partial_reports_attribute_the_missing_direction_and_cache_subset() {
             expected,
             "{frame}"
         );
+        assert_eq!(apart(u), extra, "{frame}");
         let mut projected = Vec::new();
         projection::meter(frame.as_bytes(), &mut projected);
         assert_eq!(projected, metered);
     }
+}
+
+/// Google's reported counts are ledgered verbatim, never the larger of two related counts
+/// (A33A-S): a prompt count below its cached slice stays the prompt count, a tool-use scalar
+/// below its breakdown stays the scalar, and a prompt modality row below the cached row of the
+/// same modality stays the prompt row.
+#[test]
+fn reported_counts_are_used_verbatim_never_the_larger_of_two() {
+    let u = usage_of(json!({"promptTokenCount": 10, "cachedContentTokenCount": 12}));
+    assert_eq!((u.text_in, u.cached), (10, 12), "{u:?}");
+    let u = usage_of(json!({
+        "promptTokenCount": 10,
+        "toolUsePromptTokenCount": 3,
+        "toolUsePromptTokensDetails": [ { "modality": "AUDIO", "tokenCount": 5 } ]
+    }));
+    assert_eq!((u.text_in, u.audio_in), (10, 0), "{u:?}");
+    assert_eq!(apart(&u), [("tool_use_prompt_tokens", 3)], "{u:?}");
+    let u = usage_of(json!({
+        "promptTokenCount": 10,
+        "promptTokensDetails": [ { "modality": "AUDIO", "tokenCount": 4 } ],
+        "cacheTokensDetails": [ { "modality": "AUDIO", "tokenCount": 6 } ]
+    }));
+    assert_eq!((u.audio_in, u.text_in), (4, 6), "{u:?}");
 }
 
 /// Top-level `usageMetadata` can accompany a message type, including setup completion.
@@ -427,9 +474,11 @@ fn image_and_video_prompt_tokens_are_billed() {
     }
 }
 
-/// Tool-use prompt tokens are billed.
+/// Tool-use prompt tokens are their own class `tool_use_prompt_tokens` (A33A-S, as busbar-plane-llm
+/// ledgers Gemini's `toolUsePromptTokenCount`): never added to input, never lost, and a stated total
+/// that counts them closes against them (no unitemized remainder).
 #[test]
-fn tool_use_prompt_tokens_are_billed() {
+fn tool_use_prompt_tokens_are_their_own_class_never_input() {
     let u = usage_of(json!({
         "promptTokenCount": 95,
         "toolUsePromptTokenCount": 30,
@@ -441,8 +490,9 @@ fn tool_use_prompt_tokens_are_billed() {
         ],
         "toolUsePromptTokensDetails": [ { "modality": "TEXT", "tokenCount": 30 } ]
     }));
-    assert_eq!((u.audio_in, u.text_in), (80, 45), "{u:?}");
+    assert_eq!((u.audio_in, u.text_in), (80, 15), "{u:?}");
     assert_eq!(u.audio_out + u.text_out, 50, "{u:?}");
+    assert_eq!(apart(&u), [("tool_use_prompt_tokens", 30)], "{u:?}");
 }
 
 /// Thought tokens are billed as output.
@@ -462,16 +512,18 @@ fn thought_tokens_are_billed_as_output() {
     assert_eq!((u.audio_out, u.text_out), (40, 130), "{u:?}");
 }
 
-/// Google's total is billed when it exceeds the sum of its parts.
+/// Google's total above the sum of its itemized counts is ledgered, as its own class
+/// `unitemized_tokens` (A33A-S): the remainder is never attributed to input or output.
 #[test]
-fn googles_total_is_billed_when_it_exceeds_its_parts() {
+fn googles_total_above_its_parts_is_its_own_class_never_input_or_output() {
     let u = usage_of(json!({
         "promptTokenCount": 95,
         "responseTokenCount": 50,
         "totalTokenCount": 160
     }));
-    assert_eq!(u.audio_in + u.text_in, 110, "{u:?}");
+    assert_eq!(u.audio_in + u.text_in, 95, "{u:?}");
     assert_eq!(u.audio_out + u.text_out, 50, "{u:?}");
+    assert_eq!(apart(&u), [("unitemized_tokens", 15)], "{u:?}");
 }
 
 #[test]
@@ -692,7 +744,11 @@ fn proto_usage_and_tool_aliases_keep_all_billable_classes() {
             u.text_out,
             u.cached
         ),
-        (5, 6, 2, 1, 6, 3, 4)
+        (5, 2, 2, 1, 6, 3, 4)
+    );
+    assert_eq!(
+        apart(&u),
+        [("tool_use_prompt_tokens", 3), ("unitemized_tokens", 1)]
     );
 }
 
@@ -966,8 +1022,12 @@ fn gemini_requires_each_wire_count_to_fit_signed_int32_before_summing() {
         "promptTokenCount": i32::MAX, "toolUsePromptTokenCount": i32::MAX,
         "responseTokensDetails":[{"modality":"AUDIO", "tokenCount":i32::MAX}]
     }));
-    assert_eq!(accepted.text_in, 2 * i32::MAX as u64);
+    assert_eq!(accepted.text_in, i32::MAX as u64);
     assert_eq!(accepted.audio_out, i32::MAX as u64);
+    assert_eq!(
+        apart(&accepted),
+        [("tool_use_prompt_tokens", i32::MAX as u64)]
+    );
     let overflow = u64::from(i32::MAX as u32) + 1;
     for metadata in [
         json!({"promptTokenCount":overflow}),
