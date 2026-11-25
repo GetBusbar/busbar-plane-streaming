@@ -194,7 +194,7 @@ impl UsageShape {
         if native.total_count.is_some() && (input_changed || output_changed) {
             native.total_count = Some(report_total(usage).ok_or(Unrepresentable)?);
         }
-        if native.classes() != *usage {
+        if native.classes() != Some(*usage) {
             return Err(Unrepresentable);
         }
         Ok(native)

@@ -38,7 +38,7 @@ pub const CLASS_TOOL_USE_PROMPT_TOKENS: &str = "tool_use_prompt_tokens";
 
 /// The class key the part of a provider's stated token total its itemized counts do not reach is
 /// counted under (busbar-plane-llm's name for the same gap): never attributed to input or output,
-/// outside the `tokens` sum, price-optional (A33A-S).
+/// outside the `tokens` sum, price-required as in busbar-plane-llm (A33A-S J3).
 pub const CLASS_UNITEMIZED_TOKENS: &str = "unitemized_tokens";
 
 /// The class key a tool call is counted under.
