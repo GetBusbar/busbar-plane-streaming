@@ -423,31 +423,73 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
         }
     }
     // Owner rule LEDGER-PLANE-DECIDES (A33A-R, as A33A-S does for Gemini Live): every count is the
-    // one OpenAI reported, used verbatim, never the larger of two related counts and never a count
-    // OpenAI did not state. Cached input is a slice of input: its breakdown names the modality of
-    // an input row only where `input_token_details` states no count for it, and never raises one.
-    // Every cached row is still read, so an unreadable one marks the report unread.
+    // one OpenAI reported, used verbatim, never the larger of two related counts, never clamped,
+    // and never a count OpenAI did not state. A direction is stated by its scalar
+    // (`input_tokens` / `output_tokens`) or by a breakdown row; an unstated one, or rows above the
+    // count they itemize, is unreadable (owner rule UNREADABLE USAGE), never read as 0.
+    let over = Unreadable::Said("usage breakdown rows exceed the count they itemize");
+    /// Whether `rows` sum above the stated `count` (an overflowing sum is above any count).
+    fn exceeds(rows: &[u64], count: Option<u64>) -> bool {
+        count.is_some_and(|n| {
+            rows.iter()
+                .try_fold(0u64, |sum, row| sum.checked_add(*row))
+                .is_none_or(|sum| sum > n)
+        })
+    }
+    // Cached input is a slice of input: a cached row names the modality of input tokens only where
+    // `input_token_details` states no row for it, and it never exceeds a stated input row.
     let cached_details = ind.and_then(|details| details.get("cached_tokens_details"));
-    let input_class = |name| -> Result<u64, Unreadable<'l, 'a>> {
+    let mut input_stated = false;
+    let mut rows_in = [0u64; 3];
+    let mut cached_rows = [0u64; 3];
+    for (i, name) in ["audio_tokens", "image_tokens", "text_tokens"]
+        .into_iter()
+        .enumerate()
+    {
+        let row = reported_count(ind, name)?;
         let cached = reported_count(cached_details, name)?;
-        Ok(reported_count(ind, name)?.or(cached).unwrap_or_default())
-    };
-    let audio_in = input_class("audio_tokens")?;
-    let image_in = input_class("image_tokens")?;
-    let text_stated_in = input_class("text_tokens")?;
-    let audio_out = billed_count(outd, "audio_tokens")?;
-    let text_stated_out = billed_count(outd, "text_tokens")?;
+        if row.is_some_and(|row| cached.is_some_and(|cached| cached > row)) {
+            return Err(over);
+        }
+        input_stated |= row.is_some();
+        rows_in[i] = row.or(cached).unwrap_or_default();
+        cached_rows[i] = cached.unwrap_or_default();
+    }
+    let [audio_in, image_in, text_row_in] = rows_in;
+    let audio_row_out = reported_count(outd, "audio_tokens")?;
+    let text_row_out = reported_count(outd, "text_tokens")?;
+    let rows_out = [
+        audio_row_out.unwrap_or_default(),
+        text_row_out.unwrap_or_default(),
+    ];
+    let [audio_out, text_row_out_n] = rows_out;
+    let reported_input = reported_count(Some(u), "input_tokens")?;
+    let reported_output = reported_count(Some(u), "output_tokens")?;
+    let output_stated = audio_row_out.is_some() || text_row_out.is_some();
+    if !(input_stated || reported_input.is_some()) || !(output_stated || reported_output.is_some())
+    {
+        return Err(Unreadable::Said("usage states no input or no output count"));
+    }
+    if exceeds(&rows_in, reported_input) || exceeds(&rows_out, reported_output) {
+        return Err(over);
+    }
     // The reported scalar is the direction's count, as 1.5.5's OpenAI readers billed
-    // `input_tokens` / `output_tokens`: text is what it leaves after the stated modalities. With
-    // no scalar, the breakdown's text row is the text count.
-    let text_in = reported_count(Some(u), "input_tokens")?.map_or(text_stated_in, |input| {
-        input.saturating_sub(audio_in).saturating_sub(image_in)
-    });
-    let text_out = reported_count(Some(u), "output_tokens")?
-        .map_or(text_stated_out, |output| output.saturating_sub(audio_out));
-    let itemized = [audio_in, image_in, text_in, audio_out, text_out]
+    // `input_tokens` / `output_tokens`: text is what it leaves after the stated audio and image
+    // rows. With no scalar, the breakdown's text row is the text count.
+    let text_in = reported_input.map_or(text_row_in, |input| input - audio_in - image_in);
+    let text_out = reported_output.map_or(text_row_out_n, |output| output - audio_out);
+    let input = [audio_in, image_in, text_in]
         .into_iter()
         .fold(0, u64::saturating_add);
+    let cached = reported_count(ind, "cached_tokens")?;
+    if exceeds(&[cached.unwrap_or_default()], Some(input)) || exceeds(&cached_rows, cached) {
+        return Err(over);
+    }
+    let itemized = [audio_in, image_in, text_in, audio_out, text_out];
+    let total = reported_count(Some(u), "total_tokens")?;
+    if exceeds(&itemized, total) {
+        return Err(over);
+    }
     Ok(IrDuplexUsage {
         audio_in,
         audio_out,
@@ -455,11 +497,12 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
         text_out,
         image_in,
         video_in: 0,
-        cached: billed_count(ind, "cached_tokens")?,
+        cached: cached.unwrap_or_default(),
         // A stated total above the itemized counts: counted as its own class, never attributed to
         // input or output.
-        unitemized: reported_count(Some(u), "total_tokens")?
-            .map_or(0, |total| total.saturating_sub(itemized)),
+        unitemized: total.map_or(0, |total| {
+            total - itemized.into_iter().fold(0, u64::saturating_add)
+        }),
         ..IrDuplexUsage::default()
     })
 }
