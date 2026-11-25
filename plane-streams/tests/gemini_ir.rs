@@ -325,7 +325,13 @@ fn staged_gemini_usage_accepts_only_counts_that_fit_the_wire_type() {
         json!({"prompt_tokens_details":[{"modality":"AUDIO", "token_count":2147483648u64}]}),
     ] {
         let frame = serde_json::to_vec(&json!({"usageMetadata":metadata})).unwrap();
-        assert!(gemini_live::read::down(&frame, &arena).is_none());
+        // A count that does not fit the wire type is unreadable: down() reads it as the direct
+        // door's meter reads the same bytes (Metered::Unread): one UsageUnread mark, nothing
+        // stated, never a clamp (designer 1A 22:34 / 2A-move 22:34, p1).
+        assert!(matches!(
+            gemini_live::read::down(&frame, &arena).map(|read| read.event.kind),
+            Some(Down::Batch([Down::UsageUnread]))
+        ));
     }
     let frame = br#"{"usageMetadata":{"responseTokenCount":2147483647.0}}"#;
     let read = gemini_live::read::down(frame, &arena).unwrap();
@@ -507,7 +513,13 @@ fn gemini_refuses_underdetermined_or_missing_usage_without_partial_output() {
         br#"{"usageMetadata":null,"usage_metadata":{}}"#.as_slice(),
         br#"{"usageMetadata":{"promptTokenCount":null,"prompt_token_count":7}}"#,
     ] {
-        assert!(gemini_live::read::down(source, &arena).is_none());
+        // An underdetermined report (a null and a value for one field) is unreadable: down() reads
+        // it as the direct door's meter reads the same bytes (Metered::Unread): one UsageUnread
+        // mark, nothing stated, no partial usage (designer 1A 22:34 / 2A-move 22:34, p1).
+        assert!(matches!(
+            gemini_live::read::down(source, &arena).map(|read| read.event.kind),
+            Some(Down::Batch([Down::UsageUnread]))
+        ));
     }
     let mut empty =
         gemini_live::read::down(br#"{"usage_metadata":{"vendor":true}}"#, &arena).unwrap();
