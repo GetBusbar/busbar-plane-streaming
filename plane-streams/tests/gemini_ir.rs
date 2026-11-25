@@ -361,6 +361,7 @@ fn gemini_proto_names_project_the_last_spelling_and_keep_wire_order() {
         // A33A-S: the tool-use VIDEO row is the tool-use class's, never input video.
         (4, 3, 0, 4, 2, 1)
     );
+    assert_eq!(u.tool_use_prompt, 3);
     assert!(matches!(item.parts, [event::Part::Media(blob)] if blob.mime_type == "image/jpeg"));
     roundtrip_bytes(source, false);
 
@@ -450,6 +451,7 @@ fn gemini_total_alone_is_never_input() {
         panic!("expected usage")
     };
     assert_eq!((u.text_in, u.text_out), (0, 2));
+    assert_eq!(u.unitemized, 5, "the residual is its own class");
     let mut edited = *u;
     edited.text_in = 8;
     frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
@@ -477,6 +479,7 @@ fn gemini_residual_is_never_output_and_refuses_edits_around_retained_cached_medi
         ),
         (20, 80, 0, 80)
     );
+    assert_eq!(original.unitemized, 25, "the residual is its own class");
     let mut edited = *original;
     edited.text_in = 10;
     edited.text_out = 14;
@@ -693,6 +696,10 @@ fn gemini_sole_cache_scalar_states_no_prompt() {
         panic!("expected usage")
     };
     assert_eq!((original.text_in, original.cached), (0, 2));
+    assert_eq!(
+        original.tool_use_prompt, 5,
+        "the tool-use prompt tokens are their own class"
+    );
     let mut edited = *original;
     let mut output = bytes::BytesMut::new();
     for (input, cached) in [(7, 1), (8, 3), (6, 1), (0, 3)] {

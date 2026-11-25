@@ -189,8 +189,45 @@ Like every plane section, `streams:` accepts the reserved core-owned keys `hooks
 `fees`. See [Reserved names](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md#reserved-names).
 
 Its billable classes are `audio_tokens_in`, `audio_tokens_out`, `text_tokens_in`, `text_tokens_out`,
-`audio_seconds_in`, `tool_calls`, `image_tokens_in`, `video_tokens_in` and a per-session count
-(`per_session`, core's fee unit priced by `fees.per_session`).
+`audio_seconds_in`, `tool_calls`, `image_tokens_in`, `video_tokens_in`, `tool_use_prompt_tokens`,
+`unitemized_tokens` and a per-session count (`per_session`, core's fee unit priced by
+`fees.per_session`).
+
+`tool_use_prompt_tokens` and `unitemized_tokens` are the plane's two PRICE-OPTIONAL classes. They are
+always counted, and they can be limited and budgeted by count. A present rate card may leave them
+unpriced, and then they cost nothing. To charge one, write a rate for it by name in
+`streams.rate_card`. Neither class counts toward the `tokens` sum. Every other class is
+price-required.
+
+- `tool_use_prompt_tokens` holds Gemini Live's `usageMetadata.toolUsePromptTokenCount`: the
+  server-side tool-use prompt tokens Google reports beside the prompt. busbar-plane-llm ledgers the
+  same count under the same name. These tokens are never added to `text_tokens_in` or any other
+  input class.
+- `unitemized_tokens` holds the part of Gemini Live's stated `totalTokenCount` that the itemized
+  counts (prompt, response with thinking, tool-use prompt) do not reach. The plane never assigns
+  this part to input or output.
+
+The plane uses every Gemini Live count exactly as Google reported it. It never takes the larger
+of two related counts, and it never invents a count Google did not state. A cached count
+(`cachedContentTokenCount`) only describes part of the prompt. It is never used in place of a
+missing prompt count.
+
+### Upgrading to 1.6: Gemini Live counts
+
+1.5.5 had no Gemini Live plane, so there is no earlier bill to match. Before the A33A-S fix, 1.6
+pre-releases counted some Gemini Live tokens in different classes:
+
+- Tool-use prompt tokens were added to `text_tokens_in` (or to the modality the tool-use breakdown
+  named). They now go to `tool_use_prompt_tokens`, which costs nothing until you price it.
+  UNPROVEN: whether Google bills these tokens, and at which rate. Its reference describes them only
+  as tokens "present in tool-use prompt(s)". A Cloud Billing export line for a Live session that
+  used tools, compared with that session's `usageMetadata`, would settle it. If your invoice bills
+  them, price the class at your text input rate.
+- A stated total above the itemized counts was added to input, or to output when Google reported
+  only the prompt. It now goes to `unitemized_tokens`, which costs nothing until you price it.
+- Where a count and its breakdown disagreed, the larger one was billed. Now the reported scalar is
+  billed. Where a prompt modality row and the cached row for the same modality disagreed, the
+  larger was billed. Now the prompt row is used.
 
 ### SDP media and host support
 

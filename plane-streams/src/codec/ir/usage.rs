@@ -23,6 +23,12 @@ pub struct IrDuplexUsage {
     pub video_in: u64,
     /// Cached input attribution; already included in input classes and not billed separately.
     pub cached: u64,
+    /// Server-side tool-use prompt tokens (Gemini's `toolUsePromptTokenCount`): a count of its own
+    /// beside the prompt, never input; the price-optional class `tool_use_prompt_tokens` (A33A-S).
+    pub tool_use_prompt: u64,
+    /// The part of a provider's stated total its itemized counts do not reach: counted, never
+    /// attributed to input or output; the price-optional class `unitemized_tokens` (A33A-S).
+    pub unitemized: u64,
 }
 
 impl IrDuplexUsage {
@@ -39,6 +45,8 @@ impl IrDuplexUsage {
             image_in: self.image_in.max(later.image_in),
             video_in: self.video_in.max(later.video_in),
             cached: self.cached.max(later.cached),
+            tool_use_prompt: self.tool_use_prompt.max(later.tool_use_prompt),
+            unitemized: self.unitemized.max(later.unitemized),
         }
     }
 }

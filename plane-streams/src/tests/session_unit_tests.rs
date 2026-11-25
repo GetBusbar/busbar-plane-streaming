@@ -869,7 +869,7 @@ fn a_stop_settles_the_open_turns_tool_calls_too() {
         s.from_caller(&json(serde_json::json!({"event":"stop"})))
             .end
     );
-    assert_eq!(s.units().totals, [0, 0, 0, 0, 1, 1, 0, 0]);
+    assert_eq!(s.units().totals, [0, 0, 0, 0, 1, 1, 0, 0, 0, 0]);
 }
 
 #[test]
@@ -965,6 +965,8 @@ fn the_class_indices_name_the_classes_a_turn_counts() {
         image_in: 1,
         video_in: 1,
         cached: 1,
+        tool_use_prompt: 1,
+        unitemized: 1,
     };
     for (class, _) in class_counts(Some(&usage), counters) {
         assert!(CLASSES.contains(&class), "{class:?} is reported");

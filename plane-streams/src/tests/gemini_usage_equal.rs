@@ -154,7 +154,10 @@ fn a_refused_frame_naming_usage_is_stated_when_the_meter_reads_it_and_marked_onc
     });
     let whole = format!(r#"{{"usageMetadata":{REPORT}}}"#).into_bytes();
     let read_whole = after(&[whole.as_slice()]).units();
-    assert_ne!(read_whole.totals, [0; 8], "the report read whole is stated");
+    assert_ne!(
+        read_whole.totals, [0; 10],
+        "the report read whole is stated"
+    );
 
     let projected = after(&[oversized(REPORT).as_slice()]).units();
     assert_eq!(
@@ -170,13 +173,16 @@ fn a_refused_frame_naming_usage_is_stated_when_the_meter_reads_it_and_marked_onc
         "the direct door marks it"
     );
     let marked = after(&[unreadable.as_slice(), unreadable.as_slice()]).units();
-    assert_eq!(marked.totals, [0; 8], "an unreadable report states nothing");
+    assert_eq!(
+        marked.totals, [0; 10],
+        "an unreadable report states nothing"
+    );
     assert_eq!(marked.unread, mark, "and marks the unit once");
 
     let alone = br#"{"usageMetadata":{"responseTokenCount":7}}"#;
     let read_alone = after(&[alone.as_slice()]).units();
     assert_ne!(
-        read_alone.totals, [0; 8],
+        read_alone.totals, [0; 10],
         "that report read whole is stated"
     );
     let shape = br#"{"goAway":{},"usageMetadata":{"responseTokenCount":7}}"#;
@@ -193,6 +199,6 @@ fn a_refused_frame_naming_usage_is_stated_when_the_meter_reads_it_and_marked_onc
         "the direct door marks a frame refused for its shape whose report it cannot read"
     );
     let marked = after(&[shape_unreadable.as_slice(), shape_unreadable.as_slice()]).units();
-    assert_eq!(marked.totals, [0; 8], "its report states nothing");
+    assert_eq!(marked.totals, [0; 10], "its report states nothing");
     assert_eq!(marked.unread, mark, "and marks the unit once");
 }

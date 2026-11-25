@@ -31,6 +31,16 @@ pub const CLASS_IMAGE_TOKENS_IN: &str = "image_tokens_in";
 /// modality entries).
 pub const CLASS_VIDEO_TOKENS_IN: &str = "video_tokens_in";
 
+/// The class key the server-side tool-use prompt tokens of a turn are counted under (Gemini Live's
+/// `toolUsePromptTokenCount`, the name busbar-plane-llm ledgers the same count under): never input,
+/// outside the `tokens` sum, price-optional (A33A-S).
+pub const CLASS_TOOL_USE_PROMPT_TOKENS: &str = "tool_use_prompt_tokens";
+
+/// The class key the part of a provider's stated token total its itemized counts do not reach is
+/// counted under (busbar-plane-llm's name for the same gap): never attributed to input or output,
+/// outside the `tokens` sum, price-optional (A33A-S).
+pub const CLASS_UNITEMIZED_TOKENS: &str = "unitemized_tokens";
+
 /// The class key a tool call is counted under.
 pub const CLASS_TOOL_CALLS: &str = "tool_calls";
 

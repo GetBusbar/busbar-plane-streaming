@@ -24,7 +24,7 @@ use crate::splice::LockedKeys;
 
 /// The billable classes a session reports, in the tail's order (their index is the class a unit
 /// count names).
-pub const CLASSES: [&str; 8] = [
+pub const CLASSES: [&str; 10] = [
     meta::CLASS_AUDIO_TOKENS_IN,
     meta::CLASS_AUDIO_TOKENS_OUT,
     meta::CLASS_TEXT_TOKENS_IN,
@@ -33,6 +33,8 @@ pub const CLASSES: [&str; 8] = [
     meta::CLASS_TOOL_CALLS,
     meta::CLASS_IMAGE_TOKENS_IN,
     meta::CLASS_VIDEO_TOKENS_IN,
+    meta::CLASS_TOOL_USE_PROMPT_TOKENS,
+    meta::CLASS_UNITEMIZED_TOKENS,
 ];
 
 /// The index of the output text tokens in [`CLASSES`].
