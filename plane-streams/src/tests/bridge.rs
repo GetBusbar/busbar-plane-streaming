@@ -508,3 +508,37 @@ fn an_unreadable_member_report_states_nothing_ends_its_turn_and_marks_the_unit_o
     );
     assert_eq!(u.units().unread, mark, "the mark stays as it was");
 }
+
+/// Owner rule UNREADABLE USAGE, the bridge door: a member frame the reader refuses marks the unit
+/// unread only when a usage report was lost with it (the frame names `usageMetadata`). A refused
+/// frame that carried no report (a `goAway` without its `timeLeft`, bytes that are no JSON object)
+/// loses no usage, states nothing and marks nothing.
+#[test]
+fn a_refused_member_frame_marks_the_unit_only_when_it_carried_a_usage_report() {
+    let mut u = bridge();
+    ready(&mut u);
+    send(&mut u, false, json!({"goAway":{}}));
+    assert_eq!(
+        u.units().unread,
+        None,
+        "a refused frame with no usage report loses none"
+    );
+    let mut p = Plan::default();
+    u.far_end_piece_into(b"not a json object", &mut p);
+    assert_eq!(u.units().unread, None, "nor do bytes that are no object");
+    assert_eq!(u.units().totals, [0; 8], "nothing is stated");
+    send(
+        &mut u,
+        false,
+        json!({"goAway":{},"usageMetadata":{"responseTokenCount":7}}),
+    );
+    assert_eq!(
+        u.units().unread,
+        Some(crate::session_unit::UsageUnread {
+            reason: crate::codec::ir::codec::UNREAD_DECODE,
+            dialect: crate::provider::GEMINI_LIVE,
+        }),
+        "a refused frame that carried a usage report marks the unit"
+    );
+    assert_eq!(u.units().totals, [0; 8], "and states nothing for it");
+}
