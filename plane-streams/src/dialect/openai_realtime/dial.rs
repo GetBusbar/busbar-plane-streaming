@@ -203,9 +203,12 @@ pub(super) fn item(item: &Item<'_>, buf: &mut Vec<u8>, to: &mut dyn Carry) {
     ));
 }
 
-/// A `response.done`: its usage (the meter's own reading of it, the floor where it cannot be
-/// read) and whether the response was cancelled. `None` for any other frame.
-pub(super) fn response_done(frame: &[u8]) -> Option<(IrDuplexUsage, bool)> {
+/// A `response.done`: its usage as the meter reads it (`None` where it cannot be read: owner rule
+/// UNREADABLE USAGE, nothing is stated for it, never zeros), the unread reason then, and whether the
+/// response was cancelled. `None` for any other frame.
+pub(super) fn response_done(
+    frame: &[u8],
+) -> Option<(Option<IrDuplexUsage>, Option<&'static str>, bool)> {
     let arena = bumpalo::Bump::new();
     let head = Head::read_naming_in(frame, OpenAiRealtimeCodec::METERED_MEMBERS, &arena)?;
     if head.ty != Some("response.done") {
@@ -218,11 +221,15 @@ pub(super) fn response_done(frame: &[u8]) -> Option<(IrDuplexUsage, bool)> {
     });
     let mut metered = Vec::new();
     OpenAiRealtimeCodec.meter_head(Some(&head), frame, &mut metered);
-    let usage = metered.into_iter().find_map(|m| match m {
-        Metered::Usage(u) => Some(u),
+    let usage = metered.iter().find_map(|m| match m {
+        Metered::Usage(u) => Some(*u),
         _ => None,
     });
-    Some((usage.unwrap_or_default(), cancelled))
+    let unread = metered.iter().find_map(|m| match m {
+        Metered::Unread(reason) => Some(*reason),
+        _ => None,
+    });
+    Some((usage, unread, cancelled))
 }
 
 /// Whether `frame` is a `session.updated` the event reader could not take whole (a session it

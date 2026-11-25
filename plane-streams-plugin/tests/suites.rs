@@ -138,6 +138,7 @@ macro_rules! approve_sdp {
             )
             .unwrap();
         let mut accepts = 0;
+        let mut members = 0;
         $port
             .piece(
                 &mut $session,
@@ -154,11 +155,16 @@ macro_rules! approve_sdp {
                         assert_eq!(description, "v=0\r\n");
                         accepts += 1;
                     }
-                    _ => panic!("expected the browser rendezvous"),
+                    // MEDIA-ANSWER-FIRST (row 25): the walk's member, right after the accept.
+                    busbar_plugin_test::PlaneOut::Want(wire::W_MEMBER, _) if accepts == 1 => {
+                        members += 1;
+                    }
+                    _ => panic!("expected the browser rendezvous and its walk member"),
                 },
             )
             .unwrap();
         assert_eq!(accepts, 1);
+        assert_eq!(members, 1, "one W_MEMBER beside the accept");
     }};
 }
 
@@ -3845,7 +3851,11 @@ fn a_linked_image_logs_its_own_bridge_diagnostics_to_core() {
     }
 }
 
-/// Core replaces each (class, source) separately on every piece and on the final answer.
+/// Core replaces each (class, source) separately on every piece and on the final answer. Owner rule
+/// UNREADABLE USAGE: a report that cannot be read states nothing (no floor source is ever stated),
+/// the turn it rides on still ends, and the session states one USAGE_UNREAD record (INTERFACE-MOVE
+/// row 11, reason UR_UNREADABLE), exactly once, however many unreadable reports it sees; every USAGE
+/// it states is SRC_REPORTED (row 20).
 #[test]
 fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
     use busbar_plugin_abi::plane as p;
@@ -3857,50 +3867,45 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
     const TEN: &[u8] =
         br#"{"usageMetadata":{"responseTokenCount":10},"serverContent":{"turnComplete":true}}"#;
     const FIVE: &[u8] = br#"{"usageMetadata":{"responseTokenCount":5}}"#;
-    const FLOOR: &[u8] = br#"{"usageMetadata":false}"#;
-    const FINAL_FLOOR: &[u8] = br#"{"usageMetadata":false,"serverContent":{"turnComplete":true}}"#;
-    const BARE_FLOOR_TOKENS: u64 = FLOOR.len() as u64 / 4;
-    const FINAL_FLOOR_TOKENS: u64 = FINAL_FLOOR.len() as u64 / 4;
-    type Step = (&'static [u8], u64, u64);
-    // Each row gives every piece's expected reported/floor subtotals and the final end answer.
-    let cases: &[(&[Step], (u64, u64))] = &[
+    const UNREAD: &[u8] = br#"{"usageMetadata":false}"#;
+    const FINAL_UNREAD: &[u8] = br#"{"usageMetadata":false,"serverContent":{"turnComplete":true}}"#;
+    // (frame, the reported output text tokens stated after it, the session is marked unread).
+    type Step = (&'static [u8], u64, bool);
+    // Each row gives every piece's expected reported subtotal and mark, and the final end answer.
+    let cases: &[(&[Step], (u64, bool))] = &[
         (
             &[
-                (TEN, 10, 0),
-                (FLOOR, 10, 0),
-                (FIVE, 10, 0),
-                (COMPLETE, 15, 0),
+                (TEN, 10, false),
+                (UNREAD, 10, true),
+                (FIVE, 15, true),
+                (COMPLETE, 15, true),
             ],
-            (15, 0),
+            (15, true),
         ),
         (
             &[
-                (TEN, 10, 0),
-                (FIVE, 10, 0),
-                (FINAL_FLOOR, 10, FINAL_FLOOR_TOKENS),
-                (FIVE, 10, FINAL_FLOOR_TOKENS),
-                (COMPLETE, 15, FINAL_FLOOR_TOKENS),
-                (FLOOR, 15, FINAL_FLOOR_TOKENS),
-                (COMPLETE, 15, FINAL_FLOOR_TOKENS + BARE_FLOOR_TOKENS),
+                (TEN, 10, false),
+                (FIVE, 15, false),
+                (FINAL_UNREAD, 15, true),
+                (FIVE, 20, true),
+                (COMPLETE, 20, true),
+                (UNREAD, 20, true),
+                (COMPLETE, 20, true),
             ],
-            (15, FINAL_FLOOR_TOKENS + BARE_FLOOR_TOKENS),
+            (20, true),
         ),
         (
             &[
-                (FINAL_FLOOR, 0, FINAL_FLOOR_TOKENS),
-                (FIVE, 0, FINAL_FLOOR_TOKENS),
-                (COMPLETE, 5, FINAL_FLOOR_TOKENS),
+                (FINAL_UNREAD, 0, true),
+                (FIVE, 5, true),
+                (COMPLETE, 5, true),
             ],
-            (5, FINAL_FLOOR_TOKENS),
+            (5, true),
         ),
-        (&[(TEN, 10, 0), (FLOOR, 10, 0)], (10, BARE_FLOOR_TOKENS)),
+        (&[(TEN, 10, false), (UNREAD, 10, true)], (10, true)),
         (
-            &[
-                (COMPLETE, 0, 0),
-                (FLOOR, 0, BARE_FLOOR_TOKENS),
-                (b"{}", 0, BARE_FLOOR_TOKENS),
-            ],
-            (0, BARE_FLOOR_TOKENS),
+            &[(COMPLETE, 0, false), (UNREAD, 0, true), (b"{}", 0, true)],
+            (0, true),
         ),
     ];
     let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
@@ -3928,29 +3933,36 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
             .upstream(&mut session, &target, &mut |_| {})
             .expect("attempt");
         let mut totals = BTreeMap::new();
-        let observe = |totals: &mut BTreeMap<(String, u32), u64>, out: PlaneOut<'_>| {
-            if let PlaneOut::Usage {
+        // The USAGE_UNREAD records the session stated, over its whole life.
+        let mut marks = 0usize;
+        let observe = |totals: &mut BTreeMap<(String, u32), u64>,
+                       marks: &mut usize,
+                       out: PlaneOut<'_>| match out {
+            PlaneOut::Usage {
                 class,
                 amount,
                 source,
                 scale,
-            } = out
-            {
+            } => {
                 assert_eq!(scale, 0);
                 assert_ne!(amount, 0);
+                assert_eq!(source, p::SRC_REPORTED, "usage is reported or marked unread, never floored");
                 totals.insert((class.to_owned(), source), amount);
             }
+            PlaneOut::UsageUnread { reason } => {
+                assert_eq!(reason, p::UR_UNREADABLE);
+                *marks += 1;
+            }
+            _ => {}
         };
-        let expected = |reported, floor| {
+        let expected = |reported| {
             let mut totals = BTreeMap::from([
                 (("session".to_owned(), p::SRC_REPORTED), 1),
                 (("per_session".to_owned(), p::SRC_REPORTED), 1),
                 (("tool_calls".to_owned(), p::SRC_REPORTED), 1),
             ]);
-            for (source, amount) in [(p::SRC_REPORTED, reported), (p::SRC_FLOOR, floor)] {
-                if amount != 0 {
-                    totals.insert(("text_tokens_out".to_owned(), source), amount);
-                }
+            if reported != 0 {
+                totals.insert(("text_tokens_out".to_owned(), p::SRC_REPORTED), reported);
             }
             totals
         };
@@ -3961,7 +3973,7 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
                 0,
                 p::P_HEAD,
                 head.as_bytes(),
-                &mut |out| observe(&mut totals, out),
+                &mut |out| observe(&mut totals, &mut marks, out),
             )
             .expect("accept");
         plane
@@ -3971,11 +3983,12 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
                 0,
                 p::P_TEXT | p::P_FIN,
                 br#"{"toolCall":{"functionCalls":[{"id":"f"}]}}"#,
-                &mut |out| observe(&mut totals, out),
+                &mut |out| observe(&mut totals, &mut marks, out),
             )
             .expect("tool");
-        assert_eq!(totals, expected(0, 0));
-        for &(frame, reported, floor) in steps {
+        assert_eq!(totals, expected(0));
+        assert_eq!(marks, 0);
+        for &(frame, reported, marked) in steps {
             plane
                 .piece(
                     &mut session,
@@ -3983,14 +3996,19 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
                     0,
                     p::P_TEXT | p::P_FIN,
                     frame,
-                    &mut |out| observe(&mut totals, out),
+                    &mut |out| observe(&mut totals, &mut marks, out),
                 )
                 .expect("upstream frame");
-            assert_eq!(totals, expected(reported, floor), "frame {frame:?}");
+            assert_eq!(totals, expected(reported), "frame {frame:?}");
+            assert_eq!(
+                marks,
+                usize::from(marked),
+                "frame {frame:?}: one mark, once"
+            );
         }
         // Core can receive both a transport close and the final answer. The final answer
         // must also stand alone when a pending report first settles there.
-        if final_totals == (0, BARE_FLOOR_TOKENS) {
+        if final_totals == (0, true) {
             for _ in 0..2 {
                 plane
                     .piece(
@@ -3999,17 +4017,23 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
                         0,
                         p::P_END,
                         &[],
-                        &mut |out| observe(&mut totals, out),
+                        &mut |out| observe(&mut totals, &mut marks, out),
                     )
                     .expect("close");
-                assert_eq!(totals, expected(final_totals.0, final_totals.1));
+                assert_eq!(totals, expected(final_totals.0));
+                assert_eq!(marks, usize::from(final_totals.1), "one mark, once");
             }
         }
         totals.clear();
         plane
-            .end(session, &mut |out| observe(&mut totals, out))
+            .end(session, &mut |out| observe(&mut totals, &mut marks, out))
             .expect("end");
-        assert_eq!(totals, expected(final_totals.0, final_totals.1));
+        assert_eq!(totals, expected(final_totals.0));
+        assert_eq!(
+            marks,
+            usize::from(final_totals.1),
+            "the final answer restates no mark"
+        );
     }
 }
 

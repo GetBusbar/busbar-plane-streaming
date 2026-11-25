@@ -23,7 +23,27 @@ const SUBJECT: &[u8] = &[
 
 fn request(door: Door, record: &[u8]) -> PlaneIn<'_> {
     PlaneIn {
-        route: door.route(),
+        r    let mut walked = None;
+    let mut accepts = 0;
+    let mut location = None;
+    // MEDIA-ANSWER-FIRST (INTERFACE-MOVE row 25): the accept answer states its walk, W_MEMBER = the
+    // redeemed ticket's member, right after the one RV_ACCEPT, and nothing else.
+    let mut accept_walk = Vec::new();
+    let mut call = port
+        .request(&ticket_req, b"v=0\r\n", &mut |out| match out {
+            PlaneOut::Rendezvous {
+                flags: p::RV_ACCEPT,
+                ..
+            } => accepts += 1,
+            PlaneOut::Want(p::W_MEMBER, value) if accepts == 1 => {
+                accept_walk.push(format!("{value:?}"))
+            }
+            _ => panic!("the redeemed ticket already binds the member"),
+        })
+        .expect("record round-trip");
+    assert_eq!(accepts, 1);
+    assert_eq!(accept_walk, [r#"Text("voice")"#]);
+e: door.route(),
         flags: 0,
         // Every caller is a credential holder; a ticket core issued is known by its record alone
         // (the retired AUTH_TICKET class is never stated, so the plane cannot lean on it).
@@ -336,16 +356,23 @@ fn assert_upstream_mint(requested_ttl: u64, host_expiry: u64, public_expiry: u64
     let mut walked = None;
     let mut accepts = 0;
     let mut location = None;
+    // MEDIA-ANSWER-FIRST (INTERFACE-MOVE row 25): the accept answer states its walk, W_MEMBER = the
+    // redeemed ticket's member, right after the one RV_ACCEPT, and nothing else.
+    let mut accept_walk = Vec::new();
     let mut call = port
         .request(&ticket_req, b"v=0\r\n", &mut |out| match out {
             PlaneOut::Rendezvous {
                 flags: p::RV_ACCEPT,
                 ..
             } => accepts += 1,
+            PlaneOut::Want(p::W_MEMBER, value) if accepts == 1 => {
+                accept_walk.push(format!("{value:?}"))
+            }
             _ => panic!("the redeemed ticket already binds the member"),
         })
         .expect("record round-trip");
     assert_eq!(accepts, 1);
+    assert_eq!(accept_walk, [r#"Text("voice")"#]);
     port.piece(
         &mut call,
         p::FROM_CORE,

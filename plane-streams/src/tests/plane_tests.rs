@@ -7,6 +7,7 @@
 //! (`plane-streams-plugin/tests/suites.rs`).
 
 use super::*;
+use crate::session_unit::TEXT_TOKENS_OUT;
 use busbar_plugin_abi::records::{Reply, U32Rec};
 
 /// The records of one answer, built the way core builds them.
@@ -123,6 +124,53 @@ fn a_failed_rendezvous_write_releases_the_call_reservation() {
     );
     assert_eq!(result.expect_err("output is full").code(), failed::F_LIMIT);
     assert!(lock(&calls).is_empty());
+}
+
+/// MEDIA-ANSWER-FIRST (INTERFACE-MOVE row 25): the accept answer is the RV_ACCEPT rendezvous followed,
+/// in the same answer, by exactly one want, W_MEMBER = the call's entry, and nothing else; the deferred
+/// FORWARD restates that same walk (W_MEMBER = the entry, no other want).
+#[test]
+fn the_accept_answer_states_its_walk_member_right_after_the_rendezvous() {
+    use busbar_plugin_abi::records::FactTextRec;
+
+    let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
+    let mut accepted = Reply::new();
+    let session = Streaming::accept_call(
+        &calls,
+        "rtc_walk".into(),
+        "alice",
+        0,
+        ("voice-eu".to_owned(), StreamsCfg::default().session, None),
+        b"v=0",
+        &mut accepted,
+    )
+    .expect("the call is accepted");
+    let recs: Vec<_> = Records::new(accepted.as_bytes())
+        .collect::<Result<_, _>>()
+        .expect("the answer's records read");
+    assert_eq!(recs.len(), 2, "the accept and its one want, nothing else");
+    assert_eq!(recs[0].tag, t::RENDEZVOUS);
+    let (rv, offer) = recs[0].pod_tail::<p::RendezvousRec>().unwrap();
+    assert_eq!(rv.flags, p::RV_ACCEPT);
+    assert_eq!(rv.exchange, CLIENT_EXCHANGE);
+    assert_eq!(offer, b"v=0");
+    assert_eq!(recs[1].tag, gt::FACT_TEXT);
+    let (want, member) = recs[1].pod_tail::<FactTextRec>().unwrap();
+    assert_eq!(want.key, p::W_MEMBER);
+    assert_eq!(member, b"voice-eu");
+
+    let State::Call(call) = &session.state else {
+        panic!("an accepted SDP call is a Call session");
+    };
+    let mut forward = Reply::new();
+    forward_call(&mut forward, call.member()).unwrap();
+    let restated: Vec<_> = Records::new(forward.as_bytes())
+        .collect::<Result<_, _>>()
+        .expect("the forward's records read");
+    assert_eq!(restated.len(), 2, "the FORWARD and the same one want");
+    assert_eq!(restated[0].tag, t::FORWARD);
+    assert_eq!(restated[1].tag, recs[1].tag);
+    assert_eq!(restated[1].body, recs[1].body, "the same walk: W_MEMBER = the entry");
 }
 
 #[test]
@@ -683,7 +731,7 @@ fn a_bridged_live_caller_pays_the_session_fee_only_once_its_setup_is_sent() {
     assert_eq!(usage_stated(&out), vec![(PER_SESSION.to_owned(), 1)]);
 }
 
-/// Cumulative units are reported by class name, the floor only on the output text class.
+/// Cumulative units are reported by class name, every class a declared one.
 #[test]
 fn the_billable_classes_are_the_declared_ones() {
     for class in CLASSES {

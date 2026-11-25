@@ -472,3 +472,39 @@ fn a_cut_or_the_ceiling_is_rendered_to_the_openai_caller_once() {
         .is_empty());
     }
 }
+
+/// Owner rule UNREADABLE USAGE, the bridge door: a member report that cannot be read states nothing
+/// (no byte floor), the turn it rides on still ends for the caller, and the unit is marked unread with
+/// its reason and the far dialect, once; the next readable report settles that ended turn and is billed
+/// exactly.
+#[test]
+fn an_unreadable_member_report_states_nothing_ends_its_turn_and_marks_the_unit_once() {
+    let mut u = bridge();
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        false,
+        json!({"usageMetadata":false,"serverContent":{"turnComplete":true}}),
+    );
+    assert!(!p.end);
+    let mark = Some(crate::session_unit::UsageUnread {
+        reason: crate::codec::ir::codec::UNREAD_DECODE,
+        dialect: crate::provider::GEMINI_LIVE,
+    });
+    assert_eq!(u.units().totals, [0; 8], "nothing is stated");
+    assert_eq!(u.units().unread, mark);
+    send(&mut u, false, json!({"usageMetadata":"n/a"}));
+    assert_eq!(u.units().totals, [0; 8], "still nothing is stated");
+    assert_eq!(u.units().unread, mark, "one mark");
+    send(
+        &mut u,
+        false,
+        json!({"usageMetadata":{"responseTokenCount":7},"serverContent":{"turnComplete":true}}),
+    );
+    assert_eq!(
+        u.units().totals[3],
+        7,
+        "a readable report is billed exactly"
+    );
+    assert_eq!(u.units().unread, mark, "the mark stays as it was");
+}

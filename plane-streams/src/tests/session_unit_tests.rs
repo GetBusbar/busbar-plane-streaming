@@ -946,7 +946,7 @@ fn a_frame_is_read_by_its_bytes_whatever_message_carried_it() {
     assert_ne!(units[0], CumulativeUnits::default(), "the usage is read");
 }
 
-/// The floor class index names the output text class in the class list, and every class a
+/// The output text class index names the output text class in the class list, and every class a
 /// closed turn counts is a class the session reports (none is dropped on the way).
 #[test]
 fn the_class_indices_name_the_classes_a_turn_counts() {
@@ -965,21 +965,21 @@ fn the_class_indices_name_the_classes_a_turn_counts() {
         image_in: 1,
         video_in: 1,
         cached: 1,
-        floor: false,
     };
     for (class, _) in class_counts(Some(&usage), counters) {
         assert!(CLASSES.contains(&class), "{class:?} is reported");
     }
 }
 
-/// An unreadable usage report bills the floor.
+/// An unreadable usage report states nothing (owner rule UNREADABLE USAGE: never estimated) and
+/// marks the session unread with its reason and the far dialect, once: a second unreadable report
+/// leaves the one mark as it is.
 #[test]
-fn an_unreadable_usage_report_bills_the_floor() {
+fn an_unreadable_usage_report_states_nothing_and_marks_the_session_unread_once() {
     let _case = session_case!();
     let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
     let report = serde_json::json!({"type":"response.done","response":{"usage":{
         "input_tokens":"1500","output_tokens":9}}});
-    let floor = (report.to_string().len() as u64 / 4).max(1);
     let done = json(report);
     let plan = s.from_far_end(&done);
     assert!(!plan.end, "the session goes on: {plan:?}");
@@ -989,14 +989,16 @@ fn an_unreadable_usage_report_bills_the_floor() {
         "the report reaches the caller: {down}"
     );
     assert!(!s.ended());
-    assert!(s.floored(), "the turn billed the floor");
-    assert!(
-        s.units()
-            .reported()
-            .contains(&(crate::session_unit::TEXT_TOKENS_OUT, floor)),
-        "{:?}",
-        s.units()
-    );
+    assert_eq!(s.units().reported(), Vec::new(), "nothing is stated");
+    let mark = Some(crate::session_unit::UsageUnread {
+        reason: crate::codec::ir::codec::UNREAD_DECODE,
+        dialect: crate::provider::OPENAI_REALTIME,
+    });
+    assert_eq!(s.units().unread, mark, "marked unread with its reason");
+    let again = s.from_far_end(&done);
+    assert!(!again.end, "the session goes on: {again:?}");
+    assert_eq!(s.units().reported(), Vec::new(), "still nothing is stated");
+    assert_eq!(s.units().unread, mark, "one mark, once");
 }
 
 /// The call-constant `streamSid` is JSON-escaped once per call, not once per model audio frame,
@@ -1501,31 +1503,23 @@ fn an_open_gemini_turns_report_is_stated_as_it_arrives_and_settles_once() {
     assert_eq!(&s.units().totals[2..4], &[11, 7], "settled once, not twice");
 }
 
+/// The output text total has one source (SRC_REPORTED; INTERFACE-MOVE row 20 retired the floor
+/// source and its separate subtotal), and that one total fits the ledger: what crosses the limit is
+/// cut there and the session is marked overflowed.
 #[test]
-fn output_text_sources_each_fit_the_ledger() {
-    for first_is_floor in [false, true] {
-        let mut units = CumulativeUnits::default();
-        for (text_out, floor) in [
-            (MAX_WHOLE_UNITS - 2, first_is_floor),
-            (5, !first_is_floor),
-            (3, first_is_floor),
-        ] {
-            units.turn_closed(
-                Some(&IrDuplexUsage {
-                    text_out,
-                    floor,
-                    ..Default::default()
-                }),
-                TurnCounters::default(),
-            );
-        }
-        assert!(units.overflowed);
-        assert_eq!(units.totals[TEXT_TOKENS_OUT as usize], MAX_WHOLE_UNITS + 5);
-        assert_eq!(
-            units.floor_text_out,
-            if first_is_floor { MAX_WHOLE_UNITS } else { 5 }
+fn output_text_fits_the_ledger() {
+    let mut units = CumulativeUnits::default();
+    for text_out in [MAX_WHOLE_UNITS - 2, 5, 3] {
+        units.turn_closed(
+            Some(&IrDuplexUsage {
+                text_out,
+                ..Default::default()
+            }),
+            TurnCounters::default(),
         );
     }
+    assert!(units.overflowed);
+    assert_eq!(units.totals[TEXT_TOKENS_OUT as usize], MAX_WHOLE_UNITS);
 }
 
 #[test]
@@ -1546,7 +1540,6 @@ fn crossing_the_host_subtotal_limit_ends_once() {
         );
         let units = session.units();
         assert_eq!(units.totals[TEXT_TOKENS_OUT as usize], MAX_WHOLE_UNITS);
-        assert_eq!(units.floor_text_out, 0);
         assert!(!session.from_far_end(&report(1)).end);
     }
 }

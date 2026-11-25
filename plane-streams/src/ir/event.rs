@@ -490,6 +490,9 @@ pub enum Down<'f> {
     TurnComplete,
     /// Meter facts; settlement timing remains session-owned.
     Usage(IrDuplexUsage),
+    /// A usage report that is present but cannot be read: nothing is stated for it (owner rule
+    /// UNREADABLE USAGE: never estimated), and the session marks itself unread.
+    UsageUnread,
     /// Advance notice of provider shutdown, as the source duration string.
     GoAway {
         /// Remaining time in the provider's duration syntax.

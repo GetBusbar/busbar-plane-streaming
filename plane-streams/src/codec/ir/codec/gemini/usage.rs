@@ -106,7 +106,6 @@ impl UsageMetadata {
             audio_out: self.response.audio,
             text_out: output - self.response.audio,
             cached,
-            floor: false,
         }
     }
 }

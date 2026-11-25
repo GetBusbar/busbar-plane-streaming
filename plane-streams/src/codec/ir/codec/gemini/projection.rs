@@ -4,7 +4,7 @@
 //! Meter the selected fields of a valid server message that exceeds the whole-frame reader.
 
 use super::{
-    emit_boundary, emit_usage_and_tools, usage_floor, usage_from_metadata, Lite, Metered,
+    emit_boundary, emit_usage_and_tools, unread_usage, usage_from_metadata, Lite, Metered,
     Unreadable, FUNCTION_CALLS, INVALID_KIND, SERVER_FIELDS, TURN_COMPLETE,
 };
 use crate::codec::ir::codec::peek::MAX_LITE_NODES;
@@ -101,7 +101,7 @@ pub(super) fn meter(frame: &[u8], out: &mut Vec<Metered>) {
             Ok(None) => {}
             Ok(Some(value)) if kind.is_none() => kind = Some((names[0], value)),
             _ => {
-                out.push(Metered::Usage(usage_floor(frame.len(), INVALID_KIND)));
+                out.push(unread_usage(frame.len(), INVALID_KIND));
                 return;
             }
         }

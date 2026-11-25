@@ -4,6 +4,7 @@
 //! GEMINI LIVE CODEC TESTS — what the meter reads off the second dialect (the usage a
 
 use super::*;
+use crate::codec::ir::codec::UNREAD_DECODE;
 use crate::splice::LockedKeys;
 
 fn b64(bytes: &[u8]) -> String {
@@ -272,7 +273,6 @@ fn partial_reports_attribute_the_missing_direction_and_cache_subset() {
         let [Metered::Usage(u)] = metered.as_slice() else {
             panic!("expected usage for {frame}")
         };
-        assert!(!u.floor);
         assert_eq!(
             (
                 u.text_in,
@@ -697,7 +697,7 @@ fn proto_usage_and_tool_aliases_keep_all_billable_classes() {
 }
 
 #[test]
-fn proto_usage_duplicate_aliases_are_ordered_and_invalid_selected_counts_floor() {
+fn proto_usage_duplicate_aliases_are_ordered_and_invalid_selected_counts_are_marked_unread() {
     for (frame, want) in [
         (
             r#"{"usageMetadata":{"promptTokenCount":2,"prompt_token_count":5}}"#,
@@ -714,7 +714,7 @@ fn proto_usage_duplicate_aliases_are_ordered_and_invalid_selected_counts_floor()
     ] {
         let got = GeminiLiveCodec.meter_down(frame.as_bytes());
         assert!(
-            matches!(got.as_slice(), [Metered::Usage(u)] if u.text_in == want && !u.floor),
+            matches!(got.as_slice(), [Metered::Usage(u)] if u.text_in == want),
             "{got:?}"
         );
     }
@@ -730,21 +730,22 @@ fn proto_usage_duplicate_aliases_are_ordered_and_invalid_selected_counts_floor()
     ] {
         let got = GeminiLiveCodec.meter_down(frame.as_bytes());
         assert!(
-            matches!(got.as_slice(), [Metered::Usage(u)] if u.floor),
+            matches!(got.as_slice(), [Metered::Unread(UNREAD_DECODE)]),
             "{got:?}"
         );
     }
 }
 
 #[test]
-fn downlink_distinct_oneof_members_floor_but_aliases_keep_wire_order() {
+fn downlink_distinct_oneof_members_are_marked_unread_but_aliases_keep_wire_order() {
     for frame in [
         r#"{"server_content":{},"tool_call":{"function_calls":[{}]}}"#,
         r#"{"toolCall":{"functionCalls":[{}]},"server_content":{}}"#,
     ] {
-        assert!(
-            matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if u.floor)
-        );
+        assert!(matches!(
+            GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(),
+            [Metered::Unread(UNREAD_DECODE)]
+        ));
     }
     assert_eq!(
         GeminiLiveCodec.meter_down(
@@ -786,25 +787,27 @@ fn audit_mime_and_client_content() {
         setup["setup"]["contextWindowCompression"]["triggerTokens"],
         28672
     );
-    assert!(
-        matches!(down(&json!({"toolCall":{"functionCalls":[]},"setupComplete":{}})).as_slice(),[Metered::Usage(u)] if u.floor)
-    );
+    assert!(matches!(
+        down(&json!({"toolCall":{"functionCalls":[]},"setupComplete":{}})).as_slice(),
+        [Metered::Unread(UNREAD_DECODE)]
+    ));
 }
 
 #[test]
 fn audit_billing_parse_skips_payloads_and_bounds_nodes() {
     let frame = br#"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"secret audio"}}]}},"usageMetadata":{"promptTokenCount":3}}"#;
     assert!(
-        matches!(GeminiLiveCodec.meter_down(frame).as_slice(), [Metered::Usage(u)] if u.text_in == 3 && !u.floor),
+        matches!(GeminiLiveCodec.meter_down(frame).as_slice(), [Metered::Usage(u)] if u.text_in == 3),
         "the report is read past the payload it skips"
     );
     let frame = format!(
         "{{\"toolCall\":{{\"functionCalls\":[{}]}}}}",
         vec!["0"; super::super::peek::MAX_LITE_NODES].join(",")
     );
-    assert!(
-        matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::ToolEstimate(u)] if u.floor)
-    );
+    assert!(matches!(
+        GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(),
+        [Metered::Unread(UNREAD_DECODE)]
+    ));
 }
 
 #[test]
@@ -840,7 +843,7 @@ fn invalid_turn_boundary_warns_and_retains_the_measured_report() {
                 r#"{{"serverContent":{{{fields}}},"usageMetadata":{{"responseTokenCount":7}}}}"#
             );
             assert!(
-                matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if u.text_out == 7 && !u.floor)
+                matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if u.text_out == 7)
             );
         }
         let aliases = br#"{"server_content":{"turn_complete":false,"turnComplete":true}}"#;
@@ -857,18 +860,20 @@ fn usage_and_tool_counts_survive_each_others_errors() {
     let bad_usage = json!({"responseTokenCount":false});
     assert!(
         matches!(down(&json!({"usageMetadata":usage,"toolCall":bad_tools})).as_slice(),
-        [Metered::Usage(u)] if !u.floor && u.audio_out == 4 && u.text_out == 5)
+        [Metered::Usage(u)] if u.audio_out == 4 && u.text_out == 5)
     );
-    assert!(
-        matches!(down(&json!({"usageMetadata":bad_usage,"toolCall":good_tools})).as_slice(),
-        [Metered::ToolOpens(2), Metered::Usage(u)] if u.floor)
-    );
-    assert!(
-        matches!(down(&json!({"toolCall":bad_tools})).as_slice(), [Metered::ToolEstimate(u)] if u.floor)
-    );
-    assert!(
-        matches!(down(&json!({"toolCall":bad_tools,"usageMetadata":bad_usage})).as_slice(), [Metered::Usage(u)] if u.floor)
-    );
+    assert!(matches!(
+        down(&json!({"usageMetadata":bad_usage,"toolCall":good_tools})).as_slice(),
+        [Metered::ToolOpens(2), Metered::Unread(UNREAD_DECODE)]
+    ));
+    assert!(matches!(
+        down(&json!({"toolCall":bad_tools})).as_slice(),
+        [Metered::Unread(UNREAD_DECODE)]
+    ));
+    assert!(matches!(
+        down(&json!({"toolCall":bad_tools,"usageMetadata":bad_usage})).as_slice(),
+        [Metered::Unread(UNREAD_DECODE)]
+    ));
 }
 
 fn large_parts() -> String {
@@ -888,7 +893,7 @@ fn opaque_model_content_preserves_reports_boundaries_and_alias_order() {
         out.extend(GeminiLiveCodec.meter_down(frame.replace("PARTS", &parts).as_bytes()));
     }
     assert!(
-        matches!(out.as_slice(), [Metered::Usage(u), Metered::TurnEnd] if !u.floor && u.text_out == 9)
+        matches!(out.as_slice(), [Metered::Usage(u), Metered::TurnEnd] if u.text_out == 9)
     );
 
     // Compare the same fields on both paths, including overwritten aliases, a null conflict,
@@ -908,9 +913,10 @@ fn opaque_model_content_preserves_reports_boundaries_and_alias_order() {
         r#"{"serverContent":{"modelTurn":{"parts":[PARTS]}},"usageMetadata":null,"usage_metadata":{}}"#,
     ] {
         let large = frame.replace("PARTS", &parts);
-        assert!(
-            matches!(GeminiLiveCodec.meter_down(large.as_bytes()).as_slice(), [Metered::Usage(u)] if u.floor)
-        );
+        assert!(matches!(
+            GeminiLiveCodec.meter_down(large.as_bytes()).as_slice(),
+            [Metered::Unread(UNREAD_DECODE)]
+        ));
     }
 }
 
@@ -921,15 +927,16 @@ fn oversized_metered_members_preserve_independent_facts() {
         r#"{{"toolCall":{{"functionCalls":[{calls}]}},"usageMetadata":{{"responseTokenCount":2}}}}"#
     );
     assert!(
-        matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if !u.floor && u.text_out == 2)
+        matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if u.text_out == 2)
     );
 
     let frame = format!(
         r#"{{"usageMetadata":{{"promptTokensDetails":[{calls}]}},"serverContent":{{"turnComplete":true}}}}"#
     );
-    assert!(
-        matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u), Metered::TurnEnd] if u.floor)
-    );
+    assert!(matches!(
+        GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(),
+        [Metered::Unread(UNREAD_DECODE), Metered::TurnEnd]
+    ));
 }
 
 #[test]
@@ -940,7 +947,7 @@ fn projection_validates_the_entire_frame_before_emitting_usage() {
     );
     let paired = [prefix.as_bytes(), br#""\ud83d\ude00"}"#].concat();
     assert!(matches!(GeminiLiveCodec.meter_down(&paired).as_slice(),
-        [Metered::Usage(u)] if !u.floor && u.text_in == 3));
+        [Metered::Usage(u)] if u.text_in == 3));
     let depth = busbar_contract::json::MAX_JSON_DEPTH + 1;
     let too_deep = format!("{}0{}}}", "[".repeat(depth), "]".repeat(depth));
     for suffix in [
@@ -961,7 +968,6 @@ fn gemini_requires_each_wire_count_to_fit_signed_int32_before_summing() {
         "promptTokenCount": i32::MAX, "toolUsePromptTokenCount": i32::MAX,
         "responseTokensDetails":[{"modality":"AUDIO", "tokenCount":i32::MAX}]
     }));
-    assert!(!accepted.floor);
     assert_eq!(accepted.text_in, 2 * i32::MAX as u64);
     assert_eq!(accepted.audio_out, i32::MAX as u64);
     let overflow = u64::from(i32::MAX as u32) + 1;
@@ -979,7 +985,7 @@ fn gemini_requires_each_wire_count_to_fit_signed_int32_before_summing() {
         let mut projected = Vec::new();
         projection::meter(frame.as_bytes(), &mut projected);
         assert!(
-            matches!(full.as_slice(), [Metered::Usage(u)] if u.floor),
+            matches!(full.as_slice(), [Metered::Unread(UNREAD_DECODE)]),
             "{frame}"
         );
         assert_eq!(full, projected, "{frame}");
@@ -994,7 +1000,7 @@ fn malformed_tool_entries_never_add_a_tool_call_fee() {
                 r#"{{"unused":[{filler}],"toolCall":{{"functionCalls":[{{}},{invalid}]}},"usageMetadata":{{"responseTokenCount":9}}}}"#
             );
             let units = GeminiLiveCodec.meter_down(frame.as_bytes());
-            assert!(matches!(units.as_slice(), [Metered::Usage(u)] if !u.floor && u.text_out==9));
+            assert!(matches!(units.as_slice(), [Metered::Usage(u)] if u.text_out==9));
         }
     }
 }
@@ -1006,10 +1012,14 @@ fn quoted_gemini_counts_keep_provider_attribution() {
         let facts = GeminiLiveCodec.meter_down(frame.as_bytes());
         let mut projected = Vec::new();
         projection::meter(frame.as_bytes(), &mut projected);
-        assert!(matches!(facts.as_slice(), [Metered::Usage(u)] if u.audio_out == 12 && !u.floor));
+        assert!(matches!(facts.as_slice(), [Metered::Usage(u)] if u.audio_out == 12));
         assert_eq!(facts, projected);
     }
     for text in ["2147483648", "-2", "1.1", "twelve"] {
-        assert!(usage_of(json!({"responseTokenCount":text})).floor);
+        assert_eq!(
+            down(&json!({"usageMetadata":{"responseTokenCount":text}})),
+            vec![Metered::Unread(UNREAD_DECODE)],
+            "{text}"
+        );
     }
 }
