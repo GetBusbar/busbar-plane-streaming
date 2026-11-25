@@ -18,7 +18,7 @@ use crate::{
     },
     provider::{GEMINI_LIVE, OPENAI_REALTIME},
     session::TurnCounters,
-    session_pump::TurnSink,
+    session_pump::{mark_cut, TurnSink},
     session_unit::{Carry, CumulativeUnits},
     splice::LockedKeys,
 };
@@ -162,8 +162,19 @@ impl Duplex {
             .turn_closed(self.report.take().as_ref(), self.turn.close());
         self.owed = false;
     }
+    /// The session ends: its open turn settles once. CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED),
+    /// the session door's own rule ([`mark_cut`]): where the member's report never came (the open
+    /// turn counted caller audio or a tool call and has none, or a completed turn's report is still
+    /// owed) the unit is marked truncated, once; the counters it did read still settle.
     pub fn end_session(&mut self) {
         if !self.closed() {
+            mark_cut(
+                &mut self.settled,
+                self.report.as_ref(),
+                self.owed,
+                self.turn,
+                GEMINI_LIVE,
+            );
             self.settle();
             self.phase = Phase::Closing
         }
