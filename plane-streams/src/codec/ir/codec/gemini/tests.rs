@@ -271,12 +271,14 @@ fn partial_reports_ledger_the_stated_counts_and_attribute_no_remainder() {
             &[("unitemized_tokens", 24)],
         ),
         (
+            // c2: cached rows fill the modalities the prompt breakdown states no row for, per row
+            // (cache rows above the prompt are unread: see the unread golden).
             json!({
                 "promptTokensDetails":[{"modality":"TEXT","tokenCount":9},{"modality":"AUDIO","tokenCount":4}],
-                "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":6},{"modality":"IMAGE","tokenCount":5},{"modality":"VIDEO","tokenCount":3}],
+                "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":3},{"modality":"IMAGE","tokenCount":2}],
                 "toolUsePromptTokensDetails":[{"modality":"AUDIO","tokenCount":2}]
             }),
-            (9, 4, 0, 0, 0, 0, 14),
+            (7, 4, 2, 0, 0, 0, 5),
             &[("tool_use_prompt_tokens", 2)],
         ),
         (
@@ -317,8 +319,10 @@ fn partial_reports_ledger_the_stated_counts_and_attribute_no_remainder() {
 /// same modality stays the prompt row.
 #[test]
 fn reported_counts_are_used_verbatim_never_the_larger_of_two() {
-    let u = usage_of(json!({"promptTokenCount": 10, "cachedContentTokenCount": 12}));
-    assert_eq!((u.text_in, u.cached), (10, 12), "{u:?}");
+    // A cached count above its prompt, or a cached row above the stated prompt row of its modality,
+    // is unread (c2, as the OpenAI reader): `reports_that_cannot_stand_as_stated_are_unread_never_zeroed`.
+    let u = usage_of(json!({"promptTokenCount": 10, "cachedContentTokenCount": 10}));
+    assert_eq!((u.text_in, u.cached), (10, 10), "{u:?}");
     let u = usage_of(json!({
         "promptTokenCount": 10,
         "toolUsePromptTokenCount": 3,
@@ -326,12 +330,27 @@ fn reported_counts_are_used_verbatim_never_the_larger_of_two() {
     }));
     assert_eq!((u.text_in, u.audio_in), (10, 0), "{u:?}");
     assert_eq!(apart(&u), [("tool_use_prompt_tokens", 3)], "{u:?}");
+    // A cached row at or below the stated prompt row of its modality leaves the prompt row as
+    // stated; a cached row fills a modality the prompt breakdown states no row for (per row).
     let u = usage_of(json!({
         "promptTokenCount": 10,
         "promptTokensDetails": [ { "modality": "AUDIO", "tokenCount": 4 } ],
-        "cacheTokensDetails": [ { "modality": "AUDIO", "tokenCount": 6 } ]
+        "cacheTokensDetails": [
+            { "modality": "AUDIO", "tokenCount": 3 },
+            { "modality": "IMAGE", "tokenCount": 2 }
+        ]
     }));
-    assert_eq!((u.audio_in, u.text_in), (4, 6), "{u:?}");
+    assert_eq!(
+        (u.audio_in, u.image_in, u.text_in, u.cached),
+        (4, 2, 4, 5),
+        "{u:?}"
+    );
+    // The response's audio row is judged against responseTokenCount alone; thinking rides beside it.
+    let u = usage_of(json!({
+        "responseTokenCount": 5, "thoughtsTokenCount": 4,
+        "responseTokensDetails": [ { "modality": "AUDIO", "tokenCount": 5 } ]
+    }));
+    assert_eq!((u.audio_out, u.text_out), (5, 4), "{u:?}");
 }
 
 /// A33A-S J1/J2: a report whose counts cannot stand as Google stated them is unreadable (owner rule
@@ -351,6 +370,23 @@ fn reports_that_cannot_stand_as_stated_are_unread_never_zeroed() {
             {"modality":"IMAGE","tokenCount":6},{"modality":"VIDEO","tokenCount":5}]}),
         json!({"promptTokenCount":10,"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":12}]}),
         json!({"responseTokenCount":5,"responseTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}),
+        // c1: the audio row is judged against responseTokenCount, not response plus thinking.
+        json!({"responseTokenCount":5,"thoughtsTokenCount":4,
+            "responseTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}),
+        // c2 (as the OpenAI reader): cached above the prompt count, a cached row above the stated
+        // prompt row of its modality, cache rows above cachedContentTokenCount.
+        json!({"promptTokenCount":10,"cachedContentTokenCount":12}),
+        json!({"promptTokenCount":10,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":4}],
+            "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":6}]}),
+        json!({"promptTokenCount":10,"cachedContentTokenCount":3,
+            "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":5}]}),
+        json!({
+            "promptTokensDetails":[{"modality":"TEXT","tokenCount":9},{"modality":"AUDIO","tokenCount":4}],
+            "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":6},{"modality":"IMAGE","tokenCount":5},{"modality":"VIDEO","tokenCount":3}]
+        }),
+        // c3 (as the OpenAI reader): a stated total below the itemized counts.
+        json!({"promptTokenCount":10,"responseTokenCount":5,"totalTokenCount":12}),
+        json!({"promptTokenCount":10,"toolUsePromptTokenCount":3,"totalTokenCount":12}),
     ] {
         let frame = json!({"usageMetadata":metadata}).to_string();
         let metered = GeminiLiveCodec.meter_down(frame.as_bytes());
