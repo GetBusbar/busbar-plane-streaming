@@ -1617,3 +1617,28 @@ fn a_session_cut_with_a_turn_open_and_no_report_is_marked_truncated_once() {
     let _ = s.end();
     assert_eq!(s.units().unread, None, "no turn was open");
 }
+
+/// Row 16 NEVER-LOWER: an open turn's report is stated as it arrives (60e9ffb), so a later report of
+/// the same turn that counts less never lowers what was stated: the turn holds, per class, the most
+/// its reports counted, and settles that. Each total the session states only grows.
+#[test]
+fn a_later_lower_report_of_an_open_turn_never_lowers_its_stated_units() {
+    let mut s = SessionUnit::open(
+        crate::codec::ir::codec::gemini::GeminiLiveCodec,
+        SessionConfig::default(),
+        false,
+    );
+    let out = TEXT_TOKENS_OUT as usize;
+    let _ = s.from_far_end(br#"{"usageMetadata":{"responseTokenCount":7}}"#);
+    assert_eq!(s.units().totals[out], 7, "the open turn's report");
+    let _ = s.from_far_end(br#"{"usageMetadata":{"responseTokenCount":3}}"#);
+    assert_eq!(s.units().totals[out], 7, "a lower report never lowers it");
+    let _ = s.from_far_end(
+        br#"{"usageMetadata":{"responseTokenCount":2},"serverContent":{"turnComplete":true}}"#,
+    );
+    assert_eq!(s.units().totals[out], 7, "nor does a lower closing report");
+    let _ = s.from_far_end(br#"{"usageMetadata":{"responseTokenCount":4}}"#);
+    assert_eq!(s.units().totals[out], 11, "the next turn adds its own");
+    let _ = s.end();
+    assert_eq!(s.units().totals[out], 11, "settled once");
+}
