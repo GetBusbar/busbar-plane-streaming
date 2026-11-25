@@ -542,3 +542,30 @@ fn a_refused_member_frame_marks_the_unit_only_when_it_carried_a_usage_report() {
     );
     assert_eq!(u.units().totals, [0; 8], "and states nothing for it");
 }
+
+/// Row 16 NEVER-LOWER, the bridge door: the member's open-turn report is stated as it arrives, and a
+/// later report of the same turn that counts less never lowers it; the turn settles the most it
+/// counted.
+#[test]
+fn a_later_lower_member_report_never_lowers_the_stated_units() {
+    let mut u = bridge();
+    ready(&mut u);
+    send(
+        &mut u,
+        false,
+        json!({"usageMetadata":{"responseTokenCount":7}}),
+    );
+    assert_eq!(u.units().totals[3], 7, "the open turn's report");
+    send(
+        &mut u,
+        false,
+        json!({"usageMetadata":{"responseTokenCount":3}}),
+    );
+    assert_eq!(u.units().totals[3], 7, "a lower report never lowers it");
+    send(
+        &mut u,
+        false,
+        json!({"usageMetadata":{"responseTokenCount":2},"serverContent":{"turnComplete":true}}),
+    );
+    assert_eq!(u.units().totals[3], 7, "nor does a lower closing report");
+}
