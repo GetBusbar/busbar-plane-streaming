@@ -693,6 +693,12 @@ fn gemini_cached_slice_with_no_prompt_count_is_unread() {
         br#"{"usageMetadata":{"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}}"#,
         br#"{"usageMetadata":{"promptTokenCount":10,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":12}]}}"#,
         br#"{"usageMetadata":{"responseTokenCount":5,"responseTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}}"#,
+        // c1-c3, as the meter reads them.
+        br#"{"usageMetadata":{"responseTokenCount":5,"thoughtsTokenCount":4,"responseTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}}"#,
+        br#"{"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":12}}"#,
+        br#"{"usageMetadata":{"promptTokenCount":10,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":4}],"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":6}]}}"#,
+        br#"{"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":3,"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":5}]}}"#,
+        br#"{"usageMetadata":{"promptTokenCount":10,"responseTokenCount":5,"totalTokenCount":12}}"#,
     ] {
         assert!(
             matches!(
