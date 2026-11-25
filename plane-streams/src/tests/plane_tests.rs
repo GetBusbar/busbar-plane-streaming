@@ -170,7 +170,10 @@ fn the_accept_answer_states_its_walk_member_right_after_the_rendezvous() {
     assert_eq!(restated.len(), 2, "the FORWARD and the same one want");
     assert_eq!(restated[0].tag, t::FORWARD);
     assert_eq!(restated[1].tag, recs[1].tag);
-    assert_eq!(restated[1].body, recs[1].body, "the same walk: W_MEMBER = the entry");
+    assert_eq!(
+        restated[1].body, recs[1].body,
+        "the same walk: W_MEMBER = the entry"
+    );
 }
 
 #[test]
@@ -550,7 +553,7 @@ fn a_record_is_found_by_tag_with_its_tail() {
         (1, 0, 99)
     );
     assert_eq!(tail, b"ek_ticket");
-    assert!(first::<p::IssuedRec>(answer.as_bytes(), t::SIGNED).is_none());
+    assert!(first::<p::IssuedRec>(answer.as_bytes(), t::USAGE).is_none());
 }
 
 /// The running totals are stated when they moved from what core was last told, whole (core keeps
@@ -587,12 +590,11 @@ fn usage_is_stated_only_when_it_moved() {
     assert!(usage(&mut out, &mut told, moved).is_ok());
     assert_eq!(stated(&out), 5, "one class moved: every total is restated");
     units.totals[TEXT_TOKENS_OUT as usize] += 2;
-    units.floor_text_out = 2;
     assert!(usage(&mut out, &mut told, Told { units, ..first }).is_ok());
     assert_eq!(
         stated(&out),
-        9,
-        "both output text sources and the other units"
+        8,
+        "one source only (row 20): the two moved classes and the fee unit, restated whole"
     );
 }
 

@@ -349,9 +349,7 @@ fn audit_openai_audio_paths_and_duplicates() {
 fn openai_usage_projection_preserves_the_report_beyond_the_whole_frame_budget() {
     let frame = serde_json::to_vec(&serde_json::json!({"type":"response.done","response":{"usage":{"input_tokens":1},"output":vec![0; super::peek::MAX_LITE_NODES]}})).unwrap();
     let events = OpenAiRealtimeCodec.meter_down(&frame);
-    assert!(
-        matches!(events.as_slice(), [Metered::Usage(usage)] if usage.text_in == 1)
-    );
+    assert!(matches!(events.as_slice(), [Metered::Usage(usage)] if usage.text_in == 1));
 }
 
 #[test]
