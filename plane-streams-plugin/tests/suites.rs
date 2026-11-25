@@ -1939,6 +1939,9 @@ fn a_committed_session_ends_its_output_before_finishing_a_requested_close() {
     for (reason, code) in [
         (p::END_DRAINING, "server_draining"),
         (p::END_REVOKED, "credential_revoked"),
+        // A budget cut is core's close too: without the producer END its answer ends in a body
+        // failure and core resets the feed holding the crossing report and this error.
+        (p::END_BUDGET_EXHAUSTED, "budget_exhausted"),
     ] {
         let input = case(Door::Realtime, "/v1/realtime", &[], 101);
         let mut session = port.request(&input.req, b"", &mut |_| {}).expect("request");
