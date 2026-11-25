@@ -262,11 +262,6 @@ fn partial_reports_ledger_the_stated_counts_and_attribute_no_remainder() {
             &[],
         ),
         (
-            json!({"cached_content_token_count":7}),
-            (0, 0, 0, 0, 0, 0, 7),
-            &[],
-        ),
-        (
             json!({
                 "prompt_token_count":100, "total_token_count":130,
                 "cache_tokens_details":[{"modality":"AUDIO","token_count":80}],
@@ -337,6 +332,42 @@ fn reported_counts_are_used_verbatim_never_the_larger_of_two() {
         "cacheTokensDetails": [ { "modality": "AUDIO", "tokenCount": 6 } ]
     }));
     assert_eq!((u.audio_in, u.text_in), (4, 6), "{u:?}");
+}
+
+/// A33A-S J1/J2: a report whose counts cannot stand as Google stated them is unreadable (owner rule
+/// UNREADABLE USAGE: nothing stated, the session marked once), on the meter and its projection
+/// alike: a cached slice with no prompt count (an input of 0 would read an absent count as fact),
+/// and modality rows above the scalar they break down (billing them would exceed Google's own
+/// prompt or response count; text is never zeroed to make room).
+#[test]
+fn reports_that_cannot_stand_as_stated_are_unread_never_zeroed() {
+    for metadata in [
+        json!({"cached_content_token_count":7}),
+        json!({"cachedContentTokenCount":2,"toolUsePromptTokenCount":5}),
+        json!({"totalTokenCount":20,"responseTokenCount":6,"cachedContentTokenCount":2}),
+        json!({"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}),
+        json!({"promptTokenCount":10,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":12}]}),
+        json!({"promptTokenCount":10,"promptTokensDetails":[
+            {"modality":"IMAGE","tokenCount":6},{"modality":"VIDEO","tokenCount":5}]}),
+        json!({"promptTokenCount":10,"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":12}]}),
+        json!({"responseTokenCount":5,"responseTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}),
+    ] {
+        let frame = json!({"usageMetadata":metadata}).to_string();
+        let metered = GeminiLiveCodec.meter_down(frame.as_bytes());
+        assert!(
+            matches!(metered.as_slice(), [Metered::Unread(UNREAD_DECODE)]),
+            "{frame}: {metered:?}"
+        );
+        let mut projected = Vec::new();
+        projection::meter(frame.as_bytes(), &mut projected);
+        assert_eq!(projected, metered, "{frame}");
+    }
+    // A zero cached count claims no prompt tokens, and rows equal to their scalar stand.
+    let u = usage_of(json!({"cachedContentTokenCount":0,"responseTokenCount":3}));
+    assert_eq!((u.text_in, u.text_out, u.cached), (0, 3, 0), "{u:?}");
+    let u = usage_of(json!({"promptTokenCount":10,"promptTokensDetails":[
+        {"modality":"AUDIO","tokenCount":10}]}));
+    assert_eq!((u.audio_in, u.text_in), (10, 0), "{u:?}");
 }
 
 /// Top-level `usageMetadata` can accompany a message type, including setup completion.

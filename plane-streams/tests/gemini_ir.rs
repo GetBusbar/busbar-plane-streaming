@@ -638,12 +638,8 @@ fn gemini_cache_bounds_in_partial_native_reports() {
             5,
             7,
         ),
-        (
-            json!({"totalTokenCount":20,"responseTokenCount":6,"tool_use_prompt_tokens_details":[{"token_count":8}],"cachedContentTokenCount":2}),
-            "cachedContentTokenCount",
-            6,
-            7,
-        ),
+        // A33A-S J1: the cached-only report with a total (no prompt count) is unread, asserted in
+        // `gemini_cached_slice_with_no_prompt_count_is_unread`.
         (
             json!({"totalTokenCount":20,"responseTokenCount":6,"toolUsePromptTokenCount":8,"promptTokensDetails":[{"tokenCount":3}],"cachedContentTokenCount":2}),
             "cachedContentTokenCount",
@@ -685,38 +681,28 @@ fn gemini_cache_bounds_in_partial_native_reports() {
     }
 }
 
-/// A33A-S: a sole cache scalar is no prompt count (never invent counts): it states no input, the
-/// tool-use prompt tokens beside it are their own class, and no input edit has a scalar to land in.
+/// A33A-S J1/J2: a cached slice with no prompt count is no input of 0 (an absent count is never
+/// read as a fact), and modality rows above their scalar are never billed above Google's own count:
+/// the IR reader reads each as the meter does, one `UsageUnread` and nothing stated.
 #[test]
-fn gemini_sole_cache_scalar_states_no_prompt() {
-    let source = br#"{"usageMetadata":{"toolUsePromptTokenCount":5,"cachedContentTokenCount":2}}"#;
+fn gemini_cached_slice_with_no_prompt_count_is_unread() {
     let arena = Bump::new();
-    let mut frame = gemini_live::read::down(source, &arena).unwrap();
-    let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
-        panic!("expected usage")
-    };
-    assert_eq!((original.text_in, original.cached), (0, 2));
-    assert_eq!(
-        original.tool_use_prompt, 5,
-        "the tool-use prompt tokens are their own class"
-    );
-    let mut edited = *original;
-    let mut output = bytes::BytesMut::new();
-    for (input, cached) in [(7, 1), (8, 3), (6, 1), (0, 3)] {
-        edited.text_in = input;
-        edited.cached = cached;
-        frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
-        assert!(gemini_live::write::down(&frame, &mut output).is_err());
-        assert!(output.is_empty());
+    for source in [
+        br#"{"usageMetadata":{"toolUsePromptTokenCount":5,"cachedContentTokenCount":2}}"#.as_slice(),
+        br#"{"usageMetadata":{"totalTokenCount":20,"responseTokenCount":6,"tool_use_prompt_tokens_details":[{"token_count":8}],"cachedContentTokenCount":2}}"#,
+        br#"{"usageMetadata":{"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}}"#,
+        br#"{"usageMetadata":{"promptTokenCount":10,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":12}]}}"#,
+        br#"{"usageMetadata":{"responseTokenCount":5,"responseTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}}"#,
+    ] {
+        assert!(
+            matches!(
+                gemini_live::read::down(source, &arena).map(|read| read.event.kind),
+                Some(Down::Batch([Down::UsageUnread]))
+            ),
+            "{}",
+            String::from_utf8_lossy(source)
+        );
     }
-    edited.text_in = 0;
-    edited.cached = 1;
-    frame.event.kind = Down::Batch(arena.alloc_slice_fill_iter([Down::Usage(edited)]));
-    gemini_live::write::down(&frame, &mut output).unwrap();
-    assert_eq!(
-        &output[..],
-        br#"{"usageMetadata":{"toolUsePromptTokenCount":5,"cachedContentTokenCount":1}}"#
-    );
 }
 
 #[test]
