@@ -1914,7 +1914,7 @@ impl Streaming {
         // an issued ticket's member) with the request; a ticketed call with no W_MEMBER here is refused.
         // The one want is W_MEMBER = the entry; the deferred FORWARD (`forward_call`, `Call::member`)
         // restates exactly this walk, nothing more.
-        let _ = &member; // red stub: the accept states no walk (the pre-row-25 answer)
+        out.put_fact_text(p::W_MEMBER, &member)?;
         Ok(session)
     }
 
