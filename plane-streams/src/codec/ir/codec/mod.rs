@@ -422,42 +422,44 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
             usage_object(details, member)?;
         }
     }
-    // Cached input is a subset of input, so a valid breakdown establishes a lower bound
-    // for each modality when the outer report omits or understates it.
+    // Owner rule LEDGER-PLANE-DECIDES (A33A-R, as A33A-S does for Gemini Live): every count is the
+    // one OpenAI reported, used verbatim, never the larger of two related counts and never a count
+    // OpenAI did not state. Cached input is a slice of input: its breakdown names the modality of
+    // an input row only where `input_token_details` states no count for it, and never raises one.
+    // Every cached row is still read, so an unreadable one marks the report unread.
     let cached_details = ind.and_then(|details| details.get("cached_tokens_details"));
     let input_class = |name| -> Result<u64, Unreadable<'l, 'a>> {
-        Ok(billed_count(ind, name)?.max(billed_count(cached_details, name)?))
+        let cached = reported_count(cached_details, name)?;
+        Ok(reported_count(ind, name)?.or(cached).unwrap_or_default())
     };
     let audio_in = input_class("audio_tokens")?;
     let image_in = input_class("image_tokens")?;
-    let text_in = input_class("text_tokens")?;
-    let reported_input = reported_count(Some(u), "input_tokens")?;
-    let reported_output = reported_count(Some(u), "output_tokens")?;
-    let mut input = reported_input
-        .unwrap_or_default()
-        .max(audio_in.saturating_add(text_in).saturating_add(image_in));
+    let text_stated_in = input_class("text_tokens")?;
     let audio_out = billed_count(outd, "audio_tokens")?;
-    let text_out = billed_count(outd, "text_tokens")?;
-    let mut output = reported_output
-        .unwrap_or_default()
-        .max(audio_out.saturating_add(text_out));
-    let remainder =
-        billed_count(Some(u), "total_tokens")?.saturating_sub(input.saturating_add(output));
-    // Attribute an unexplained remainder to the missing direction if only input was reported.
-    // Otherwise use input text, as the Gemini meter does for aggregate remainders.
-    if reported_input.is_some() && reported_output.is_none() {
-        output = output.saturating_add(remainder);
-    } else {
-        input = input.saturating_add(remainder);
-    }
+    let text_stated_out = billed_count(outd, "text_tokens")?;
+    // The reported scalar is the direction's count, as 1.5.5's OpenAI readers billed
+    // `input_tokens` / `output_tokens`: text is what it leaves after the stated modalities. With
+    // no scalar, the breakdown's text row is the text count.
+    let text_in = reported_count(Some(u), "input_tokens")?.map_or(text_stated_in, |input| {
+        input.saturating_sub(audio_in).saturating_sub(image_in)
+    });
+    let text_out = reported_count(Some(u), "output_tokens")?
+        .map_or(text_stated_out, |output| output.saturating_sub(audio_out));
+    let itemized = [audio_in, image_in, text_in, audio_out, text_out]
+        .into_iter()
+        .fold(0, u64::saturating_add);
     Ok(IrDuplexUsage {
         audio_in,
         audio_out,
-        text_in: text_in.max(input.saturating_sub(audio_in).saturating_sub(image_in)),
-        text_out: text_out.max(output.saturating_sub(audio_out)),
+        text_in,
+        text_out,
         image_in,
         video_in: 0,
         cached: billed_count(ind, "cached_tokens")?,
+        // A stated total above the itemized counts: counted as its own class, never attributed to
+        // input or output.
+        unitemized: reported_count(Some(u), "total_tokens")?
+            .map_or(0, |total| total.saturating_sub(itemized)),
         ..IrDuplexUsage::default()
     })
 }
