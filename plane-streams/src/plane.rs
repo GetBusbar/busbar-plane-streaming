@@ -540,6 +540,17 @@ impl SessionClock {
         }
         self.ms
     }
+
+    /// The session's last measurement, at its `end`. A session that already `ended` at a piece (the
+    /// caller's close, the far end's, a failure, its ceiling) was read at that piece: core's reading for
+    /// `end` comes after the far end was let go and the unit booked, time the caller never had, so it is
+    /// not taken. A session still live ends at `now_ns`.
+    fn last(&mut self, now_ns: u64, ended: bool) {
+        if !ended {
+            self.read(now_ns);
+        }
+        self.measure();
+    }
 }
 
 /// The pieces a session's duration is measured on: core's timer and every way a session ends. An
@@ -3003,12 +3014,11 @@ impl Streaming {
     }
 
     /// A socket session's last word (`end`): its totals whole, whatever core was told before, its
-    /// duration measured at `now_ns`.
+    /// duration measured at `now_ns` unless it already ended at a piece ([`SessionClock::last`]).
     fn live_final_usage(live: &mut Live, now_ns: u64, out: &mut impl Writer) -> Result<(), Full> {
         if let Some(unit) = live.unit.as_mut() {
             each!(unit, |u| u.end_session());
-            live.clock.read(now_ns);
-            live.clock.measure();
+            live.clock.last(now_ns, live.ended);
             live.told = Told {
                 units: live.told.units.mark_only(),
                 ..Told::default()
@@ -3349,14 +3359,13 @@ impl Plane for Streaming {
         tracing::dispatcher::with_default(&self.log, || match s.state {
             State::Mint(_) | State::CallGrant(_) => Ok(()),
             // The session's last word states its totals whole, whatever core was told before, its
-            // duration measured as it ends.
+            // duration measured where it ended ([`SessionClock::last`]).
             State::Live(mut live) => {
                 Self::live_final_usage(&mut live, h.mono_ns(), out).map_err(Fail::from)
             }
             State::Call(mut call) => {
                 each!(&mut call.unit, |u| u.end_session());
-                call.clock.read(h.mono_ns());
-                call.clock.measure();
+                call.clock.last(h.mono_ns(), call.ended);
                 let mut said = Told {
                     units: call.told.units.mark_only(),
                     ..Told::default()
