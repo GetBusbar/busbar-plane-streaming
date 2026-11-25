@@ -463,9 +463,26 @@ struct Call {
     told: Told,
     /// How long the call has run since the provider accepted it.
     clock: SessionClock,
+    /// When the configured wall-clock ceiling (`session_max_secs`) ends the call; none unless set.
+    ceiling_at: Option<u64>,
+    /// When the next checkpoint is due (`CHECKPOINT_SECS` after the last), from the provider's
+    /// acceptance while the call is live: a quiet call's growing `session_ms` is stated that often.
+    checkpoint_at: Option<u64>,
 }
 
 impl Call {
+    /// Ask core for the call's next wake: the earlier of its ceiling and its next checkpoint (core
+    /// holds one wake per session and clears it once it fires). An ended call asks for none.
+    fn arm(&self, out: &mut impl Writer) -> Result<(), Full> {
+        if self.ended {
+            return Ok(());
+        }
+        if let Some(mono_ns) = self.ceiling_at.into_iter().chain(self.checkpoint_at).min() {
+            out.put_pod(t::WAKE_AT, &p::WakeAt { mono_ns })?;
+        }
+        Ok(())
+    }
+
     /// The selected catalog entry this call states as its member.
     fn member(&self) -> Option<&str> {
         Some(self.entry.as_str())
@@ -1914,6 +1931,8 @@ impl Streaming {
                 ended: false,
                 told: Told::default(),
                 clock: SessionClock::default(),
+                ceiling_at: None,
+                checkpoint_at: None,
             })),
         };
         out.put_pod_tail(
@@ -2153,7 +2172,16 @@ impl Streaming {
                 forward_call(out, call.member())?;
             }
             p::FROM_CORE if flags & p::P_TIMER != 0 && call.told.accepted => {
-                if let Some(secs) = self.cfg.session_max_secs {
+                // The wake is the ceiling's unless it is a due checkpoint short of the ceiling
+                // (core fires only the wake the call asked for, the earlier of the two).
+                let now = h.mono_ns();
+                let ceiling_due = call.ceiling_at.is_some_and(|at| at <= now);
+                let checkpoint_due = call.checkpoint_at.is_some_and(|at| at <= now);
+                if let Some(secs) = self
+                    .cfg
+                    .session_max_secs
+                    .filter(|_| ceiling_due || !checkpoint_due)
+                {
                     Self::finish_call(
                         h,
                         call,
@@ -2163,6 +2191,9 @@ impl Streaming {
                         )),
                         out,
                     )?;
+                } else {
+                    // A checkpoint: the call's duration grew, measured on this timer.
+                    Self::call_checkpoint(call, now, out)?;
                 }
             }
             // No vendor dialect defines a monetary warning event. Core already owns the
@@ -2448,12 +2479,17 @@ impl Streaming {
             lock(&call.calls).named(&call.id, attachment, now_ms);
         }
         call.clock.accept();
-        self.schedule_session_ceiling(h, out)?;
         let now = Told {
             accepted: true,
             ..Self::call_totals(call)
         };
         usage(out, &mut call.told, now)?;
+        // The accepted call is woken at its ceiling, if one is set, and at each checkpoint, so a
+        // quiet call's running duration reaches core's budget checks while it lasts.
+        let at = h.mono_ns();
+        call.ceiling_at = self.cfg.session_max_secs.map(|s| deadline(at, s.get()));
+        call.checkpoint_at = Some(deadline(at, CHECKPOINT_SECS));
+        call.arm(out)?;
         Ok(())
     }
 
@@ -2498,18 +2534,14 @@ impl Streaming {
         usage(out, &mut call.told, now)
     }
 
-    /// Ask core to wake an accepted session at its configured monotonic deadline.
-    fn schedule_session_ceiling(&self, h: &Host, out: &mut Out<'_>) -> Result<(), Full> {
-        if let Some(secs) = self.cfg.session_max_secs {
-            let duration_ns = u64::from(secs.get()).saturating_mul(1_000_000_000);
-            out.put_pod(
-                t::WAKE_AT,
-                &p::WakeAt {
-                    mono_ns: h.mono_ns().saturating_add(duration_ns),
-                },
-            )?;
-        }
-        Ok(())
+    /// Core's timer fired at a due checkpoint short of the ceiling (the clock already measured on
+    /// this `P_TIMER`): the next checkpoint is a period from now, the next wake is asked for (the
+    /// earlier of it and the ceiling), and the totals are stated with the running duration. Core
+    /// clears a wake once it fires, so this is what keeps a quiet call's checkpoints coming.
+    fn call_checkpoint(call: &mut Call, now_ns: u64, out: &mut Out<'_>) -> Result<(), Full> {
+        call.checkpoint_at = Some(deadline(now_ns, CHECKPOINT_SECS));
+        call.arm(out)?;
+        Self::call_usage(call, out)
     }
 
     /// A socket door's piece.
