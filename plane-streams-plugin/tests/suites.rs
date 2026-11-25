@@ -1095,6 +1095,73 @@ fn stream_head(stream: u64, kind: u32, line: u32, word: &str, pairs: &[(&str, &s
     [stream.to_le_bytes().as_slice(), records.as_bytes()].concat()
 }
 
+/// MEDIA-ANSWER-FIRST (INTERFACE-MOVE row 25, MC2): an SDP call's accept answer is the one RV_ACCEPT
+/// followed at once by its walk, W_MEMBER = the call's member, and nothing else; the deferred FORWARD
+/// (stated after core's answer to the browser) restates exactly that walk, every want equal.
+#[test]
+fn an_sdp_accept_states_its_walk_and_the_later_forward_restates_it() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_test::PlaneOut;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit");
+    let port = harness.open_plane("walk-restated", SETTINGS).expect("open");
+    let offer = case(Door::Sdp, Door::Sdp.pattern(), &[], 201);
+    let mut call = port
+        .request(&offer.req, b"v=0\r\n", &mut |_| {})
+        .expect("request");
+    // Every record of the accept answer, in order.
+    let mut accepted: Vec<String> = Vec::new();
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        0,
+        p::P_ENTITLE,
+        grant_answer().as_bytes(),
+        &mut |o| match o {
+            PlaneOut::Rendezvous { flags, .. } if flags == p::RV_ACCEPT => {
+                accepted.push("accept".to_owned())
+            }
+            PlaneOut::Want(key, value) => accepted.push(format!("want {key:#x} {value:?}")),
+            _ => accepted.push("other".to_owned()),
+        },
+    )
+    .expect("admit offer");
+    assert_eq!(
+        accepted.len(),
+        2,
+        "the accept and its one want, nothing else: {accepted:?}"
+    );
+    assert_eq!(accepted[0], "accept");
+    assert!(
+        accepted[1].starts_with(&format!("want {:#x} ", p::W_MEMBER)),
+        "W_MEMBER right after the accept: {accepted:?}"
+    );
+    // Core's answer to the browser; the plane's FORWARD and the wants after it.
+    let mut forwarded = false;
+    let mut restated: Vec<String> = Vec::new();
+    port.piece(
+        &mut call,
+        p::FROM_CORE,
+        1,
+        p::P_RENDEZVOUS,
+        b"busbar answer",
+        &mut |o| match o {
+            PlaneOut::Forward { .. } => forwarded = true,
+            PlaneOut::Want(key, value) if forwarded => {
+                restated.push(format!("want {key:#x} {value:?}"))
+            }
+            _ => {}
+        },
+    )
+    .expect("client rendezvous");
+    assert!(forwarded, "the deferred FORWARD follows the answer");
+    assert_eq!(
+        restated,
+        accepted[1..].to_vec(),
+        "the FORWARD restates the same walk, every want equal"
+    );
+}
+
 /// An SDP call tells a media line from its event channel by the core-written STREAM_KIND record alone
 /// (the first record after the stream id in the stream's one P_HEAD), never by which stream spoke first
 /// or by the transport's own head pairs. The browser's offer is accepted on the client exchange
