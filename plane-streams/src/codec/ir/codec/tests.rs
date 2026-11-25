@@ -131,28 +131,30 @@ fn unitemized(u: &IrDuplexUsage) -> Vec<(&'static str, u64)> {
         .collect()
 }
 
-/// A partial report ledgers exactly the counts OpenAI stated (A33A-R, owner rule
-/// LEDGER-PLANE-DECIDES: never invent counts): a stated `total_tokens` above the itemized counts
-/// is its own class `unitemized_tokens`, never attributed to input or output. The reported
-/// `input_tokens` and `output_tokens` are the input and output counts, as 1.5.5's OpenAI readers
-/// counted them (the scalars verbatim, the stated total never billed into either).
+/// Whether a `response.done` states nothing and marks its report unread (owner rule UNREADABLE
+/// USAGE), its turn still ending.
+fn unread_of(src: &Value) -> bool {
+    matches!(
+        down(src).as_slice(),
+        [Metered::Unread(UNREAD_DECODE), Metered::TurnEnd]
+    )
+}
+
+/// A report ledgers exactly the counts OpenAI stated (A33A-R, owner rule LEDGER-PLANE-DECIDES:
+/// never invent counts): a stated `total_tokens` above the itemized counts is its own class
+/// `unitemized_tokens`, never attributed to input or output. The reported `input_tokens` and
+/// `output_tokens` are the input and output counts, as 1.5.5's OpenAI readers counted them (the
+/// scalars verbatim, the stated total never billed into either).
 #[test]
 fn aggregate_usage_ledgers_the_stated_counts_and_attributes_no_remainder() {
     for (usage, expected, rest) in [
-        (json!({"total_tokens": 21}), (0, 0), 21),
-        (
-            json!({"total_tokens": 21, "input_tokens": 0, "output_tokens": null}),
-            (0, 0),
-            21,
-        ),
-        (json!({"total_tokens": 21, "output_tokens": 4}), (0, 4), 17),
         (
             json!({"total_tokens": 21, "input_tokens": 4, "output_tokens": 0}),
             (4, 0),
             17,
         ),
         (
-            json!({"total_tokens": 5, "input_tokens": 4, "output_tokens": 3}),
+            json!({"total_tokens": 7, "input_tokens": 4, "output_tokens": 3}),
             (4, 3),
             0,
         ),
@@ -160,6 +162,11 @@ fn aggregate_usage_ledgers_the_stated_counts_and_attributes_no_remainder() {
             json!({"total_tokens": 300, "input_tokens": 140, "output_tokens": 80}),
             (140, 80),
             80,
+        ),
+        (
+            json!({"input_tokens": 140, "output_tokens": 80}),
+            (140, 80),
+            0,
         ),
     ] {
         let src = json!({"type": "response.done", "response": {"usage": usage}});
@@ -179,6 +186,7 @@ fn aggregate_usage_ledgers_the_stated_counts_and_attributes_no_remainder() {
         assert_eq!(unitemized(&u), ledgered, "{src}");
     }
 
+    // The output direction is stated by its breakdown rows alone.
     let src = json!({
         "type": "response.done",
         "response": {"usage": {
@@ -197,36 +205,65 @@ fn aggregate_usage_ledgers_the_stated_counts_and_attributes_no_remainder() {
     assert_eq!(unitemized(&u), [("unitemized_tokens", 7)], "{u:?}");
 }
 
-/// OpenAI's reported counts are ledgered verbatim, never the larger of two related counts
-/// (A33A-R): a reported `input_tokens` / `output_tokens` below its breakdown stays the reported
-/// count (text is what the reported count leaves after the stated modalities), and an input
-/// modality row below the cached row of the same modality stays the input row.
+/// A direction OpenAI did not state (no `input_tokens` / `output_tokens` and no breakdown row
+/// for it) is never read as 0 (A33A-R ruling): the report states nothing and is marked unread.
 #[test]
-fn reported_counts_are_used_verbatim_never_the_larger_of_two() {
+fn an_unstated_direction_is_unread_never_zero() {
+    for usage in [
+        json!({}),
+        json!({"total_tokens": 21}),
+        json!({"total_tokens": 21, "input_tokens": 0, "output_tokens": null}),
+        json!({"total_tokens": 21, "output_tokens": 4}),
+        json!({"output_tokens": 9}),
+        json!({"input_tokens": 9, "output_token_details": {}}),
+        json!({"output_tokens": 9, "input_token_details": {"cached_tokens": 3}}),
+    ] {
+        let src = json!({"type": "response.done", "response": {"usage": usage}});
+        assert!(unread_of(&src), "{src} is unread: {:?}", down(&src));
+    }
+}
+
+/// OpenAI's reported counts are ledgered verbatim, never the larger of two related counts and
+/// never clamped (A33A-R ruling): breakdown rows above their stated count mark the report unread;
+/// a reported count above its rows stays the reported count (text is what it leaves after the
+/// stated audio and image rows).
+#[test]
+fn reported_counts_are_used_verbatim_rows_above_their_count_are_unread() {
     let u = usage_of(&json!({"type": "response.done", "response": {"usage": {
         "input_tokens": 10,
         "output_tokens": 5,
-        "input_token_details": {"audio_tokens": 4, "text_tokens": 9},
-        "output_token_details": {"audio_tokens": 2, "text_tokens": 7}
+        "input_token_details": {"audio_tokens": 4, "text_tokens": 3},
+        "output_token_details": {"audio_tokens": 2, "text_tokens": 1}
     }}}));
     assert_eq!((u.audio_in, u.text_in), (4, 6), "{u:?}");
     assert_eq!((u.audio_out, u.text_out), (2, 3), "{u:?}");
     assert_eq!(u.unitemized, 0, "{u:?}");
 
-    let u = usage_of(&json!({"type": "response.done", "response": {"usage": {
-        "input_tokens": 100,
-        "input_token_details": {
-            "audio_tokens": 40,
-            "image_tokens": 10,
-            "cached_tokens": 60,
-            "cached_tokens_details": {"audio_tokens": 45, "image_tokens": 15}
-        }
-    }}}));
-    assert_eq!(
-        (u.audio_in, u.image_in, u.text_in, u.cached),
-        (40, 10, 50, 60),
-        "{u:?}"
-    );
+    for usage in [
+        // Input rows above `input_tokens`.
+        json!({"input_tokens": 10, "output_tokens": 5,
+            "input_token_details": {"audio_tokens": 4, "text_tokens": 9}}),
+        json!({"input_tokens": 10, "output_tokens": 5,
+            "input_token_details": {"audio_tokens": 8, "image_tokens": 3}}),
+        // Output rows above `output_tokens`.
+        json!({"input_tokens": 10, "output_tokens": 5,
+            "output_token_details": {"audio_tokens": 2, "text_tokens": 7}}),
+        // The itemized counts above `total_tokens`.
+        json!({"total_tokens": 5, "input_tokens": 4, "output_tokens": 3}),
+        // The cached slice above the input it is a slice of.
+        json!({"input_tokens": 10, "output_tokens": 5,
+            "input_token_details": {"cached_tokens": 11}}),
+        // Cached rows above `cached_tokens`.
+        json!({"input_tokens": 100, "output_tokens": 5, "input_token_details": {
+            "cached_tokens": 10, "cached_tokens_details": {"audio_tokens": 8, "text_tokens": 3}}}),
+        // A cached modality row above the input row of the same modality.
+        json!({"input_tokens": 100, "output_tokens": 5, "input_token_details": {
+            "audio_tokens": 40, "cached_tokens": 60,
+            "cached_tokens_details": {"audio_tokens": 45}}}),
+    ] {
+        let src = json!({"type": "response.done", "response": {"usage": usage}});
+        assert!(unread_of(&src), "{src} is unread: {:?}", down(&src));
+    }
 }
 
 /// Realtime image input tokens are billed.
@@ -260,6 +297,7 @@ fn image_input_tokens_are_billed_without_a_stated_total() {
     let src = json!({
         "type": "response.done",
         "response": { "usage": {
+            "output_tokens": 0,
             "input_token_details": { "text_tokens": 4, "audio_tokens": 0, "image_tokens": 300 }
         } }
     });
@@ -459,7 +497,7 @@ fn deep_json_validator_accepts_mixed_containers_and_checks_closers() {
 
 #[test]
 fn cache_details_bound_each_input_modality_without_counting_twice() {
-    let src = json!({"type":"response.done","response":{"usage":{"input_tokens":100,
+    let src = json!({"type":"response.done","response":{"usage":{"input_tokens":100,"output_tokens":0,
       "input_token_details":{"audio_tokens":60,"cached_tokens":80,"cached_tokens_details":{"audio_tokens":45,"image_tokens":30,"text_tokens":5}}
     }}});
     assert!(

@@ -1528,7 +1528,7 @@ fn output_text_fits_the_ledger() {
 fn crossing_the_host_subtotal_limit_ends_once() {
     let report = |n: u64| {
         serde_json::to_vec(&serde_json::json!({
-            "type":"response.done","response":{"usage":{"output_tokens":n}}
+            "type":"response.done","response":{"usage":{"input_tokens":0,"output_tokens":n}}
         }))
         .unwrap()
     };
