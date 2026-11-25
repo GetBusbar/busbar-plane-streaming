@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! ONE GEMINI REPORT, ONE PRICE, WHICHEVER DOOR, for a frame the bridge's bounded reader cannot take
-//! whole. The plane has two readers of Gemini Live's `usageMetadata`:
+//! ONE GEMINI REPORT, ONE PRICE, WHICHEVER DOOR, for a frame the bridge's whole-frame reader refuses,
+//! whatever the refusal's cause: its size (too many nodes) or its shape (a `goAway` without
+//! `timeLeft`). Equality is the rule, not the refusal's cause (designer 1A, 24 Nov 22:15, p1).
+//! The plane has two readers of Gemini Live's `usageMetadata`:
 //!
 //! - the DIRECT door (a Live caller on a Live member): `GeminiLiveCodec`'s meter, whose
 //!   oversized-frame `projection` reads the report of a frame too large for the whole-frame reader;
@@ -11,7 +13,7 @@
 //!   `Down::UsageUnread` marks the unit; a frame it refuses states nothing and marks the unit only
 //!   when the frame names a usage report (`dialect/duplex.rs`, `far_end_piece_into`, s5).
 //!
-//! The same oversized frame must read the same through both: its report stated exactly, or, when
+//! The same refused frame must read the same through both: its report stated exactly, or, when
 //! the report cannot be read, one unread mark and nothing stated (owner rule UNREADABLE USAGE).
 
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
@@ -91,6 +93,20 @@ fn an_oversized_frame_bills_its_report_equal_through_both_doors() {
         bridge_reads(&bytes),
         "the doors bill an oversized frame differently"
     );
+
+    // A frame refused for its SHAPE, not its size: a `goAway` without `timeLeft` that names usage.
+    // The direct door bills its report; the bridge door must bill it equal (designer 1A 22:15, p1).
+    let shape = br#"{"goAway":{},"usageMetadata":{"responseTokenCount":7}}"#;
+    let direct_shape = direct(shape);
+    assert!(
+        direct_shape.0.is_some() && !direct_shape.1,
+        "the direct door bills the report of a frame refused for its shape: {direct_shape:?}"
+    );
+    assert_eq!(
+        direct_shape,
+        bridge_reads(shape),
+        "the doors bill a frame refused for its shape differently"
+    );
 }
 
 /// An OpenAI Realtime caller's bridge to a Live member, its setup complete.
@@ -117,17 +133,19 @@ fn after(frames: &[&[u8]]) -> Duplex {
     unit
 }
 
-/// THE RULE A REFUSED FRAME NAMING USAGE FOLLOWS on the bridge door. A frame the bounded reader
-/// refuses (too many nodes) that names `usageMetadata` / `usage_metadata` is read as the direct
-/// door's bounded meter reads it:
+/// THE RULE A REFUSED FRAME NAMING USAGE FOLLOWS on the bridge door. A frame the whole-frame reader
+/// refuses, for any cause (its size or its shape), that names `usageMetadata` / `usage_metadata` is
+/// read as the direct door's meter reads it (designer 1A 22:15, p1: equality is the rule, not the
+/// refusal's cause):
 /// - the meter reads its report: the report is stated, equal to the same report read whole, and the
 ///   unit is not marked;
 /// - the meter cannot read its report: nothing is stated and the unit carries one USAGE_UNREAD mark
 ///   (s5's mark, `decode` on `gemini_live`); never a statement and a mark for one report, never two
 ///   marks.
 ///
-/// A frame refused for its shape rather than its size (s5's `goAway` without `timeLeft`) is no frame
-/// the bounded reader refuses: s5's rule stands for it, one mark when it names a usage report.
+/// A frame refused for its shape rather than its size (a `goAway` without `timeLeft`) follows the
+/// same rule: a report the meter reads is stated, equal to the same report read whole, and the unit
+/// is not marked; a report it cannot read marks the unit once and states nothing.
 #[test]
 fn a_refused_frame_naming_usage_is_stated_when_the_meter_reads_it_and_marked_once_when_not() {
     let mark = Some(UsageUnread {
@@ -155,8 +173,26 @@ fn a_refused_frame_naming_usage_is_stated_when_the_meter_reads_it_and_marked_onc
     assert_eq!(marked.totals, [0; 8], "an unreadable report states nothing");
     assert_eq!(marked.unread, mark, "and marks the unit once");
 
+    let alone = br#"{"usageMetadata":{"responseTokenCount":7}}"#;
+    let read_alone = after(&[alone.as_slice()]).units();
+    assert_ne!(
+        read_alone.totals, [0; 8],
+        "that report read whole is stated"
+    );
     let shape = br#"{"goAway":{},"usageMetadata":{"responseTokenCount":7}}"#;
     let refused = after(&[shape.as_slice()]).units();
-    assert_eq!(refused.totals, [0; 8], "s5: a shape refusal states nothing");
-    assert_eq!(refused.unread, mark, "s5: and marks the unit once");
+    assert_eq!(
+        refused.totals, read_alone.totals,
+        "a frame refused for its shape states its report, equal on both doors"
+    );
+    assert_eq!(refused.unread, None, "and marks nothing");
+    let shape_unreadable = br#"{"goAway":{},"usageMetadata":"n/a"}"#;
+    assert_eq!(
+        direct(shape_unreadable),
+        (None, true, false),
+        "the direct door marks a frame refused for its shape whose report it cannot read"
+    );
+    let marked = after(&[shape_unreadable.as_slice(), shape_unreadable.as_slice()]).units();
+    assert_eq!(marked.totals, [0; 8], "its report states nothing");
+    assert_eq!(marked.unread, mark, "and marks the unit once");
 }

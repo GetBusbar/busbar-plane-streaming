@@ -510,9 +510,11 @@ fn an_unreadable_member_report_states_nothing_ends_its_turn_and_marks_the_unit_o
 }
 
 /// Owner rule UNREADABLE USAGE, the bridge door: a member frame the reader refuses marks the unit
-/// unread only when a usage report was lost with it (the frame names `usageMetadata`). A refused
-/// frame that carried no report (a `goAway` without its `timeLeft`, bytes that are no JSON object)
-/// loses no usage, states nothing and marks nothing.
+/// unread only when a usage report was lost with it (the frame names `usageMetadata` and the direct
+/// door's meter cannot read it). A refused frame that carried no report (a `goAway` without its
+/// `timeLeft`, bytes that are no JSON object) loses no usage, states nothing and marks nothing. A
+/// refused frame whose report the meter reads bills it as the direct door does, whatever the
+/// refusal's cause (designer 1A, 24 Nov 22:15, p1: equality is the rule, not the refusal's cause).
 #[test]
 fn a_refused_member_frame_marks_the_unit_only_when_it_carried_a_usage_report() {
     let mut u = bridge();
@@ -534,13 +536,24 @@ fn a_refused_member_frame_marks_the_unit_only_when_it_carried_a_usage_report() {
     );
     assert_eq!(
         u.units().unread,
+        None,
+        "a refused frame whose usage report the meter reads marks nothing"
+    );
+    assert_eq!(
+        u.units().totals[3],
+        7,
+        "and bills its report as the direct door does"
+    );
+    send(&mut u, false, json!({"goAway":{},"usageMetadata":"n/a"}));
+    assert_eq!(
+        u.units().unread,
         Some(crate::session_unit::UsageUnread {
             reason: crate::codec::ir::codec::UNREAD_DECODE,
             dialect: crate::provider::GEMINI_LIVE,
         }),
-        "a refused frame that carried a usage report marks the unit"
+        "a refused frame whose usage report is lost marks the unit"
     );
-    assert_eq!(u.units().totals, [0; 8], "and states nothing for it");
+    assert_eq!(u.units().totals[3], 7, "and states nothing for it");
 }
 
 /// Row 16 NEVER-LOWER, the bridge door: the member's open-turn report is stated as it arrives, and a
