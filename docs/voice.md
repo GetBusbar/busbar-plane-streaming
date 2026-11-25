@@ -390,10 +390,12 @@ turn it rides on still ends, and its audio and tool counts still settle), and th
 usage the session does state stands); the plane logs one WARN per dialect and reason per process,
 naming both (for example `decode` on `gemini_live`). On a translated session a far frame the reader
 refuses marks the session only when it named a usage report (`usageMetadata`); a refused frame that
-carried none loses no usage and marks nothing. A relayed session, or a translated one on a Live
-member, that ends with a turn open whose report never came (the turn counted audio or tool calls and
-has no report, or a completed turn's report is still owed) states one `USAGE_UNREAD`, reason `UR_TRUNCATED`, in its final answer; the
-counts it did read still settle, and a session already marked is never marked twice. A sideband
+carried none loses no usage and marks nothing. A relayed session, or a translated one in either
+direction (an OpenAI Realtime caller on a Live member, a Live caller on an OpenAI Realtime member),
+that ends with a turn open whose report never came (the turn counted audio or tool calls and has no
+report, or a completed turn's report is still owed) states one `USAGE_UNREAD`, reason
+`UR_TRUNCATED`, in its final answer; the counts it did read still settle, and a session already
+marked is never marked twice. A sideband
 meters no far-end report and owes none. A session that states no usage class at all is
 marked and counted as unstated by core.
 

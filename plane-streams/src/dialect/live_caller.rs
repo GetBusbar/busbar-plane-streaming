@@ -16,7 +16,7 @@ use crate::{
         seam::{Direction, Drops, Seam},
     },
     session::TurnCounters,
-    session_pump::TurnSink,
+    session_pump::{mark_cut, TurnSink},
     session_unit::{Carry, CumulativeUnits},
     splice::Rule,
 };
@@ -50,6 +50,8 @@ pub(crate) struct LiveDuplex {
     up: Converter,
     turn: TurnCounters,
     settled: CumulativeUnits,
+    /// The last `response.done` carried no readable report: its turn ended with its report owed.
+    owed: bool,
     /// Lock values the member cannot take, noted at the 101.
     lost: Vec<&'static str>,
     /// The session's activity is signalled by the caller (`activityStart` / `activityEnd`).
@@ -107,6 +109,7 @@ impl LiveDuplex {
             up: Converter::widen(),
             turn: TurnCounters::default(),
             settled: CumulativeUnits::default(),
+            owed: false,
             lost,
             manual,
             active: false,
@@ -165,8 +168,20 @@ impl LiveDuplex {
         self.far_end_piece_into(frame, to)
     }
     pub fn output_mark(&mut self, _to: &mut dyn Carry) {}
+    /// The session ends: its open turn settles once. CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED),
+    /// the session door's own rule ([`mark_cut`]): the member's report rides its `response.done`,
+    /// which ends the turn, so an open turn never holds one; where the open turn counted caller
+    /// audio or a tool call, or the last turn's report never came, the unit is marked truncated,
+    /// once. The counters it did read still settle.
     pub fn end_session(&mut self) {
         if !self.closed() {
+            mark_cut(
+                &mut self.settled,
+                None,
+                self.owed,
+                self.turn,
+                crate::provider::OPENAI_REALTIME,
+            );
             self.settled.turn_closed(None, self.turn.close());
             self.phase = Phase::Closing
         }
@@ -618,6 +633,8 @@ impl LiveDuplex {
         serve::tool_call(id, name, args, &mut self.buf, to);
     }
     fn done(&mut self, usage: Option<IrDuplexUsage>, cancelled: bool, to: &mut dyn Carry) {
+        // A turn whose report could not be read still ends; its report is owed (the CUT RULE).
+        self.owed = usage.is_none();
         self.settled.turn_closed(usage.as_ref(), self.turn.close());
         if self.phase == Phase::Ready {
             // A cancelled response the caller never heard interrupted ends its turn as Live's

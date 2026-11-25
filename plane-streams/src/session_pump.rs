@@ -46,7 +46,8 @@ pub trait TurnSink {
 }
 
 /// CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED), the one statement of it both doors call (the
-/// session door's [`SessionPump::settle_open_turn`] and the bridge door's `Duplex::end_session`):
+/// session door's [`SessionPump::settle_open_turn`] and the bridge door's `Duplex::end_session` and
+/// `LiveDuplex::end_session`):
 /// a session that ends with its open turn's report never come (`report` is none while the open
 /// `turn` counted something, or a closed turn's report is still `owed`) marks `sink` truncated, for
 /// the far end's `dialect`. The sink keeps its first mark, so a session already marked is never
