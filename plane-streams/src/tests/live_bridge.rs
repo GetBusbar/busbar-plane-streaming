@@ -594,3 +594,85 @@ fn speech_after_the_response_still_interrupts_playback() {
     );
     assert_eq!(frames(&audio, true).len(), 1, "the next response is heard");
 }
+
+/// CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED), the other bridge direction (designer ruling 1A,
+/// 24 Nov 21:52, s6): a Live caller's session on a Realtime member that ends with a turn open whose
+/// report never came (the turn counted caller audio or a tool call and has no `response.done`) is
+/// marked once, truncated, for the member's dialect; the rows it did read stand. A session whose
+/// turn's report came, or that has no open turn, is not marked, and a session already marked
+/// unreadable is never marked twice.
+#[test]
+fn a_bridged_live_session_cut_with_a_turn_open_and_no_report_is_marked_truncated_once() {
+    let truncated = Some(crate::session_unit::UsageUnread {
+        reason: crate::codec::ir::codec::UNREAD_TRUNCATED,
+        dialect: crate::provider::OPENAI_REALTIME,
+    });
+    let audio = || json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":pcm16k(320)}}});
+    let setup = || json!({"model":"models/gpt-realtime"});
+
+    let mut u = plain();
+    ready(&mut u, setup());
+    send(&mut u, true, audio());
+    let mut p = Plan::default();
+    u.far_closed(&mut p);
+    assert_eq!(
+        u.units().unread,
+        truncated,
+        "counted caller audio with no report: the far end's count never came"
+    );
+    let mut p = Plan::default();
+    u.close_with_reason_into("budget_exhausted", 0, &mut p);
+    u.end_session();
+    assert_eq!(u.units().unread, truncated, "one mark");
+
+    let mut u = plain();
+    ready(&mut u, setup());
+    send(&mut u, false, created("resp_1"));
+    send(
+        &mut u,
+        false,
+        json!({"type":"response.output_item.added","event_id":"e2","response_id":"resp_1","output_index":0,
+            "item":{"id":"item_1","type":"function_call","call_id":"call_1","name":"get_weather","arguments":""}}),
+    );
+    u.end_session();
+    assert_eq!(
+        u.units().unread,
+        truncated,
+        "the open turn's report never came"
+    );
+    // CLASSES[5] is the tool calls.
+    assert_eq!(u.units().totals[5], 1, "the rows read stand");
+
+    let mut u = plain();
+    ready(&mut u, setup());
+    send(&mut u, true, audio());
+    send(&mut u, false, created("resp_2"));
+    send(&mut u, false, usage_done("resp_2", "completed"));
+    u.end_session();
+    assert_eq!(u.units().unread, None, "the turn's report came");
+
+    let mut u = plain();
+    ready(&mut u, setup());
+    u.end_session();
+    assert_eq!(u.units().unread, None, "no turn was open");
+
+    let mut u = plain();
+    ready(&mut u, setup());
+    send(&mut u, true, audio());
+    send(
+        &mut u,
+        false,
+        json!({"type":"response.done","event_id":"e_done","response":{"id":"resp_3",
+            "object":"realtime.response","status":"completed","output":[],"usage":"n/a"}}),
+    );
+    send(&mut u, true, audio());
+    u.end_session();
+    assert_eq!(
+        u.units().unread,
+        Some(crate::session_unit::UsageUnread {
+            reason: crate::codec::ir::codec::UNREAD_DECODE,
+            dialect: crate::provider::OPENAI_REALTIME,
+        }),
+        "a session already marked unreadable is never marked twice"
+    );
+}
