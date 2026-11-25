@@ -761,12 +761,13 @@ fn the_billable_classes_are_the_declared_ones() {
 }
 
 /// A33A-S (owner ruling: a count the plane states beside its token classes is its own counted,
-/// price-optional class, $0 until an operator rates it): `tool_use_prompt_tokens` and
-/// `unitemized_tokens` are declared `UC_PRICE_OPTIONAL`, every other class price-required.
+/// price-optional class, $0 until an operator rates it): `tool_use_prompt_tokens` is declared
+/// `UC_PRICE_OPTIONAL`. J3: one rule per class name across planes, so `unitemized_tokens` is
+/// price-required as busbar-plane-llm declares it, like every other class.
 #[test]
-fn only_the_tool_use_and_unitemized_classes_are_price_optional() {
+fn only_the_tool_use_class_is_price_optional() {
     for (class, _) in USAGE_CLASSES {
-        let optional = ["tool_use_prompt_tokens", "unitemized_tokens"].contains(&class);
+        let optional = class == "tool_use_prompt_tokens";
         assert_eq!(
             usage_class_flags(class),
             if optional { p::UC_PRICE_OPTIONAL } else { 0 },
