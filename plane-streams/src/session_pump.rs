@@ -233,8 +233,12 @@ where
             }
         }
         if ends_turn || (C::REPORT_ENDS_TURN && report.is_some()) {
-            // A report on the closing frame supersedes any earlier report for this turn.
-            let final_report = report.or(self.report.take());
+            // A report on the closing frame supersedes any earlier report for this turn, never
+            // below what that earlier report already stated (row 16 never-lower).
+            let final_report = match (self.report.take(), report) {
+                (Some(held), Some(closing)) => Some(held.at_least(closing)),
+                (held, closing) => closing.or(held),
+            };
             self.report_owed = final_report.is_none();
             let counters = self.turn.close();
             if final_report.is_some() || !counters.is_empty() {
@@ -245,7 +249,12 @@ where
                 // The preceding boundary already settled its counters. This turn stays open.
                 sink.turn_closed(Some(&usage), TurnCounters::default());
             } else {
-                self.report = Some(usage);
+                // The open turn's report is stated as it arrives ([`Self::open_report`]): a later
+                // one of the same turn never lowers it (row 16 never-lower).
+                self.report = Some(match self.report.take() {
+                    Some(held) => held.at_least(usage),
+                    None => usage,
+                });
             }
         }
     }

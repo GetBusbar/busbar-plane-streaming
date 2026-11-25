@@ -25,6 +25,24 @@ pub struct IrDuplexUsage {
     pub cached: u64,
 }
 
+impl IrDuplexUsage {
+    /// Two reports of one turn as one (INTERFACE-MOVE row 16, NEVER-LOWER): per count, the larger.
+    /// An open turn's report is stated as it arrives, so a later report of the same turn that counts
+    /// less in a class never lowers what the session already stated for it.
+    #[must_use]
+    pub fn at_least(self, later: Self) -> Self {
+        Self {
+            audio_in: self.audio_in.max(later.audio_in),
+            audio_out: self.audio_out.max(later.audio_out),
+            text_in: self.text_in.max(later.text_in),
+            text_out: self.text_out.max(later.text_out),
+            image_in: self.image_in.max(later.image_in),
+            video_in: self.video_in.max(later.video_in),
+            cached: self.cached.max(later.cached),
+        }
+    }
+}
+
 /// Read an exact nonnegative count. Integer tokens span all of u64. Counts in decimal
 /// or exponent notation must be integral and below 2^53.
 #[must_use]

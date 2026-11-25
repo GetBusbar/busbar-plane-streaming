@@ -692,7 +692,12 @@ impl Duplex {
         self.caller.tool(id, name, args, to);
     }
     fn usage(&mut self, u: IrDuplexUsage) {
-        self.report = Some(u);
+        // The open turn's report is stated as it arrives (`units`): a later one of the same turn
+        // never lowers it (row 16 never-lower).
+        self.report = Some(match self.report.take() {
+            Some(held) => held.at_least(u),
+            None => u,
+        });
         if self.owed {
             self.settle()
         }
