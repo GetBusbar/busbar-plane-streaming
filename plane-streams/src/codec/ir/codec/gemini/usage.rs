@@ -14,33 +14,34 @@ use crate::codec::ir::usage::IrDuplexUsage;
 /// Counts in one native modality breakdown. Unclassified tokens use the text billing class.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Split {
-    audio: u64,
-    image: u64,
-    video: u64,
-    text: u64,
+    /// Per modality, in [`AUDIO`], [`IMAGE`], [`VIDEO`], [`TEXT`] order: the row's count.
+    rows: [u64; 4],
+    /// Per modality: whether the breakdown states a row for it (a stated 0 is a row).
+    stated: [bool; 4],
     pub(crate) total: u64,
 }
+
+const AUDIO: usize = 0;
+const IMAGE: usize = 1;
+const VIDEO: usize = 2;
+const TEXT: usize = 3;
 
 impl Split {
     pub(crate) fn record(&mut self, modality: &str, n: u64) {
         self.total += n;
         let class = if modality.eq_ignore_ascii_case("AUDIO") {
-            &mut self.audio
+            AUDIO
         } else if modality.eq_ignore_ascii_case("IMAGE") {
-            &mut self.image
+            IMAGE
         } else if modality.eq_ignore_ascii_case("VIDEO") {
-            &mut self.video
+            VIDEO
         } else if modality.is_empty() || modality.eq_ignore_ascii_case("MODALITY_UNSPECIFIED") {
             return;
         } else {
-            &mut self.text
+            TEXT
         };
-        *class += n;
-    }
-
-    /// Whether the breakdown states a modality for any of its tokens.
-    fn states_a_modality(self) -> bool {
-        self.audio != 0 || self.image != 0 || self.video != 0 || self.text != 0
+        self.rows[class] += n;
+        self.stated[class] = true;
     }
 }
 
@@ -66,39 +67,59 @@ impl UsageMetadata {
     }
 
     /// The report's classes, or `None` when its counts cannot stand as Google stated them (owner
-    /// rule UNREADABLE USAGE: the report is unread, nothing is stated, never estimated):
+    /// rule UNREADABLE USAGE: the report is unread, nothing is stated, never estimated). One rule
+    /// with the OpenAI Realtime reader (A33A-R):
     /// - a cached slice with no prompt count: an input of 0 would read the absent count as fact;
-    /// - modality rows above the scalar they break down: billing them would exceed Google's own
-    ///   prompt or response count, and text is never zeroed to make room.
+    /// - cached above the prompt count, a cached row above the stated prompt row of its modality,
+    ///   or cache rows above `cachedContentTokenCount`;
+    /// - modality rows above the scalar they break down (the response's against
+    ///   `responseTokenCount` alone): billing them would exceed Google's own count, and text is
+    ///   never zeroed to make room;
+    /// - a stated total below the itemized counts: never a saturating 0.
     pub(crate) fn classes(&self) -> Option<IrDuplexUsage> {
         // The prompt count Google reported, or its breakdown's when the scalar is absent. The cached
         // slice is attribution inside the prompt, never a prompt count of its own.
         let prompt_stated = self.prompt_count.is_some() || self.prompt.total != 0;
         let input = self.prompt_count.unwrap_or(self.prompt.total);
         let cached = self.cached_count.unwrap_or(self.cache.total);
-        if cached != 0 && !prompt_stated {
+        if cached != 0 && !prompt_stated
+            || cached > input
+            || self.cached_count.is_some_and(|n| self.cache.total > n)
+        {
             return None;
         }
-        // Google prices output "including thinking tokens".
-        let output = self
-            .response_count
-            .unwrap_or(self.response.total)
-            .saturating_add(self.thoughts);
-        // The prompt breakdown attributes the prompt; the cached breakdown (a slice of the prompt)
-        // does only when the prompt breakdown states no modality. Text is what the prompt leaves.
-        let modal = if self.prompt.states_a_modality() {
-            self.prompt
-        } else {
-            self.cache
-        };
-        let (audio_in, image_in, video_in) = (modal.audio, modal.image, modal.video);
+        // Per modality: the prompt row where the prompt breakdown states one (a cached row above it
+        // is unread), otherwise the cached row (a slice of the prompt). Text is what the prompt
+        // leaves.
+        let mut modal = [0u64; 4];
+        for (i, row) in modal.iter_mut().enumerate() {
+            *row = if self.prompt.stated[i] {
+                if self.cache.stated[i] && self.cache.rows[i] > self.prompt.rows[i] {
+                    return None;
+                }
+                self.prompt.rows[i]
+            } else {
+                self.cache.rows[i]
+            };
+        }
+        let [audio_in, image_in, video_in, _] = modal;
         let text_in = input.checked_sub(audio_in.checked_add(image_in)?.checked_add(video_in)?)?;
-        let audio_out = self.response.audio;
-        let text_out = output.checked_sub(audio_out)?;
+        // The response count Google reported, or its breakdown's; its audio row is judged against
+        // it alone. Google prices output "including thinking tokens", which ride beside it as text.
+        let response = self.response_count.unwrap_or(self.response.total);
+        let audio_out = self.response.rows[AUDIO];
+        let text_out = response
+            .checked_sub(audio_out)?
+            .checked_add(self.thoughts)?;
         let tool_use_prompt = self.tool_tokens();
-        let itemized = [audio_in, image_in, video_in, audio_out, tool_use_prompt]
+        let itemized = [audio_in, image_in, video_in, text_in, audio_out, text_out]
             .into_iter()
-            .fold(text_in.saturating_add(text_out), u64::saturating_add);
+            .try_fold(tool_use_prompt, u64::checked_add)?;
+        let unitemized = match self.total_count {
+            // A stated total above the itemized counts: counted, never attributed to a direction.
+            Some(total) => total.checked_sub(itemized)?,
+            None => 0,
+        };
         Some(IrDuplexUsage {
             audio_in,
             image_in,
@@ -108,10 +129,7 @@ impl UsageMetadata {
             text_out,
             cached,
             tool_use_prompt,
-            // A stated total above the itemized counts: counted, never attributed to a direction.
-            unitemized: self
-                .total_count
-                .map_or(0, |total| total.saturating_sub(itemized)),
+            unitemized,
         })
     }
 }
