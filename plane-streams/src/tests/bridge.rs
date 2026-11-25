@@ -569,3 +569,98 @@ fn a_later_lower_member_report_never_lowers_the_stated_units() {
     );
     assert_eq!(u.units().totals[3], 7, "nor does a lower closing report");
 }
+
+/// CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED), the bridge door (designer ruling 1A, 24 Nov 21:52,
+/// s6): a session that ends with a turn open whose report never came (the turn counted a tool call
+/// or caller audio and has no report, or a completed turn's report is still owed) is marked once,
+/// truncated; the rows it did read stand. A session whose open turn has its report, or that has no
+/// open turn, is not marked, and a session already marked unreadable is never marked twice.
+#[test]
+fn a_bridged_session_cut_with_a_turn_open_and_no_report_is_marked_truncated_once() {
+    let truncated = Some(crate::session_unit::UsageUnread {
+        reason: crate::codec::ir::codec::UNREAD_TRUNCATED,
+        dialect: crate::provider::GEMINI_LIVE,
+    });
+    let tool = json!({"toolCall":{"functionCalls":[{"id":"f","name":"f","args":{}}]}});
+
+    let mut u = bridge();
+    ready(&mut u);
+    send(&mut u, false, tool.clone());
+    u.end_session();
+    assert_eq!(
+        u.units().unread,
+        truncated,
+        "the open turn's report never came"
+    );
+    // CLASSES[5] is the tool calls.
+    assert_eq!(u.units().totals[5], 1, "the rows read stand");
+    u.end_session();
+    let mut p = Plan::default();
+    u.close_with_reason_into("budget_exhausted", 0, &mut p);
+    assert_eq!(u.units().unread, truncated, "one mark");
+
+    let mut u = bridge();
+    ready(&mut u);
+    send(
+        &mut u,
+        true,
+        json!({"type":"input_audio_buffer.append","audio":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}),
+    );
+    let mut p = Plan::default();
+    u.far_closed(&mut p);
+    assert_eq!(
+        u.units().unread,
+        truncated,
+        "counted caller audio with no report: the far end's count never came"
+    );
+
+    let mut u = bridge();
+    ready(&mut u);
+    send(
+        &mut u,
+        false,
+        json!({"serverContent":{"turnComplete":true}}),
+    );
+    u.end_session();
+    assert_eq!(
+        u.units().unread,
+        truncated,
+        "a completed turn's report is still owed"
+    );
+
+    let mut u = bridge();
+    ready(&mut u);
+    send(&mut u, false, tool.clone());
+    send(
+        &mut u,
+        false,
+        json!({"usageMetadata":{"responseTokenCount":5}}),
+    );
+    u.end_session();
+    assert_eq!(u.units().unread, None, "the open turn's report came");
+    assert_eq!(u.units().totals[3], 5, "and is billed");
+
+    let mut u = bridge();
+    ready(&mut u);
+    send(
+        &mut u,
+        false,
+        json!({"usageMetadata":{"responseTokenCount":5},"serverContent":{"turnComplete":true}}),
+    );
+    u.end_session();
+    assert_eq!(u.units().unread, None, "no turn was open");
+
+    let mut u = bridge();
+    ready(&mut u);
+    send(&mut u, false, json!({"usageMetadata":false}));
+    send(&mut u, false, tool);
+    u.end_session();
+    assert_eq!(
+        u.units().unread,
+        Some(crate::session_unit::UsageUnread {
+            reason: crate::codec::ir::codec::UNREAD_DECODE,
+            dialect: crate::provider::GEMINI_LIVE,
+        }),
+        "a session already marked unreadable is never marked twice"
+    );
+}
