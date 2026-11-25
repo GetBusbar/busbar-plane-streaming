@@ -45,6 +45,24 @@ pub trait TurnSink {
     fn unread(&mut self, _reason: &'static str, _dialect: &'static str) {}
 }
 
+/// CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED), the one statement of it both doors call (the
+/// session door's [`SessionPump::settle_open_turn`] and the bridge door's `Duplex::end_session`):
+/// a session that ends with its open turn's report never come (`report` is none while the open
+/// `turn` counted something, or a closed turn's report is still `owed`) marks `sink` truncated, for
+/// the far end's `dialect`. The sink keeps its first mark, so a session already marked is never
+/// marked twice; the counters it did read still settle (the caller settles them).
+pub(crate) fn mark_cut(
+    sink: &mut dyn TurnSink,
+    report: Option<&IrDuplexUsage>,
+    owed: bool,
+    turn: TurnCounters,
+    dialect: &'static str,
+) {
+    if report.is_none() && (owed || !turn.is_empty()) {
+        sink.unread(UNREAD_TRUNCATED, dialect);
+    }
+}
+
 /// The session pump over the session's codec `C`.
 #[derive(Debug)]
 pub struct SessionPump<C> {
@@ -493,8 +511,8 @@ where
     pub fn settle_open_turn(&mut self, sink: &mut dyn TurnSink) {
         let owed = std::mem::take(&mut self.report_owed);
         let report = self.report.take();
-        if !self.mirrored && report.is_none() && (owed || !self.turn.is_empty()) {
-            sink.unread(UNREAD_TRUNCATED, C::DIALECT);
+        if !self.mirrored {
+            mark_cut(sink, report.as_ref(), owed, self.turn, C::DIALECT);
         }
         if self.turn.is_empty() && report.is_none() {
             return;
