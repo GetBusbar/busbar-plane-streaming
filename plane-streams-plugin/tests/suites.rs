@@ -802,6 +802,140 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
     }
 }
 
+/// A placed call is checkpointed like a live session: with no wall-clock ceiling configured, the
+/// provider's acceptance still asks core for a wake one checkpoint period on, and each wake states the
+/// call's running `session_ms` and asks for the next one. Without it a quiet call (media only, no
+/// event) states no duration until it ends, so core judges its budget only at its end (1A m1: an
+/// outliving call is billed past its request's deadline and cut when its budget dries).
+#[test]
+fn a_placed_call_states_its_running_duration_at_each_checkpoint_wake() {
+    use busbar_plugin_abi::plane as p;
+    use busbar_plugin_abi::records::{tag as gt, Reply, U32Rec, Writer};
+    use busbar_plugin_test::PlaneOut;
+
+    const SETTINGS_NO_CEILING: &[u8] =
+        br#"{"public_url":"https://gw.example","models":{"realtime":{"provider":"rt"}},
+        "doors":{"sdp":"realtime"}}"#;
+    const CLIENT_EXCHANGE: u32 = 1;
+    const PROVIDER_HTTP_EXCHANGE: u32 = 1;
+    /// The plane's checkpoint period (`CHECKPOINT_SECS`), in nanoseconds.
+    const PERIOD_NS: u64 = 10_000_000_000;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("admit streaming");
+    let plane = harness
+        .open_plane("sdp-checkpoint", SETTINGS_NO_CEILING)
+        .expect("open streaming");
+    let input = case(Door::Sdp, "/v1/realtime/calls", &[], 201);
+    let mut session = plane
+        .request(&input.req, b"v=0\r\n", &mut |_| {})
+        .expect("open call");
+    approve_sdp!(plane, session);
+    plane
+        .piece(
+            &mut session,
+            p::FROM_CORE,
+            CLIENT_EXCHANGE,
+            p::P_RENDEZVOUS,
+            b"v=0\r\n",
+            &mut |_| {},
+        )
+        .expect("browser SDP answer");
+    plane
+        .piece(&mut session, p::FROM_CORE, 0, p::P_TIMER, &[], &mut |_| {})
+        .expect("the deferred FORWARD's wake");
+
+    let mut head = Reply::new();
+    head.put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })
+        .expect("status");
+    let mut wakes = Vec::new();
+    for (flags, data) in [
+        (p::P_HEAD, head.as_bytes()),
+        (p::P_BODY, b"v=0\r\n".as_slice()),
+        (p::P_END, b"".as_slice()),
+    ] {
+        plane
+            .piece(
+                &mut session,
+                p::FROM_UPSTREAM,
+                PROVIDER_HTTP_EXCHANGE,
+                flags,
+                data,
+                &mut |out| {
+                    if let PlaneOut::WakeAt(at) = out {
+                        wakes.push(at);
+                    }
+                },
+            )
+            .expect("place call");
+    }
+    assert_eq!(
+        wakes.len(),
+        1,
+        "the accepted call asks for its first checkpoint though no ceiling is configured"
+    );
+    assert!(wakes[0] >= PERIOD_NS, "one period on: {}", wakes[0]);
+
+    let mut last_wake = wakes[0];
+    let mut last_ms = 0;
+    for k in 1..=2 {
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let mut stated = Vec::new();
+        let mut rearmed = Vec::new();
+        let mut finishes = 0;
+        plane
+            .piece(
+                &mut session,
+                p::FROM_CORE,
+                0,
+                p::P_TIMER,
+                &[],
+                &mut |out| match out {
+                    PlaneOut::Usage {
+                        class: busbar_plane_streams::plane::SESSION_MS,
+                        amount,
+                        ..
+                    } => stated.push(amount),
+                    PlaneOut::WakeAt(at) => rearmed.push(at),
+                    PlaneOut::Finish => finishes += 1,
+                    _ => {}
+                },
+            )
+            .expect("checkpoint");
+        assert_eq!(finishes, 0, "checkpoint {k} never ends an uncapped call");
+        assert_eq!(
+            stated.len(),
+            1,
+            "checkpoint {k} states the call's running session_ms"
+        );
+        assert!(
+            stated[0] > last_ms,
+            "checkpoint {k}: {stated:?} after {last_ms}"
+        );
+        assert_eq!(rearmed.len(), 1, "checkpoint {k} asks for the next one");
+        assert!(rearmed[0] > last_wake, "checkpoint {k}: the next is later");
+        last_ms = stated[0];
+        last_wake = rearmed[0];
+    }
+
+    let mut final_ms = Vec::new();
+    plane
+        .end(session, &mut |out| {
+            if let PlaneOut::Usage {
+                class: busbar_plane_streams::plane::SESSION_MS,
+                amount,
+                ..
+            } = out
+            {
+                final_ms.push(amount);
+            }
+        })
+        .expect("release session");
+    assert!(
+        final_ms.iter().all(|ms| *ms >= last_ms),
+        "the call's last word never lowers its duration: {final_ms:?}"
+    );
+}
+
 /// The generic SDK suite exercises refusal routes without manufacturing a provider
 /// model. The published-config test below opens each served door on its actual target.
 #[test]
