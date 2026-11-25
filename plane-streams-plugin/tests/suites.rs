@@ -3946,7 +3946,11 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
             } => {
                 assert_eq!(scale, 0);
                 assert_ne!(amount, 0);
-                assert_eq!(source, p::SRC_REPORTED, "usage is reported or marked unread, never floored");
+                assert_eq!(
+                    source,
+                    p::SRC_REPORTED,
+                    "usage is reported or marked unread, never floored"
+                );
                 totals.insert((class.to_owned(), source), amount);
             }
             PlaneOut::UsageUnread { reason } => {

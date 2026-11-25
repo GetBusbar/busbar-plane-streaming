@@ -892,9 +892,7 @@ fn opaque_model_content_preserves_reports_boundaries_and_alias_order() {
     for frame in [middle.as_str(), report, middle.as_str(), end.as_str()] {
         out.extend(GeminiLiveCodec.meter_down(frame.replace("PARTS", &parts).as_bytes()));
     }
-    assert!(
-        matches!(out.as_slice(), [Metered::Usage(u), Metered::TurnEnd] if u.text_out == 9)
-    );
+    assert!(matches!(out.as_slice(), [Metered::Usage(u), Metered::TurnEnd] if u.text_out == 9));
 
     // Compare the same fields on both paths, including overwritten aliases, a null conflict,
     // an escaped name, independent failed fields and conflicting oneof members.

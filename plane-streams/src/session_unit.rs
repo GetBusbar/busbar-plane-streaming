@@ -22,11 +22,7 @@ use crate::session::{class_amounts, TurnCounters};
 use crate::session_pump::{SessionPump, TurnSink};
 use crate::splice::LockedKeys;
 
-/// The billable classes a session         for (total, increment) in self.totals.iter_mut().zip(class_amounts(usage, counters)) {
-            let admitted = increment.min(MAX_WHOLE_UNITS - *total);
-            self.overflowed |= admitted < increment;
-            *total += admitted;
-        }s, in the tail's order (their index is the class a unit
+/// The billable classes a session reports, in the tail's order (their index is the class a unit
 /// count names).
 pub const CLASSES: [&str; 8] = [
     meta::CLASS_AUDIO_TOKENS_IN,
@@ -94,11 +90,7 @@ impl CumulativeUnits {
 
 impl TurnSink for CumulativeUnits {
     fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters) {
-        for (total, increment) in self
-            .totals
-            .iter_mut()
-            .zip(class_amounts(usage, counters))
-        {
+        for (total, increment) in self.totals.iter_mut().zip(class_amounts(usage, counters)) {
             let admitted = increment.min(MAX_WHOLE_UNITS - *total);
             self.overflowed |= admitted < increment;
             *total += admitted;
