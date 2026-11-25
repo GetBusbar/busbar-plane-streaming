@@ -444,6 +444,9 @@ source = "git+https://github.com/GetBusbar/busbar?rev=ae2eda1093e4836bd5be465506
 dependencies = [
  "busbar-contract",
  "busbar-plugin-abi",
+ "tokio",
+ "tracing",
+ "zerocopy",
  "zeroize",
 ]
 
