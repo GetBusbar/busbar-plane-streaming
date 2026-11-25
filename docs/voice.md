@@ -213,9 +213,16 @@ of two related counts, and it never invents a count Google did not state. Some r
 counted as stated:
 
 - a cached count (`cachedContentTokenCount` or `cacheTokensDetails`) with no prompt count;
-- modality rows that add up to more than the prompt or response count they break down.
+- a cached count above the prompt count;
+- a cached row above the prompt row of the same modality;
+- cache rows that add up to more than `cachedContentTokenCount`;
+- modality rows that add up to more than the prompt count, or a response audio row above
+  `responseTokenCount` (thinking tokens never cover it);
+- a stated `totalTokenCount` below the itemized counts.
 
-Such a report is unreadable. It is never read as an input of 0, and text is never zeroed to make
+A cached row for a modality that the prompt breakdown has no row for names that modality's
+input tokens. The OpenAI Realtime reader applies the same rules. Any of these reports is
+unreadable. It is never read as an input of 0, and text is never zeroed to make
 room. Nothing is stated for it, and the session states its one `USAGE_UNREAD` mark.
 
 ### Upgrading to 1.6: Gemini Live counts
@@ -235,9 +242,14 @@ pre-releases counted some Gemini Live tokens in different classes:
   example at your text input rate.
 - Where a count and its breakdown disagreed, the larger one was billed. Now the reported scalar is
   billed. Where a prompt modality row and the cached row for the same modality disagreed, the
-  larger was billed. Now the prompt row is used.
-- A cached count with no prompt count was billed as input. Modality rows above their count were
-  billed in full. Both reports are now unread (`USAGE_UNREAD`), and nothing is billed for them.
+  larger was billed. Now the prompt row is used, and a cached row above it makes the report
+  unread.
+- Several reports used to be billed by stretching or clamping counts:
+  - a cached count with no prompt count, or one above the prompt count, was billed as input;
+  - modality rows above their count were billed in full;
+  - a stated total below the itemized counts was ignored.
+
+  All of these reports are now unread (`USAGE_UNREAD`), and nothing is billed for them.
 
 ### SDP media and host support
 
