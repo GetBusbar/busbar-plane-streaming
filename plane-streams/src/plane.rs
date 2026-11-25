@@ -2853,8 +2853,18 @@ impl Streaming {
         Self::live_usage(live, out)?;
         live.unit = None;
         // For a core-requested close the registered response needs a real producer END. Core
-        // retains the socket through delivery and settlement.
-        if live.committed && matches!(reason, Some(("server_draining" | "credential_revoked", _))) {
+        // retains the socket through delivery and settlement. Without it the answer ends in a
+        // body failure and core drops what the caller was still owed (a budget cut's crossing
+        // report and its error). A deadline's close is the supervisor's (CR_TIMEOUT), not END.
+        if live.committed
+            && matches!(
+                reason,
+                Some((
+                    "server_draining" | "credential_revoked" | "budget_exhausted",
+                    _
+                ))
+            )
+        {
             out.put(t::END, &[])?;
         }
         out.put(t::FINISH, &[])?;
