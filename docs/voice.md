@@ -378,8 +378,9 @@ the session fee is: a sideband's time is its call's, which already counts it, an
 is reported once its `setup` reached the member (a session refused at its setup reports none).
 
 OpenAI Realtime reports tokens on `response.done`. On Gemini Live, Busbar keeps the latest
-`usageMetadata` for the open turn. When `serverContent.turnComplete` is true, Busbar settles that
-report once. Usage on the completion frame belongs to the turn ending there. If a turn completes
+`usageMetadata` for the open turn and states it with the session's units as it arrives; a later
+report of the same turn never lowers a count already stated (per class, the turn holds the most
+its reports counted). When `serverContent.turnComplete` is true, Busbar settles that report once. Usage on the completion frame belongs to the turn ending there. If a turn completes
 without a report, Busbar settles its audio and tool counts immediately. Busbar attributes the next
 usage report without a completion to that turn, unless another completion intervenes. At session
 end, Busbar settles any report still pending. Only the report selected for settlement contributes
