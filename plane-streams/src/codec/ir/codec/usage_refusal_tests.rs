@@ -57,9 +57,16 @@ fn openai_realtime_states_nothing_and_marks_unread_for_a_stringified_count() {
     }
 }
 
+/// A33A-R ruling: a direction OpenAI did not state is never read as 0. An absent cached count or
+/// modality row inside a stated direction states no billed count of its own and reads as none.
 #[test]
-fn openai_realtime_absent_counts_still_read_as_zero() {
+fn openai_realtime_an_unstated_direction_is_unread_absent_rows_read_as_none() {
     let src = json!({"type": "response.done", "response": {"usage": {"output_tokens": 9}}});
+    assert!(unread_turn_ends(
+        &OpenAiRealtimeCodec.meter_down(&wire(&src))
+    ));
+    let src = json!({"type": "response.done", "response": {"usage": {
+        "input_tokens": 0, "output_tokens": 9}}});
     let ir = OpenAiRealtimeCodec.meter_down(&wire(&src));
     let [Metered::Usage(u)] = ir.as_slice() else {
         panic!("expected Usage, got {ir:?}")
@@ -123,7 +130,7 @@ fn openai_realtime_checks_the_consumed_usage_detail_objects() {
     let src = json!({
         "type": "response.done",
         "response": {"usage": {
-            "input_tokens": 10,
+            "input_tokens": 10, "output_tokens": 0,
             "input_token_details": {"audio_tokens": null, "cached_tokens_details": "opaque"},
             "output_token_details": null
         }}
@@ -179,7 +186,7 @@ fn openai_bills_only_exact_decimal_counts() {
         ("18446744073709551616", None),
     ] {
         let frame = format!(
-            r#"{{"type":"response.done","response":{{"usage":{{"output_tokens":{raw}}}}}}}"#
+            r#"{{"type":"response.done","response":{{"usage":{{"input_tokens":0,"output_tokens":{raw}}}}}}}"#
         );
         let result = OpenAiRealtimeCodec.meter_down(frame.as_bytes());
         // An exact count is stated as read; an inexact one states nothing and is marked unread.
