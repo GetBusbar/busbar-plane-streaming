@@ -72,16 +72,11 @@ pub fn read_count_u64(v: &crate::codec::ir::codec::peek::Lite<'_>) -> Option<u64
     }
 }
 
-/// Nonnegative ProtoJSON int32 count, widened only after checking the wire field.
+/// Nonnegative int32 count, widened only after checking the wire field. Only a JSON number is a
+/// count: a quoted one (`"95"`) is not the number Google states, so it reads as none and the
+/// report is unread, never billed (Reviewer 1 money ruling, FINAL-REPIN 160363 (c)).
 #[must_use]
 pub fn read_gemini_count(v: &crate::codec::ir::codec::peek::Lite<'_>) -> Option<u64> {
-    use crate::codec::ir::codec::peek::{decimal::Decimal, Lite};
-    let n = match v {
-        Lite::Str(text) => text
-            .parse()
-            .ok()
-            .or_else(|| Decimal::parse(text)?.as_u64())?,
-        _ => read_count_u64(v)?,
-    };
+    let n = read_count_u64(v)?;
     i32::try_from(n).is_ok().then_some(n)
 }
