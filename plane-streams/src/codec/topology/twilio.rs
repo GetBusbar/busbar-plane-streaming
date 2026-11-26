@@ -196,7 +196,11 @@ impl TwilioBridge {
                     CallerStep::Append { frame, audio_len }
                 }
             }
-            Up::Carrier(Carrier::Stop) if !stream_sid.is_empty() && !bound => CallerStep::Nothing,
+            // A stop naming another stream than the bound one is not this call's; with no stream bound, or
+            // no stream named, a stop ends the call (audit 1d99378).
+            Up::Carrier(Carrier::Stop) if !stream_sid.is_empty() && self.started() && !bound => {
+                CallerStep::Nothing
+            }
             Up::Carrier(Carrier::Stop) => CallerStep::Stop,
             Up::Carrier(Carrier::Mark(name)) => match Mark::read(name) {
                 Some(mark) if bound => CallerStep::Played(mark),
