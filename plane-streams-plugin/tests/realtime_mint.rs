@@ -736,10 +736,12 @@ fn door_selection_never_substitutes_a_default_for_an_explicit_name() {
         let result = port.request(&req, b"", &mut |_| panic!("refusal emitted an intent"));
         assert!(matches!(result, Err(PortError::Refused {code: actual,..}) if actual == code));
     }
+    // An unselectable model is refused before any intent. A selectable model whose session
+    // constraints differ is judged after its member grant (e789669,
+    // granted_mint_validates_the_requested_session_before_forwarding), so it is not listed here.
     for body in [
         br#"{"session":{"model":"absent"}}"#.as_slice(),
         br#"{"session":{"model":null}}"#,
-        br#"{"session":{"model":"second","instructions":"different"}}"#,
     ] {
         let result = port.request(&request(Door::Mint, &[]), body, &mut |_| {
             panic!("invalid mint emitted an intent")
