@@ -1138,17 +1138,21 @@ fn malformed_tool_entries_never_add_a_tool_call_fee() {
     }
 }
 
+/// Reviewer 1 money ruling (FINAL-REPIN 160363 (c)): a count sent as a JSON string is not the
+/// number Google states. It states nothing and marks the report unread, never billed, on the
+/// codec and the projection reader alike.
 #[test]
-fn quoted_gemini_counts_keep_provider_attribution() {
-    for text in ["12", "1.2e1"] {
+fn quoted_gemini_counts_state_nothing_and_mark_the_report_unread() {
+    for text in ["12", "1.2e1", "2147483648", "-2", "1.1", "twelve"] {
         let frame = json!({"usageMetadata":{"responseTokensDetails":[{"modality":"AUDIO","tokenCount":text}]}}).to_string();
         let facts = GeminiLiveCodec.meter_down(frame.as_bytes());
         let mut projected = Vec::new();
         projection::meter(frame.as_bytes(), &mut projected);
-        assert!(matches!(facts.as_slice(), [Metered::Usage(u)] if u.audio_out == 12));
-        assert_eq!(facts, projected);
-    }
-    for text in ["2147483648", "-2", "1.1", "twelve"] {
+        assert!(
+            matches!(facts.as_slice(), [Metered::Unread(_)]),
+            "{text}: {facts:?}"
+        );
+        assert_eq!(facts, projected, "{text}");
         assert_eq!(
             down(&json!({"usageMetadata":{"responseTokenCount":text}})),
             vec![Metered::Unread(UNREAD_DECODE)],
