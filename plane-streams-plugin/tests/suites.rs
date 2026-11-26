@@ -1509,12 +1509,12 @@ fn an_sdp_call_routes_its_streams_by_the_core_written_stream_kind() {
     );
     let created = br#"{"type":"session.created","event_id":"e1","session":{}}"#;
     assert_eq!(
-        sent(p::FROM_UPSTREAM, 0, p::P_TEXT, &on(9, created)),
+        sent(p::FROM_UPSTREAM, 0, p::P_TEXT | p::P_FIN, &on(9, created)),
         [(1, 5)],
         "the far end's event reaches the browser's channel"
     );
     assert_eq!(
-        sent(p::FROM_CLIENT, 1, p::P_TEXT, &on(5, append)),
+        sent(p::FROM_CLIENT, 1, p::P_TEXT | p::P_FIN, &on(5, append)),
         [(0, 9)],
         "the browser's event reaches the far end's channel"
     );
@@ -1895,7 +1895,13 @@ fn an_sdp_call_holds_events_until_the_other_legs_channel_is_named() {
     assert!(piece(p::FROM_CLIENT, 1, p::P_HEAD, &channel).is_empty());
     for n in 0..10 {
         assert!(
-            piece(p::FROM_CLIENT, 1, p::P_TEXT, &on(5, append(n).as_bytes())).is_empty(),
+            piece(
+                p::FROM_CLIENT,
+                1,
+                p::P_TEXT | p::P_FIN,
+                &on(5, append(n).as_bytes())
+            )
+            .is_empty(),
             "event {n}: the provider's channel has no head yet"
         );
     }
@@ -2008,7 +2014,8 @@ fn gemini_messages<'a>(
 fn gemini_reassembles_both_directions_before_relaying_text_or_binary_json() {
     use busbar_plugin_abi::plane as p;
     let provider = r#"{"usageMetadata":{"promptTokenCount":3},"label":"café"}"#.as_bytes();
-    let caller = r#"{"setup":{"model":"models/café"}}"#.as_bytes();
+    // The admitted wire model (another name is refused, 1ce58fa); the split falls in the label.
+    let caller = r#"{"setup":{"model":"models/gemini-live","label":"café"}}"#.as_bytes();
     let split = |frame: &[u8]| frame.iter().position(|byte| *byte == 0xc3).unwrap() + 1;
     let (provider_start, provider_end) = provider.split_at(split(provider));
     let (caller_start, caller_end) = caller.split_at(split(caller));
@@ -3674,7 +3681,13 @@ fn a_realtime_caller_is_bridged_to_a_live_member_through_the_event_ir() {
     );
 
     let update = br#"{"type":"session.update","event_id":"e1","session":{"type":"realtime","instructions":"hi"}}"#;
-    let configured = translated_piece!(port, &mut session, p::FROM_CLIENT, p::P_TEXT, update);
+    let configured = translated_piece!(
+        port,
+        &mut session,
+        p::FROM_CLIENT,
+        p::P_TEXT | p::P_FIN,
+        update
+    );
     let setup: Vec<_> = configured.iter().filter(|(l, _)| l == "far").collect();
     assert_eq!(setup.len(), 1, "one setup: {configured:?}");
     assert_eq!(setup[0].1["setup"]["model"], "models/gemini-live");
@@ -3683,7 +3696,7 @@ fn a_realtime_caller_is_bridged_to_a_live_member_through_the_event_ir() {
         port,
         &mut session,
         p::FROM_UPSTREAM,
-        p::P_TEXT,
+        p::P_TEXT | p::P_FIN,
         br#"{"setupComplete":{}}"#,
     );
     assert!(
@@ -3697,7 +3710,7 @@ fn a_realtime_caller_is_bridged_to_a_live_member_through_the_event_ir() {
         port,
         &mut session,
         p::FROM_UPSTREAM,
-        p::P_TEXT,
+        p::P_TEXT | p::P_FIN,
         br#"{"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"hello"}]}}}"#,
     );
     let kinds: Vec<&str> = turn
@@ -3719,7 +3732,7 @@ fn a_realtime_caller_is_bridged_to_a_live_member_through_the_event_ir() {
         port,
         &mut session,
         p::FROM_UPSTREAM,
-        p::P_TEXT,
+        p::P_TEXT | p::P_FIN,
         br#"{"serverContent":{"turnComplete":true}}"#,
     );
     assert_eq!(
@@ -3835,7 +3848,7 @@ fn twilio_dials_the_live_endpoint_and_drops_configured_tools_once_per_session() 
         }
         assert_eq!(losses, 1);
         let mut setup = Vec::new();
-        port.piece(&mut session,p::FROM_CLIENT,0,p::P_TEXT,
+        port.piece(&mut session,p::FROM_CLIENT,0,p::P_TEXT | p::P_FIN,
             br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#,
             &mut |output| if let PlaneOut::UpMsg { bytes,.. }=output {setup.extend_from_slice(bytes);}
         ).unwrap();
@@ -3930,7 +3943,7 @@ fn a_live_caller_is_bridged_to_a_realtime_member_through_the_event_ir() {
         port,
         &mut session,
         p::FROM_UPSTREAM,
-        p::P_TEXT,
+        p::P_TEXT | p::P_FIN,
         br#"{"type":"session.created","event_id":"e0","session":{"type":"realtime"}}"#
     );
     assert!(
@@ -3941,7 +3954,7 @@ fn a_live_caller_is_bridged_to_a_realtime_member_through_the_event_ir() {
         port,
         &mut session,
         p::FROM_CLIENT,
-        p::P_TEXT,
+        p::P_TEXT | p::P_FIN,
         br#"{"setup":{"model":"models/realtime"}}"#
     );
     let far: Vec<_> = configured.iter().filter(|(l, _)| l == "far").collect();
@@ -3951,7 +3964,7 @@ fn a_live_caller_is_bridged_to_a_realtime_member_through_the_event_ir() {
         port,
         &mut session,
         p::FROM_UPSTREAM,
-        p::P_TEXT,
+        p::P_TEXT | p::P_FIN,
         br#"{"type":"session.updated","event_id":"e1","session":{"type":"realtime"}}"#
     );
     let caller: Vec<_> = ready.iter().filter(|(l, _)| l == "caller").collect();
@@ -3981,7 +3994,7 @@ fn a_bridged_live_setup_naming_another_model_is_refused_with_no_session_fee() {
         &mut session,
         p::FROM_CLIENT,
         0,
-        p::P_TEXT,
+        p::P_TEXT | p::P_FIN,
         br#"{"setup":{"model":"models/another"}}"#,
         &mut |o| match o {
             PlaneOut::Usage {
@@ -4074,13 +4087,20 @@ fn a_linked_image_logs_its_own_bridge_diagnostics_to_core() {
             &mut session,
             p::FROM_CLIENT,
             0,
-            p::P_TEXT,
+            p::P_TEXT | p::P_FIN,
             start,
             &mut |_| {},
         )
         .expect("start the carrier");
         // The piece may end the session or refuse the frame; what it logged is the point here.
-        let ended = port.piece(&mut session, from, 0, p::P_TEXT, frame, &mut |_| {});
+        let ended = port.piece(
+            &mut session,
+            from,
+            0,
+            p::P_TEXT | p::P_FIN,
+            frame,
+            &mut |_| {},
+        );
         let logs = harness.logs();
         assert_eq!(
             logs.iter()
@@ -4406,18 +4426,18 @@ fn a_bridged_session_cut_with_its_turn_open_and_no_report_states_one_truncated_m
         (p::FROM_UPSTREAM, p::P_HEAD, head.as_bytes()),
         (
             p::FROM_CLIENT,
-            p::P_TEXT,
+            p::P_TEXT | p::P_FIN,
             br#"{"type":"session.update","event_id":"e1","session":{"type":"realtime","instructions":"hi"}}"#
                 .as_slice(),
         ),
         (
             p::FROM_UPSTREAM,
-            p::P_TEXT,
+            p::P_TEXT | p::P_FIN,
             br#"{"setupComplete":{}}"#.as_slice(),
         ),
         (
             p::FROM_UPSTREAM,
-            p::P_TEXT,
+            p::P_TEXT | p::P_FIN,
             br#"{"toolCall":{"functionCalls":[{"id":"c","name":"f","args":{}}]}}"#.as_slice(),
         ),
     ] {
