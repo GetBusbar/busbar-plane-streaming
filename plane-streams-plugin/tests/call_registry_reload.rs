@@ -10,6 +10,38 @@ use busbar_plugin_test::fake_needs::{RecordError, RecordStep};
 use busbar_plugin_test::suites::{harness::Harness, PlaneIn};
 use busbar_plugin_test::{FakeNeeds, PortError};
 
+/// A key holder's SDP call reserves capacity only once core grants its member (6513365): the
+/// request asks the grant, and the granted answer opens the call or refuses it for capacity.
+macro_rules! granted {
+    ($port:expr, $req:expr) => {{
+        use busbar_plugin_abi::plane as wire;
+        $port
+            .request($req, b"v=0\r\n", &mut |_| {})
+            .and_then(|mut call| {
+                let mut answer = Reply::new();
+                answer
+                    .put_pod(
+                        wire::tag::ENTITLE_ANS,
+                        &wire::EntitleAns {
+                            check: 1,
+                            granted: 1,
+                        },
+                    )
+                    .unwrap();
+                $port
+                    .piece(
+                        &mut call,
+                        wire::FROM_CORE,
+                        0,
+                        wire::P_ENTITLE,
+                        answer.as_bytes(),
+                        &mut |_| {},
+                    )
+                    .map(|()| call)
+            })
+    }};
+}
+
 /// The SDP door must name its stream model (per-door selection, f7828df): an empty section has none.
 const SDP: &[u8] = br#"{"models":{"realtime":{"provider":"rt"}},"doors":{"sdp":"realtime"}}"#;
 
@@ -57,10 +89,10 @@ fn overlapping_plane_opens_share_only_their_own_call_capacity() {
     };
     let mut held = Vec::new();
     for _ in 0..MAX_CALLS_PER_SUBJECT {
-        held.push(old.request(&req, b"v=0\r\n", &mut |_| {}).unwrap());
+        held.push(granted!(old, &req).unwrap());
     }
     assert!(matches!(
-        refreshed.request(&req, b"v=0\r\n", &mut |_| {}),
+        granted!(refreshed, &req),
         Err(PortError::Refused {
             code: R_RATE_LIMITED,
             ..
@@ -68,19 +100,19 @@ fn overlapping_plane_opens_share_only_their_own_call_capacity() {
     ));
 
     let other = host.open_plane("other-voice", SDP).unwrap();
-    let other_call = other.request(&req, b"v=0\r\n", &mut |_| {}).unwrap();
+    let other_call = granted!(other, &req).unwrap();
     other.end(other_call, &mut |_| {}).unwrap();
 
     host.needs()
         .script_record(RecordStep::Error(RecordError::Unavailable));
     let isolated = host.open_plane("voice", SDP).unwrap();
-    let independent = isolated.request(&req, b"v=0\r\n", &mut |_| {}).unwrap();
+    let independent = granted!(isolated, &req).unwrap();
     isolated.end(independent, &mut |_| {}).unwrap();
 
     host.needs()
         .seed_record(&marker.plugin, "voice", &marker.key, b"incomplete");
     let malformed = host.open_plane("voice", SDP).unwrap();
-    let independent = malformed.request(&req, b"v=0\r\n", &mut |_| {}).unwrap();
+    let independent = granted!(malformed, &req).unwrap();
     malformed.end(independent, &mut |_| {}).unwrap();
     assert!(host
         .records()
@@ -88,7 +120,7 @@ fn overlapping_plane_opens_share_only_their_own_call_capacity() {
         .any(|r| r.instance == "voice" && r.value == b"incomplete"));
 
     old.end(held.pop().unwrap(), &mut |_| {}).unwrap();
-    let new_call = refreshed.request(&req, b"v=0\r\n", &mut |_| {}).unwrap();
+    let new_call = granted!(refreshed, &req).unwrap();
     refreshed.end(new_call, &mut |_| {}).unwrap();
     for call in held {
         old.end(call, &mut |_| {}).unwrap();
