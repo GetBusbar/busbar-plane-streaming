@@ -486,11 +486,21 @@ fn playback_limits_end_once_before_relay_and_empty_chunks_take_no_slots() {
             }
         );
         assert!(s.ended());
-        assert_eq!(s.units, running);
+        // CUT RULE (s3, Reviewer 1 17:40/17:48): the open turn counted the caller's audio and its
+        // report never came, so the end states the rows read unchanged and one truncated mark.
+        let cut = CumulativeUnits {
+            unread: Some(crate::session_unit::UsageUnread {
+                reason: crate::codec::ir::codec::UNREAD_TRUNCATED,
+                dialect: crate::provider::OPENAI_REALTIME,
+            }),
+            ..running
+        };
+        assert_eq!(s.units.totals, running.totals);
+        assert_eq!(s.units, cut, "one truncated mark at the playback-limit end");
         assert!(s.pump.open_turn().is_empty());
         assert_eq!(s.from_far_end(&speech_started()), Plan::default());
         s.end_session();
-        assert_eq!(s.units(), running);
+        assert_eq!(s.units(), cut, "still one mark after the session ends");
     }
 }
 

@@ -2631,6 +2631,9 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 .expect("the provider's channel opens");
         }
 
+        // The last cumulative amount this session stated for each (class, source) (USAGE is
+        // cumulative per class and source, abi plane.rs:236).
+        let mut stated = std::collections::BTreeMap::<(String, u32), u64>::new();
         let mut open_seconds = Vec::new();
         for _ in 0..2 {
             let tail = if door == Door::Sdp {
@@ -2659,12 +2662,16 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     tail,
                     &mut |out| {
                         if let PlaneOut::Usage {
-                            class: "audio_seconds_in",
+                            class,
                             amount,
+                            source,
                             ..
                         } = out
                         {
-                            open_seconds.push(amount);
+                            stated.insert((class.to_owned(), source), amount);
+                            if class == "audio_seconds_in" {
+                                open_seconds.push(amount);
+                            }
                         }
                     },
                 )
@@ -2721,17 +2728,21 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 &mut |out| match out {
                     PlaneOut::UpMsg { .. } | PlaneOut::ExMsg { .. } => relayed += 1,
                     PlaneOut::Usage {
-                        class: "audio_seconds_in",
-                        amount,
-                        ..
-                    } => {
-                        continued_seconds.push(amount);
-                    }
-                    PlaneOut::Usage {
                         class: "text_tokens_out",
                         ..
                     } => {
                         panic!("{door:?}: provider usage must stay pending until settlement");
+                    }
+                    PlaneOut::Usage {
+                        class,
+                        amount,
+                        source,
+                        ..
+                    } => {
+                        stated.insert((class.to_owned(), source), amount);
+                        if class == "audio_seconds_in" {
+                            continued_seconds.push(amount);
+                        }
                     }
                     _ => {}
                 },
@@ -2748,6 +2759,8 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         let mut finishes = 0;
         let mut settled_seconds = Vec::new();
         let mut settled_tokens = Vec::new();
+        let mut rows = Vec::new();
+        let mut marks = Vec::new();
         plane
             .piece(
                 &mut session,
@@ -2758,19 +2771,19 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 &mut |out| match out {
                     PlaneOut::Finish => finishes += 1,
                     PlaneOut::Usage {
-                        class: "audio_seconds_in",
+                        class,
                         amount,
+                        source,
                         ..
                     } => {
-                        settled_seconds.push(amount);
+                        match class {
+                            "audio_seconds_in" => settled_seconds.push(amount),
+                            "text_tokens_out" => settled_tokens.push(amount),
+                            _ => {}
+                        }
+                        rows.push((class.to_owned(), source, amount));
                     }
-                    PlaneOut::Usage {
-                        class: "text_tokens_out",
-                        amount,
-                        ..
-                    } => {
-                        settled_tokens.push(amount);
-                    }
+                    PlaneOut::UsageUnread { reason } => marks.push(reason),
                     _ => {}
                 },
             )
@@ -2780,7 +2793,23 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
             assert_eq!(settled_seconds, [2], "settlement retains cumulative audio");
             assert_eq!(settled_tokens, [7], "settlement includes pending usage");
         } else {
-            assert!(settled_seconds.is_empty() && settled_tokens.is_empty());
+            // Reviewer 1 (17:40/17:48, Option A): the cut marks the open turn truncated (CUT RULE
+            // s3), and the totals it restates are cumulative: each row equals the last amount this
+            // session stated for its (class, source). A class or source never stated before (a
+            // text_tokens_out with no report) or a higher amount is a product red. session_ms is
+            // the host-measured duration, measured again at the cut, so it may grow.
+            println!("{door:?}: P_ENDING rows {rows:?}, marks {marks:?}, stated before {stated:?}");
+            assert_eq!(marks, [p::UR_TRUNCATED], "{door:?}: one truncated mark");
+            for (class, source, amount) in &rows {
+                if class == "session_ms" {
+                    continue;
+                }
+                assert_eq!(
+                    stated.get(&(class.clone(), *source)),
+                    Some(amount),
+                    "{door:?}: the cut restates `{class}` (source {source}) {amount}; rows {rows:?}, stated before {stated:?}"
+                );
+            }
         }
         let mut repeated = 0;
         plane
