@@ -786,17 +786,22 @@ fn key_authenticated_sdp_checks_the_selected_entry_before_accepting_media() {
                 _ => panic!("SDP media opened before entitlement"),
             })
             .expect("entitle");
+        // A denied member grant is core's REFUSED answer (R_DENIED, which core renders as 403),
+        // with nothing written and nothing dialled (6513365).
         let mut denied = Output::default();
-        p.piece(
+        let result = p.piece(
             &mut session,
             p::FROM_CORE,
             0,
             p::P_ENTITLE,
             entitled(0).as_bytes(),
             &mut |o| denied.take(o),
-        )
-        .expect("deny");
-        assert_eq!(denied.status, Some(403));
+        );
+        assert!(
+            matches!(result, Err(PortError::Refused { code, .. }) if code == refused::R_DENIED),
+            "deny: {result:?}"
+        );
+        assert_eq!(denied.status, None);
         assert!(!denied.forward);
         p.end(session, &mut |_| {}).expect("end");
     }
