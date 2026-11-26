@@ -420,7 +420,7 @@ fn a_present_breakdown_is_not_overridden_by_the_stated_totals() {
 #[test]
 fn a_saturated_input_total_leaves_no_text_slice_and_never_wraps() {
     let u = usage_of(&json!({"type":"response.done","response":{"usage":{
-        "input_tokens": u64::MAX,
+        "input_tokens": u64::MAX, "output_tokens": 0,
         "input_token_details":{"audio_tokens": u64::MAX - 2, "image_tokens": 5}}}}));
     assert_eq!(u.text_in, 0, "{u:?}");
     assert_eq!(u.audio_in, u64::MAX - 2, "{u:?}");
@@ -452,7 +452,7 @@ fn audit_openai_audio_paths_and_duplicates() {
 
 #[test]
 fn openai_usage_projection_preserves_the_report_beyond_the_whole_frame_budget() {
-    let frame = serde_json::to_vec(&serde_json::json!({"type":"response.done","response":{"usage":{"input_tokens":1},"output":vec![0; super::peek::MAX_LITE_NODES]}})).unwrap();
+    let frame = serde_json::to_vec(&serde_json::json!({"type":"response.done","response":{"usage":{"input_tokens":1,"output_tokens":0},"output":vec![0; super::peek::MAX_LITE_NODES]}})).unwrap();
     let events = OpenAiRealtimeCodec.meter_down(&frame);
     assert!(matches!(events.as_slice(), [Metered::Usage(usage)] if usage.text_in == 1));
 }
