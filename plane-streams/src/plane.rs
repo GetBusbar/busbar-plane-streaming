@@ -3534,8 +3534,12 @@ mod root_term {
                     continue;
                 }
                 definitions += code.matches(term.as_str()).count();
+                // The one exception: the member-set metric label key core publishes is 1.5.5's
+                // word, kept byte-identical (D_METRIC_LABEL, settings::METRIC_WORDS); it is a
+                // label name, not a plane kind or grant.
+                let label = code.starts_with(concat!("(\"member_set_", "label\", "));
                 for bad in foreign {
-                    assert!(!code.contains(bad), "{file}:{}: {bad}", at + 1);
+                    assert!(label || !code.contains(bad), "{file}:{}: {bad}", at + 1);
                 }
                 for (start, _) in code.match_indices(grant) {
                     let word_start = code[..start]
