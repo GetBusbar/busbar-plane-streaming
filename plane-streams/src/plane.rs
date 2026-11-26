@@ -3319,18 +3319,13 @@ impl Plane for Streaming {
                         answer.check == CHECK && answer.granted == 1 && tail.is_empty()
                     })
                     && records.next().is_none();
+                // A denied member grant is core's REFUSED answer, with no intent and no call
+                // reserved (audit 6513365, lost in merge 20cdd17).
                 if !granted {
-                    respond_json(
-                        out,
-                        403,
-                        &reply::refusal_render(
-                            403,
-                            refused::R_POLICY,
-                            "the caller is not granted the selected stream model",
-                        ),
-                    )?;
-                    out.put(t::FINISH, &[])?;
-                    return Ok(());
+                    return Err(Fail::refused_because(
+                        refused::R_DENIED,
+                        "the key is not granted the session's member",
+                    ));
                 }
                 let PendingCall {
                     subject,
