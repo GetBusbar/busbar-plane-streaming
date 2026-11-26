@@ -369,6 +369,14 @@ fn assert_upstream_mint(requested_ttl: u64, host_expiry: u64, public_expiry: u64
         },
     )
     .expect("client leg");
+    // MEDIA-ANSWER-FIRST (a785984): no FORWARD beside the browser's answer; the P_TIMER wake
+    // states the deferred FORWARD and restates the walk.
+    port.piece(&mut call, p::FROM_CORE, 0, p::P_TIMER, &[], &mut |out| {
+        if let PlaneOut::Want(p::W_MEMBER, value) = out {
+            walked = Some(format!("{value:?}"));
+        }
+    })
+    .expect("the wake after the answer");
     assert_eq!(walked.as_deref(), Some(r#"Text("voice")"#));
     let mut rtc_leg = Output::default();
     port.upstream(&mut call, &target(), &mut |o| rtc_leg.take(o))
