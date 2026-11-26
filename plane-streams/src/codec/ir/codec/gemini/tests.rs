@@ -97,7 +97,7 @@ fn realtime_input_audio_counts_the_dedicated_blob_or_first_legacy_chunk() {
     assert_eq!(
         up(&json!({ "realtimeInput": { "mediaChunks": [
             { "mimeType": "audio/pcm;rate=16000", "data": b64(payload) },
-            { "mimeType": "audio/pcm;rate=48000", "data": b64(b"b") },
+            { "mimeType": "audio/pcm;rate=24000", "data": b64(b"b") },
             { "mimeType": "image/png", "data": b64(b"c") }
         ] } })),
         vec![(Some(AudioFormat::Pcm16At16k), payload.len())]
