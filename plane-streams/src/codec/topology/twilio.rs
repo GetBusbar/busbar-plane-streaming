@@ -53,6 +53,37 @@ fn refused(why: read::Error<'_>) -> CallerStep {
     CallerStep::Refused
 }
 
+/// The named item id of a provider item event read without the typed tree, its content beyond the
+/// node budget: for an announcement only an assistant message's. An announced id above the
+/// playback id limit cannot be tracked and ends the call, as a typed one does.
+fn playback_item_id(
+    frame: &[u8],
+    opened: bool,
+) -> Result<Option<std::borrow::Cow<'_, str>>, PlaybackLimit> {
+    use crate::spans::{last_member, text_of};
+    let Some(item) = last_member(frame, "item").flatten() else {
+        return Ok(None);
+    };
+    let matches = |name, expected: &str| {
+        last_member(item, name).flatten().is_some_and(|raw| {
+            raw.len() <= 2 + 6 * expected.len() && text_of(raw).as_deref() == Some(expected)
+        })
+    };
+    if opened && !(matches("type", "message") && matches("role", "assistant")) {
+        return Ok(None);
+    }
+    let Some(raw) = last_member(item, "id")
+        .flatten()
+        .filter(|raw| raw.first() == Some(&b'"'))
+    else {
+        return Ok(None);
+    };
+    if raw.len() > 2 + 6 * crate::playback::MAX_ID_BYTES {
+        return if opened { Err(PlaybackLimit) } else { Ok(None) };
+    }
+    Ok(text_of(raw))
+}
+
 #[cfg(test)]
 impl Default for TwilioBridge {
     fn default() -> Self {
@@ -250,7 +281,7 @@ impl TwilioBridge {
     ) -> Result<(), PlaybackLimit> {
         let arena = bumpalo::Bump::new();
         let Some(event) = (self.model.read)(frame, &arena, FORMAT) else {
-            return Ok(());
+            return self.wide_control(frame, playback, to, &mut truncate);
         };
         let result = self.render(&event.kind, playback, to, &mut truncate);
         // Release unusually large carrier scratch after delivery.
@@ -258,6 +289,53 @@ impl TwilioBridge {
             self.out = BytesMut::new();
         }
         result
+    }
+
+    /// A valid provider event too wide for the typed reader's tree budget still carries its
+    /// playback control: a barge-in still clears the carrier and cuts the playing item, and an
+    /// announced or completed assistant message is still tracked by its named id (audit 778c77c,
+    /// bb5d8a9, lost in merge 20cdd17). Nothing of such an event is relayed.
+    fn wide_control(
+        &mut self,
+        frame: &[u8],
+        playback: &mut Playback,
+        to: &mut dyn Carry,
+        truncate: &mut dyn FnMut(Cut<'_>, &mut dyn Carry),
+    ) -> Result<(), PlaybackLimit> {
+        use crate::spans::{last_member, text_of};
+        if self.model.pcm
+            || self.awaiting_setup
+            || !self.started()
+            || !crate::spans::valid_deep_document(frame)
+        {
+            return Ok(());
+        }
+        let Some(Some(raw)) = last_member(frame, "type") else {
+            return Ok(());
+        };
+        if raw.len() > 64 {
+            return Ok(());
+        }
+        match text_of(raw).as_deref() {
+            Some("input_audio_buffer.speech_started") => {
+                if let Some((_, envelope)) = &self.stream {
+                    to.caller(&envelope.clear);
+                }
+                playback.barge_in(Self::AUDIO, |cut| truncate(cut, to));
+            }
+            Some(kind @ ("response.output_item.added" | "response.output_item.done")) => {
+                let opened = kind == "response.output_item.added";
+                if let Some(id) = playback_item_id(frame, opened)? {
+                    if opened {
+                        playback.announced(&id)?;
+                    } else {
+                        playback.item_done(&id);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn render(
