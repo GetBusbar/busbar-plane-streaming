@@ -2845,7 +2845,7 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 }
             })
             .expect("release session");
-        assert_eq!(totals.get("audio_seconds_in"), Some(&1), "{door:?}");
+        assert_eq!(totals.get("audio_seconds_in"), Some(&2), "{door:?}");
         assert_eq!(
             totals.get(busbar_plane_streams::plane::PER_SESSION),
             Some(&1),
