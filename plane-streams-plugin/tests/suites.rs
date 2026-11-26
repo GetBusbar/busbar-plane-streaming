@@ -4225,9 +4225,10 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
             }
             _ => {}
         };
+        // One session, one fee: per_session (85a046f), owed once the far end accepted and the
+        // caller's setup carried the lock to it (7d5ef68); there is no separate `session` row.
         let expected = |reported| {
             let mut totals = BTreeMap::from([
-                (("session".to_owned(), p::SRC_REPORTED), 1),
                 (("per_session".to_owned(), p::SRC_REPORTED), 1),
                 (("tool_calls".to_owned(), p::SRC_REPORTED), 1),
             ]);
@@ -4246,6 +4247,23 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
                 &mut |out| observe(&mut totals, &mut marks, out),
             )
             .expect("accept");
+        // Reviewer 1 (FINAL-REPIN money b): no fee is stated before the caller's setup.
+        assert!(
+            totals
+                .keys()
+                .all(|(class, _)| class != "per_session" && class != "session"),
+            "no fee before the setup: {totals:?}"
+        );
+        plane
+            .piece(
+                &mut session,
+                p::FROM_CLIENT,
+                0,
+                p::P_TEXT | p::P_FIN,
+                br#"{"setup":{"model":"models/gemini-live"}}"#,
+                &mut |out| observe(&mut totals, &mut marks, out),
+            )
+            .expect("the caller's setup");
         plane
             .piece(
                 &mut session,
