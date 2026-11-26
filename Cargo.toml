@@ -84,7 +84,6 @@ url = "2"
 # The one crypto backend: core's busbar-crypto names it by its github rev; the pinned core's own crates/busbar-crypto-backend replaces it (as core's root patch does).
 [patch.'https://github.com/GetBusbar/busbar']
 busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "374bdb9d3c1553c604167d3bccdf58b928242a63", version = "=1.6.0" }
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "374bdb9d3c1553c604167d3bccdf58b928242a63" }
 
 [patch.crates-io]
 # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 893bb16f0fda091d7b29e14fdf3e25b8b03c2f77 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
