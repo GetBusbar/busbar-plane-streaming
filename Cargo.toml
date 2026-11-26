@@ -61,9 +61,9 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "31d346d0e0a2918949b7809b1285650700585698" }
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "31d346d0e0a2918949b7809b1285650700585698" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "31d346d0e0a2918949b7809b1285650700585698" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "927a10425517d5980c4a685cdf5f068de34fd1a4" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "927a10425517d5980c4a685cdf5f068de34fd1a4" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "927a10425517d5980c4a685cdf5f068de34fd1a4" }
 # busbar's root [workspace.dependencies], third-party rows the members use, at 767e236d8b98e04805366b11dac31446d7723dba
 base64 = "0.22"
 bumpalo = "3"
@@ -83,10 +83,10 @@ url = "2"
 
 # The one crypto backend: core's busbar-crypto names it by its github rev; the pinned core's own crates/busbar-crypto-backend replaces it (as core's root patch does).
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "31d346d0e0a2918949b7809b1285650700585698", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "927a10425517d5980c4a685cdf5f068de34fd1a4", version = "=1.6.0" }
 
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar df8d8bb429f10400cb30c0cfa9123e08ecb45adb Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar fc1365840f6f814550ecff6a214e1554c469b5ad Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "2530617844d44178c1cdf68b7e856146d7cd9eef" }
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
@@ -99,10 +99,12 @@ granit-parser = { git = "https://github.com/MattJackson/granit-parser", rev = "6
 # JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
+# Engine fork rows this lock reaches (PM PLUGIN-ROWS-ADD: the engine root row at fc1365840f, byte for byte).
+tungstenite = { git = "https://github.com/MattJackson/tungstenite-rs", rev = "357a1896b7bb87f4c446262d0cb48272de8c0c46" }
 # END RENDERED by `busbar-release plugin heal`
 # DTLS (core #288, DIMPL-PLUGIN-BUILDS): core patches dimpl 0.7.6 in-tree (third_party/dimpl: every random byte
 # drawn through the crypto provider's SecureRandom, the cookie secret at the first ClientHello, no rand) by a path
 # row heal does not render, so this workspace takes that crate from core's tree at the core commit (plugin-checks
 # check 3: a path patch resolves from core at the pin's tree). No published dimpl carries the change (0.9.0 newest).
 # Drop when heal renders core's dimpl row in the block above (a second key fails the manifest) or a release has it.
-dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "31d346d0e0a2918949b7809b1285650700585698" }
+dimpl = { git = "https://github.com/GetBusbar/busbar", rev = "927a10425517d5980c4a685cdf5f068de34fd1a4" }
