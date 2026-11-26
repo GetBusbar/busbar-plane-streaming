@@ -2628,13 +2628,20 @@ impl Streaming {
                         None => &frame,
                     };
                     let wire = live.locked.model.as_deref().unwrap_or(&live.entry);
-                    if let Err(refusal) = crate::dialect::check_selection(
-                        &self.selection,
-                        live.door,
-                        screened,
-                        &live.entry,
-                        wire,
-                    ) {
+                    // Only the initial message configures a Live session: a later `setup` is
+                    // dropped and never reaches the far end (a75afe1), so its selector is moot.
+                    let selected = if each!(unit, |u| u.lock_sent()) {
+                        Ok(())
+                    } else {
+                        crate::dialect::check_selection(
+                            &self.selection,
+                            live.door,
+                            screened,
+                            &live.entry,
+                            wire,
+                        )
+                    };
+                    if let Err(refusal) = selected {
                         return Err(Self::refuse_live(h, unit, &mut live.ended, refusal));
                     }
                     let mut sent = false;
