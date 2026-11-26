@@ -820,7 +820,7 @@ fn usage_reports_accumulate_across_turns() {
     let _case = session_case!();
     let mut s = SessionUnit::open(OpenAiRealtimeCodec, SessionConfig::default(), false);
     let done = json(
-        serde_json::json!({"type":"response.done","response":{"usage":{
+        serde_json::json!({"type":"response.done","response":{"usage":{"input_tokens":13,"output_tokens":24,
         "input_token_details":{"audio_tokens":10,"text_tokens":3,"cached_tokens":2},
         "output_token_details":{"audio_tokens":20,"text_tokens":4}}}}),
     );
@@ -828,7 +828,7 @@ fn usage_reports_accumulate_across_turns() {
     let _ = s.from_far_end(&done);
     assert_eq!(
         s.units().totals,
-        [20, 40, 6, 8, 0, 0, 0, 0],
+        [20, 40, 6, 8, 0, 0, 0, 0, 0, 0],
         "cached tokens are attribution, never billed"
     );
 }
@@ -884,12 +884,12 @@ fn one_full_turn_reports_the_six_classes_the_served_plane_metered() {
         "item":{"type":"function_call","call_id":"c1","name":"lookup"}}));
     let _ = s.from_far_end(&open);
     let done = json(
-        serde_json::json!({"type":"response.done","response":{"usage":{
+        serde_json::json!({"type":"response.done","response":{"usage":{"input_tokens":13,"output_tokens":24,
         "input_token_details":{"audio_tokens":10,"text_tokens":3,"cached_tokens":1},
         "output_token_details":{"audio_tokens":20,"text_tokens":4}}}}),
     );
     let _ = s.from_far_end(&done);
-    assert_eq!(s.units().totals, [10, 20, 3, 4, 1, 1, 0, 0]);
+    assert_eq!(s.units().totals, [10, 20, 3, 4, 1, 1, 0, 0, 0, 0]);
 }
 
 #[test]

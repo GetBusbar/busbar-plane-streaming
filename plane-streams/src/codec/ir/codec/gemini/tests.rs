@@ -240,11 +240,12 @@ fn apart(u: &IrDuplexUsage) -> Vec<(&'static str, u64)> {
 #[test]
 fn partial_reports_ledger_the_stated_counts_and_attribute_no_remainder() {
     type Apart = &'static [(&'static str, u64)];
-    for (metadata, expected, extra) in [
+    type Classes = (u64, u64, u64, u64, u64, u64, u64);
+    let cases: [(Value, Classes, Apart); 7] = [
         (
             json!({"promptTokenCount":80, "totalTokenCount":100}),
             (80, 0, 0, 0, 0, 0, 0),
-            &[("unitemized_tokens", 20)] as Apart,
+            &[("unitemized_tokens", 20)],
         ),
         (
             json!({"promptTokenCount":0, "totalTokenCount":10}),
@@ -287,7 +288,8 @@ fn partial_reports_ledger_the_stated_counts_and_attribute_no_remainder() {
             (5, 7, 0, 0, 0, 0, 7),
             &[],
         ),
-    ] {
+    ];
+    for (metadata, expected, extra) in cases {
         let frame = json!({"usageMetadata":metadata}).to_string();
         let metered = GeminiLiveCodec.meter_down(frame.as_bytes());
         let [Metered::Usage(u)] = metered.as_slice() else {
