@@ -2680,7 +2680,10 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         assert_eq!(open_seconds, [1], "{door:?}: open turn has billable audio");
 
         if door == Door::Gemini {
-            // Gemini can report usage before turnComplete. This report is still pending.
+            // Gemini can report usage before turnComplete. The open turn's report is stated with
+            // the session's units as it arrives and settles once at the turn's end (60e9ffb,
+            // a43f403, docs/voice.md): a caller leaving mid-turn never loses the reported tokens.
+            let mut reported = Vec::new();
             plane
                 .piece(
                     &mut session,
@@ -2688,9 +2691,27 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     0,
                     p::P_TEXT | p::P_FIN,
                     br#"{"usageMetadata":{"responseTokenCount":7,"totalTokenCount":7}}"#,
-                    &mut |out| assert!(!matches!(out, PlaneOut::Usage { .. })),
+                    &mut |out| {
+                        if let PlaneOut::Usage {
+                            class,
+                            amount,
+                            source,
+                            ..
+                        } = out
+                        {
+                            stated.insert((class.to_owned(), source), amount);
+                            if class == "text_tokens_out" {
+                                reported.push(amount);
+                            }
+                        }
+                    },
                 )
-                .expect("pending Gemini usage");
+                .expect("open-turn Gemini usage");
+            assert_eq!(
+                reported,
+                [7],
+                "the open turn's report is stated as it arrives"
+            );
         }
         let notice = [
             100u64.to_le_bytes().as_slice(),
@@ -2729,9 +2750,10 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     PlaneOut::UpMsg { .. } | PlaneOut::ExMsg { .. } => relayed += 1,
                     PlaneOut::Usage {
                         class: "text_tokens_out",
+                        amount,
                         ..
-                    } => {
-                        panic!("{door:?}: provider usage must stay pending until settlement");
+                    } if door != Door::Gemini || amount != 7 => {
+                        panic!("{door:?}: tokens are the report's alone, restated: {amount}");
                     }
                     PlaneOut::Usage {
                         class,
@@ -2790,8 +2812,35 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
             .expect("budget cut");
         assert_eq!(finishes, 1);
         if door == Door::Gemini {
-            assert_eq!(settled_seconds, [2], "settlement retains cumulative audio");
-            assert_eq!(settled_tokens, [7], "settlement includes pending usage");
+            // The open turn's report was stated as it arrived: the cut settles it once, so any row
+            // it restates is the last cumulative amount stated (session_ms, measured, aside), and a
+            // turn whose report came is not truncated.
+            assert!(marks.is_empty(), "{door:?}: the report came: {marks:?}");
+            assert!(
+                settled_seconds.iter().all(|&n| n == 2),
+                "settlement retains cumulative audio: {settled_seconds:?}"
+            );
+            assert!(
+                settled_tokens.iter().all(|&n| n == 7),
+                "settlement states the report once: {settled_tokens:?}"
+            );
+            for (class, source, amount) in &rows {
+                if class != "session_ms" {
+                    assert_eq!(
+                        stated.get(&(class.clone(), *source)),
+                        Some(amount),
+                        "{rows:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                stated.get(&("audio_seconds_in".to_owned(), p::SRC_REPORTED)),
+                Some(&2)
+            );
+            assert_eq!(
+                stated.get(&("text_tokens_out".to_owned(), p::SRC_REPORTED)),
+                Some(&7)
+            );
         } else {
             // Reviewer 1 (17:40/17:48, Option A): the cut marks the open turn truncated (CUT RULE
             // s3), and the totals it restates are cumulative: each row equals the last amount this
@@ -2846,6 +2895,13 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
             })
             .expect("release session");
         assert_eq!(totals.get("audio_seconds_in"), Some(&2), "{door:?}");
+        if door == Door::Gemini {
+            assert_eq!(
+                totals.get("text_tokens_out"),
+                Some(&7),
+                "the report, settled once"
+            );
+        }
         assert_eq!(
             totals.get(busbar_plane_streams::plane::PER_SESSION),
             Some(&1),
