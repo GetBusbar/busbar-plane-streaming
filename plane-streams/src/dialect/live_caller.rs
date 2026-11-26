@@ -62,6 +62,9 @@ pub(crate) struct LiveDuplex {
     suppress: bool,
     /// The response in progress asked for a function call: its end is not the turn's.
     tooled: bool,
+    /// A response ended in a function call: Live's model turn is still open for the caller's
+    /// `toolResponse`, so its `turnComplete` is still owed to the caller.
+    open: bool,
     /// The caller asked for transcripts of the model's speech.
     transcribe: bool,
     /// The member sent a transcript delta of the caller's current input.
@@ -115,6 +118,7 @@ impl LiveDuplex {
             active: false,
             suppress: false,
             tooled: false,
+            open: false,
             transcribe: false,
             heard: false,
             go_away: false,
@@ -536,6 +540,12 @@ impl LiveDuplex {
                 if !self.suppress {
                     to.caller(serve::INTERRUPTED);
                     self.suppress = self.active;
+                    // With no response in progress the member sends no response.done, so a turn
+                    // left open by a function call ends here, as Live ends an interrupted turn. A
+                    // response in progress ends it at its cancelled response.done.
+                    if !self.active && std::mem::take(&mut self.open) {
+                        serve::turn_end(true, None, &mut self.buf, to);
+                    }
                 }
             }
             Down::ItemAdded(item) => {
@@ -643,6 +653,7 @@ impl LiveDuplex {
                 to.caller(serve::INTERRUPTED)
             }
             serve::turn_end(!self.tooled, usage.as_ref(), &mut self.buf, to);
+            self.open = self.tooled;
         }
         self.active = false;
         self.suppress = false;
