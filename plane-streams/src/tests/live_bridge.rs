@@ -595,6 +595,54 @@ fn speech_after_the_response_still_interrupts_playback() {
     assert_eq!(frames(&audio, true).len(), 1, "the next response is heard");
 }
 
+/// A response that ended in a function call leaves Live's model turn open for the caller's
+/// toolResponse (its end states the usage alone). The member hearing the caller before any
+/// continuation started interrupts that open turn, and Live ends an interrupted turn:
+/// `interrupted`, then `turnComplete`, once. With no turn open, speech is `interrupted` alone.
+#[test]
+fn speech_after_a_tool_call_turn_interrupts_and_ends_the_open_turn() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_7"));
+    send(
+        &mut u,
+        false,
+        json!({"type":"response.output_item.added","event_id":"e2","response_id":"resp_7","output_index":0,
+            "item":{"id":"item_7","type":"function_call","call_id":"call_7","name":"lookup","arguments":""}}),
+    );
+    send(
+        &mut u,
+        false,
+        json!({"type":"response.function_call_arguments.done","event_id":"e3","response_id":"resp_7",
+            "item_id":"item_7","output_index":0,"call_id":"call_7","arguments":"{\"q\":1}"}),
+    );
+    let end = frames(
+        &send(&mut u, false, usage_done("resp_7", "completed")),
+        true,
+    );
+    assert!(end[0].get("serverContent").is_none(), "the turn stays open");
+    send(
+        &mut u,
+        true,
+        json!({"toolResponse":{"functionResponses":[{"id":"call_7","name":"lookup","response":{"r":2}}]}}),
+    );
+    let speech = || json!({"type":"input_audio_buffer.speech_started","event_id":"e","audio_start_ms":9,"item_id":"i"});
+    let p = send(&mut u, false, speech());
+    assert_eq!(
+        frames(&p, true),
+        [
+            json!({"serverContent":{"interrupted":true}}),
+            json!({"serverContent":{"turnComplete":true}})
+        ]
+    );
+    let again = send(&mut u, false, speech());
+    assert_eq!(
+        frames(&again, true),
+        [json!({"serverContent":{"interrupted":true}})],
+        "the turn ended once"
+    );
+}
+
 /// CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED), the other bridge direction (designer ruling 1A,
 /// 24 Nov 21:52, s6): a Live caller's session on a Realtime member that ends with a turn open whose
 /// report never came (the turn counted caller audio or a tool call and has no `response.done`) is
