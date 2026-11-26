@@ -2789,8 +2789,18 @@ impl Streaming {
                 }
             }
             p::FROM_CORE if flags & p::P_TIMER != 0 => {
+                // The wake is the ceiling's unless it is a due configure or checkpoint wake short
+                // of the ceiling: core fires only the wake the session asked for, the earliest of
+                // the three (`arm`), so a wake none of them is due at is the ceiling's (as a
+                // placed call's, `piece_call`).
                 let now = h.mono_ns();
-                if live.ceiling_at.is_some_and(|at| at <= now) {
+                let ceiling_due = live.ceiling_at.is_some_and(|at| at <= now);
+                let other_due = live
+                    .configure_at
+                    .into_iter()
+                    .chain(live.checkpoint_at)
+                    .any(|at| at <= now);
+                if live.ceiling_at.is_some() && (ceiling_due || !other_due) {
                     if let Some(seconds) =
                         self.cfg.session_max_secs.filter(|_| live.output.is_some())
                     {
