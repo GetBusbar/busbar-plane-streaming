@@ -417,13 +417,14 @@ fn a_present_breakdown_is_not_overridden_by_the_stated_totals() {
 }
 
 /// Saturated input totals leave no text slice and never wrap.
+/// Rows that sum above the stated count are unread (A33A-R), so the rows here fill it exactly.
 #[test]
 fn a_saturated_input_total_leaves_no_text_slice_and_never_wraps() {
     let u = usage_of(&json!({"type":"response.done","response":{"usage":{
         "input_tokens": u64::MAX, "output_tokens": 0,
-        "input_token_details":{"audio_tokens": u64::MAX - 2, "image_tokens": 5}}}}));
+        "input_token_details":{"audio_tokens": u64::MAX - 5, "image_tokens": 5}}}}));
     assert_eq!(u.text_in, 0, "{u:?}");
-    assert_eq!(u.audio_in, u64::MAX - 2, "{u:?}");
+    assert_eq!(u.audio_in, u64::MAX - 5, "{u:?}");
     assert_eq!(u.image_in, 5, "{u:?}");
 }
 
