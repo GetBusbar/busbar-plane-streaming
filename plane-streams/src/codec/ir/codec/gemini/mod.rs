@@ -357,13 +357,18 @@ fn realtime_audio(
     }
     for (index, chunk) in chunks.iter().enumerate() {
         let len = validate_blob(chunk)?;
-        // The provider consumes only the first legacy element. Later elements still
-        // use Blob validation, but their MIME type cannot affect the consumed audio.
-        if index == 0 && is_audio(chunk)? {
-            if audio.is_some() {
-                return Err(Unmeterable);
+        // The provider consumes only the first legacy element, so only it is counted. Every
+        // later audio element must still state a format the plane can meter: audio it cannot
+        // meter is refused whole, never relayed unmetered (Reviewer 1 money, FINAL-REPIN (a)).
+        if is_audio(chunk)? {
+            if index == 0 {
+                if audio.is_some() {
+                    return Err(Unmeterable);
+                }
+                count_blob(chunk, len, admit)?;
+            } else {
+                count_blob(chunk, len, &mut |_, _| {})?;
             }
-            count_blob(chunk, len, admit)?;
         }
     }
     if let Some(audio) = audio {
