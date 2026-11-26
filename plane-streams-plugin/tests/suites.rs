@@ -3099,7 +3099,8 @@ fn carrier_screens_the_transcript_at_a_playback_checkpoint() {
     let deliveries = socket_pieces(Door::Twilio,p::RQ_OUTPUT,&[
         (p::FROM_UPSTREAM,fin,br#"{"type":"session.created","session":{"id":"s"}}"#),
         (p::FROM_CLIENT,fin,br#"{"event":"start","start":{"streamSid":"MZ1","callSid":"CA1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#),
-        (p::FROM_UPSTREAM,fin,br#"{"type":"response.output_audio.delta","item_id":"i","delta":"AAA="}"#),
+        // Realtime truncates only content part 0, stated explicitly (66764cc): the mark counts it.
+        (p::FROM_UPSTREAM,fin,br#"{"type":"response.output_audio.delta","item_id":"i","output_index":0,"content_index":0,"delta":"AAA="}"#),
         (p::FROM_UPSTREAM,fin,br#"{"type":"response.output_item.done","item":{"id":"i","type":"message","content":[{"type":"audio","transcript":"sensitive"}]}}"#),
     ]);
     assert!(deliveries[0].messages.is_empty() && !deliveries[0].finish);

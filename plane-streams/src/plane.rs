@@ -3125,14 +3125,13 @@ impl Plane for Streaming {
             return Ok(());
         }
         // The output gate screens the far end's frames in the caller's own dialect, so a gated
-        // session is never bridged to a far end of another dialect.
+        // session is never bridged to a far end of another dialect. Such a candidate is declined,
+        // so core walks on to one that speaks the door's own protocol (audit 6f81f08).
         if session_lock.output_transcription
             && crate::dialect::translated(door, target.protocol.get())
         {
-            return Err(Fail::refused_because(
-                refused::R_UNSUPPORTED,
-                GATED_TRANSLATION_TEXT,
-            ));
+            decline(out, GATED_TRANSLATION_TEXT)?;
+            return Ok(());
         }
         require_protocol(door, target.protocol.get())?;
         if session_lock.model.as_deref() != Some(target.member.get()) {
