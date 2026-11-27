@@ -40,6 +40,8 @@ pub mod calls;
 mod codec;
 mod config;
 pub mod dialect;
+// The generic ledger record (SDK rc.2): a local adapter until the re-pin.
+mod ledger;
 mod log_bridge;
 // Once-per-failure, -refusal or -open allocations: the sanctioned cold module, unmarked.
 mod cold;
