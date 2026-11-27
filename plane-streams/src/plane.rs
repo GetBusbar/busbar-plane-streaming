@@ -1384,9 +1384,6 @@ impl Open for Streaming {
         for name in HEAD_READ {
             p::head_read(d, name);
         }
-        for name in UPSTREAM_CARRIERS {
-            p::upstream_carrier(d, name);
-        }
     }
 }
 
@@ -1395,11 +1392,6 @@ impl Open for Streaming {
 /// binding, and the plane writes its own upstream head (`content-type`, the credential core seals). A plane
 /// that states none is lent no client head field (fail closed), which is exactly what this plane needs.
 pub const HEAD_READ: &[&str] = &[];
-
-/// The head fields this plane's upstream protocols carry a credential in (D_UPSTREAM_CARRIER): Gemini Live's
-/// `x-goog-api-key` (the `header` of its PROTOCOL_AUTH binding; OpenAI Realtime presents `authorization`, core's
-/// own carrier). Core adds them to its declared carrier set: never lent, never labelled, never seen by a hook.
-pub const UPSTREAM_CARRIERS: &[&str] = &["x-goog-api-key"];
 
 /// The body of the plane's `D_SESSION_CEILING_S` item: [`crate::config::SESSION_CEILING_SECS`] as
 /// one little-endian `u64`.
