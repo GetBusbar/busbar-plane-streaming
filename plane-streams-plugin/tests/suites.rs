@@ -526,10 +526,9 @@ fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin(
         p::P_TEXT | p::P_FIN,
         &audio,
         &mut |out| {
-            if let PlaneOut::Usage {
-                class: "audio_seconds_in",
-                amount,
-                ..
+            if let PlaneOut::Ledger {
+                thing: "audio_seconds_in",
+                count: amount,
             } = out
             {
                 seconds.push(amount);
@@ -648,10 +647,9 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
                         PlaneOut::Header("location", _) => {
                             panic!("a media-only call has no sideband")
                         }
-                        PlaneOut::Usage {
-                            class: busbar_plane_streams::plane::PER_SESSION,
-                            amount,
-                            ..
+                        PlaneOut::Ledger {
+                            thing: busbar_plane_streams::plane::PER_SESSION,
+                            count: amount,
                         } => fees.push(amount),
                         _ => {}
                     },
@@ -788,17 +786,19 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
         let mut final_fees = Vec::new();
         plane
             .end(session, &mut |out| {
-                if let PlaneOut::Usage {
-                    class: busbar_plane_streams::plane::PER_SESSION,
-                    amount,
-                    ..
+                if let PlaneOut::Ledger {
+                    thing: busbar_plane_streams::plane::PER_SESSION,
+                    count: amount,
                 } = out
                 {
                     final_fees.push(amount);
                 }
             })
             .expect("release session");
-        assert_eq!(final_fees, [1], "the final totals retain the accepted fee");
+        assert!(
+            final_fees.is_empty(),
+            "the fee, stated at acceptance, is never stated again: {final_fees:?}"
+        );
     }
 }
 
@@ -890,10 +890,9 @@ fn a_placed_call_states_its_running_duration_at_each_checkpoint_wake() {
                 p::P_TIMER,
                 &[],
                 &mut |out| match out {
-                    PlaneOut::Usage {
-                        class: busbar_plane_streams::plane::SESSION_MS,
-                        amount,
-                        ..
+                    PlaneOut::Ledger {
+                        thing: busbar_plane_streams::plane::SESSION_MS,
+                        count: amount,
                     } => stated.push(amount),
                     PlaneOut::WakeAt(at) => rearmed.push(at),
                     PlaneOut::Finish => finishes += 1,
@@ -905,25 +904,21 @@ fn a_placed_call_states_its_running_duration_at_each_checkpoint_wake() {
         assert_eq!(
             stated.len(),
             1,
-            "checkpoint {k} states the call's running session_ms"
+            "checkpoint {k} states the session_ms the call grew"
         );
-        assert!(
-            stated[0] > last_ms,
-            "checkpoint {k}: {stated:?} after {last_ms}"
-        );
+        assert!(stated[0] > 0, "checkpoint {k}: {stated:?} after {last_ms}");
         assert_eq!(rearmed.len(), 1, "checkpoint {k} asks for the next one");
         assert!(rearmed[0] > last_wake, "checkpoint {k}: the next is later");
-        last_ms = stated[0];
+        last_ms += stated[0];
         last_wake = rearmed[0];
     }
 
     let mut final_ms = Vec::new();
     plane
         .end(session, &mut |out| {
-            if let PlaneOut::Usage {
-                class: busbar_plane_streams::plane::SESSION_MS,
-                amount,
-                ..
+            if let PlaneOut::Ledger {
+                thing: busbar_plane_streams::plane::SESSION_MS,
+                count: amount,
             } = out
             {
                 final_ms.push(amount);
@@ -931,8 +926,8 @@ fn a_placed_call_states_its_running_duration_at_each_checkpoint_wake() {
         })
         .expect("release session");
     assert!(
-        final_ms.iter().all(|ms| *ms >= last_ms),
-        "the call's last word never lowers its duration: {final_ms:?}"
+        final_ms.len() <= 1 && final_ms.iter().all(|ms| *ms > 0),
+        "the call's last word states at most the duration grown since {last_ms}: {final_ms:?}"
     );
 }
 
@@ -1538,10 +1533,9 @@ fn call_labels(out: busbar_plugin_test::PlaneOut<'_>, seen: &mut Vec<String>) {
             exchange, flags, ..
         } => seen.push(format!("rendezvous {exchange} {flags}")),
         PlaneOut::Finish => seen.push("finish".into()),
-        PlaneOut::Usage {
-            class: busbar_plane_streams::plane::PER_SESSION,
-            amount,
-            ..
+        PlaneOut::Ledger {
+            thing: busbar_plane_streams::plane::PER_SESSION,
+            count: amount,
         } => seen.push(format!("session fee {amount}")),
         _ => {}
     }
@@ -2631,9 +2625,8 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 .expect("the provider's channel opens");
         }
 
-        // The last cumulative amount this session stated for each (class, source) (USAGE is
-        // cumulative per class and source, abi plane.rs:236).
-        let mut stated = std::collections::BTreeMap::<(String, u32), u64>::new();
+        // What this session stated for each thing: the sum of its LEDGER rows (rows add up, SDK rc.2).
+        let mut stated = std::collections::BTreeMap::<String, u64>::new();
         let mut open_seconds = Vec::new();
         for _ in 0..2 {
             let tail = if door == Door::Sdp {
@@ -2661,14 +2654,12 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     p::P_TEXT | p::P_FIN,
                     tail,
                     &mut |out| {
-                        if let PlaneOut::Usage {
-                            class,
-                            amount,
-                            source,
-                            ..
+                        if let PlaneOut::Ledger {
+                            thing: class,
+                            count: amount,
                         } = out
                         {
-                            stated.insert((class.to_owned(), source), amount);
+                            *stated.entry(class.to_owned()).or_default() += amount;
                             if class == "audio_seconds_in" {
                                 open_seconds.push(amount);
                             }
@@ -2692,14 +2683,12 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     p::P_TEXT | p::P_FIN,
                     br#"{"usageMetadata":{"responseTokenCount":7,"totalTokenCount":7}}"#,
                     &mut |out| {
-                        if let PlaneOut::Usage {
-                            class,
-                            amount,
-                            source,
-                            ..
+                        if let PlaneOut::Ledger {
+                            thing: class,
+                            count: amount,
                         } = out
                         {
-                            stated.insert((class.to_owned(), source), amount);
+                            *stated.entry(class.to_owned()).or_default() += amount;
                             if class == "text_tokens_out" {
                                 reported.push(amount);
                             }
@@ -2748,20 +2737,17 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 &frame,
                 &mut |out| match out {
                     PlaneOut::UpMsg { .. } | PlaneOut::ExMsg { .. } => relayed += 1,
-                    PlaneOut::Usage {
-                        class: "text_tokens_out",
-                        amount,
-                        ..
-                    } if door != Door::Gemini || amount != 7 => {
-                        panic!("{door:?}: tokens are the report's alone, restated: {amount}");
-                    }
-                    PlaneOut::Usage {
-                        class,
-                        amount,
-                        source,
-                        ..
+                    PlaneOut::Ledger {
+                        thing: "text_tokens_out",
+                        count: amount,
                     } => {
-                        stated.insert((class.to_owned(), source), amount);
+                        panic!("{door:?}: tokens told already are never stated again: {amount}");
+                    }
+                    PlaneOut::Ledger {
+                        thing: class,
+                        count: amount,
+                    } => {
+                        *stated.entry(class.to_owned()).or_default() += amount;
                         if class == "audio_seconds_in" {
                             continued_seconds.push(amount);
                         }
@@ -2773,8 +2759,13 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         assert!(relayed > 0, "{door:?}: warning preserves the open turn");
         assert_eq!(
             continued_seconds,
-            [2],
-            "{door:?}: usage still includes the audio admitted before the warning"
+            [1],
+            "{door:?}: the audio admitted since, the warning aside"
+        );
+        assert_eq!(
+            stated.get("audio_seconds_in"),
+            Some(&2),
+            "{door:?}: the rows add up to the audio admitted before and after the warning"
         );
         let mut ending = [0; std::mem::size_of::<p::EndingRec>()];
         ending[..4].copy_from_slice(&p::END_BUDGET_EXHAUSTED.to_le_bytes());
@@ -2792,73 +2783,47 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 &ending,
                 &mut |out| match out {
                     PlaneOut::Finish => finishes += 1,
-                    PlaneOut::Usage {
-                        class,
-                        amount,
-                        source,
-                        ..
+                    PlaneOut::Ledger {
+                        thing: class,
+                        count: amount,
                     } => {
                         match class {
                             "audio_seconds_in" => settled_seconds.push(amount),
                             "text_tokens_out" => settled_tokens.push(amount),
                             _ => {}
                         }
-                        rows.push((class.to_owned(), source, amount));
+                        rows.push((class.to_owned(), amount));
+                        *stated.entry(class.to_owned()).or_default() += amount;
                     }
-                    PlaneOut::UsageUnread { reason } => marks.push(reason),
+                    PlaneOut::LedgerUnread { reason } => marks.push(reason),
                     _ => {}
                 },
             )
             .expect("budget cut");
         assert_eq!(finishes, 1);
+        // LEDGER rows add up: the cut states only what grew since the session last told core
+        // (session_ms, measured again at the cut, aside), so no row repeats audio or a report
+        // already stated; a turn whose report came is not truncated (CUT RULE s3 for one whose
+        // report never came).
+        let grown: Vec<_> = rows
+            .iter()
+            .filter(|(class, _)| class != "session_ms")
+            .collect();
+        println!("{door:?}: P_ENDING rows {rows:?}, marks {marks:?}, stated {stated:?}");
+        assert!(
+            grown.is_empty() && settled_seconds.is_empty() && settled_tokens.is_empty(),
+            "{door:?}: the cut restates nothing already told: {rows:?}"
+        );
+        assert_eq!(stated.get("audio_seconds_in"), Some(&2), "{door:?}");
         if door == Door::Gemini {
-            // The open turn's report was stated as it arrived: the cut settles it once, so any row
-            // it restates is the last cumulative amount stated (session_ms, measured, aside), and a
-            // turn whose report came is not truncated.
             assert!(marks.is_empty(), "{door:?}: the report came: {marks:?}");
-            assert!(
-                settled_seconds.iter().all(|&n| n == 2),
-                "settlement retains cumulative audio: {settled_seconds:?}"
-            );
-            assert!(
-                settled_tokens.iter().all(|&n| n == 7),
-                "settlement states the report once: {settled_tokens:?}"
-            );
-            for (class, source, amount) in &rows {
-                if class != "session_ms" {
-                    assert_eq!(
-                        stated.get(&(class.clone(), *source)),
-                        Some(amount),
-                        "{rows:?}"
-                    );
-                }
-            }
-            assert_eq!(
-                stated.get(&("audio_seconds_in".to_owned(), p::SRC_REPORTED)),
-                Some(&2)
-            );
-            assert_eq!(
-                stated.get(&("text_tokens_out".to_owned(), p::SRC_REPORTED)),
-                Some(&7)
-            );
+            assert_eq!(stated.get("text_tokens_out"), Some(&7));
         } else {
-            // Reviewer 1 (17:40/17:48, Option A): the cut marks the open turn truncated (CUT RULE
-            // s3), and the totals it restates are cumulative: each row equals the last amount this
-            // session stated for its (class, source). A class or source never stated before (a
-            // text_tokens_out with no report) or a higher amount is a product red. session_ms is
-            // the host-measured duration, measured again at the cut, so it may grow.
-            println!("{door:?}: P_ENDING rows {rows:?}, marks {marks:?}, stated before {stated:?}");
-            assert_eq!(marks, [p::UR_TRUNCATED], "{door:?}: one truncated mark");
-            for (class, source, amount) in &rows {
-                if class == "session_ms" {
-                    continue;
-                }
-                assert_eq!(
-                    stated.get(&(class.clone(), *source)),
-                    Some(amount),
-                    "{door:?}: the cut restates `{class}` (source {source}) {amount}; rows {rows:?}, stated before {stated:?}"
-                );
-            }
+            assert_eq!(
+                marks,
+                [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
+                "{door:?}: one truncated mark"
+            );
         }
         let mut repeated = 0;
         plane
@@ -2886,26 +2851,37 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
             harness.undeclared().is_empty(),
             "7113 is declared in the plugin namespace"
         );
-        let mut totals = std::collections::BTreeMap::new();
+        // The last word states only what grew since: the audio and the report, told already, are not
+        // stated again, and the rows over the session still add up to them.
+        let mut last = std::collections::BTreeMap::<String, u64>::new();
         plane
             .end(session, &mut |out| {
-                if let PlaneOut::Usage { class, amount, .. } = out {
-                    assert!(totals.insert(class.to_owned(), amount).is_none());
+                if let PlaneOut::Ledger {
+                    thing: class,
+                    count: amount,
+                } = out
+                {
+                    *last.entry(class.to_owned()).or_default() += amount;
+                    *stated.entry(class.to_owned()).or_default() += amount;
                 }
             })
             .expect("release session");
-        assert_eq!(totals.get("audio_seconds_in"), Some(&2), "{door:?}");
+        assert_eq!(last.get("audio_seconds_in"), None, "{door:?}: {last:?}");
+        assert_eq!(last.get("text_tokens_out"), None, "{door:?}: {last:?}");
+        assert_eq!(stated.get("audio_seconds_in"), Some(&2), "{door:?}");
         if door == Door::Gemini {
             assert_eq!(
-                totals.get("text_tokens_out"),
+                stated.get("text_tokens_out"),
                 Some(&7),
                 "the report, settled once"
             );
         }
-        assert_eq!(
-            totals.get(busbar_plane_streams::plane::PER_SESSION),
-            Some(&1),
-            "{door:?}"
+        assert!(
+            last.get(busbar_plane_streams::plane::PER_SESSION)
+                .copied()
+                .unwrap_or(0)
+                <= 1,
+            "{door:?}: never a second fee: {last:?}"
         );
     }
 }
@@ -3510,11 +3486,10 @@ fn live_setup_must_name_the_admitted_entry_or_the_session_is_refused_before_the_
                 head.as_bytes(),
                 &mut |o| match o {
                     PlaneOut::Respond { status: 101 } => upgraded = true,
-                    PlaneOut::Usage {
-                        class: busbar_plane_streams::plane::PER_SESSION,
-                        amount,
-                        ..
-                    } => assert_eq!(amount, 0),
+                    PlaneOut::Ledger {
+                        thing: busbar_plane_streams::plane::PER_SESSION,
+                        count: amount,
+                    } => panic!("no fee is owed here, so none is stated: {amount}"),
                     _ => {}
                 },
             )
@@ -3531,10 +3506,9 @@ fn live_setup_must_name_the_admitted_entry_or_the_session_is_refused_before_the_
                 p::P_TEXT | p::P_FIN,
                 frame,
                 &mut |o| match o {
-                    PlaneOut::Usage {
-                        class: busbar_plane_streams::plane::PER_SESSION,
-                        amount,
-                        ..
+                    PlaneOut::Ledger {
+                        thing: busbar_plane_streams::plane::PER_SESSION,
+                        count: amount,
                     } => fee += amount,
                     PlaneOut::UpMsg { bytes, .. } => {
                         frames.push(serde_json::from_slice::<serde_json::Value>(bytes).unwrap())
@@ -3580,13 +3554,12 @@ fn live_setup_must_name_the_admitted_entry_or_the_session_is_refused_before_the_
                 assert_eq!(later, 0);
             }
             port.end(session, &mut |o| {
-                if let PlaneOut::Usage {
-                    class: busbar_plane_streams::plane::PER_SESSION,
-                    amount,
-                    ..
-                } = o
+                if let PlaneOut::Ledger {
+                    thing: busbar_plane_streams::plane::PER_SESSION,
+                    count: amount,
+                    } = o
                 {
-                    assert_eq!(amount, u64::from(valid));
+                    panic!("the fee was stated with the setup (or never owed): the last word states none: {amount}");
                 }
             })
             .expect("settle");
@@ -4083,10 +4056,9 @@ fn a_bridged_live_setup_naming_another_model_is_refused_with_no_session_fee() {
         p::P_TEXT | p::P_FIN,
         br#"{"setup":{"model":"models/another"}}"#,
         &mut |o| match o {
-            PlaneOut::Usage {
-                class: busbar_plane_streams::plane::PER_SESSION,
-                amount,
-                ..
+            PlaneOut::Ledger {
+                thing: busbar_plane_streams::plane::PER_SESSION,
+                count: amount,
             } => fee += amount,
             PlaneOut::UpMsg { .. } => far += 1,
             PlaneOut::Msg { .. } => to_caller += 1,
@@ -4103,13 +4075,12 @@ fn a_bridged_live_setup_naming_another_model_is_refused_with_no_session_fee() {
     assert!(!finished, "core ends the refused session, not the plane");
     assert_eq!(fee, 0, "no session fee for a refused setup");
     port.end(session, &mut |o| {
-        if let PlaneOut::Usage {
-            class: busbar_plane_streams::plane::PER_SESSION,
-            amount,
-            ..
+        if let PlaneOut::Ledger {
+            thing: busbar_plane_streams::plane::PER_SESSION,
+            count: amount,
         } = o
         {
-            assert_eq!(amount, 0);
+            panic!("no fee is owed here, so none is stated: {amount}");
         }
     })
     .expect("settle");
@@ -4202,11 +4173,10 @@ fn a_linked_image_logs_its_own_bridge_diagnostics_to_core() {
     }
 }
 
-/// Core replaces each (class, source) separately on every piece and on the final answer. Owner rule
-/// UNREADABLE USAGE: a report that cannot be read states nothing (no floor source is ever stated),
-/// the turn it rides on still ends, and the session states one USAGE_UNREAD record (INTERFACE-MOVE
-/// row 11, reason UR_UNREADABLE), exactly once, however many unreadable reports it sees; every USAGE
-/// it states is SRC_REPORTED (row 20).
+/// LEDGER rows add up per thing over every piece and the final answer. Owner rule UNREADABLE USAGE: a
+/// report that cannot be read states nothing (no floor is ever stated), the turn it rides on still ends,
+/// and the session states one LEDGER_UNREAD record (INTERFACE-MOVE row 11, reason LU_UNREADABLE),
+/// exactly once, however many unreadable reports it sees.
 #[test]
 fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
     use busbar_plugin_abi::plane as p;
@@ -4284,41 +4254,28 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
             .upstream(&mut session, &target, &mut |_| {})
             .expect("attempt");
         let mut totals = BTreeMap::new();
-        // The USAGE_UNREAD records the session stated, over its whole life.
+        // The LEDGER_UNREAD records the session stated, over its whole life.
         let mut marks = 0usize;
-        let observe = |totals: &mut BTreeMap<(String, u32), u64>,
-                       marks: &mut usize,
-                       out: PlaneOut<'_>| match out {
-            PlaneOut::Usage {
-                class,
-                amount,
-                source,
-                scale,
-            } => {
-                assert_eq!(scale, 0);
-                assert_ne!(amount, 0);
-                assert_eq!(
-                    source,
-                    p::SRC_REPORTED,
-                    "usage is reported or marked unread, never floored"
-                );
-                totals.insert((class.to_owned(), source), amount);
-            }
-            PlaneOut::UsageUnread { reason } => {
-                assert_eq!(reason, p::UR_UNREADABLE);
-                *marks += 1;
-            }
-            _ => {}
-        };
+        // The sum of the LEDGER rows the session stated per thing (rows add up, SDK rc.2).
+        let observe =
+            |totals: &mut BTreeMap<String, u64>, marks: &mut usize, out: PlaneOut<'_>| match out {
+                PlaneOut::Ledger { thing, count } => {
+                    assert_ne!(count, 0, "a zero states no row");
+                    *totals.entry(thing.to_owned()).or_default() += count;
+                }
+                PlaneOut::LedgerUnread { reason } => {
+                    assert_eq!(reason, busbar_plugin_abi::records::ledger::LU_UNREADABLE);
+                    *marks += 1;
+                }
+                _ => {}
+            };
         // One session, one fee: per_session (85a046f), owed once the far end accepted and the
         // caller's setup carried the lock to it (7d5ef68); there is no separate `session` row.
         let expected = |reported| {
-            let mut totals = BTreeMap::from([
-                (("per_session".to_owned(), p::SRC_REPORTED), 1),
-                (("tool_calls".to_owned(), p::SRC_REPORTED), 1),
-            ]);
+            let mut totals =
+                BTreeMap::from([("per_session".to_owned(), 1), ("tool_calls".to_owned(), 1)]);
             if reported != 0 {
-                totals.insert(("text_tokens_out".to_owned(), p::SRC_REPORTED), reported);
+                totals.insert("text_tokens_out".to_owned(), reported);
             }
             totals
         };
@@ -4336,7 +4293,7 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
         assert!(
             totals
                 .keys()
-                .all(|(class, _)| class != "per_session" && class != "session"),
+                .all(|class| class != "per_session" && class != "session"),
             "no fee before the setup: {totals:?}"
         );
         plane
@@ -4397,7 +4354,7 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
                 assert_eq!(marks, usize::from(final_totals.1), "one mark, once");
             }
         }
-        totals.clear();
+        // The last word adds only what grew since: the totals stand as they were.
         plane
             .end(session, &mut |out| observe(&mut totals, &mut marks, out))
             .expect("end");
@@ -4411,7 +4368,7 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
 }
 
 /// CUT RULE (INTERFACE-MOVE row 11): a Gemini session cut with a turn open whose report never came
-/// states ONE USAGE_UNREAD, reason UR_TRUNCATED, in its final answer; the rows it read stand (the
+/// states ONE LEDGER_UNREAD, reason LU_TRUNCATED, in its final answer; the rows it read stand (the
 /// turn's tool call, the session fee), and never two marks in one answer.
 #[test]
 fn a_session_cut_with_its_turn_open_and_no_report_states_one_truncated_mark() {
@@ -4443,6 +4400,9 @@ fn a_session_cut_with_its_turn_open_and_no_report_states_one_truncated_mark() {
         .upstream(&mut session, &target, &mut |_| {})
         .expect("attempt");
     let mut marks: Vec<u8> = Vec::new();
+    // Every thing the session stated a LEDGER row for, over its whole life (rows add up: a row stated
+    // on a piece is not stated again at the end).
+    let mut stated: Vec<String> = Vec::new();
     plane
         .piece(
             &mut session,
@@ -4450,10 +4410,10 @@ fn a_session_cut_with_its_turn_open_and_no_report_states_one_truncated_mark() {
             0,
             p::P_HEAD,
             head.as_bytes(),
-            &mut |out| {
-                if let PlaneOut::UsageUnread { reason } = out {
-                    marks.push(reason);
-                }
+            &mut |out| match out {
+                PlaneOut::LedgerUnread { reason } => marks.push(reason),
+                PlaneOut::Ledger { thing, .. } => stated.push(thing.to_owned()),
+                _ => {}
             },
         )
         .expect("accept");
@@ -4464,25 +4424,24 @@ fn a_session_cut_with_its_turn_open_and_no_report_states_one_truncated_mark() {
             0,
             p::P_TEXT | p::P_FIN,
             br#"{"toolCall":{"functionCalls":[{"id":"f"}]}}"#,
-            &mut |out| {
-                if let PlaneOut::UsageUnread { reason } = out {
-                    marks.push(reason);
-                }
+            &mut |out| match out {
+                PlaneOut::LedgerUnread { reason } => marks.push(reason),
+                PlaneOut::Ledger { thing, .. } => stated.push(thing.to_owned()),
+                _ => {}
             },
         )
         .expect("tool");
     assert!(marks.is_empty(), "nothing is marked while the turn is open");
-    let mut stated: Vec<String> = Vec::new();
     plane
         .end(session, &mut |out| match out {
-            PlaneOut::UsageUnread { reason } => marks.push(reason),
-            PlaneOut::Usage { class, .. } => stated.push(class.to_owned()),
+            PlaneOut::LedgerUnread { reason } => marks.push(reason),
+            PlaneOut::Ledger { thing: class, .. } => stated.push(class.to_owned()),
             _ => {}
         })
         .expect("end");
     assert_eq!(
         marks,
-        [p::UR_TRUNCATED],
+        [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
         "one truncated mark: the open turn's report never came"
     );
     assert!(
@@ -4493,7 +4452,7 @@ fn a_session_cut_with_its_turn_open_and_no_report_states_one_truncated_mark() {
 
 /// CUT RULE (INTERFACE-MOVE row 11), the bridge door (designer ruling 1A, 24 Nov 21:52, s6): an
 /// OpenAI Realtime caller bridged to a Live member, cut with a turn open whose report never came,
-/// states the same ONE USAGE_UNREAD, reason UR_TRUNCATED, in its final answer; the rows it read stand
+/// states the same ONE LEDGER_UNREAD, reason LU_TRUNCATED, in its final answer; the rows it read stand
 /// (the turn's tool call), and never two marks in one answer.
 #[test]
 fn a_bridged_session_cut_with_its_turn_open_and_no_report_states_one_truncated_mark() {
@@ -4526,6 +4485,9 @@ fn a_bridged_session_cut_with_its_turn_open_and_no_report_states_one_truncated_m
         .upstream(&mut session, &target, &mut |_| {})
         .expect("attempt");
     let mut marks: Vec<u8> = Vec::new();
+    // Every thing the session stated a LEDGER row for, over its whole life (rows add up: a row stated
+    // on a piece is not stated again at the end).
+    let mut stated: Vec<String> = Vec::new();
     for (from, flags, bytes) in [
         (p::FROM_UPSTREAM, p::P_HEAD, head.as_bytes()),
         (
@@ -4547,24 +4509,25 @@ fn a_bridged_session_cut_with_its_turn_open_and_no_report_states_one_truncated_m
     ] {
         plane
             .piece(&mut session, from, 0, flags, bytes, &mut |out| {
-                if let PlaneOut::UsageUnread { reason } = out {
-                    marks.push(reason);
+                match out {
+                    PlaneOut::LedgerUnread { reason } => marks.push(reason),
+                    PlaneOut::Ledger { thing, .. } => stated.push(thing.to_owned()),
+                    _ => {}
                 }
             })
             .expect("piece");
     }
     assert!(marks.is_empty(), "nothing is marked while the turn is open");
-    let mut stated: Vec<String> = Vec::new();
     plane
         .end(session, &mut |out| match out {
-            PlaneOut::UsageUnread { reason } => marks.push(reason),
-            PlaneOut::Usage { class, .. } => stated.push(class.to_owned()),
+            PlaneOut::LedgerUnread { reason } => marks.push(reason),
+            PlaneOut::Ledger { thing: class, .. } => stated.push(class.to_owned()),
             _ => {}
         })
         .expect("end");
     assert_eq!(
         marks,
-        [p::UR_TRUNCATED],
+        [busbar_plugin_abi::records::ledger::LU_TRUNCATED],
         "one truncated mark: the open turn's report never came"
     );
     assert!(
