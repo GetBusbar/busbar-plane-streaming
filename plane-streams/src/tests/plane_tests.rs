@@ -633,6 +633,45 @@ fn usage_is_stated_as_what_grew() {
     );
 }
 
+/// An answer that fills partway (core keeps the rows it took) is never stated again: the next answer states
+/// only what the full one did not carry, so the rows over both sum to the true totals, each once.
+#[test]
+fn rows_a_partly_filled_answer_carried_are_not_stated_again() {
+    use busbar_plugin_abi::records::Fixed;
+    let mut units = CumulativeUnits::default();
+    units.totals[0] = 7;
+    units.totals[TEXT_TOKENS_OUT as usize] = 3;
+    let now = Told {
+        units,
+        accepted: true,
+        session_ms: 40,
+    };
+    // Room for exactly one row: the first class's.
+    let mut one = Reply::new();
+    crate::ledger::put(&mut one, CLASSES[0], 7).expect("room");
+    let mut room = vec![0u8; one.as_bytes().len()];
+    let mut told = Told::default();
+    let mut partial = Fixed::new(&mut room);
+    assert!(
+        usage(&mut partial, &mut told, now).is_err(),
+        "the answer fills"
+    );
+    let taken = partial.len();
+    let mut kept = Reply::new();
+    for rec in Records::new(&room[..taken]).filter_map(Result::ok) {
+        kept.put(rec.tag, rec.body).expect("room");
+    }
+    let mut next = Reply::new();
+    assert!(usage(&mut next, &mut told, now).is_ok());
+    let mut all = ledger_rows(&kept);
+    all.extend(ledger_rows(&next));
+    let sum = |thing: &str| -> u64 { all.iter().filter(|(t, _)| t == thing).map(|(_, n)| n).sum() };
+    assert_eq!(sum(CLASSES[0]), 7, "{all:?}");
+    assert_eq!(sum(meta::CLASS_TEXT_TOKENS_OUT), 3, "{all:?}");
+    assert_eq!(sum(PER_SESSION), 1, "{all:?}");
+    assert_eq!(sum(SESSION_MS), 40, "{all:?}");
+}
+
 /// A session's last word (`end`) states only what grew since core was last told: a fee and totals already
 /// stated are never stated twice (LEDGER rows add up; a restated total would bill it again).
 #[test]
