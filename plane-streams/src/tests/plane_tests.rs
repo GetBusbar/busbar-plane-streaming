@@ -557,7 +557,7 @@ fn a_record_is_found_by_tag_with_its_tail() {
 }
 
 /// The `LEDGER` rows of an answer, as (thing, count), in the order stated. No retired USAGE (0x0118) or
-/// USAGE_UNREAD (0x0202) is ever stated.
+/// LEDGER_UNREAD (0x0202) is ever stated.
 fn ledger_rows(r: &Reply) -> Vec<(String, u64)> {
     let recs: Vec<_> = Records::new(r.as_bytes()).filter_map(Result::ok).collect();
     assert!(
@@ -862,57 +862,59 @@ fn a_bridged_live_caller_pays_the_session_fee_only_once_its_setup_is_sent() {
     assert_eq!(usage_stated(&out), vec![(PER_SESSION.to_owned(), 1)]);
 }
 
-/// Cumulative units are reported by class name, every class a declared one.
+/// Cumulative units are stated by class name, every class a declared ledger thing.
 #[test]
 fn the_billable_classes_are_the_declared_ones() {
     for class in CLASSES {
-        assert!(
-            USAGE_CLASSES.iter().any(|(declared, _)| *declared == class),
-            "{class}"
-        );
+        assert!(LEDGER_THINGS.contains(&class), "{class}");
     }
-    assert!(USAGE_CLASSES
-        .iter()
-        .any(|(declared, _)| *declared == PER_SESSION));
+    assert!(LEDGER_THINGS.contains(&PER_SESSION));
     // A33A-S: Gemini Live's tool-use prompt tokens and the part of a stated total its itemized
-    // counts do not reach are each a declared count class of their own, turn counted.
+    // counts do not reach are each a declared thing of their own, turn counted.
     for class in ["tool_use_prompt_tokens", "unitemized_tokens"] {
         assert!(CLASSES.contains(&class), "{class} is a turn class");
         assert!(
-            USAGE_CLASSES.contains(&(class, p::UNIT_COUNT)),
-            "{class} is a declared count class"
+            LEDGER_THINGS.contains(&class),
+            "{class} is a declared thing"
         );
     }
     assert_eq!(
         CLASSES[TEXT_TOKENS_OUT as usize],
         meta::CLASS_TEXT_TOKENS_OUT
     );
+    for thing in LEDGER_THINGS {
+        assert!(crate::ledger::valid_thing(thing), "{thing}");
+    }
 }
 
 /// A33A-S (owner ruling: a count the plane states beside its token classes is its own counted,
-/// price-optional class, $0 until an operator rates it): `tool_use_prompt_tokens` is declared
-/// `UC_PRICE_OPTIONAL`. J3: one rule per class name across planes, so `unitemized_tokens` is
-/// price-required as busbar-plane-llm declares it, like every other class.
+/// price-optional thing, $0 until an operator rates it): `tool_use_prompt_tokens` is declared
+/// `LD_PRICE_OPTIONAL`. J3: one rule per name across planes, so `unitemized_tokens` is
+/// price-required as busbar-plane-llm declares it, like every other thing.
 #[test]
 fn only_the_tool_use_class_is_price_optional() {
-    for (class, _) in USAGE_CLASSES {
-        let optional = class == "tool_use_prompt_tokens";
+    for thing in LEDGER_THINGS {
+        let optional = thing == "tool_use_prompt_tokens";
         assert_eq!(
-            usage_class_flags(class),
-            if optional { p::UC_PRICE_OPTIONAL } else { 0 },
-            "{class}"
+            ledger_flags(thing),
+            if optional {
+                crate::ledger::LD_PRICE_OPTIONAL
+            } else {
+                0
+            },
+            "{thing}"
         );
     }
 }
 
-/// THE PLANE DECLARES ONE UNIT SUM (D_UNIT_SUM 0x01C8): `tokens` over exactly its token classes (every
-/// class of `TOKEN_CLASSES`, each once), read back by the engine's own loader rule
-/// (`unit_sum::read`). The members keep the unit they are declared in.
+/// THE PLANE DECLARES ONE LEDGER SUM (D_LEDGER_SUM 0x0051, the old D_UNIT_SUM grammar): `tokens` over exactly
+/// its token classes (every class of `TOKEN_CLASSES`, each once), read back by the engine's own loader rule
+/// (`unit_sum::read`).
 #[test]
 fn the_tokens_sum_is_the_token_classes() {
     use busbar_plugin_abi::unit_sum;
-    assert_eq!(t::D_UNIT_SUM, 0x01C8);
-    let declared = |class: &str| USAGE_CLASSES.iter().any(|(c, _)| *c == class);
+    assert_eq!(crate::ledger::D_LEDGER_SUM, 0x0051);
+    let declared = |thing: &str| LEDGER_THINGS.contains(&thing);
     let body = tokens_sum_item();
     let sum = unit_sum::read(&body, &declared).expect("a loadable sum");
     assert_eq!(sum.name, "tokens");
@@ -931,15 +933,13 @@ fn the_tokens_sum_is_the_token_classes() {
             "video_tokens_in",
         ]
     );
-    let token_classes: Vec<&str> = USAGE_CLASSES
-        .iter()
-        .filter(|(class, unit)| {
+    let token_classes: Vec<&str> = LEDGER_THINGS
+        .into_iter()
+        .filter(|thing| {
             // The tool-use prompt and unitemized counts are outside the sum (A33A-S, as plane-llm).
-            *unit == p::UNIT_COUNT
-                && class.contains("tokens")
-                && !["tool_use_prompt_tokens", "unitemized_tokens"].contains(class)
+            thing.contains("tokens")
+                && !["tool_use_prompt_tokens", "unitemized_tokens"].contains(thing)
         })
-        .map(|(class, _)| *class)
         .collect();
     assert_eq!(
         members, token_classes,
@@ -1149,16 +1149,15 @@ fn live_selection_errors_use_google_status_fields() {
     }
 }
 
-/// GENERIC UNITS: a session's duration is a unit, `session_ms`, declared in `UNIT_MILLISECONDS` beside the
+/// GENERIC UNITS: a session's duration is a thing, `session_ms` (its unit in its name), declared beside the
 /// classes a session reports, and outside the turn counters (`CLASSES`, whose index ties to turn counts).
 #[test]
 fn session_ms_is_a_declared_millisecond_class_outside_the_turn_counters() {
     assert_eq!(SESSION_MS, "session_ms");
-    assert!(USAGE_CLASSES.contains(&(SESSION_MS, p::UNIT_MILLISECONDS)));
     assert_eq!(
-        USAGE_CLASSES
+        LEDGER_THINGS
             .iter()
-            .filter(|(class, _)| *class == SESSION_MS)
+            .filter(|thing| **thing == SESSION_MS)
             .count(),
         1
     );

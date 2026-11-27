@@ -1583,7 +1583,7 @@ fn a_wide_provider_control_still_interrupts_carrier_playback() {
     );
 }
 
-/// CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED): a session cut with a turn open whose report never
+/// CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED): a session cut with a turn open whose report never
 /// came is marked once, truncated; the rows it did read stand. A session whose open turn has its
 /// report, or that has no open turn, is not marked.
 #[test]
