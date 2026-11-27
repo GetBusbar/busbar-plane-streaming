@@ -183,8 +183,9 @@ const TOKEN_CLASSES: [&str; 6] = [
 /// unit in the same list as the classes, priced, limited and budgeted under this name.
 const TOKENS_SUM: &str = "tokens";
 
-/// The body of the `D_LEDGER_SUM` item: [`TOKENS_SUM`] over exactly [`TOKEN_CLASSES`], in the old D_UNIT_SUM
-/// grammar (the engine's `unit_sum` writer until the re-pin names its ledger successor).
+/// The body of the `D_LEDGER_SUM` item: [`TOKENS_SUM`] over exactly [`TOKEN_CLASSES`] (the tests read it back with
+/// the engine's loader rule; describe writes it with `Describe::ledger_sum`).
+#[cfg(test)]
 fn tokens_sum_item() -> Vec<u8> {
     busbar_plugin_abi::unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES)
         .expect("each text fits one length byte")
@@ -1363,12 +1364,9 @@ impl Open for Streaming {
             // Generic D_LEDGER (SDK rc.2): flags 0 for every thing but the price-optional ones
             // (`PRICE_OPTIONAL_CLASSES`): a lane whose rate card leaves a price-required thing unpriced is
             // refused at config apply (fail closed). No expectation is stated.
-            d.item(
-                ledger::D_LEDGER,
-                &ledger::decl_body(thing, ledger_flags(thing)),
-            );
+            d.ledger(thing, ledger_flags(thing));
         }
-        d.item(ledger::D_LEDGER_SUM, &tokens_sum_item());
+        d.ledger_sum(TOKENS_SUM, &TOKEN_CLASSES);
         for name in HEAD_READ {
             p::head_read(d, name);
         }
