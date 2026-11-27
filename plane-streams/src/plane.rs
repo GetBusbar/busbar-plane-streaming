@@ -1000,36 +1000,45 @@ struct Told {
 /// (`told`): each turn class by its growth, the accepted session's fee once, the session's duration
 /// ([`SESSION_MS`]) by the milliseconds it grew. Nothing grew, nothing is stated. A total is never lower than
 /// what was told (a running report never goes down); `told` keeps the most stated of each, so a total that
-/// read lower for a moment is never stated again when it comes back.
+/// read lower for a moment is never stated again when it comes back. `told` moves row by row as each is
+/// written: an answer that fills partway (core keeps what it took) leaves `told` at what it carried, so the
+/// next answer states only the rest.
 fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> {
     if *told == now {
         return Ok(());
     }
-    let mut stated = now;
-    let grown = now.units.totals.into_iter().zip(told.units.totals);
-    for ((class, said), (total, before)) in CLASSES.iter().zip(&mut stated.units.totals).zip(grown)
+    for ((class, said), total) in CLASSES
+        .iter()
+        .zip(&mut told.units.totals)
+        .zip(now.units.totals)
     {
         // INTERFACE-MOVE row 20: usage the plane read is stated as read, never floored or estimated; usage it
         // could not read is marked with LEDGER_UNREAD below.
-        ledger::put(out, class, total.saturating_sub(before))?;
-        *said = total.max(before);
+        ledger::put(out, class, total.saturating_sub(*said))?;
+        *said = (*said).max(total);
     }
     if now.accepted && !told.accepted {
         ledger::put(out, PER_SESSION, 1)?;
+        told.accepted = true;
     }
-    stated.accepted |= told.accepted;
     ledger::put(
         out,
         SESSION_MS,
         now.session_ms.saturating_sub(told.session_ms),
     )?;
-    stated.session_ms = now.session_ms.max(told.session_ms);
+    told.session_ms = told.session_ms.max(now.session_ms);
     // MONEY, owner rule UNREADABLE USAGE (INTERFACE-MOVE rows 11, 20): the session's first unreadable
     // report is marked once, with LEDGER_UNREAD in the answer that first sees it.
     if let (None, Some(mark)) = (told.units.unread, now.units.unread) {
         unread_usage(out, mark)?;
+        told.units.unread = Some(mark);
     }
-    stated.units.unread = told.units.unread.or(now.units.unread);
+    // Every row is written: `told` is `now`, with the most stated of each kept.
+    let mut stated = now;
+    stated.units.totals = told.units.totals;
+    stated.units.unread = told.units.unread;
+    stated.accepted = told.accepted;
+    stated.session_ms = told.session_ms;
     *told = stated;
     Ok(())
 }
