@@ -56,7 +56,7 @@ const SPELLED_CHARS: usize = 64;
 pub(crate) const UNREAD_DECODE: &str = "decode";
 
 /// The reason a session cut before its final usage report arrived is marked with (INTERFACE-MOVE row
-/// 11, UR_TRUNCATED): it ended with a turn open whose report never came. A closed word.
+/// 11, LU_TRUNCATED): it ended with a turn open whose report never came. A closed word.
 pub(crate) const UNREAD_TRUNCATED: &str = "truncated";
 
 /// Why a usage report is unreadable, in the words the meter's log line says, the unreadable

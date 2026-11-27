@@ -225,7 +225,7 @@ counted as stated:
 A cached row for a modality that the prompt breakdown has no row for names that modality's
 input tokens. The OpenAI Realtime reader applies the same rules. Any of these reports is
 unreadable. It is never read as an input of 0, and text is never zeroed to make
-room. Nothing is stated for it, and the session states its one `USAGE_UNREAD` mark.
+room. Nothing is stated for it, and the session states its one `LEDGER_UNREAD` mark.
 
 The plane uses every OpenAI Realtime count the same way. `input_tokens` is the input count and
 `output_tokens` is the output count. The stated audio and image rows of `input_token_details` and
@@ -240,7 +240,7 @@ The plane never reads a missing OpenAI Realtime count as 0, and it never clamps 
 counts that itemize another count add up to more than it: breakdown rows above `input_tokens` or
 `output_tokens`, input and output above `total_tokens`, `cached_tokens` above the input, cached
 rows above `cached_tokens`, or a cached row above the input row of the same modality. An
-unreadable report states nothing and marks the session `USAGE_UNREAD` (see [Governance and billing](#governance-and-billing)).
+unreadable report states nothing and marks the session `LEDGER_UNREAD` (see [Governance and billing](#governance-and-billing)).
 
 ### Upgrading to 1.6: Gemini Live counts
 
@@ -266,7 +266,7 @@ pre-releases counted some Gemini Live tokens in different classes:
   - modality rows above their count were billed in full;
   - a stated total below the itemized counts was ignored.
 
-  All of these reports are now unread (`USAGE_UNREAD`), and nothing is billed for them.
+  All of these reports are now unread (`LEDGER_UNREAD`), and nothing is billed for them.
 
 ### Upgrading to 1.6: OpenAI Realtime counts
 
@@ -280,9 +280,9 @@ the A33A-R fix, 1.6 pre-releases counted some OpenAI Realtime tokens differently
   when OpenAI reported `input_tokens` but no `output_tokens`. It now goes to `unitemized_tokens`,
   which your `streams.rate_card` prices by name like any other class.
 - A missing input or output count was read as 0. Now the report is unreadable and the session is
-  marked `USAGE_UNREAD`.
+  marked `LEDGER_UNREAD`.
 - Where a breakdown added up to more than the count it itemizes, the larger was billed. Now the
-  report is unreadable and the session is marked `USAGE_UNREAD`.
+  report is unreadable and the session is marked `LEDGER_UNREAD`.
 
 Reports that close exactly (`total_tokens` equal to `input_tokens` plus `output_tokens`, and each
 count at least its breakdown) bill the same as before. OpenAI's GA `response.done` states both
@@ -468,8 +468,8 @@ priced against the plane's `streams.rate_card`; a class with no rate is unpriced
 
 A session's duration is a unit of its own, `session_ms`: the whole milliseconds since the far end accepted
 the session, on the host's monotonic clock, so it can be priced, limited and budgeted like any other class.
-It is reported as a running total that never decreases: whenever any other total moves, on each of core's
-timers for the session, and once more when the session ends, with its whole duration. It is counted where
+It is reported as it grows, each report adding the milliseconds since the last: whenever any other total
+moves, on each of core's timers for the session, and once more when the session ends, with what is left. It is counted where
 the session fee is: a sideband's time is its call's, which already counts it, and a Live caller's
 is reported once its `setup` reached the member (a session refused at its setup reports none).
 
@@ -482,15 +482,15 @@ usage report without a completion to that turn, unless another completion interv
 end, Busbar settles any report still pending. Only the report selected for settlement contributes
 provider tokens. A usage report Busbar cannot read is never estimated: nothing is stated for it (the
 turn it rides on still ends, and its audio and tool counts still settle), and the session states one
-`USAGE_UNREAD` record to core, reason `UR_UNREADABLE`, once, in the answer that first sees it (the
+`LEDGER_UNREAD` record to core, reason `LU_UNREADABLE`, once, in the answer that first sees it (the
 usage the session does state stands); the plane logs one WARN per dialect and reason per process,
 naming both (for example `decode` on `gemini_live`). On a translated session a far frame the reader
 refuses marks the session only when it named a usage report (`usageMetadata`); a refused frame that
 carried none loses no usage and marks nothing. A relayed session, or a translated one in either
 direction (an OpenAI Realtime caller on a Live member, a Live caller on an OpenAI Realtime member),
 that ends with a turn open whose report never came (the turn counted audio or tool calls and has no
-report, or a completed turn's report is still owed) states one `USAGE_UNREAD`, reason
-`UR_TRUNCATED`, in its final answer; the counts it did read still settle, and a session already
+report, or a completed turn's report is still owed) states one `LEDGER_UNREAD`, reason
+`LU_TRUNCATED`, in its final answer; the counts it did read still settle, and a session already
 marked is never marked twice. A sideband
 meters no far-end report and owes none. A session that states no usage class at all is
 marked and counted as unstated by core.
