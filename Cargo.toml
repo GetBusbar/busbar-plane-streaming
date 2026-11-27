@@ -14,7 +14,7 @@
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below holds only the rows this
 # workspace's members use, each at the version busbar's root `[workspace.dependencies]` (third-party
-# rows) or `fleet/deps.toml` [plugin-deps] gives it at busbar 767e236d8b98e04805366b11dac31446d7723dba.
+# rows) or `fleet/deps.toml` [plugin-deps] gives it at busbar d46b4f7af654cb8d290fe43d32c6b074d0599f18.
 # A member takes a crate with `{ workspace = true }` (adding features if it needs them); a crate in
 # neither busbar table is a new `deps.toml` row in busbar first. Heal seeds resolution from busbar's lock at the pin; this
 # plugin retains its own Cargo.lock and CI checks its pinned core revision and dependency policy.
@@ -64,7 +64,7 @@ large_futures = "deny"
 busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "d46b4f7af654cb8d290fe43d32c6b074d0599f18" }
 busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "d46b4f7af654cb8d290fe43d32c6b074d0599f18" }
 busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "d46b4f7af654cb8d290fe43d32c6b074d0599f18" }
-# busbar's root [workspace.dependencies], third-party rows the members use, at 767e236d8b98e04805366b11dac31446d7723dba
+# busbar's root [workspace.dependencies], third-party rows the members use, at d46b4f7af654cb8d290fe43d32c6b074d0599f18
 base64 = "0.22"
 bumpalo = "3"
 bytes = "1"
