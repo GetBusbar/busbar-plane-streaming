@@ -553,24 +553,37 @@ fn a_record_is_found_by_tag_with_its_tail() {
         (1, 0, 99)
     );
     assert_eq!(tail, b"ek_ticket");
-    assert!(first::<p::IssuedRec>(answer.as_bytes(), t::USAGE).is_none());
+    assert!(first::<p::IssuedRec>(answer.as_bytes(), crate::ledger::LEDGER).is_none());
 }
 
-/// The running totals are stated when they moved from what core was last told, whole (core keeps
-/// the last amount per class and source), and not again until they move: an answer whose usage is unchanged
-/// carries no USAGE record.
+/// The `LEDGER` rows of an answer, as (thing, count), in the order stated. No retired USAGE (0x0118) or
+/// USAGE_UNREAD (0x0202) is ever stated.
+fn ledger_rows(r: &Reply) -> Vec<(String, u64)> {
+    let recs: Vec<_> = Records::new(r.as_bytes()).filter_map(Result::ok).collect();
+    assert!(
+        !recs
+            .iter()
+            .any(|rec| rec.tag == 0x0118 || rec.tag == 0x0202),
+        "no retired plane money record"
+    );
+    recs.iter()
+        .filter(|rec| rec.tag == crate::ledger::LEDGER)
+        .filter_map(|rec| crate::ledger::row(rec.body))
+        .map(|(thing, count)| (thing.to_owned(), count))
+        .collect()
+}
+
+/// LEDGER is additive per answer (SDK rc.2): an answer states what grew since core was last told, never the
+/// running total again, and nothing when nothing grew. The rows of a session sum to its totals.
 #[test]
-fn usage_is_stated_only_when_it_moved() {
-    let stated = |r: &Reply| {
-        Records::new(r.as_bytes())
-            .filter_map(Result::ok)
-            .filter(|rec| rec.tag == t::USAGE)
-            .count()
-    };
+fn usage_is_stated_as_what_grew() {
     let mut told = Told::default();
     let mut out = Reply::new();
     assert!(usage(&mut out, &mut told, Told::default()).is_ok());
-    assert_eq!(stated(&out), 0, "nothing counted, nothing stated");
+    assert!(
+        ledger_rows(&out).is_empty(),
+        "nothing counted, nothing stated"
+    );
 
     let mut units = CumulativeUnits::default();
     units.totals[0] = 7;
@@ -579,23 +592,144 @@ fn usage_is_stated_only_when_it_moved() {
         accepted: true,
         session_ms: 0,
     };
+    let mut out = Reply::new();
     assert!(usage(&mut out, &mut told, first).is_ok());
-    assert_eq!(stated(&out), 2, "the class that moved and the fee unit");
-    assert_eq!(told, first);
+    assert_eq!(
+        ledger_rows(&out),
+        [(CLASSES[0].to_owned(), 7), (PER_SESSION.to_owned(), 1)],
+        "the class that moved and the fee unit"
+    );
+    let mut out = Reply::new();
     assert!(usage(&mut out, &mut told, first).is_ok());
-    assert_eq!(stated(&out), 2, "the same totals are not stated again");
+    assert!(ledger_rows(&out).is_empty(), "nothing grew, nothing stated");
 
     units.totals[TEXT_TOKENS_OUT as usize] = 3;
-    let moved = Told { units, ..first };
-    assert!(usage(&mut out, &mut told, moved).is_ok());
-    assert_eq!(stated(&out), 5, "one class moved: every total is restated");
-    units.totals[TEXT_TOKENS_OUT as usize] += 2;
+    let mut out = Reply::new();
     assert!(usage(&mut out, &mut told, Told { units, ..first }).is_ok());
     assert_eq!(
-        stated(&out),
-        8,
-        "one source only (row 20): the two moved classes and the fee unit, restated whole"
+        ledger_rows(&out),
+        [(meta::CLASS_TEXT_TOKENS_OUT.to_owned(), 3)],
+        "only the class that grew, by what it grew"
     );
+    units.totals[TEXT_TOKENS_OUT as usize] += 2;
+    let mut out = Reply::new();
+    assert!(usage(
+        &mut out,
+        &mut told,
+        Told {
+            units,
+            session_ms: 1_500,
+            ..first
+        }
+    )
+    .is_ok());
+    assert_eq!(
+        ledger_rows(&out),
+        [
+            (meta::CLASS_TEXT_TOKENS_OUT.to_owned(), 2),
+            (SESSION_MS.to_owned(), 1_500)
+        ],
+        "the fee is stated once; the duration as it grows"
+    );
+}
+
+/// A session's last word (`end`) states only what grew since core was last told: a fee and totals already
+/// stated are never stated twice (LEDGER rows add up; a restated total would bill it again).
+#[test]
+fn the_final_answer_states_nothing_already_told() {
+    let mut live = accepted_live(Door::Realtime);
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut live, &mut out).is_ok());
+    assert_eq!(ledger_rows(&out), vec![(PER_SESSION.to_owned(), 1)]);
+    let mut last = Reply::new();
+    assert!(Streaming::live_final_usage(&mut live, 0, &mut last).is_ok());
+    assert!(
+        !ledger_rows(&last)
+            .iter()
+            .any(|(thing, _)| thing == PER_SESSION),
+        "the fee is not stated twice: {:?}",
+        ledger_rows(&last)
+    );
+}
+
+/// THE PLANE'S LEDGER (SDK rc.2, money out of the plane ABI): describe states the twelve things a session
+/// counts as generic `D_LEDGER` items, each once, price-required (flags 0) but `tool_use_prompt_tokens`
+/// (LD_PRICE_OPTIONAL, A33A-S), and ONE `D_LEDGER_SUM`, `tokens`; no retired plane class item
+/// (D_USAGE_CLASS 0x0183, D_UNIT_SUM 0x01C8).
+#[test]
+fn the_plane_describes_its_ledger_things_and_the_tokens_sum() {
+    use busbar_plugin_abi::host::HostFns;
+    use busbar_plugin_abi::plugin::__rt::{host::OutLease, image::Admitted};
+    use busbar_plugin_abi::types::Status;
+
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    let image = Admitted::linked(&crate::PLUGIN).expect("linked plane");
+    let mut lease = OutLease::new(vec![0; 1 << 16], 1 << 16).expect("answer storage");
+    assert_eq!(image.describe(&HOST, &mut lease), Status::OK);
+    let (things, sums, retired) = lease.with_answer(|bytes| {
+        let recs: Vec<_> = Records::new(bytes).map(|r| r.expect("framed")).collect();
+        let things: Vec<(String, u32)> = recs
+            .iter()
+            .filter(|r| r.tag == crate::ledger::D_LEDGER)
+            .map(|r| {
+                let (thing, flags) = crate::ledger::decl(r.body).expect("a D_LEDGER body");
+                (thing.to_owned(), flags)
+            })
+            .collect();
+        let sums = recs
+            .iter()
+            .filter(|r| r.tag == crate::ledger::D_LEDGER_SUM)
+            .count();
+        let retired = recs
+            .iter()
+            .filter(|r| r.tag == 0x0183 || r.tag == 0x01C8)
+            .count();
+        (things, sums, retired)
+    });
+    let names: Vec<&str> = things.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "audio_tokens_in",
+            "audio_tokens_out",
+            "text_tokens_in",
+            "text_tokens_out",
+            "audio_seconds_in",
+            "tool_calls",
+            "image_tokens_in",
+            "video_tokens_in",
+            "per_session",
+            "session_ms",
+            "tool_use_prompt_tokens",
+            "unitemized_tokens",
+        ]
+    );
+    for (thing, flags) in &things {
+        let optional = thing == "tool_use_prompt_tokens";
+        assert_eq!(
+            *flags,
+            if optional {
+                crate::ledger::LD_PRICE_OPTIONAL
+            } else {
+                0
+            },
+            "{thing}"
+        );
+    }
+    assert_eq!((sums, retired), (1, 0));
 }
 
 /// A socket door's session whose far end accepted it and whose client has its 101, as `upstream`
@@ -625,14 +759,9 @@ fn accepted_live(door: Door) -> Live {
     }
 }
 
-/// Every `USAGE` record of an answer, as (class, amount), in the order stated.
+/// Every `LEDGER` row of an answer, as (thing, count), in the order stated.
 fn usage_stated(r: &Reply) -> Vec<(String, u64)> {
-    Records::new(r.as_bytes())
-        .filter_map(Result::ok)
-        .filter(|rec| rec.tag == t::USAGE)
-        .filter_map(|rec| rec.pod_tail::<p::UsageRec>().ok())
-        .map(|(rec, class)| (String::from_utf8_lossy(class).into_owned(), rec.amount))
-        .collect()
+    ledger_rows(r)
 }
 
 /// MONEY, one call one session fee (DECISIONS-LOG 19 Nov 20:25, card SIDEBAND-FEE; docs/voice.md,
