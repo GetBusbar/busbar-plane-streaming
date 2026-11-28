@@ -63,7 +63,7 @@ large_futures = "deny"
 
 [workspace.dependencies]
 # THE ONE busbar crate a plugin names: the plugin SDK, from the engine on the forge (heal renders this row by tag `sdk-v1.6.0-rc.2`).
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "9f8b9925e5ede4ec77531a16a90d33a4cd66edd3", version = "=1.6.0-rc.2", features = ["json"] }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "e5aef9d4a3e0c495b829e506ee339436bf52d4aa", version = "=1.6.0-rc.2", features = ["json"] }
 # busbar's root [workspace.dependencies], third-party rows the members use, at d46b4f7af654cb8d290fe43d32c6b074d0599f18
 base64 = "0.22"
 bumpalo = "3"
@@ -81,7 +81,7 @@ tungstenite = { version = "0.29", default-features = false }
 url = "2"
 
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar aa5d60420eb5f51eba20c25cb076adbaebaab296 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar e94a9cf2e6e09ac2c9c295547648ac9016c7d908 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "2530617844d44178c1cdf68b7e856146d7cd9eef" }
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
