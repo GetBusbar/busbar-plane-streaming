@@ -7,9 +7,7 @@
 //! The words are the engine's (`busbar_plugin_sdk::records::{tag, ledger}`, `Writer::put_ledger`,
 //! `Describe::ledger`); the tests read rows back with the engine's layout here.
 
-pub(crate) use busbar_plugin_sdk::records::ledger::{
-    LD_PRICE_OPTIONAL, LU_TRUNCATED, LU_UNREADABLE, MICROS,
-};
+pub(crate) use busbar_plugin_sdk::records::ledger::{LU_TRUNCATED, LU_UNREADABLE, MICROS};
 
 #[cfg(test)]
 pub(crate) use busbar_plugin_sdk::records::ledger::{valid_thing, THING_MAX};
@@ -22,17 +20,6 @@ pub(crate) fn row(body: &[u8]) -> Option<(&str, u64)> {
     let total = u64::from_le_bytes(body.get(..8)?.try_into().ok()?);
     let thing = core::str::from_utf8(&body[8..]).ok()?;
     valid_thing(thing).then_some((thing, total))
-}
-
-/// A `D_LEDGER` body read back as (thing, flags).
-#[cfg(test)]
-pub(crate) fn decl(body: &[u8]) -> Option<(&str, u32)> {
-    let flags = u32::from_le_bytes(body.get(..4)?.try_into().ok()?);
-    if body.get(4..8)? != [0u8; 4] {
-        return None;
-    }
-    let thing = core::str::from_utf8(&body[8..]).ok()?;
-    valid_thing(thing).then_some((thing, flags))
 }
 
 #[cfg(test)]
@@ -48,7 +35,7 @@ mod tests {
             (D_LEDGER, D_LEDGER_SUM, LEDGER, LEDGER_UNREAD),
             (0x0050, 0x0051, 0x0061, 0x0062)
         );
-        assert_eq!((LD_PRICE_OPTIONAL, LU_UNREADABLE, LU_TRUNCATED), (1, 1, 2));
+        assert_eq!((LU_UNREADABLE, LU_TRUNCATED), (1, 2));
         assert_eq!(MICROS, 1_000_000);
         let mut out = Reply::new();
         out.put_ledger("tokens.out", 7 * MICROS).expect("room");
