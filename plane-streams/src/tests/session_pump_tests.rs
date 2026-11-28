@@ -451,7 +451,8 @@ fn gemini_pcm16_input_lock_applies_to_every_consumed_blob_before_relay() {
 #[test]
 fn a_gemini_blobs_data_is_walked_once() {
     let _case = session_case!();
-    use crate::counts::{get, BLOB_LENS};
+    use crate::counts::BLOB_LENS;
+    use crate::counts_read::get;
     let data = crate::media::base64_encode(&[0u8; 320]);
     let blob = serde_json::json!({"mimeType": "audio/pcm;rate=16000", "data": data});
     let frames = [
@@ -732,7 +733,8 @@ fn a_gemini_callers_snake_case_instruction_is_governed_as_the_camel_case_one() {
 /// An inline audio item is admitted and metered directly from the parsed frame.
 #[test]
 fn a_caller_audio_item_needs_no_raw_governance_scan() {
-    use crate::counts::{get, BASE64_LENS, GOVERNED_OBJECT_SCANS};
+    use crate::counts::{BASE64_LENS, GOVERNED_OBJECT_SCANS};
+    use crate::counts_read::get;
 
     let mut pump = locked_pump();
     let frame = wire(serde_json::json!({
@@ -1074,7 +1076,8 @@ fn gemini_audio_the_plane_cannot_meter_goes_nowhere_and_counts_nothing() {
 #[test]
 fn a_governed_frame_no_rule_edits_is_relayed_without_a_copy() {
     let _case = session_case!();
-    use crate::counts::{get, SPLICE_COPIES};
+    use crate::counts::SPLICE_COPIES;
+    use crate::counts_read::get;
     let mut p = locked_pump();
     let frame = r#"{"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#;
     let copies = get(&SPLICE_COPIES);
@@ -1087,7 +1090,8 @@ fn a_governed_frame_no_rule_edits_is_relayed_without_a_copy() {
 #[test]
 fn a_governed_frame_a_rule_edits_is_copied_once() {
     let _case = session_case!();
-    use crate::counts::{get, SPLICE_COPIES};
+    use crate::counts::SPLICE_COPIES;
+    use crate::counts_read::get;
     let mut p = locked_pump();
     let copies = get(&SPLICE_COPIES);
     let out = p.on_client_frame(raw(
@@ -1261,7 +1265,7 @@ fn ordinary_caller_appends_reuse_reset_scratch() {
     assert!(capacity > 0);
     // A distinct allocation limit identifies the warmed arena across moves. The
     // extra room avoids turning a capacity regression into an allocation failure.
-    let limit = Some(2 * crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES);
+    let limit = Some(2 * crate::codec::ir::codec::arena::MAX_RETAINED_ARENA_BYTES);
     p.caller_arena.set_allocation_limit(limit);
     for _ in 0..16 {
         assert_eq!(p.client_frame(&append.0), Some(None));
@@ -1275,7 +1279,7 @@ fn ordinary_caller_appends_reuse_reset_scratch() {
 fn large_caller_parse_chunks_are_released_on_acceptance_and_refusal() {
     let mut p = pump();
     // An escaped value needs arena storage even when its name is unmodeled.
-    let escaped = r"\u0061".repeat(crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES + 1);
+    let escaped = r"\u0061".repeat(crate::codec::ir::codec::arena::MAX_RETAINED_ARENA_BYTES + 1);
     let append = uplink_bytes(48);
     for (audio, suffix, accepted) in [("AAAA", "", true), ("!", "", false), ("AAAA", "!", false)] {
         assert_eq!(p.client_frame(&append.0), Some(None));
@@ -1337,7 +1341,7 @@ fn late_gemini_usage_replaces_the_previous_turns_tool_estimate() {
 
 #[test]
 fn gemini_provider_meter_reuses_frame_storage() {
-    use crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES;
+    use crate::codec::ir::codec::arena::MAX_RETAINED_ARENA_BYTES;
 
     let mut pump = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
     let mut sink = Turns::default();

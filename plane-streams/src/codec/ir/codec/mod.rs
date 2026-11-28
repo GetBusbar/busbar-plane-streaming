@@ -8,6 +8,8 @@ use std::fmt;
 use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
 
+pub(crate) mod arena;
+pub(crate) mod field;
 pub mod peek;
 use peek::{base64_len, Head, Lite, Spelled};
 
