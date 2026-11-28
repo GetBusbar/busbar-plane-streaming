@@ -487,7 +487,7 @@ fn deep_json_validator_accepts_mixed_containers_and_checks_closers() {
     ] {
         assert!(!crate::spans::valid_deep_document(invalid.as_bytes()));
     }
-    let depth = busbar_contract::json::MAX_JSON_DEPTH + 1;
+    let depth = busbar_plugin_sdk::json::MAX_JSON_DEPTH + 1;
     let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
     let frame = format!(r#"{{"type":"response.done","extension":{nested}}}"#);
     assert_eq!(

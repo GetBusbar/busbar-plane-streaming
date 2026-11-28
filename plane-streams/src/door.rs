@@ -4,7 +4,7 @@
 //! The six doors of the plane: each is one `D_ROUTE` the plane declares, in the order its id counts
 //! (`route` = position + 1), with the method, caller class and dialect it speaks.
 
-use busbar_plugin_abi::plane::{CALLER_HOLDER, CALLER_SIGNED, ROUTE_UPGRADE};
+use busbar_plugin_sdk::plane::{CALLER_HOLDER, CALLER_SIGNED, ROUTE_UPGRADE};
 
 use crate::route_record::Admission;
 

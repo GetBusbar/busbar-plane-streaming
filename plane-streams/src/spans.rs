@@ -223,7 +223,7 @@ fn valid_strings(frame: &[u8]) -> bool {
 
 /// Validate a skipped-value projection, including UTF-8, escaped scalars and nesting.
 pub(crate) fn valid_document(frame: &[u8]) -> bool {
-    busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(frame).is_ok()
+    busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(frame).is_ok()
         && valid_strings(frame)
 }
 

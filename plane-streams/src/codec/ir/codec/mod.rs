@@ -241,7 +241,7 @@ fn projected_openai_head(frame: &[u8]) -> Option<Head<'static>> {
 }
 
 fn valid_provider_document(frame: &[u8]) -> bool {
-    if busbar_contract::json::exceeds_max_depth(frame, busbar_contract::json::MAX_JSON_DEPTH) {
+    if busbar_plugin_sdk::json::exceeds_max_depth(frame, busbar_plugin_sdk::json::MAX_JSON_DEPTH) {
         crate::spans::valid_deep_document(frame)
     } else {
         crate::spans::valid_document(frame)

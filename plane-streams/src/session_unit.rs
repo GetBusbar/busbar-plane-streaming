@@ -138,7 +138,7 @@ pub struct Plan {
 #[cfg(test)]
 impl Carry for Plan {
     fn degraded(&mut self, dropped: crate::ir::seam::Dropped) {
-        let mut out = busbar_plugin_abi::records::Reply::new();
+        let mut out = busbar_plugin_sdk::records::Reply::new();
         dropped.audit(&mut out).expect("audit fits");
         self.audit.extend_from_slice(out.as_bytes());
     }

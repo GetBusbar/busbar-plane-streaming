@@ -1079,7 +1079,7 @@ fn projection_validates_the_entire_frame_before_emitting_usage() {
     let paired = [prefix.as_bytes(), br#""\ud83d\ude00"}"#].concat();
     assert!(matches!(GeminiLiveCodec.meter_down(&paired).as_slice(),
         [Metered::Usage(u)] if u.text_in == 3));
-    let depth = busbar_contract::json::MAX_JSON_DEPTH + 1;
+    let depth = busbar_plugin_sdk::json::MAX_JSON_DEPTH + 1;
     let too_deep = format!("{}0{}}}", "[".repeat(depth), "]".repeat(depth));
     for suffix in [
         &b"[}"[..],

@@ -75,7 +75,7 @@ impl Admission {
 #[cfg(test)]
 mod tests {
     use crate::door::Door;
-    use busbar_plugin_abi::plane as wire;
+    use busbar_plugin_sdk::plane as wire;
 
     #[test]
     fn the_session_and_mint_admission_records_use_the_host_wire_words() {
