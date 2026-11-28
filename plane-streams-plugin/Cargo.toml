@@ -23,7 +23,6 @@ busbar-plane-streams = { path = "../plane-streams" }
 busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
-busbar-plugin-test = { workspace = true }
 # The vendor-document suite (tests/vendor_spec.rs): the pinned documents' SHA-256 (ring, already in the lock),
 # the fixtures as JSON, and the OpenAI event schemas as JSON Schema.
 ring = { workspace = true }

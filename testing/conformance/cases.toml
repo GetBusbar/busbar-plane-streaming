@@ -1,11 +1,17 @@
 format = "busbar.conformance.cases/1"
 kind = "plane"
 
+# abi_scan.rs: the engine's R131 scan over every test-reachable file of this repository.
+[source]
+dir = "../.."
+
 [image]
 former_names = ["streams", "streaming", "busbar-plane-streaming"]
 
 [describe]
 name = "busbar-plane-streams"
+# head_read.rs: this plane reads no client head field, so no D_HEAD_READ item.
+absent_items = [0x01CA]
 
 # route_issues.rs: the mint door (route 1) alone states that its units issue (D_ROUTE_ISSUES, one U32Rec: route, 0).
 [[describe.items]]
