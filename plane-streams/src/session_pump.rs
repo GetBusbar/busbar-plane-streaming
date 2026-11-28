@@ -45,7 +45,7 @@ pub trait TurnSink {
     fn unread(&mut self, _reason: &'static str, _dialect: &'static str) {}
 }
 
-/// CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED), the one statement of it both doors call (the
+/// CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED), the one statement of it both doors call (the
 /// session door's [`SessionPump::settle_open_turn`] and the bridge door's `Duplex::end_session` and
 /// `LiveDuplex::end_session`):
 /// a session that ends with its open turn's report never come (`report` is none while the open
@@ -505,7 +505,7 @@ where
     }
 
     /// The session ends with a turn open: the turn's counters and its last usage report settle,
-    /// once. CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED): where the session was cut before a
+    /// once. CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED): where the session was cut before a
     /// report came (its open turn counted something and has none, or a closed turn's report is still
     /// owed) the sink is marked truncated, once; the counters it did read still settle. A mirrored
     /// session meters no far-end report, so it owes none.

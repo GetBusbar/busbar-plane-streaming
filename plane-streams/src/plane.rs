@@ -11,7 +11,7 @@
 //! `ROUTE_UPGRADE` (sideband, Gemini Live, telephony, plain OpenAI Realtime), each with its caller
 //! class (`D_ROUTE_CALLER`), the SDP door alone declaring media sessions (`D_ROUTE_MEDIA`); the
 //! realtime far-end dialects it dials (`D_PROVIDER_PROTOCOL`, the provider words; the telephony caller dialect is never dialled and is not one); the billable classes a
-//! session counts in (`D_LEDGER`) and the `tokens` sum of its token classes (`D_LEDGER_SUM`); core's `public_url` position (`D_PUBLIC_URL_PATH`); each
+//! session counts in (`D_USAGE_CLASS`) and the `tokens` sum of its token classes (`D_UNIT_SUM`); core's `public_url` position (`D_PUBLIC_URL_PATH`); each
 //! far-end protocol word's default outbound binding (`D_PROTOCOL_AUTH`: an auth style and its
 //! settings), which core binds for a keyed provider that states no `auth:`. How a
 //! caller is verified, and any other outbound presentation, is core configuration.
@@ -38,7 +38,7 @@ use busbar_plugin_sdk::host::{level, Host, HostExt};
 use busbar_plugin_sdk::need::ChainBytes;
 use busbar_plugin_sdk::plane::{self as p, tag as t, DescribeExt as _};
 use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_sdk::records::{ledger, tag as gt, Full, Out, Records, Writer};
+use busbar_plugin_sdk::records::{tag as gt, Full, Out, Records, Writer};
 use busbar_plugin_sdk::types::Bytes;
 use busbar_plugin_sdk::Plane;
 
@@ -50,6 +50,7 @@ use crate::codec::ir::media::AudioFormat;
 use crate::config::StreamsCfg;
 use crate::dialect::output::{Gate, SocketOutput};
 use crate::door::{sideband_call_id, Door};
+use crate::ledger;
 use crate::meta;
 use crate::reply;
 use crate::session_unit::{Carry, CumulativeUnits, SessionUnit, CLASSES};
@@ -84,8 +85,8 @@ fn rendered_cut(h: &Host) {
 /// The class key the per-session fee is counted under.
 pub const PER_SESSION: &str = meta::CLASS_SESSION;
 
-/// The session-duration unit (`UNIT_MILLISECONDS`): the whole milliseconds a session ran from its far end's
-/// acceptance, stated as the running total. It is a class of `USAGE_CLASSES` but not of the turn counters
+/// The session-duration thing (its unit in its name): the whole milliseconds a session ran from its far end's
+/// acceptance, stated as it grows. It is a thing of `LEDGER_THINGS` but not of the turn counters
 /// (`session_unit::CLASSES`): a session's time grows without any frame, so the plane measures it on its own
 /// clock (`SessionClock`), not per turn.
 pub const SESSION_MS: &str = meta::CLASS_SESSION_MS;
@@ -135,24 +136,24 @@ pub(crate) const WEBSOCKET_PROTOCOL: &str = "websocket";
 pub(crate) const PROVIDER_SCHEMA: &str =
     r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
 
-/// The declared classes a present rate card may leave unpriced (`LD_PRICE_OPTIONAL`): each is always
+/// The declared things a present rate card may leave unpriced (`LD_PRICE_OPTIONAL`): each is always
 /// counted and costs nothing until an operator writes a rate for it by name. One: the tool-use prompt
 /// count Google states beside the prompt (A33A-S, as busbar-plane-llm declares it). Every other
 /// class is price-required (no flag, judged at config apply: fail closed), `unitemized_tokens`
 /// among them (one rule per class name across planes, as busbar-plane-llm declares it, J3).
 pub(crate) const PRICE_OPTIONAL_CLASSES: [&str; 1] = [meta::CLASS_TOOL_USE_PROMPT_TOKENS];
 
-/// `LedgerDeclRec.flags` of a class this plane states: `LD_PRICE_OPTIONAL` for the price-optional ones, else 0 (price-required).
-pub(crate) fn usage_class_flags(class: &str) -> u32 {
-    if PRICE_OPTIONAL_CLASSES.contains(&class) {
+/// `D_LEDGER` flags of a thing this plane states.
+pub(crate) fn ledger_flags(thing: &str) -> u32 {
+    if PRICE_OPTIONAL_CLASSES.contains(&thing) {
         ledger::LD_PRICE_OPTIONAL
     } else {
         0
     }
 }
 
-/// The unit and name of each billable class a session may report.
-const USAGE_CLASSES: [&str; 12] = [
+/// The things a session may state (generic D_LEDGER, SDK rc.2), in declared order.
+const LEDGER_THINGS: [&str; 12] = [
     meta::CLASS_AUDIO_TOKENS_IN,
     meta::CLASS_AUDIO_TOKENS_OUT,
     meta::CLASS_TEXT_TOKENS_IN,
@@ -167,7 +168,7 @@ const USAGE_CLASSES: [&str; 12] = [
     meta::CLASS_UNITEMIZED_TOKENS,
 ];
 
-/// The token classes a session reports (each a `UNIT_COUNT` class of [`USAGE_CLASSES`] named in [`TOKENS_SUM`]), in the order the plane
+/// The token classes a session reports (each a thing of [`LEDGER_THINGS`] named in [`TOKENS_SUM`]), in the order the plane
 /// declares them: the members of the one unit sum this plane declares.
 const TOKEN_CLASSES: [&str; 6] = [
     meta::CLASS_AUDIO_TOKENS_IN,
@@ -178,9 +179,17 @@ const TOKEN_CLASSES: [&str; 6] = [
     meta::CLASS_VIDEO_TOKENS_IN,
 ];
 
-/// The one unit sum this plane declares (D_LEDGER_SUM): the count of its six token classes together, a
+/// The one ledger sum this plane declares (D_LEDGER_SUM): the count of its six token classes together, a
 /// unit in the same list as the classes, priced, limited and budgeted under this name.
 const TOKENS_SUM: &str = "tokens";
+
+/// The body of the `D_LEDGER_SUM` item: [`TOKENS_SUM`] over exactly [`TOKEN_CLASSES`] (the tests read it back with
+/// the engine's loader rule; describe writes it with `Describe::ledger_sum`).
+#[cfg(test)]
+fn tokens_sum_item() -> Vec<u8> {
+    busbar_plugin_sdk::unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES)
+        .expect("each text fits one length byte")
+}
 
 /// Apply the section's per-response output cap (keeping a lower session cap) and the configured
 /// basis for the provider's history management threshold.
@@ -979,7 +988,7 @@ fn unread_warn_fresh(dialect: &'static str, reason: &'static str) -> bool {
     true
 }
 
-/// What a session last told core of its usage: its units by class and source, and whether it owes the fee.
+/// What a session last told core of its usage: its units by class, whether it owes the fee, and its duration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Told {
     units: CumulativeUnits,
@@ -988,40 +997,37 @@ struct Told {
     session_ms: u64,
 }
 
-/// Core keeps the last amount for each (class, source) pair. Whenever the session's totals
-/// change, restate all nonzero subtotals. The accepted session's fee is one unit; the session's
-/// duration ([`SESSION_MS`]) is its running total in milliseconds, stated once it is above 0.
+/// Each LEDGER row is the session's total so far for its thing, in millionths (SDK rc.2): core keeps the
+/// latest per thing, so an answer states each total that moved since core was last told (`told`) and nothing
+/// when none did. The accepted session's fee is one unit ([`PER_SESSION`]); the session's duration
+/// ([`SESSION_MS`]) is its whole milliseconds. A total that reads lower is stated as it is (a correction).
+/// `told` moves only once every row is written, so an answer that fills partway leaves the rest to the next
+/// one, which restates what it must (restating a total is harmless).
 fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> {
     if *told == now {
         return Ok(());
     }
-    let Told {
-        units,
-        accepted,
-        session_ms,
-    } = now;
-    for (index, amount) in units.reported_counts() {
-        let Some(class) = usize::try_from(index).ok().and_then(|i| CLASSES.get(i)) else {
-            continue;
-        };
-        // A LEDGER row is the total so far in millionths of a unit: the class's cumulative count x MICROS.
-        out.put_ledger(class, amount.saturating_mul(ledger::MICROS))?;
+    for ((class, said), total) in CLASSES.iter().zip(told.units.totals).zip(now.units.totals) {
+        // INTERFACE-MOVE row 20: usage the plane read is stated as read, never floored or estimated; usage it
+        // could not read is marked with LEDGER_UNREAD below.
+        if total != said {
+            out.put_ledger(class, total.saturating_mul(ledger::MICROS))?;
+        }
     }
-    if accepted {
-        out.put_ledger(PER_SESSION, ledger::MICROS)?;
+    if now.accepted != told.accepted {
+        out.put_ledger(PER_SESSION, u64::from(now.accepted) * ledger::MICROS)?;
     }
-    if session_ms != 0 {
-        out.put_ledger(SESSION_MS, session_ms.saturating_mul(ledger::MICROS))?;
+    if now.session_ms != told.session_ms {
+        out.put_ledger(SESSION_MS, now.session_ms.saturating_mul(ledger::MICROS))?;
     }
     // MONEY, owner rule UNREADABLE USAGE (INTERFACE-MOVE rows 11, 20): the session's first unreadable
     // report is marked once, with LEDGER_UNREAD in the answer that first sees it.
-    if let (None, Some(mark)) = (told.units.unread, units.unread) {
+    if let (None, Some(mark)) = (told.units.unread, now.units.unread) {
         unread_usage(out, mark)?;
     }
     *told = now;
     Ok(())
 }
-
 /// A piece's frames written straight into the ABI buffer as the session lends them: `far` is how a
 /// frame bound for the far end is written, `near` how one bound for the client is. Keep the first
 /// output failure so the session finishes processing the piece before the driver returns it.
@@ -1295,11 +1301,10 @@ impl Open for Streaming {
             d.item(t::D_ROUTE_ADMISSION, &door.admission().item(door.route()));
             d.item(t::D_ROUTE_CALLER, &caller_item(door));
             // Sidebands mirror a primary session. RTC placement on this ABI has no
-            // positive remote-application receipt. Both keep their original usage classes.
+            // positive remote-application receipt. Both keep their original ledger things.
             if matches!(door, Door::Sideband | Door::Sdp) {
-                let names = USAGE_CLASSES;
                 if let Some(body) =
-                    busbar_plugin_sdk::vocab::route1::charges_body(door.route(), &names)
+                    busbar_plugin_sdk::vocab::route1::charges_body(door.route(), &LEDGER_THINGS)
                 {
                     d.item(t::D_ROUTE_CHARGES, &body);
                 }
@@ -1339,10 +1344,11 @@ impl Open for Streaming {
             });
         }
         d.item(t::D_SESSION_CEILING_S, &session_ceiling_item());
-        // The generic ledger (SDK rc.2): every class is a thing; the price-optional ones say so, every other
-        // class is price-required (a lane whose rate card leaves one unpriced is refused at config apply).
-        for class in USAGE_CLASSES {
-            d.ledger(class, usage_class_flags(class));
+        for thing in LEDGER_THINGS {
+            // Generic D_LEDGER (SDK rc.2): flags 0 for every thing but the price-optional ones
+            // (`PRICE_OPTIONAL_CLASSES`): a lane whose rate card leaves a price-required thing unpriced is
+            // refused at config apply (fail closed). No expectation is stated.
+            d.ledger(thing, ledger_flags(thing));
         }
         d.ledger_sum(TOKENS_SUM, &TOKEN_CLASSES);
         for name in HEAD_READ {
@@ -3001,25 +3007,18 @@ impl Streaming {
         Self::live_usage(live, out)
     }
 
-    /// A socket session's last word (`end`): its totals whole, whatever core was told before, its
-    /// duration measured at `now_ns` unless it already ended at a piece ([`SessionClock::last`]).
+    /// A socket session's last word (`end`): the totals that moved since core was last told (the latest
+    /// row per thing stands), its duration measured at `now_ns` unless it already ended at a piece
+    /// ([`SessionClock::last`]).
     fn live_final_usage(live: &mut Live, now_ns: u64, out: &mut impl Writer) -> Result<(), Full> {
         if let Some(unit) = live.unit.as_mut() {
             each!(unit, |u| u.end_session());
             live.clock.last(now_ns, live.ended);
-            live.told = Told {
-                units: live.told.units.mark_only(),
-                ..Told::default()
-            };
             Self::live_usage(live, out)
         } else {
-            // P_ENDING released the unit after settling its final counters (its duration measured
-            // on that piece).
-            let mut said = Told {
-                units: live.told.units.mark_only(),
-                ..Told::default()
-            };
-            usage(out, &mut said, live.told)
+            // P_ENDING released the unit after settling and stating its final counters (its duration measured
+            // on that piece): nothing is left to state.
+            Ok(())
         }
     }
 }
@@ -3354,19 +3353,16 @@ impl Plane for Streaming {
     fn end(&self, h: &Host, s: Session, out: &mut Out<'_>) -> Result<(), Fail> {
         tracing::dispatcher::with_default(&self.log, || match s.state {
             State::Mint(_) | State::CallGrant(_) => Ok(()),
-            // The session's last word states its totals whole, whatever core was told before, its
-            // duration measured where it ended ([`SessionClock::last`]).
+            // The session's last word states the totals that moved since core was last told, its duration measured where
+            // it ended ([`SessionClock::last`]).
             State::Live(mut live) => {
                 Self::live_final_usage(&mut live, h.mono_ns(), out).map_err(Fail::from)
             }
             State::Call(mut call) => {
                 each!(&mut call.unit, |u| u.end_session());
                 call.clock.last(h.mono_ns(), call.ended);
-                let mut said = Told {
-                    units: call.told.units.mark_only(),
-                    ..Told::default()
-                };
-                usage(out, &mut said, Self::call_totals(&call)).map_err(Fail::from)
+                let now = Self::call_totals(&call);
+                usage(out, &mut call.told, now).map_err(Fail::from)
             }
         })
     }

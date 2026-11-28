@@ -172,7 +172,7 @@ impl LiveDuplex {
         self.far_end_piece_into(frame, to)
     }
     pub fn output_mark(&mut self, _to: &mut dyn Carry) {}
-    /// The session ends: its open turn settles once. CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED),
+    /// The session ends: its open turn settles once. CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED),
     /// the session door's own rule ([`mark_cut`]): the member's report rides its `response.done`,
     /// which ends the turn, so an open turn never holds one; where the open turn counted caller
     /// audio or a tool call, or the last turn's report never came, the unit is marked truncated,
