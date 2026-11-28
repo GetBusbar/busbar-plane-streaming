@@ -89,14 +89,6 @@ impl fmt::Display for Unreadable<'_, '_> {
     }
 }
 
-/// Read one BILLED count: an absent object, an absent field or a JSON `null` is 0 (no such quantity was reported).
-fn billed_count<'l, 'a>(
-    o: Option<&'l Lite<'a>>,
-    key: &'static str,
-) -> Result<u64, Unreadable<'l, 'a>> {
-    Ok(reported_count(o, key)?.unwrap_or_default())
-}
-
 /// Keep a reported zero distinct from a missing count when attributing aggregate usage.
 fn reported_count<'l, 'a>(
     o: Option<&'l Lite<'a>>,

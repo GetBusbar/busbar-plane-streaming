@@ -102,10 +102,6 @@ impl MintAsk {
 }
 
 impl MintRequest {
-    pub fn parse(body: &[u8]) -> Result<Self, &'static str> {
-        MintAsk::read(body)?.request()
-    }
-
     pub fn validate_session(&self, locked: &SessionConfig) -> Result<(), &'static str> {
         if let Some(session) = &self.session {
             if !session.is_empty()

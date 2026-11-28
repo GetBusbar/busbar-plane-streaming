@@ -2556,7 +2556,7 @@ impl Streaming {
                         Some(output) => match output.caller_message(&frame, true) {
                             Some(Some(whole)) => {
                                 gated = whole;
-                                &*gated
+                                &gated
                             }
                             Some(None) => return Ok(()),
                             None => {
