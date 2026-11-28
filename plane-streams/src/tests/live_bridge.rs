@@ -643,7 +643,7 @@ fn speech_after_a_tool_call_turn_interrupts_and_ends_the_open_turn() {
     );
 }
 
-/// CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED), the other bridge direction (designer ruling 1A,
+/// CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED), the other bridge direction (designer ruling 1A,
 /// 24 Nov 21:52, s6): a Live caller's session on a Realtime member that ends with a turn open whose
 /// report never came (the turn counted caller audio or a tool call and has no `response.done`) is
 /// marked once, truncated, for the member's dialect; the rows it did read stand. A session whose

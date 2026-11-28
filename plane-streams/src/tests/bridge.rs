@@ -583,7 +583,7 @@ fn a_later_lower_member_report_never_lowers_the_stated_units() {
     assert_eq!(u.units().totals[3], 7, "nor does a lower closing report");
 }
 
-/// CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED), the bridge door (designer ruling 1A, 24 Nov 21:52,
+/// CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED), the bridge door (designer ruling 1A, 24 Nov 21:52,
 /// s6): a session that ends with a turn open whose report never came (the turn counted a tool call
 /// or caller audio and has no report, or a completed turn's report is still owed) is marked once,
 /// truncated; the rows it did read stand. A session whose open turn has its report, or that has no
