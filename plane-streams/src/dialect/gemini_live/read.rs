@@ -5,8 +5,9 @@
 
 use super::{Fact, Frame, Piece, SourceMime, UsageCount, UsageShape};
 use crate::codec::ir::codec::{
+    field::proto_field_matches as field_matches,
     gemini::usage::{Split, UsageMetadata},
-    peek::{proto_field_matches as field_matches, Lite},
+    peek::Lite,
 };
 use crate::codec::ir::usage::{read_gemini_count, IrDuplexUsage};
 use crate::ir::event::*;

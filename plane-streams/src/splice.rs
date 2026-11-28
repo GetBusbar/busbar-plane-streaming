@@ -684,7 +684,7 @@ pub fn splice(frame: &[u8], rule: &Rule) -> Option<Vec<u8>> {
 /// Match an ordinary JSON name or a declared ProtoJSON field spelling.
 fn named(key: &str, proto: bool, name: &str) -> bool {
     if proto {
-        crate::codec::ir::codec::peek::proto_field_matches(key, name)
+        crate::codec::ir::codec::field::proto_field_matches(key, name)
     } else {
         key == name
     }

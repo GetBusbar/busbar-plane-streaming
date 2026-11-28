@@ -183,4 +183,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) mod counts;
 
+#[cfg(test)]
+pub(crate) mod counts_read;
+
 pub use plane::{Streaming, PLUGIN};

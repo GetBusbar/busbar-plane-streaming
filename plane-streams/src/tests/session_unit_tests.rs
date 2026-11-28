@@ -1019,7 +1019,8 @@ fn an_unreadable_usage_report_states_nothing_and_marks_the_session_unread_once()
 #[test]
 fn twilio_down_escapes_sid_once_per_call() {
     let _case = session_case!();
-    use crate::counts::{get, HEAD_READS, SID_ESCAPES};
+    use crate::counts::{HEAD_READS, SID_ESCAPES};
+    use crate::counts_read::get;
     for (sid, sid_json) in [("MZ1", r#""MZ1""#), ("MZ\"q\\1", r#""MZ\"q\\1""#)] {
         let mut s = telephony();
         let escapes = get(&SID_ESCAPES);
@@ -1067,7 +1068,8 @@ fn twilio_down_escapes_sid_once_per_call() {
 #[test]
 fn twilio_up_reads_each_frame_once() {
     let _case = session_case!();
-    use crate::counts::{get, BASE64_LENS, LITE_READS};
+    use crate::counts::{BASE64_LENS, LITE_READS};
+    use crate::counts_read::get;
     let mut s = telephony();
     let _ = s.from_caller(&start("audio/x-mulaw"));
     let frame = media("MZ1", &[0x7f; 160]);
@@ -1314,7 +1316,8 @@ fn session_end_frames_belong_to_the_callers_dialect() {
 
 #[test]
 fn ungated_native_text_delta_relays_with_only_the_meter_head_read() {
-    use crate::counts::{get, HEAD_READS, LITE_READS};
+    use crate::counts::{HEAD_READS, LITE_READS};
+    use crate::counts_read::get;
     let mut s = accepted_realtime();
     let delta = br#"{"type":"response.output_text.delta","item_id":"i","delta":"hello"}"#;
     let head = get(&HEAD_READS);

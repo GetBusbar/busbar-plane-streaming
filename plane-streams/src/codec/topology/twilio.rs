@@ -539,8 +539,7 @@ impl TwilioBridge {
     }
 
     #[cfg(test)]
-    #[allow(clippy::wrong_self_convention)]
-    pub fn to_caller(&mut self, frame: &[u8]) -> Option<Bytes> {
+    pub fn caller_frame(&mut self, frame: &[u8]) -> Option<Bytes> {
         let mut plan = self.carry(frame);
         assert!(
             plan.to_far_end.is_empty() && plan.to_caller.len() <= 1,

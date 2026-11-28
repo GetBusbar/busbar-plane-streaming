@@ -3,16 +3,12 @@
 
 //! Exercise the native reader with test-local counters for whole-frame reads.
 
-// The shared source is included whole; this target uses part of it.
-#[allow(dead_code)]
 #[path = "../src/counts.rs"]
 pub mod counts;
-// The shared source is included whole; this target uses part of it.
-#[allow(dead_code)]
+#[path = "../src/counts_read.rs"]
+pub mod counts_read;
 #[path = "../src/codec/ir/codec/peek.rs"]
 pub mod peek;
-// The shared source is included whole; this target uses part of it.
-#[allow(dead_code)]
 #[path = "../src/codec/ir/usage.rs"]
 pub mod usage;
 /// The existing codec paths used by the shared IR and Lite reader.
@@ -26,8 +22,6 @@ pub mod codec {
         }
     }
 }
-// The shared source is included whole; this target uses part of it.
-#[allow(dead_code)]
 #[path = "../src/ir/event.rs"]
 pub mod event;
 /// The shared event model at its production path.
@@ -201,7 +195,7 @@ fn openai_writer_uses_changed_hook_facts_and_borrowed_unknown_spans() {
 #[test]
 fn openai_audio_and_tool_hooks_expose_negotiated_format_and_arguments() {
     let arena = Bump::new();
-    let before = counts::get(&counts::LITE_READS);
+    let before = counts_read::get(&counts::LITE_READS);
     let event = openai::read::up(
         br#"{"type":"input_audio_buffer.append","audio":"AQID"}"#,
         &arena,
@@ -211,7 +205,7 @@ fn openai_audio_and_tool_hooks_expose_negotiated_format_and_arguments() {
     let Up::Audio(chunk) = event.kind else {
         panic!("audio fact");
     };
-    assert_eq!(counts::get(&counts::LITE_READS) - before, 1);
+    assert_eq!(counts_read::get(&counts::LITE_READS) - before, 1);
     assert_eq!(chunk.format, format());
     assert_eq!(chunk.payload, Payload::Base64("AQID"));
     let event = openai::read::down(br#"{"type":"response.function_call_arguments.done","call_id":"c","name":"weather","arguments":"{\"city\":\"Paris\"}"}"#, &arena, format()).expect("tool args");

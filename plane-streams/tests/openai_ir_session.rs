@@ -3,16 +3,12 @@
 
 //! Exercise the private stacked modules without exporting them from the library.
 
-// The shared source is included whole; this target uses part of it.
-#[allow(dead_code)]
 #[path = "../src/counts.rs"]
 pub mod counts;
-// The shared source is included whole; this target uses part of it.
-#[allow(dead_code)]
+#[path = "../src/counts_read.rs"]
+pub mod counts_read;
 #[path = "../src/codec/ir/codec/peek.rs"]
 pub mod peek;
-// The shared source is included whole; this target uses part of it.
-#[allow(dead_code)]
 #[path = "../src/codec/ir/usage.rs"]
 pub mod usage;
 /// The existing codec paths used by the shared IR and Lite reader.
@@ -26,8 +22,6 @@ pub mod codec {
         }
     }
 }
-// The shared source is included whole; this target uses part of it.
-#[allow(dead_code)]
 #[path = "../src/ir/event.rs"]
 pub mod event;
 /// The shared event model at its production path.
@@ -76,7 +70,7 @@ fn assert_reconstruction(input: &Value) {
     let frame = serde_json::to_vec(input).expect("JSON");
     let arena = Bump::new();
     let mut out = BytesMut::new();
-    let before = counts::get(&counts::LITE_READS);
+    let before = counts_read::get(&counts::LITE_READS);
     if input["type"] == "session.update" {
         let mut event = openai::read::up(&frame, &arena, pcm()).expect("caller patch");
         assert!(matches!(event.kind, Up::Configure(_)));
@@ -88,7 +82,7 @@ fn assert_reconstruction(input: &Value) {
         event.origin.bytes = &[];
         openai::write::down(&event, &mut out).expect("write Ready");
     }
-    assert_eq!(counts::get(&counts::LITE_READS) - before, 1);
+    assert_eq!(counts_read::get(&counts::LITE_READS) - before, 1);
     assert_eq!(serde_json::from_slice::<Value>(&out).expect("JSON"), *input);
 }
 
