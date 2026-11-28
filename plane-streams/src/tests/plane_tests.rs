@@ -556,7 +556,7 @@ fn a_record_is_found_by_tag_with_its_tail() {
     assert!(first::<p::IssuedRec>(answer.as_bytes(), crate::ledger::LEDGER).is_none());
 }
 
-/// The `LEDGER` rows of an answer, as (thing, count), in the order stated. No retired USAGE (0x0118) or
+/// The `LEDGER` rows of an answer, as (thing, total_micros), in the order stated. No retired USAGE (0x0118) or
 /// LEDGER_UNREAD (0x0202) is ever stated.
 fn ledger_rows(r: &Reply) -> Vec<(String, u64)> {
     let recs: Vec<_> = Records::new(r.as_bytes()).filter_map(Result::ok).collect();
@@ -569,14 +569,15 @@ fn ledger_rows(r: &Reply) -> Vec<(String, u64)> {
     recs.iter()
         .filter(|rec| rec.tag == crate::ledger::LEDGER)
         .filter_map(|rec| crate::ledger::row(rec.body))
-        .map(|(thing, count)| (thing.to_owned(), count))
+        .map(|(thing, total)| (thing.to_owned(), total))
         .collect()
 }
 
-/// LEDGER is additive per answer (SDK rc.2): an answer states what grew since core was last told, never the
-/// running total again, and nothing when nothing grew. The rows of a session sum to its totals.
+/// Each LEDGER row is the session's total so far for its thing, in millionths (SDK rc.2): an answer states
+/// each total that moved since core was last told, and nothing when none did.
 #[test]
-fn usage_is_stated_as_what_grew() {
+fn usage_states_each_total_that_moved() {
+    const M: u64 = crate::ledger::MICROS;
     let mut told = Told::default();
     let mut out = Reply::new();
     assert!(usage(&mut out, &mut told, Told::default()).is_ok());
@@ -596,20 +597,20 @@ fn usage_is_stated_as_what_grew() {
     assert!(usage(&mut out, &mut told, first).is_ok());
     assert_eq!(
         ledger_rows(&out),
-        [(CLASSES[0].to_owned(), 7), (PER_SESSION.to_owned(), 1)],
+        [(CLASSES[0].to_owned(), 7 * M), (PER_SESSION.to_owned(), M)],
         "the class that moved and the fee unit"
     );
     let mut out = Reply::new();
     assert!(usage(&mut out, &mut told, first).is_ok());
-    assert!(ledger_rows(&out).is_empty(), "nothing grew, nothing stated");
+    assert!(ledger_rows(&out).is_empty(), "the same totals say nothing");
 
     units.totals[TEXT_TOKENS_OUT as usize] = 3;
     let mut out = Reply::new();
     assert!(usage(&mut out, &mut told, Told { units, ..first }).is_ok());
     assert_eq!(
         ledger_rows(&out),
-        [(meta::CLASS_TEXT_TOKENS_OUT.to_owned(), 3)],
-        "only the class that grew, by what it grew"
+        [(meta::CLASS_TEXT_TOKENS_OUT.to_owned(), 3 * M)],
+        "only the class that moved, as its running total"
     );
     units.totals[TEXT_TOKENS_OUT as usize] += 2;
     let mut out = Reply::new();
@@ -626,18 +627,44 @@ fn usage_is_stated_as_what_grew() {
     assert_eq!(
         ledger_rows(&out),
         [
-            (meta::CLASS_TEXT_TOKENS_OUT.to_owned(), 2),
-            (SESSION_MS.to_owned(), 1_500)
+            (meta::CLASS_TEXT_TOKENS_OUT.to_owned(), 5 * M),
+            (SESSION_MS.to_owned(), 1_500 * M)
         ],
-        "the fee is stated once; the duration as it grows"
+        "the totals, not what they grew by; the fee is not stated again"
     );
 }
 
-/// An answer that fills partway (core keeps the rows it took) is never stated again: the next answer states
-/// only what the full one did not carry, so the rows over both sum to the true totals, each once.
+/// A total that reads lower is a correction: it is stated as the lower total (core bills the latest row),
+/// never skipped and never a negative.
 #[test]
-fn rows_a_partly_filled_answer_carried_are_not_stated_again() {
-    use busbar_plugin_abi::records::Fixed;
+fn a_lower_total_is_stated_as_it_is() {
+    const M: u64 = crate::ledger::MICROS;
+    let mut units = CumulativeUnits::default();
+    units.totals[0] = 7;
+    let mut told = Told {
+        units,
+        ..Told::default()
+    };
+    units.totals[0] = 5;
+    let mut out = Reply::new();
+    assert!(usage(&mut out, &mut told, Told { units, ..told }).is_ok());
+    assert_eq!(ledger_rows(&out), [(CLASSES[0].to_owned(), 5 * M)]);
+    units.totals[0] = 0;
+    let mut out = Reply::new();
+    assert!(usage(&mut out, &mut told, Told { units, ..told }).is_ok());
+    assert_eq!(
+        ledger_rows(&out),
+        [(CLASSES[0].to_owned(), 0)],
+        "a total taken back to zero is a zero row"
+    );
+}
+
+/// An answer that fills partway leaves `told` where it was, so the next answer states again what it must:
+/// restating a total is harmless, and the latest row per thing over both answers is the true total.
+#[test]
+fn a_partly_filled_answer_is_completed_by_the_next() {
+    use busbar_plugin_abi::records::{Fixed, Writer};
+    const M: u64 = crate::ledger::MICROS;
     let mut units = CumulativeUnits::default();
     units.totals[0] = 7;
     units.totals[TEXT_TOKENS_OUT as usize] = 3;
@@ -648,7 +675,7 @@ fn rows_a_partly_filled_answer_carried_are_not_stated_again() {
     };
     // Room for exactly one row: the first class's.
     let mut one = Reply::new();
-    crate::ledger::put(&mut one, CLASSES[0], 7).expect("room");
+    one.put_ledger(CLASSES[0], 7 * M).expect("room");
     let mut room = vec![0u8; one.as_bytes().len()];
     let mut told = Told::default();
     let mut partial = Fixed::new(&mut room);
@@ -656,6 +683,7 @@ fn rows_a_partly_filled_answer_carried_are_not_stated_again() {
         usage(&mut partial, &mut told, now).is_err(),
         "the answer fills"
     );
+    assert_eq!(told, Told::default(), "nothing is claimed as told");
     let taken = partial.len();
     let mut kept = Reply::new();
     for rec in Records::new(&room[..taken]).filter_map(Result::ok) {
@@ -663,23 +691,27 @@ fn rows_a_partly_filled_answer_carried_are_not_stated_again() {
     }
     let mut next = Reply::new();
     assert!(usage(&mut next, &mut told, now).is_ok());
-    let mut all = ledger_rows(&kept);
-    all.extend(ledger_rows(&next));
-    let sum = |thing: &str| -> u64 { all.iter().filter(|(t, _)| t == thing).map(|(_, n)| n).sum() };
-    assert_eq!(sum(CLASSES[0]), 7, "{all:?}");
-    assert_eq!(sum(meta::CLASS_TEXT_TOKENS_OUT), 3, "{all:?}");
-    assert_eq!(sum(PER_SESSION), 1, "{all:?}");
-    assert_eq!(sum(SESSION_MS), 40, "{all:?}");
+    let mut latest = std::collections::BTreeMap::new();
+    for (thing, total) in ledger_rows(&kept).into_iter().chain(ledger_rows(&next)) {
+        latest.insert(thing, total);
+    }
+    assert_eq!(latest[CLASSES[0]], 7 * M, "{latest:?}");
+    assert_eq!(latest[meta::CLASS_TEXT_TOKENS_OUT], 3 * M, "{latest:?}");
+    assert_eq!(latest[PER_SESSION], M, "{latest:?}");
+    assert_eq!(latest[SESSION_MS], 40 * M, "{latest:?}");
 }
 
-/// A session's last word (`end`) states only what grew since core was last told: a fee and totals already
-/// stated are never stated twice (LEDGER rows add up; a restated total would bill it again).
+/// A session's last word (`end`) states only totals that moved since core was last told: a fee already
+/// stated is not stated again.
 #[test]
 fn the_final_answer_states_nothing_already_told() {
     let mut live = accepted_live(Door::Realtime);
     let mut out = Reply::new();
     assert!(Streaming::live_usage(&mut live, &mut out).is_ok());
-    assert_eq!(ledger_rows(&out), vec![(PER_SESSION.to_owned(), 1)]);
+    assert_eq!(
+        ledger_rows(&out),
+        vec![(PER_SESSION.to_owned(), crate::ledger::MICROS)]
+    );
     let mut last = Reply::new();
     assert!(Streaming::live_final_usage(&mut live, 0, &mut last).is_ok());
     assert!(
@@ -798,9 +830,12 @@ fn accepted_live(door: Door) -> Live {
     }
 }
 
-/// Every `LEDGER` row of an answer, as (thing, count), in the order stated.
+/// Every `LEDGER` row of an answer, as (thing, whole units), in the order stated.
 fn usage_stated(r: &Reply) -> Vec<(String, u64)> {
     ledger_rows(r)
+        .into_iter()
+        .map(|(thing, micros)| (thing, micros / crate::ledger::MICROS))
+        .collect()
 }
 
 /// MONEY, one call one session fee (DECISIONS-LOG 19 Nov 20:25, card SIDEBAND-FEE; docs/voice.md,
@@ -1226,7 +1261,7 @@ fn the_session_clock_counts_from_acceptance_and_never_decreases() {
     assert_eq!(clock.measure(), 4000);
 }
 
-/// The `session_ms` USAGE records an answer states, in order.
+/// The `session_ms` LEDGER rows an answer states, in order.
 fn session_ms_stated(r: &Reply) -> Vec<u64> {
     usage_stated(r)
         .into_iter()
@@ -1274,8 +1309,8 @@ fn a_session_states_its_duration_at_checkpoints_and_at_end() {
     let stated = usage_stated(&out);
     assert_eq!(session_ms_stated(&out), [T], "the whole duration, once");
     assert!(
-        stated.contains(&(PER_SESSION.to_owned(), 1)),
-        "the last word restates every total"
+        !stated.iter().any(|(thing, _)| thing == PER_SESSION),
+        "the fee, told at acceptance, is not stated again"
     );
     assert!(T >= *seen.last().expect("a checkpoint"));
 }
