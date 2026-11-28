@@ -213,6 +213,21 @@ mod record_tests {
         assert_eq!(Door::Twilio.admission().money, Money::Unit);
     }
 
+    /// Only the mint door states that its units issue a credential (D_ROUTE_ISSUES, which
+    /// `testing/conformance/cases.toml` checks the image states), and it is a data route of holders.
+    #[test]
+    fn the_mint_door_alone_issues_and_is_a_data_route_of_holders() {
+        let issuing: Vec<Door> = Door::ALL.into_iter().filter(|d| d.issues()).collect();
+        assert_eq!(issuing, [Door::Mint]);
+        assert_eq!(
+            Door::Mint.route(),
+            1,
+            "cases.toml states D_ROUTE_ISSUES for route 1"
+        );
+        assert_eq!(Door::Mint.flags(), 0, "a data route: no ROUTE_* class bit");
+        assert_eq!(Door::Mint.caller(), CALLER_HOLDER);
+    }
+
     /// The one grant kind a socket door walks is the plane's root term, the very constant
     /// `describe` states as `D_ROOT_TERM`: a key reaches a member here only through its grant of
     /// that kind, never through another plane's.
