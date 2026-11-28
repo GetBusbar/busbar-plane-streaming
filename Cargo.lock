@@ -73,7 +73,7 @@ version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
 dependencies = [
- "bit-vec 0.8.0",
+ "bit-vec",
 ]
 
 [[package]]
@@ -110,10 +110,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
+name = "busbar-ffi"
+version = "1.6.0-rc.2"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=b13a29e0443bb2b6ce06293554124454ea7d1943#b13a29e0443bb2b6ce06293554124454ea7d1943"
+dependencies = [
+ "zerocopy",
+]
+
+[[package]]
 name = "busbar-plane-streams"
 version = "1.6.0"
 dependencies = [
- "base64 0.22.1",
+ "base64",
  "bumpalo",
  "busbar-plugin-sdk",
  "bytes",
@@ -144,8 +152,9 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-sdk"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=9407440ff0ebce8233c64241cf0f4b31c4c52f67#9407440ff0ebce8233c64241cf0f4b31c4c52f67"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=b13a29e0443bb2b6ce06293554124454ea7d1943#b13a29e0443bb2b6ce06293554124454ea7d1943"
 dependencies = [
+ "busbar-ffi",
  "memchr",
  "serde",
  "serde_path_to_error",
@@ -224,8 +233,8 @@ version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
- "block-buffer 0.10.4",
- "crypto-common 0.1.7",
+ "block-buffer",
+ "crypto-common",
 ]
 
 [[package]]
@@ -1120,7 +1129,7 @@ checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
 dependencies = [
  "cfg-if",
  "cpufeatures",
- "digest 0.10.7",
+ "digest",
 ]
 
 [[package]]
