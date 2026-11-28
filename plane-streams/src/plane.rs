@@ -969,7 +969,7 @@ fn unread_usage(out: &mut impl Writer, mark: crate::session_unit::UsageUnread) -
     } else {
         ledger::LU_UNREADABLE
     };
-    ledger::put_unread(out, wire)
+    out.put_ledger_unread(wire)
 }
 
 /// Whether the unread-usage pair is the first this process saw. Memory only: one short list of
@@ -988,7 +988,7 @@ fn unread_warn_fresh(dialect: &'static str, reason: &'static str) -> bool {
     true
 }
 
-/// What a session last told core of its usage: its units by class and source, and whether it owes the fee.
+/// What a session last told core of its usage: its units by class, whether it owes the fee, and its duration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Told {
     units: CumulativeUnits,
@@ -997,53 +997,37 @@ struct Told {
     session_ms: u64,
 }
 
-/// LEDGER rows add up per request (SDK rc.2), so an answer states only what grew since core was last told
-/// (`told`): each turn class by its growth, the accepted session's fee once, the session's duration
-/// ([`SESSION_MS`]) by the milliseconds it grew. Nothing grew, nothing is stated. A total is never lower than
-/// what was told (a running report never goes down); `told` keeps the most stated of each, so a total that
-/// read lower for a moment is never stated again when it comes back. `told` moves row by row as each is
-/// written: an answer that fills partway (core keeps what it took) leaves `told` at what it carried, so the
-/// next answer states only the rest.
+/// Each LEDGER row is the session's total so far for its thing, in millionths (SDK rc.2): core keeps the
+/// latest per thing, so an answer states each total that moved since core was last told (`told`) and nothing
+/// when none did. The accepted session's fee is one unit ([`PER_SESSION`]); the session's duration
+/// ([`SESSION_MS`]) is its whole milliseconds. A total that reads lower is stated as it is (a correction).
+/// `told` moves only once every row is written, so an answer that fills partway leaves the rest to the next
+/// one, which restates what it must (restating a total is harmless).
 fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> {
     if *told == now {
         return Ok(());
     }
-    for ((class, said), total) in CLASSES
-        .iter()
-        .zip(&mut told.units.totals)
-        .zip(now.units.totals)
-    {
+    for ((class, said), total) in CLASSES.iter().zip(told.units.totals).zip(now.units.totals) {
         // INTERFACE-MOVE row 20: usage the plane read is stated as read, never floored or estimated; usage it
         // could not read is marked with LEDGER_UNREAD below.
-        ledger::put(out, class, total.saturating_sub(*said))?;
-        *said = (*said).max(total);
+        if total != said {
+            out.put_ledger(class, total.saturating_mul(ledger::MICROS))?;
+        }
     }
-    if now.accepted && !told.accepted {
-        ledger::put(out, PER_SESSION, 1)?;
-        told.accepted = true;
+    if now.accepted != told.accepted {
+        out.put_ledger(PER_SESSION, u64::from(now.accepted) * ledger::MICROS)?;
     }
-    ledger::put(
-        out,
-        SESSION_MS,
-        now.session_ms.saturating_sub(told.session_ms),
-    )?;
-    told.session_ms = told.session_ms.max(now.session_ms);
+    if now.session_ms != told.session_ms {
+        out.put_ledger(SESSION_MS, now.session_ms.saturating_mul(ledger::MICROS))?;
+    }
     // MONEY, owner rule UNREADABLE USAGE (INTERFACE-MOVE rows 11, 20): the session's first unreadable
     // report is marked once, with LEDGER_UNREAD in the answer that first sees it.
     if let (None, Some(mark)) = (told.units.unread, now.units.unread) {
         unread_usage(out, mark)?;
-        told.units.unread = Some(mark);
     }
-    // Every row is written: `told` is `now`, with the most stated of each kept.
-    let mut stated = now;
-    stated.units.totals = told.units.totals;
-    stated.units.unread = told.units.unread;
-    stated.accepted = told.accepted;
-    stated.session_ms = told.session_ms;
-    *told = stated;
+    *told = now;
     Ok(())
 }
-
 /// A piece's frames written straight into the ABI buffer as the session lends them: `far` is how a
 /// frame bound for the far end is written, `near` how one bound for the client is. Keep the first
 /// output failure so the session finishes processing the piece before the driver returns it.
@@ -3023,8 +3007,8 @@ impl Streaming {
         Self::live_usage(live, out)
     }
 
-    /// A socket session's last word (`end`): what grew since core was last told (LEDGER rows add up, so nothing
-    /// told is restated), its duration measured at `now_ns` unless it already ended at a piece
+    /// A socket session's last word (`end`): the totals that moved since core was last told (the latest
+    /// row per thing stands), its duration measured at `now_ns` unless it already ended at a piece
     /// ([`SessionClock::last`]).
     fn live_final_usage(live: &mut Live, now_ns: u64, out: &mut impl Writer) -> Result<(), Full> {
         if let Some(unit) = live.unit.as_mut() {
@@ -3369,7 +3353,7 @@ impl Plane for Streaming {
     fn end(&self, h: &Host, s: Session, out: &mut Out<'_>) -> Result<(), Fail> {
         tracing::dispatcher::with_default(&self.log, || match s.state {
             State::Mint(_) | State::CallGrant(_) => Ok(()),
-            // The session's last word states what grew since core was last told, its duration measured where
+            // The session's last word states the totals that moved since core was last told, its duration measured where
             // it ended ([`SessionClock::last`]).
             State::Live(mut live) => {
                 Self::live_final_usage(&mut live, h.mono_ns(), out).map_err(Fail::from)
