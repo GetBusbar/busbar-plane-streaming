@@ -647,11 +647,13 @@ fn a_lower_total_is_stated_as_it_is() {
     };
     units.totals[0] = 5;
     let mut out = Reply::new();
-    assert!(usage(&mut out, &mut told, Told { units, ..told }).is_ok());
+    let now = Told { units, ..told };
+    assert!(usage(&mut out, &mut told, now).is_ok());
     assert_eq!(ledger_rows(&out), [(CLASSES[0].to_owned(), 5 * M)]);
     units.totals[0] = 0;
     let mut out = Reply::new();
-    assert!(usage(&mut out, &mut told, Told { units, ..told }).is_ok());
+    let now = Told { units, ..told };
+    assert!(usage(&mut out, &mut told, now).is_ok());
     assert_eq!(
         ledger_rows(&out),
         [(CLASSES[0].to_owned(), 0)],
