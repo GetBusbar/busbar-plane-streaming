@@ -6,7 +6,7 @@ use crate::door::Door;
 use crate::plane::{locked_for, Unit};
 use crate::session_unit::Plan;
 use crate::tests::session_recording::{self, session_case};
-use busbar_plugin_abi::records::Reply;
+use busbar_plugin_sdk::records::Reply;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 

@@ -11,7 +11,7 @@
 //! `ROUTE_UPGRADE` (sideband, Gemini Live, telephony, plain OpenAI Realtime), each with its caller
 //! class (`D_ROUTE_CALLER`), the SDP door alone declaring media sessions (`D_ROUTE_MEDIA`); the
 //! realtime far-end dialects it dials (`D_PROVIDER_PROTOCOL`, the provider words; the telephony caller dialect is never dialled and is not one); the billable classes a
-//! session counts in (`D_USAGE_CLASS`) and the `tokens` sum of its token classes (`D_UNIT_SUM`); core's `public_url` position (`D_PUBLIC_URL_PATH`); each
+//! session counts in (`D_LEDGER`) and the `tokens` sum of its token classes (`D_LEDGER_SUM`); core's `public_url` position (`D_PUBLIC_URL_PATH`); each
 //! far-end protocol word's default outbound binding (`D_PROTOCOL_AUTH`: an auth style and its
 //! settings), which core binds for a keyed provider that states no `auth:`. How a
 //! caller is verified, and any other outbound presentation, is core configuration.
@@ -33,14 +33,14 @@ use std::time::Duration;
 
 use std::{borrow::Cow, sync::Mutex};
 
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::{level, Host, HostExt};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plane::{self as p, tag as t};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{tag as gt, Full, Out, Records, Writer};
-use busbar_plugin_abi::types::Bytes;
-use busbar_plugin_abi::Plane;
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::host::{level, Host, HostExt};
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plane::{self as p, tag as t, DescribeExt as _};
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{ledger, tag as gt, Full, Out, Records, Writer};
+use busbar_plugin_sdk::types::Bytes;
+use busbar_plugin_sdk::Plane;
 
 use crate::calls::{Attachment, Calls};
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
@@ -135,36 +135,36 @@ pub(crate) const WEBSOCKET_PROTOCOL: &str = "websocket";
 pub(crate) const PROVIDER_SCHEMA: &str =
     r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
 
-/// The declared classes a present rate card may leave unpriced (`UC_PRICE_OPTIONAL`): each is always
+/// The declared classes a present rate card may leave unpriced (`LD_PRICE_OPTIONAL`): each is always
 /// counted and costs nothing until an operator writes a rate for it by name. One: the tool-use prompt
 /// count Google states beside the prompt (A33A-S, as busbar-plane-llm declares it). Every other
 /// class is price-required (no flag, judged at config apply: fail closed), `unitemized_tokens`
 /// among them (one rule per class name across planes, as busbar-plane-llm declares it, J3).
 pub(crate) const PRICE_OPTIONAL_CLASSES: [&str; 1] = [meta::CLASS_TOOL_USE_PROMPT_TOKENS];
 
-/// `UsageClassRec.flags` of a class this plane states (INTERFACE-MOVE row 10).
+/// `LedgerDeclRec.flags` of a class this plane states: `LD_PRICE_OPTIONAL` for the price-optional ones, else 0 (price-required).
 pub(crate) fn usage_class_flags(class: &str) -> u32 {
     if PRICE_OPTIONAL_CLASSES.contains(&class) {
-        p::UC_PRICE_OPTIONAL
+        ledger::LD_PRICE_OPTIONAL
     } else {
         0
     }
 }
 
 /// The unit and name of each billable class a session may report.
-const USAGE_CLASSES: [(&str, u32); 12] = [
-    (meta::CLASS_AUDIO_TOKENS_IN, p::UNIT_COUNT),
-    (meta::CLASS_AUDIO_TOKENS_OUT, p::UNIT_COUNT),
-    (meta::CLASS_TEXT_TOKENS_IN, p::UNIT_COUNT),
-    (meta::CLASS_TEXT_TOKENS_OUT, p::UNIT_COUNT),
-    (meta::CLASS_AUDIO_SECONDS_IN, p::UNIT_COUNT),
-    (meta::CLASS_TOOL_CALLS, p::UNIT_COUNT),
-    (meta::CLASS_IMAGE_TOKENS_IN, p::UNIT_COUNT),
-    (meta::CLASS_VIDEO_TOKENS_IN, p::UNIT_COUNT),
-    (PER_SESSION, p::UNIT_COUNT),
-    (SESSION_MS, p::UNIT_MILLISECONDS),
-    (meta::CLASS_TOOL_USE_PROMPT_TOKENS, p::UNIT_COUNT),
-    (meta::CLASS_UNITEMIZED_TOKENS, p::UNIT_COUNT),
+const USAGE_CLASSES: [&str; 12] = [
+    meta::CLASS_AUDIO_TOKENS_IN,
+    meta::CLASS_AUDIO_TOKENS_OUT,
+    meta::CLASS_TEXT_TOKENS_IN,
+    meta::CLASS_TEXT_TOKENS_OUT,
+    meta::CLASS_AUDIO_SECONDS_IN,
+    meta::CLASS_TOOL_CALLS,
+    meta::CLASS_IMAGE_TOKENS_IN,
+    meta::CLASS_VIDEO_TOKENS_IN,
+    PER_SESSION,
+    SESSION_MS,
+    meta::CLASS_TOOL_USE_PROMPT_TOKENS,
+    meta::CLASS_UNITEMIZED_TOKENS,
 ];
 
 /// The token classes a session reports (each a `UNIT_COUNT` class of [`USAGE_CLASSES`] named in [`TOKENS_SUM`]), in the order the plane
@@ -178,15 +178,9 @@ const TOKEN_CLASSES: [&str; 6] = [
     meta::CLASS_VIDEO_TOKENS_IN,
 ];
 
-/// The one unit sum this plane declares (D_UNIT_SUM): the count of its six token classes together, a
+/// The one unit sum this plane declares (D_LEDGER_SUM): the count of its six token classes together, a
 /// unit in the same list as the classes, priced, limited and budgeted under this name.
 const TOKENS_SUM: &str = "tokens";
-
-/// The body of the `D_UNIT_SUM` item: [`TOKENS_SUM`] over exactly [`TOKEN_CLASSES`].
-fn tokens_sum_item() -> Vec<u8> {
-    busbar_plugin_abi::unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES)
-        .expect("each text fits one length byte")
-}
 
 /// Apply the section's per-response output cap (keeping a lower session cap) and the configured
 /// basis for the provider's history management threshold.
@@ -936,11 +930,11 @@ fn finish(out: &mut Out<'_>) -> Result<(), Full> {
 /// sets are closed and far smaller, so the bound only keeps the set finite.
 const UNREAD_WARN_KEYS: usize = 64;
 
-/// The session's one USAGE_UNREAD record (INTERFACE-MOVE row 11: THE one form of "this usage could
+/// The session's one LEDGER_UNREAD record (INTERFACE-MOVE row 11: THE one form of "this usage could
 /// not be read"; it replaces the interim `usage.unread` audit row), and its log line: WARN the first
 /// time this process sees the (dialect, reason) pair, debug after, so a provider format change across
 /// many sessions writes one WARN line per pair. A report present but not readable (`decode`) is
-/// UR_UNREADABLE on the wire; a session cut before its report came (`truncated`) is UR_TRUNCATED; the
+/// LU_UNREADABLE on the wire; a session cut before its report came (`truncated`) is LU_TRUNCATED; the
 /// dialect stays in the log only.
 fn unread_usage(out: &mut impl Writer, mark: crate::session_unit::UsageUnread) -> Result<(), Full> {
     let (dialect, reason) = (mark.dialect, mark.reason);
@@ -949,7 +943,7 @@ fn unread_usage(out: &mut impl Writer, mark: crate::session_unit::UsageUnread) -
             dialect,
             reason,
             "a far-end usage report could not be read or never came; nothing is stated for it \
-             (never an estimate), the session states USAGE_UNREAD; later cases of this dialect \
+             (never an estimate), the session states LEDGER_UNREAD; later cases of this dialect \
              and reason log at debug"
         );
     } else {
@@ -959,14 +953,14 @@ fn unread_usage(out: &mut impl Writer, mark: crate::session_unit::UsageUnread) -
             "a far-end usage report could not be read or never came"
         );
     }
-    // A session cut before its report came is UR_TRUNCATED (the CUT RULE); every other reason the
-    // readers mark is UR_UNREADABLE.
+    // A session cut before its report came is LU_TRUNCATED (the CUT RULE); every other reason the
+    // readers mark is LU_UNREADABLE.
     let wire = if reason == crate::codec::ir::codec::UNREAD_TRUNCATED {
-        p::UR_TRUNCATED
+        ledger::LU_TRUNCATED
     } else {
-        p::UR_UNREADABLE
+        ledger::LU_UNREADABLE
     };
-    out.put(t::USAGE_UNREAD, &[wire])
+    out.put_ledger_unread(wire)
 }
 
 /// Whether the unread-usage pair is the first this process saw. Memory only: one short list of
@@ -1010,42 +1004,17 @@ fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> 
         let Some(class) = usize::try_from(index).ok().and_then(|i| CLASSES.get(i)) else {
             continue;
         };
-        // INTERFACE-MOVE row 20: usage the plane read is SRC_REPORTED, its one source; usage it could
-        // not read is never floored or estimated, it is marked with USAGE_UNREAD below.
-        out.put_pod_tail(
-            t::USAGE,
-            &p::UsageRec {
-                amount,
-                scale: 0,
-                source: p::SRC_REPORTED,
-            },
-            class.as_bytes(),
-        )?;
+        // A LEDGER row is the total so far in millionths of a unit: the class's cumulative count x MICROS.
+        out.put_ledger(class, amount.saturating_mul(ledger::MICROS))?;
     }
     if accepted {
-        out.put_pod_tail(
-            t::USAGE,
-            &p::UsageRec {
-                amount: 1,
-                scale: 0,
-                source: p::SRC_REPORTED,
-            },
-            PER_SESSION.as_bytes(),
-        )?;
+        out.put_ledger(PER_SESSION, ledger::MICROS)?;
     }
     if session_ms != 0 {
-        out.put_pod_tail(
-            t::USAGE,
-            &p::UsageRec {
-                amount: session_ms,
-                scale: 0,
-                source: p::SRC_REPORTED,
-            },
-            SESSION_MS.as_bytes(),
-        )?;
+        out.put_ledger(SESSION_MS, session_ms.saturating_mul(ledger::MICROS))?;
     }
     // MONEY, owner rule UNREADABLE USAGE (INTERFACE-MOVE rows 11, 20): the session's first unreadable
-    // report is marked once, with USAGE_UNREAD in the answer that first sees it.
+    // report is marked once, with LEDGER_UNREAD in the answer that first sees it.
     if let (None, Some(mark)) = (told.units.unread, units.unread) {
         unread_usage(out, mark)?;
     }
@@ -1115,7 +1084,7 @@ fn read_head(bytes: &[u8]) -> (u32, Option<&str>) {
     for rec in Records::new(bytes).filter_map(Result::ok) {
         if rec.tag == gt::H_STATUS {
             status = rec
-                .pod::<busbar_plugin_abi::records::U32Rec>()
+                .pod::<busbar_plugin_sdk::records::U32Rec>()
                 .map_or(0, |v| v.value);
         } else if rec.tag == gt::PAIR {
             if let Ok((name, value)) = rec.pair() {
@@ -1328,9 +1297,9 @@ impl Open for Streaming {
             // Sidebands mirror a primary session. RTC placement on this ABI has no
             // positive remote-application receipt. Both keep their original usage classes.
             if matches!(door, Door::Sideband | Door::Sdp) {
-                let names = USAGE_CLASSES.map(|(class, _)| class);
+                let names = USAGE_CLASSES;
                 if let Some(body) =
-                    busbar_plugin_abi::vocab::route1::charges_body(door.route(), &names)
+                    busbar_plugin_sdk::vocab::route1::charges_body(door.route(), &names)
                 {
                     d.item(t::D_ROUTE_CHARGES, &body);
                 }
@@ -1370,17 +1339,12 @@ impl Open for Streaming {
             });
         }
         d.item(t::D_SESSION_CEILING_S, &session_ceiling_item());
-        for (class, unit) in USAGE_CLASSES {
-            // No class states an expected amount: NaN leaves it out of candidate cost recipes. The
-            // UsageClassRec flags word (INTERFACE-MOVE row 10) is 0 for every class but the
-            // price-optional ones (`PRICE_OPTIONAL_CLASSES`): a lane whose rate card leaves a
-            // price-required class unpriced is refused at config apply (fail closed).
-            let mut body = pod_tail(&[unit, usage_class_flags(class)], &[]);
-            body.extend_from_slice(&f64::NAN.to_le_bytes());
-            body.extend_from_slice(class.as_bytes());
-            d.item(t::D_USAGE_CLASS, &body);
+        // The generic ledger (SDK rc.2): every class is a thing; the price-optional ones say so, every other
+        // class is price-required (a lane whose rate card leaves one unpriced is refused at config apply).
+        for class in USAGE_CLASSES {
+            d.ledger(class, usage_class_flags(class));
         }
-        d.item(t::D_UNIT_SUM, &tokens_sum_item());
+        d.ledger_sum(TOKENS_SUM, &TOKEN_CLASSES);
         for name in HEAD_READ {
             p::head_read(d, name);
         }
@@ -1577,7 +1541,7 @@ fn pod_tail(words: &[u32], tail: &[u8]) -> Vec<u8> {
 }
 
 /// The first record tagged `tag` in `bytes`, as pod `T` and its tail.
-fn first<T: busbar_plugin_abi::records::Pod>(bytes: &[u8], tag: u16) -> Option<(T, &[u8])> {
+fn first<T: busbar_plugin_sdk::records::Pod>(bytes: &[u8], tag: u16) -> Option<(T, &[u8])> {
     Records::new(bytes)
         .filter_map(Result::ok)
         .find(|rec| rec.tag == tag)
@@ -1621,7 +1585,7 @@ fn finish_refused(door: Option<Door>, out: &mut impl Writer, bytes: &[u8]) -> Re
 
 /// The failure of an `Out` that is full, or of a host that cannot draw randomness.
 fn internal() -> Fail {
-    Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL)
+    Fail::failed(busbar_plugin_sdk::fail::failed::F_INTERNAL)
 }
 
 /// The intent that asks core to issue the browser's ticket: one single-use credential good only
@@ -3426,7 +3390,7 @@ impl Plane for Streaming {
 pub(crate) const ROOT_TERM: &str = "streams";
 // Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
 // plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
-busbar_plugin_abi::plugin!(Plane, Streaming, former_names: "streams,streaming,busbar-plane-streaming");
+busbar_plugin_sdk::plugin!(Plane, Streaming, former_names: "streams,streaming,busbar-plane-streaming");
 
 #[cfg(test)]
 #[path = "tests/plane_tests.rs"]
@@ -3445,7 +3409,7 @@ mod own_members;
 #[cfg(test)]
 mod root_term {
     use super::*;
-    use busbar_plugin_abi::records::Reply;
+    use busbar_plugin_sdk::records::Reply;
 
     /// The mint asks core one question, under the root term `describe` states and the member the
     /// ticket will be bound to: never under another plane's kind.

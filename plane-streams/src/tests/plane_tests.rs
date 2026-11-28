@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::session_unit::TEXT_TOKENS_OUT;
-use busbar_plugin_abi::records::{Reply, U32Rec};
+use busbar_plugin_sdk::records::{LedgerRec, Reply, U32Rec};
 
 /// The records of one answer, built the way core builds them.
 fn records(build: impl FnOnce(&mut Reply) -> Result<(), Full>) -> Reply {
@@ -104,12 +104,12 @@ fn unfinished_empty_rtc_messages_have_a_stream_limit() {
     let error = parts
         .receive(PARTIAL_STREAMS as u64, p::P_TEXT, b"")
         .unwrap_err();
-    assert_eq!(error.code(), busbar_plugin_abi::fail::failed::F_LIMIT);
+    assert_eq!(error.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
 }
 
 #[test]
 fn a_failed_rendezvous_write_releases_the_call_reservation() {
-    use busbar_plugin_abi::{fail::failed, records::Fixed};
+    use busbar_plugin_sdk::{fail::failed, records::Fixed};
 
     let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
     let mut out = Fixed::new(&mut []);
@@ -131,7 +131,7 @@ fn a_failed_rendezvous_write_releases_the_call_reservation() {
 /// FORWARD restates that same walk (W_MEMBER = the entry, no other want).
 #[test]
 fn the_accept_answer_states_its_walk_member_right_after_the_rendezvous() {
-    use busbar_plugin_abi::records::FactTextRec;
+    use busbar_plugin_sdk::records::FactTextRec;
 
     let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
     let mut accepted = Reply::new();
@@ -553,18 +553,18 @@ fn a_record_is_found_by_tag_with_its_tail() {
         (1, 0, 99)
     );
     assert_eq!(tail, b"ek_ticket");
-    assert!(first::<p::IssuedRec>(answer.as_bytes(), t::USAGE).is_none());
+    assert!(first::<p::IssuedRec>(answer.as_bytes(), gt::LEDGER).is_none());
 }
 
 /// The running totals are stated when they moved from what core was last told, whole (core keeps
 /// the last amount per class and source), and not again until they move: an answer whose usage is unchanged
-/// carries no USAGE record.
+/// carries no LEDGER record.
 #[test]
 fn usage_is_stated_only_when_it_moved() {
     let stated = |r: &Reply| {
         Records::new(r.as_bytes())
             .filter_map(Result::ok)
-            .filter(|rec| rec.tag == t::USAGE)
+            .filter(|rec| rec.tag == gt::LEDGER)
             .count()
     };
     let mut told = Told::default();
@@ -625,13 +625,18 @@ fn accepted_live(door: Door) -> Live {
     }
 }
 
-/// Every `USAGE` record of an answer, as (class, amount), in the order stated.
+/// Every `LEDGER` row of an answer, as (thing, count), in the order stated: the row's millionths over `MICROS`.
 fn usage_stated(r: &Reply) -> Vec<(String, u64)> {
     Records::new(r.as_bytes())
         .filter_map(Result::ok)
-        .filter(|rec| rec.tag == t::USAGE)
-        .filter_map(|rec| rec.pod_tail::<p::UsageRec>().ok())
-        .map(|(rec, class)| (String::from_utf8_lossy(class).into_owned(), rec.amount))
+        .filter(|rec| rec.tag == gt::LEDGER)
+        .filter_map(|rec| rec.pod_tail::<LedgerRec>().ok())
+        .map(|(rec, thing)| {
+            (
+                String::from_utf8_lossy(thing).into_owned(),
+                rec.total_micros / ledger::MICROS,
+            )
+        })
         .collect()
 }
 
@@ -737,20 +742,15 @@ fn a_bridged_live_caller_pays_the_session_fee_only_once_its_setup_is_sent() {
 #[test]
 fn the_billable_classes_are_the_declared_ones() {
     for class in CLASSES {
-        assert!(
-            USAGE_CLASSES.iter().any(|(declared, _)| *declared == class),
-            "{class}"
-        );
+        assert!(USAGE_CLASSES.contains(&class), "{class}");
     }
-    assert!(USAGE_CLASSES
-        .iter()
-        .any(|(declared, _)| *declared == PER_SESSION));
+    assert!(USAGE_CLASSES.contains(&PER_SESSION));
     // A33A-S: Gemini Live's tool-use prompt tokens and the part of a stated total its itemized
     // counts do not reach are each a declared count class of their own, turn counted.
     for class in ["tool_use_prompt_tokens", "unitemized_tokens"] {
         assert!(CLASSES.contains(&class), "{class} is a turn class");
         assert!(
-            USAGE_CLASSES.contains(&(class, p::UNIT_COUNT)),
+            USAGE_CLASSES.contains(&class),
             "{class} is a declared count class"
         );
     }
@@ -762,29 +762,32 @@ fn the_billable_classes_are_the_declared_ones() {
 
 /// A33A-S (owner ruling: a count the plane states beside its token classes is its own counted,
 /// price-optional class, $0 until an operator rates it): `tool_use_prompt_tokens` is declared
-/// `UC_PRICE_OPTIONAL`. J3: one rule per class name across planes, so `unitemized_tokens` is
+/// `LD_PRICE_OPTIONAL`. J3: one rule per class name across planes, so `unitemized_tokens` is
 /// price-required as busbar-plane-llm declares it, like every other class.
 #[test]
 fn only_the_tool_use_class_is_price_optional() {
-    for (class, _) in USAGE_CLASSES {
+    for class in USAGE_CLASSES {
         let optional = class == "tool_use_prompt_tokens";
         assert_eq!(
             usage_class_flags(class),
-            if optional { p::UC_PRICE_OPTIONAL } else { 0 },
+            if optional {
+                ledger::LD_PRICE_OPTIONAL
+            } else {
+                0
+            },
             "{class}"
         );
     }
 }
 
-/// THE PLANE DECLARES ONE UNIT SUM (D_UNIT_SUM 0x01C8): `tokens` over exactly its token classes (every
+/// THE PLANE DECLARES ONE LEDGER SUM (D_LEDGER_SUM): `tokens` over exactly its token classes (every
 /// class of `TOKEN_CLASSES`, each once), read back by the engine's own loader rule
 /// (`unit_sum::read`). The members keep the unit they are declared in.
 #[test]
 fn the_tokens_sum_is_the_token_classes() {
-    use busbar_plugin_abi::unit_sum;
-    assert_eq!(t::D_UNIT_SUM, 0x01C8);
-    let declared = |class: &str| USAGE_CLASSES.iter().any(|(c, _)| *c == class);
-    let body = tokens_sum_item();
+    use busbar_plugin_sdk::unit_sum;
+    let declared = |class: &str| USAGE_CLASSES.contains(&class);
+    let body = unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES).expect("each text fits one length byte");
     let sum = unit_sum::read(&body, &declared).expect("a loadable sum");
     assert_eq!(sum.name, "tokens");
     let members = sum
@@ -804,13 +807,12 @@ fn the_tokens_sum_is_the_token_classes() {
     );
     let token_classes: Vec<&str> = USAGE_CLASSES
         .iter()
-        .filter(|(class, unit)| {
+        .copied()
+        .filter(|class| {
             // The tool-use prompt and unitemized counts are outside the sum (A33A-S, as plane-llm).
-            *unit == p::UNIT_COUNT
-                && class.contains("tokens")
+            class.contains("tokens")
                 && !["tool_use_prompt_tokens", "unitemized_tokens"].contains(class)
         })
-        .map(|(class, _)| *class)
         .collect();
     assert_eq!(
         members, token_classes,
@@ -1020,16 +1022,16 @@ fn live_selection_errors_use_google_status_fields() {
     }
 }
 
-/// GENERIC UNITS: a session's duration is a unit, `session_ms`, declared in `UNIT_MILLISECONDS` beside the
+/// GENERIC UNITS: a session's duration is a unit, `session_ms`, declared beside the
 /// classes a session reports, and outside the turn counters (`CLASSES`, whose index ties to turn counts).
 #[test]
-fn session_ms_is_a_declared_millisecond_class_outside_the_turn_counters() {
+fn session_ms_is_a_declared_class_outside_the_turn_counters() {
     assert_eq!(SESSION_MS, "session_ms");
-    assert!(USAGE_CLASSES.contains(&(SESSION_MS, p::UNIT_MILLISECONDS)));
+    assert!(USAGE_CLASSES.contains(&SESSION_MS));
     assert_eq!(
         USAGE_CLASSES
             .iter()
-            .filter(|(class, _)| *class == SESSION_MS)
+            .filter(|class| **class == SESSION_MS)
             .count(),
         1
     );

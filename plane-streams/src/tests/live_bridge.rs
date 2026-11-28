@@ -36,7 +36,7 @@ fn frames(p: &Plan, caller: bool) -> Vec<Value> {
         .collect()
 }
 fn audits(p: &Plan) -> usize {
-    busbar_plugin_abi::records::Records::new(&p.audit).count()
+    busbar_plugin_sdk::records::Records::new(&p.audit).count()
 }
 fn says(p: &Plan, text: &str) -> bool {
     String::from_utf8_lossy(&p.audit).contains(text)

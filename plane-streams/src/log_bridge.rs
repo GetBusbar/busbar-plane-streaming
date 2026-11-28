@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Coded tracing events forwarded to the host, copied from plane-llm's host bridge.
-use busbar_plugin_abi::host::{level, Host, HostExt};
+use busbar_plugin_sdk::host::{level, Host, HostExt};
 use std::cell::RefCell;
 use std::fmt::{self, Write as _};
 /// THE LOG BRIDGE: a `tracing` subscriber over the host the instance was opened with. The plane runs

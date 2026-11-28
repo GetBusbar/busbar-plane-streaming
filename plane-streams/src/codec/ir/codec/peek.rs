@@ -689,7 +689,10 @@ pub(crate) fn head_of<'a, K: HeadKeys<'a>>(
     // IgnoredAny uses a heap stack while skipping nested containers. Bound its peak
     // for large inputs without adding an extra pass to ordinary audio frames.
     if frame.len() > MAX_LITE_NODES
-        && busbar_contract::json::exceeds_max_depth(frame, busbar_contract::json::MAX_JSON_DEPTH)
+        && busbar_plugin_sdk::json::exceeds_max_depth(
+            frame,
+            busbar_plugin_sdk::json::MAX_JSON_DEPTH,
+        )
     {
         return None;
     }

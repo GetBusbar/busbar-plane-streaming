@@ -8,7 +8,7 @@
 //! No door states an auth mask, a ticket class or a credential header: each states its caller class.
 
 use super::*;
-use busbar_plugin_abi::records::{Rec, Reply};
+use busbar_plugin_sdk::records::{Rec, Reply};
 
 /// The records of `answer`, in order.
 fn recs(answer: &Reply) -> Vec<Rec<'_>> {
@@ -371,7 +371,7 @@ fn redeemed_calls_retain_the_minted_member_and_history_policy_after_a_refresh() 
     assert_eq!(want[0].tag, t::FORWARD);
     assert_eq!(want[1].tag, gt::FACT_TEXT);
     let (head, value) = want[1]
-        .pod_tail::<busbar_plugin_abi::records::FactTextRec>()
+        .pod_tail::<busbar_plugin_sdk::records::FactTextRec>()
         .unwrap();
     assert_eq!(head.key, p::W_MEMBER);
     assert_eq!(value, b"voice-eu");

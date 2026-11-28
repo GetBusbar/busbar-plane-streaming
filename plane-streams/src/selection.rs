@@ -291,8 +291,8 @@ impl Selection {
         &self,
         door: Door,
         name: Option<&str>,
-    ) -> Result<&str, busbar_plugin_abi::fail::Fail> {
-        use busbar_plugin_abi::fail::{refused, Fail};
+    ) -> Result<&str, busbar_plugin_sdk::fail::Fail> {
+        use busbar_plugin_sdk::fail::{refused, Fail};
         let default = self
             .default_entry(door)
             .ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
@@ -307,14 +307,14 @@ impl Selection {
 
 pub(crate) fn query_model(
     query: &str,
-) -> Result<Option<std::borrow::Cow<'_, str>>, busbar_plugin_abi::fail::Fail> {
+) -> Result<Option<std::borrow::Cow<'_, str>>, busbar_plugin_sdk::fail::Fail> {
     let mut names = url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes())
         .filter(|(key, _)| key == "model")
         .map(|(_, value)| value);
     let name = names.next();
     if names.next().is_some() {
-        return Err(busbar_plugin_abi::fail::Fail::refused_because(
-            busbar_plugin_abi::fail::refused::R_INVALID,
+        return Err(busbar_plugin_sdk::fail::Fail::refused_because(
+            busbar_plugin_sdk::fail::refused::R_INVALID,
             "duplicate model parameter",
         ));
     }

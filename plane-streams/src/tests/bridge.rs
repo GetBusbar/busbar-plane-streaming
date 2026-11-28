@@ -81,7 +81,7 @@ fn errors_correlate_each_request_but_only_audit_each_loss_once() {
             assert_eq!(out[0]["error"]["event_id"], id);
             assert_eq!(out[0]["error"]["type"], "invalid_request_error");
             assert_eq!(
-                busbar_plugin_abi::records::Records::new(&p.audit).count(),
+                busbar_plugin_sdk::records::Records::new(&p.audit).count(),
                 usize::from(i == 0)
             );
         }
@@ -152,7 +152,7 @@ fn setup_refusal_limit_and_overflow_end_in_caller_dialect_once() {
 }
 
 fn rows(p: &Plan) -> usize {
-    busbar_plugin_abi::records::Records::new(&p.audit).count()
+    busbar_plugin_sdk::records::Records::new(&p.audit).count()
 }
 fn kinds(p: &Plan) -> Vec<String> {
     frames(p, true)

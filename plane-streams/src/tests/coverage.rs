@@ -35,7 +35,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use busbar_plugin_abi::records::{Records, Reply};
+use busbar_plugin_sdk::records::{Records, Reply};
 use serde_json::value::RawValue;
 use serde_json::Value;
 

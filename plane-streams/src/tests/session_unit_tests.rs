@@ -1351,8 +1351,8 @@ fn compare_carrier_audit<C: DuplexReader + LockedKeys>(
     far: &str,
     fixture: &str,
 ) {
-    use busbar_plugin_abi::plane::{self as p, tag};
-    use busbar_plugin_abi::records::Records;
+    use busbar_plugin_sdk::plane::{self as p, tag};
+    use busbar_plugin_sdk::records::Records;
     let case: serde_json::Value = serde_json::from_str(fixture).unwrap();
     let mut audit = Vec::new();
     for (side, dialect) in [("caller", "twilio_media_streams"), ("upstream", far)] {

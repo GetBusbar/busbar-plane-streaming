@@ -1,0 +1,73 @@
+format = "busbar.conformance.cases/1"
+kind = "plane"
+
+[image]
+former_names = ["streams", "streaming", "busbar-plane-streaming"]
+
+[describe]
+name = "busbar-plane-streams"
+
+# route_issues.rs: the mint door (route 1) alone states that its units issue (D_ROUTE_ISSUES, one U32Rec: route, 0).
+[[describe.items]]
+tag = 0x01CB
+body = { hex = "01 00 00 00 00 00 00 00" }
+
+# head_read.rs: this plane reads no client head field, so no D_HEAD_READ item (not expressible: absence).
+
+[[describe.items]]
+tag = 0x4002
+body = "/models/*"
+
+# tests/suites.rs `the_doors_answer_as_declared`: route ids are Door::route() = Door as u32 + 1
+# (Mint 1, Sdp 2, Sideband 3, Gemini 4, Twilio 5, Realtime 6); CALLER_HOLDER = 1; the subject is ID_SUBJECT "alice".
+[[plane]]
+name = "the doors answer as declared"
+settings = '{"doors":{"sdp":"voice"},"models":{"voice":{"provider":"rt"}}}'
+
+[[plane.cases]]
+route = 4
+auth = 1
+method = "GET"
+path = "/v1/realtime/gemini/rtc_a"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 404
+
+[[plane.cases]]
+route = 3
+auth = 1
+method = "GET"
+path = "/v1/realtime/sideband/rtc_unknown"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 404
+
+[[plane.cases]]
+route = 6
+auth = 1
+method = "GET"
+path = "/v1/realtime"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 404
+
+[[plane.cases]]
+route = 5
+auth = 1
+method = "GET"
+path = "/twilio/rtc_a"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 404
+
+# former_names.rs: a bag the plane opens as it is.
+[[open]]
+name = "the plane opens a section naming a model"
+settings = { public_url = "https://gw.example", models = { realtime = { provider = "openai" } }, session = { model = "realtime" } }
+expect = "ok"
+
+[[migrate]]
+name = "a section holding members opens canonical"
+bag = { public_url = "https://gw.example", models = { realtime = { provider = "openai" } }, session = { model = "realtime" } }
+expect = { settled = {} }
+
+[[migrate]]
+name = "a canonical bag converts nothing"
+bag = { public_url = "https://gw.example", models = { realtime = { provider = "rt" }, live = { provider = "g", upstream_model = "gemini-live" } }, doors = { realtime = "realtime", twilio = "realtime", sdp = "realtime", gemini = "live" } }
+expect = { settled = {} }

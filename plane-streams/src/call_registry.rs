@@ -6,8 +6,8 @@
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use busbar_plugin_abi::host::{level, Host, HostExt};
-use busbar_plugin_abi::need::need::{record, Record, RecordOut};
+use busbar_plugin_sdk::host::{level, Host, HostExt};
+use busbar_plugin_sdk::need::need::{record, Record, RecordOut};
 use foldhash::HashMap;
 
 use crate::calls::Calls;
