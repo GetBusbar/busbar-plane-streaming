@@ -3,10 +3,16 @@
 
 //! Exercise the private stacked modules without exporting them from the library.
 
+// The shared source is included whole; this target uses part of it.
+#[allow(dead_code)]
 #[path = "../src/counts.rs"]
 pub mod counts;
+// The shared source is included whole; this target uses part of it.
+#[allow(dead_code)]
 #[path = "../src/codec/ir/codec/peek.rs"]
 pub mod peek;
+// The shared source is included whole; this target uses part of it.
+#[allow(dead_code)]
 #[path = "../src/codec/ir/usage.rs"]
 pub mod usage;
 /// The existing codec paths used by the shared IR and Lite reader.
@@ -20,6 +26,8 @@ pub mod codec {
         }
     }
 }
+// The shared source is included whole; this target uses part of it.
+#[allow(dead_code)]
 #[path = "../src/ir/event.rs"]
 pub mod event;
 /// The shared event model at its production path.
