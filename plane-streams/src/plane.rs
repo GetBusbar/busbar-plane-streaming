@@ -136,22 +136,6 @@ pub(crate) const WEBSOCKET_PROTOCOL: &str = "websocket";
 pub(crate) const PROVIDER_SCHEMA: &str =
     r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
 
-/// The declared things a present rate card may leave unpriced (`LD_PRICE_OPTIONAL`): each is always
-/// counted and costs nothing until an operator writes a rate for it by name. One: the tool-use prompt
-/// count Google states beside the prompt (A33A-S, as busbar-plane-llm declares it). Every other
-/// class is price-required (no flag, judged at config apply: fail closed), `unitemized_tokens`
-/// among them (one rule per class name across planes, as busbar-plane-llm declares it, J3).
-pub(crate) const PRICE_OPTIONAL_CLASSES: [&str; 1] = [meta::CLASS_TOOL_USE_PROMPT_TOKENS];
-
-/// `D_LEDGER` flags of a thing this plane states.
-pub(crate) fn ledger_flags(thing: &str) -> u32 {
-    if PRICE_OPTIONAL_CLASSES.contains(&thing) {
-        ledger::LD_PRICE_OPTIONAL
-    } else {
-        0
-    }
-}
-
 /// The things a session may state (generic D_LEDGER, SDK rc.2), in declared order.
 const LEDGER_THINGS: [&str; 12] = [
     meta::CLASS_AUDIO_TOKENS_IN,
@@ -1345,10 +1329,7 @@ impl Open for Streaming {
         }
         d.item(t::D_SESSION_CEILING_S, &session_ceiling_item());
         for thing in LEDGER_THINGS {
-            // Generic D_LEDGER (SDK rc.2): flags 0 for every thing but the price-optional ones
-            // (`PRICE_OPTIONAL_CLASSES`): a lane whose rate card leaves a price-required thing unpriced is
-            // refused at config apply (fail closed). No expectation is stated.
-            d.ledger(thing, ledger_flags(thing));
+            d.ledger(thing);
         }
         d.ledger_sum(TOKENS_SUM, &TOKEN_CLASSES);
         for name in HEAD_READ {

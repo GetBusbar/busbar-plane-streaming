@@ -723,86 +723,6 @@ fn the_final_answer_states_nothing_already_told() {
     );
 }
 
-/// THE PLANE'S LEDGER (SDK rc.2, money out of the plane ABI): describe states the twelve things a session
-/// counts as generic `D_LEDGER` items, each once, price-required (flags 0) but `tool_use_prompt_tokens`
-/// (LD_PRICE_OPTIONAL, A33A-S), and ONE `D_LEDGER_SUM`, `tokens`; no retired plane class item
-/// (D_USAGE_CLASS 0x0183, D_UNIT_SUM 0x01C8).
-#[test]
-fn the_plane_describes_its_ledger_things_and_the_tokens_sum() {
-    use busbar_plugin_sdk::host::HostFns;
-    use busbar_plugin_sdk::plugin::__rt::{host::OutLease, image::Admitted};
-    use busbar_plugin_sdk::types::Status;
-
-    static HOST: Host = Host::new(
-        0,
-        HostFns {
-            now: None,
-            mono: None,
-            random: None,
-            crypto: None,
-            log: None,
-            log_level: None,
-            grow: None,
-            deployment: None,
-            service: None,
-        },
-    );
-    let image = Admitted::linked(&crate::PLUGIN).expect("linked plane");
-    let mut lease = OutLease::new(vec![0; 1 << 16], 1 << 16).expect("answer storage");
-    assert_eq!(image.describe(&HOST, &mut lease), Status::OK);
-    let (things, sums, retired) = lease.with_answer(|bytes| {
-        let recs: Vec<_> = Records::new(bytes).map(|r| r.expect("framed")).collect();
-        let things: Vec<(String, u32)> = recs
-            .iter()
-            .filter(|r| r.tag == crate::ledger::D_LEDGER)
-            .map(|r| {
-                let (thing, flags) = crate::ledger::decl(r.body).expect("a D_LEDGER body");
-                (thing.to_owned(), flags)
-            })
-            .collect();
-        let sums = recs
-            .iter()
-            .filter(|r| r.tag == crate::ledger::D_LEDGER_SUM)
-            .count();
-        let retired = recs
-            .iter()
-            .filter(|r| r.tag == 0x0183 || r.tag == 0x01C8)
-            .count();
-        (things, sums, retired)
-    });
-    let names: Vec<&str> = things.iter().map(|(t, _)| t.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "audio_tokens_in",
-            "audio_tokens_out",
-            "text_tokens_in",
-            "text_tokens_out",
-            "audio_seconds_in",
-            "tool_calls",
-            "image_tokens_in",
-            "video_tokens_in",
-            "per_session",
-            "session_ms",
-            "tool_use_prompt_tokens",
-            "unitemized_tokens",
-        ]
-    );
-    for (thing, flags) in &things {
-        let optional = thing == "tool_use_prompt_tokens";
-        assert_eq!(
-            *flags,
-            if optional {
-                crate::ledger::LD_PRICE_OPTIONAL
-            } else {
-                0
-            },
-            "{thing}"
-        );
-    }
-    assert_eq!((sums, retired), (1, 0));
-}
-
 /// A socket door's session whose far end accepted it and whose client has its 101, as `upstream`
 /// opens it for the attempt (a sideband attached to busbar's call `rtc_abc`).
 fn accepted_live(door: Door) -> Live {
@@ -958,26 +878,6 @@ fn the_billable_classes_are_the_declared_ones() {
     );
     for thing in LEDGER_THINGS {
         assert!(crate::ledger::valid_thing(thing), "{thing}");
-    }
-}
-
-/// A33A-S (owner ruling: a count the plane states beside its token classes is its own counted,
-/// price-optional thing, $0 until an operator rates it): `tool_use_prompt_tokens` is declared
-/// `LD_PRICE_OPTIONAL`. J3: one rule per name across planes, so `unitemized_tokens` is
-/// price-required as busbar-plane-llm declares it, like every other thing.
-#[test]
-fn only_the_tool_use_class_is_price_optional() {
-    for thing in LEDGER_THINGS {
-        let optional = thing == "tool_use_prompt_tokens";
-        assert_eq!(
-            ledger_flags(thing),
-            if optional {
-                crate::ledger::LD_PRICE_OPTIONAL
-            } else {
-                0
-            },
-            "{thing}"
-        );
     }
 }
 
