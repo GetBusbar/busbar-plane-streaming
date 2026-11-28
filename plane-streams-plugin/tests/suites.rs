@@ -20,6 +20,9 @@ use busbar_plugin_test::suites::harness::Harness;
 use busbar_plugin_test::suites::{self, MigrateExpect, PlaneCase, PlaneIn};
 use busbar_plugin_test::FakeNeeds;
 
+/// One whole unit (a token, a second, a session) in a LEDGER row's millionths.
+const MICROS: u64 = busbar_plugin_abi::records::ledger::MICROS;
+
 /// The operator's settings: core's `public_url` is written at `/public_url` before `check` and `open`.
 const SETTINGS: &[u8] =
     br#"{"public_url":"https://gw.example","models":{"realtime":{"provider":"rt"},"live":{"provider":"g","upstream_model":"gemini-live"}},
@@ -528,10 +531,10 @@ fn sideband_checks_call_ownership_and_inherits_the_placed_calls_lock_and_origin(
         &mut |out| {
             if let PlaneOut::Ledger {
                 thing: "audio_seconds_in",
-                count: amount,
+                total_micros: amount,
             } = out
             {
-                seconds.push(amount);
+                seconds.push(amount / MICROS);
             }
         },
     )
@@ -649,8 +652,8 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
                         }
                         PlaneOut::Ledger {
                             thing: busbar_plane_streams::plane::PER_SESSION,
-                            count: amount,
-                        } => fees.push(amount),
+                            total_micros: amount,
+                        } => fees.push(amount / MICROS),
                         _ => {}
                     },
                 )
@@ -788,10 +791,10 @@ fn a_placed_sdp_call_finishes_once_on_deadline_or_rendezvous_failure() {
             .end(session, &mut |out| {
                 if let PlaneOut::Ledger {
                     thing: busbar_plane_streams::plane::PER_SESSION,
-                    count: amount,
+                    total_micros: amount,
                 } = out
                 {
-                    final_fees.push(amount);
+                    final_fees.push(amount / MICROS);
                 }
             })
             .expect("release session");
@@ -892,8 +895,8 @@ fn a_placed_call_states_its_running_duration_at_each_checkpoint_wake() {
                 &mut |out| match out {
                     PlaneOut::Ledger {
                         thing: busbar_plane_streams::plane::SESSION_MS,
-                        count: amount,
-                    } => stated.push(amount),
+                        total_micros: amount,
+                    } => stated.push(amount / MICROS),
                     PlaneOut::WakeAt(at) => rearmed.push(at),
                     PlaneOut::Finish => finishes += 1,
                     _ => {}
@@ -904,12 +907,15 @@ fn a_placed_call_states_its_running_duration_at_each_checkpoint_wake() {
         assert_eq!(
             stated.len(),
             1,
-            "checkpoint {k} states the session_ms the call grew"
+            "checkpoint {k} states the call's running session_ms"
         );
-        assert!(stated[0] > 0, "checkpoint {k}: {stated:?} after {last_ms}");
+        assert!(
+            stated[0] > last_ms,
+            "checkpoint {k}: {stated:?} after {last_ms}"
+        );
         assert_eq!(rearmed.len(), 1, "checkpoint {k} asks for the next one");
         assert!(rearmed[0] > last_wake, "checkpoint {k}: the next is later");
-        last_ms += stated[0];
+        last_ms = stated[0];
         last_wake = rearmed[0];
     }
 
@@ -918,16 +924,16 @@ fn a_placed_call_states_its_running_duration_at_each_checkpoint_wake() {
         .end(session, &mut |out| {
             if let PlaneOut::Ledger {
                 thing: busbar_plane_streams::plane::SESSION_MS,
-                count: amount,
+                total_micros: amount,
             } = out
             {
-                final_ms.push(amount);
+                final_ms.push(amount / MICROS);
             }
         })
         .expect("release session");
     assert!(
-        final_ms.len() <= 1 && final_ms.iter().all(|ms| *ms > 0),
-        "the call's last word states at most the duration grown since {last_ms}: {final_ms:?}"
+        final_ms.iter().all(|ms| *ms >= last_ms),
+        "the call's last word never lowers its duration: {final_ms:?}"
     );
 }
 
@@ -1535,8 +1541,8 @@ fn call_labels(out: busbar_plugin_test::PlaneOut<'_>, seen: &mut Vec<String>) {
         PlaneOut::Finish => seen.push("finish".into()),
         PlaneOut::Ledger {
             thing: busbar_plane_streams::plane::PER_SESSION,
-            count: amount,
-        } => seen.push(format!("session fee {amount}")),
+            total_micros: amount,
+        } => seen.push(format!("session fee {}", amount / MICROS)),
         _ => {}
     }
 }
@@ -2625,7 +2631,7 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                 .expect("the provider's channel opens");
         }
 
-        // What this session stated for each thing: the sum of its LEDGER rows (rows add up, SDK rc.2).
+        // What this session stated for each thing: its latest LEDGER row (the latest total stands).
         let mut stated = std::collections::BTreeMap::<String, u64>::new();
         let mut open_seconds = Vec::new();
         for _ in 0..2 {
@@ -2656,12 +2662,12 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     &mut |out| {
                         if let PlaneOut::Ledger {
                             thing: class,
-                            count: amount,
+                            total_micros: amount,
                         } = out
                         {
-                            *stated.entry(class.to_owned()).or_default() += amount;
+                            stated.insert(class.to_owned(), amount);
                             if class == "audio_seconds_in" {
-                                open_seconds.push(amount);
+                                open_seconds.push(amount / MICROS);
                             }
                         }
                     },
@@ -2685,12 +2691,12 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     &mut |out| {
                         if let PlaneOut::Ledger {
                             thing: class,
-                            count: amount,
+                            total_micros: amount,
                         } = out
                         {
-                            *stated.entry(class.to_owned()).or_default() += amount;
+                            stated.insert(class.to_owned(), amount);
                             if class == "text_tokens_out" {
-                                reported.push(amount);
+                                reported.push(amount / MICROS);
                             }
                         }
                     },
@@ -2739,17 +2745,20 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     PlaneOut::UpMsg { .. } | PlaneOut::ExMsg { .. } => relayed += 1,
                     PlaneOut::Ledger {
                         thing: "text_tokens_out",
-                        count: amount,
+                        total_micros: amount,
                     } => {
-                        panic!("{door:?}: tokens told already are never stated again: {amount}");
+                        panic!(
+                            "{door:?}: tokens told already are never stated again: {}",
+                            amount / MICROS
+                        );
                     }
                     PlaneOut::Ledger {
                         thing: class,
-                        count: amount,
+                        total_micros: amount,
                     } => {
-                        *stated.entry(class.to_owned()).or_default() += amount;
+                        stated.insert(class.to_owned(), amount);
                         if class == "audio_seconds_in" {
-                            continued_seconds.push(amount);
+                            continued_seconds.push(amount / MICROS);
                         }
                     }
                     _ => {}
@@ -2759,13 +2768,13 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
         assert!(relayed > 0, "{door:?}: warning preserves the open turn");
         assert_eq!(
             continued_seconds,
-            [1],
-            "{door:?}: the audio admitted since, the warning aside"
+            [2],
+            "{door:?}: the audio total after the audio admitted since, the warning aside"
         );
         assert_eq!(
             stated.get("audio_seconds_in"),
-            Some(&2),
-            "{door:?}: the rows add up to the audio admitted before and after the warning"
+            Some(&(2 * MICROS)),
+            "{door:?}: the latest row is the audio admitted before and after the warning"
         );
         let mut ending = [0; std::mem::size_of::<p::EndingRec>()];
         ending[..4].copy_from_slice(&p::END_BUDGET_EXHAUSTED.to_le_bytes());
@@ -2785,7 +2794,7 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                     PlaneOut::Finish => finishes += 1,
                     PlaneOut::Ledger {
                         thing: class,
-                        count: amount,
+                        total_micros: amount,
                     } => {
                         match class {
                             "audio_seconds_in" => settled_seconds.push(amount),
@@ -2793,7 +2802,7 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
                             _ => {}
                         }
                         rows.push((class.to_owned(), amount));
-                        *stated.entry(class.to_owned()).or_default() += amount;
+                        stated.insert(class.to_owned(), amount);
                     }
                     PlaneOut::LedgerUnread { reason } => marks.push(reason),
                     _ => {}
@@ -2801,7 +2810,7 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
             )
             .expect("budget cut");
         assert_eq!(finishes, 1);
-        // LEDGER rows add up: the cut states only what grew since the session last told core
+        // The cut states only the totals that moved since the session last told core
         // (session_ms, measured again at the cut, aside), so no row repeats audio or a report
         // already stated; a turn whose report came is not truncated (CUT RULE s3 for one whose
         // report never came).
@@ -2814,10 +2823,14 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
             grown.is_empty() && settled_seconds.is_empty() && settled_tokens.is_empty(),
             "{door:?}: the cut restates nothing already told: {rows:?}"
         );
-        assert_eq!(stated.get("audio_seconds_in"), Some(&2), "{door:?}");
+        assert_eq!(
+            stated.get("audio_seconds_in"),
+            Some(&(2 * MICROS)),
+            "{door:?}"
+        );
         if door == Door::Gemini {
             assert!(marks.is_empty(), "{door:?}: the report came: {marks:?}");
-            assert_eq!(stated.get("text_tokens_out"), Some(&7));
+            assert_eq!(stated.get("text_tokens_out"), Some(&(7 * MICROS)));
         } else {
             assert_eq!(
                 marks,
@@ -2851,28 +2864,32 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
             harness.undeclared().is_empty(),
             "7113 is declared in the plugin namespace"
         );
-        // The last word states only what grew since: the audio and the report, told already, are not
-        // stated again, and the rows over the session still add up to them.
+        // The last word states only totals that moved: the audio and the report, told already, are not
+        // stated again, and the latest rows over the session are their totals.
         let mut last = std::collections::BTreeMap::<String, u64>::new();
         plane
             .end(session, &mut |out| {
                 if let PlaneOut::Ledger {
                     thing: class,
-                    count: amount,
+                    total_micros: amount,
                 } = out
                 {
-                    *last.entry(class.to_owned()).or_default() += amount;
-                    *stated.entry(class.to_owned()).or_default() += amount;
+                    last.insert(class.to_owned(), amount);
+                    stated.insert(class.to_owned(), amount);
                 }
             })
             .expect("release session");
         assert_eq!(last.get("audio_seconds_in"), None, "{door:?}: {last:?}");
         assert_eq!(last.get("text_tokens_out"), None, "{door:?}: {last:?}");
-        assert_eq!(stated.get("audio_seconds_in"), Some(&2), "{door:?}");
+        assert_eq!(
+            stated.get("audio_seconds_in"),
+            Some(&(2 * MICROS)),
+            "{door:?}"
+        );
         if door == Door::Gemini {
             assert_eq!(
                 stated.get("text_tokens_out"),
-                Some(&7),
+                Some(&(7 * MICROS)),
                 "the report, settled once"
             );
         }
@@ -2880,7 +2897,7 @@ fn low_balance_preserves_live_and_call_turns_and_rendered_cuts_are_diagnosed_onc
             last.get(busbar_plane_streams::plane::PER_SESSION)
                 .copied()
                 .unwrap_or(0)
-                <= 1,
+                <= MICROS,
             "{door:?}: never a second fee: {last:?}"
         );
     }
@@ -3488,8 +3505,11 @@ fn live_setup_must_name_the_admitted_entry_or_the_session_is_refused_before_the_
                     PlaneOut::Respond { status: 101 } => upgraded = true,
                     PlaneOut::Ledger {
                         thing: busbar_plane_streams::plane::PER_SESSION,
-                        count: amount,
-                    } => panic!("no fee is owed here, so none is stated: {amount}"),
+                        total_micros: amount,
+                    } => panic!(
+                        "no fee is owed here, so none is stated: {}",
+                        amount / MICROS
+                    ),
                     _ => {}
                 },
             )
@@ -3508,8 +3528,8 @@ fn live_setup_must_name_the_admitted_entry_or_the_session_is_refused_before_the_
                 &mut |o| match o {
                     PlaneOut::Ledger {
                         thing: busbar_plane_streams::plane::PER_SESSION,
-                        count: amount,
-                    } => fee += amount,
+                        total_micros: amount,
+                    } => fee += amount / MICROS,
                     PlaneOut::UpMsg { bytes, .. } => {
                         frames.push(serde_json::from_slice::<serde_json::Value>(bytes).unwrap())
                     }
@@ -3556,10 +3576,10 @@ fn live_setup_must_name_the_admitted_entry_or_the_session_is_refused_before_the_
             port.end(session, &mut |o| {
                 if let PlaneOut::Ledger {
                     thing: busbar_plane_streams::plane::PER_SESSION,
-                    count: amount,
+                    total_micros: amount,
                     } = o
                 {
-                    panic!("the fee was stated with the setup (or never owed): the last word states none: {amount}");
+                    panic!("the fee was stated with the setup (or never owed): the last word states none: {}", amount / MICROS);
                 }
             })
             .expect("settle");
@@ -4058,8 +4078,8 @@ fn a_bridged_live_setup_naming_another_model_is_refused_with_no_session_fee() {
         &mut |o| match o {
             PlaneOut::Ledger {
                 thing: busbar_plane_streams::plane::PER_SESSION,
-                count: amount,
-            } => fee += amount,
+                total_micros: amount,
+            } => fee += amount / MICROS,
             PlaneOut::UpMsg { .. } => far += 1,
             PlaneOut::Msg { .. } => to_caller += 1,
             PlaneOut::Finish => finished = true,
@@ -4077,10 +4097,13 @@ fn a_bridged_live_setup_naming_another_model_is_refused_with_no_session_fee() {
     port.end(session, &mut |o| {
         if let PlaneOut::Ledger {
             thing: busbar_plane_streams::plane::PER_SESSION,
-            count: amount,
+            total_micros: amount,
         } = o
         {
-            panic!("no fee is owed here, so none is stated: {amount}");
+            panic!(
+                "no fee is owed here, so none is stated: {}",
+                amount / MICROS
+            );
         }
     })
     .expect("settle");
@@ -4173,7 +4196,7 @@ fn a_linked_image_logs_its_own_bridge_diagnostics_to_core() {
     }
 }
 
-/// LEDGER rows add up per thing over every piece and the final answer. Owner rule UNREADABLE USAGE: a
+/// The latest LEDGER row per thing, over every piece and the final answer, is its total. Owner rule UNREADABLE USAGE: a
 /// report that cannot be read states nothing (no floor is ever stated), the turn it rides on still ends,
 /// and the session states one LEDGER_UNREAD record (INTERFACE-MOVE row 11, reason LU_UNREADABLE),
 /// exactly once, however many unreadable reports it sees.
@@ -4256,12 +4279,14 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
         let mut totals = BTreeMap::new();
         // The LEDGER_UNREAD records the session stated, over its whole life.
         let mut marks = 0usize;
-        // The sum of the LEDGER rows the session stated per thing (rows add up, SDK rc.2).
+        // The latest LEDGER row the session stated per thing, in whole units (the latest total stands).
         let observe =
             |totals: &mut BTreeMap<String, u64>, marks: &mut usize, out: PlaneOut<'_>| match out {
-                PlaneOut::Ledger { thing, count } => {
-                    assert_ne!(count, 0, "a zero states no row");
-                    *totals.entry(thing.to_owned()).or_default() += count;
+                PlaneOut::Ledger {
+                    thing,
+                    total_micros,
+                } => {
+                    totals.insert(thing.to_owned(), total_micros / MICROS);
                 }
                 PlaneOut::LedgerUnread { reason } => {
                     assert_eq!(reason, busbar_plugin_abi::records::ledger::LU_UNREADABLE);
@@ -4354,7 +4379,7 @@ fn gemini_checkpoints_preserve_the_sources_of_settled_output_text() {
                 assert_eq!(marks, usize::from(final_totals.1), "one mark, once");
             }
         }
-        // The last word adds only what grew since: the totals stand as they were.
+        // The last word states only totals that moved: the totals stand as they were.
         plane
             .end(session, &mut |out| observe(&mut totals, &mut marks, out))
             .expect("end");
@@ -4400,8 +4425,8 @@ fn a_session_cut_with_its_turn_open_and_no_report_states_one_truncated_mark() {
         .upstream(&mut session, &target, &mut |_| {})
         .expect("attempt");
     let mut marks: Vec<u8> = Vec::new();
-    // Every thing the session stated a LEDGER row for, over its whole life (rows add up: a row stated
-    // on a piece is not stated again at the end).
+    // Every thing the session stated a LEDGER row for, over its whole life (a total stated on a piece
+    // is not stated again at the end unless it moved).
     let mut stated: Vec<String> = Vec::new();
     plane
         .piece(
@@ -4485,8 +4510,8 @@ fn a_bridged_session_cut_with_its_turn_open_and_no_report_states_one_truncated_m
         .upstream(&mut session, &target, &mut |_| {})
         .expect("attempt");
     let mut marks: Vec<u8> = Vec::new();
-    // Every thing the session stated a LEDGER row for, over its whole life (rows add up: a row stated
-    // on a piece is not stated again at the end).
+    // Every thing the session stated a LEDGER row for, over its whole life (a total stated on a piece
+    // is not stated again at the end unless it moved).
     let mut stated: Vec<String> = Vec::new();
     for (from, flags, bytes) in [
         (p::FROM_UPSTREAM, p::P_HEAD, head.as_bytes()),
