@@ -47,6 +47,8 @@ bumpalo = { workspace = true, features = ["collections"] }
 base64 = { workspace = true }
 
 [dev-dependencies]
+# The wire golden recorder (tests/golden) drives this image through its real entries over the host side.
+busbar-plugin-sdk = { workspace = true, features = ["host"] }
 # Tokenize source with line locations for the dialect dependency guard.
 proc-macro2 = { workspace = true }
 # The schema test validates the embedded settings schema against representative bags.
