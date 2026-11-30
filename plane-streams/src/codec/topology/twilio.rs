@@ -281,7 +281,7 @@ impl TwilioBridge {
     ) -> Result<(), PlaybackLimit> {
         let arena = bumpalo::Bump::new();
         let Some(event) = (self.model.read)(frame, &arena, FORMAT) else {
-            return self.wide_control(frame, playback, to, &mut truncate);
+            return self.wide_control(frame, &arena, playback, to, &mut truncate);
         };
         let result = self.render(&event.kind, playback, to, &mut truncate);
         // Release unusually large carrier scratch after delivery.
@@ -298,6 +298,7 @@ impl TwilioBridge {
     fn wide_control(
         &mut self,
         frame: &[u8],
+        arena: &bumpalo::Bump,
         playback: &mut Playback,
         to: &mut dyn Carry,
         truncate: &mut dyn FnMut(Cut<'_>, &mut dyn Carry),
@@ -306,7 +307,7 @@ impl TwilioBridge {
         if self.model.pcm
             || self.awaiting_setup
             || !self.started()
-            || !crate::spans::valid_deep_document(frame)
+            || !crate::spans::valid_deep_document(frame, arena)
         {
             return Ok(());
         }
