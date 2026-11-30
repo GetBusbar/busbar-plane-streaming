@@ -13,4 +13,4 @@ pub(crate) use busbar_plugin_sdk::typed::plane::{LU_TRUNCATED, LU_UNREADABLE, MI
 #[path = "tests/ledger_words.rs"]
 mod words;
 #[cfg(test)]
-pub(crate) use words::{decl, row, valid_thing, D_LEDGER, D_LEDGER_SUM, LEDGER, THING_MAX};
+pub(crate) use words::{decl, row, valid_thing, D_LEDGER, D_LEDGER_SUM, LEDGER};

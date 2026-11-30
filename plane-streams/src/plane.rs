@@ -1179,7 +1179,7 @@ impl Plugin for Streaming {
     fn open(cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
         let read = settings::read(settings).map_err(config_refusal)?;
         Ok(Self {
-            log: crate::log_bridge::LogBridge::dispatch(cx.services()),
+            log: crate::log_bridge::LogBridge::dispatch(cx.host()),
             cfg: read.cfg,
             selection: read.selection,
             calls: std::sync::Arc::default(),
@@ -1517,7 +1517,7 @@ fn answer_issued(
                     &reply::mint_failed("issued ticket expired"),
                 );
             }
-            match std::str::from_utf8(credential) {
+            match std::str::from_utf8(&credential) {
                 Ok(credential) => respond_json(
                     out,
                     200,
@@ -2877,8 +2877,7 @@ impl Plane for Streaming {
         // An unstated dialect establishes no transcription capability. Both supported
         // dialects supply output transcripts: OpenAI intrinsically, Gemini by the forced
         // setup setting. A provider unable to honor that setup must refuse the session.
-        if session_lock.output_transcription && !crate::dialect::speaks(door, target.protocol.get())
-        {
+        if session_lock.output_transcription && !crate::dialect::speaks(door, target.protocol()) {
             decline(
                 out,
                 "the gated voice session requires a far end with output transcription",
@@ -2890,8 +2889,7 @@ impl Plane for Streaming {
         // model of another dialect than its door's (`?model=` naming a bridged entry), no
         // candidate can serve it and the session is refused (31d8441); on the door's own model,
         // an off-protocol candidate is declined so core walks on (audit 6f81f08).
-        if session_lock.output_transcription
-            && crate::dialect::translated(door, target.protocol.get())
+        if session_lock.output_transcription && crate::dialect::translated(door, target.protocol())
         {
             let bridged_selection = match &s.state {
                 State::Live(live) => {
@@ -2908,8 +2906,8 @@ impl Plane for Streaming {
             decline(out, GATED_TRANSLATION_TEXT)?;
             return Ok(());
         }
-        require_protocol(door, target.protocol.get())?;
-        if session_lock.model.as_deref() != Some(target.member.get()) {
+        require_protocol(door, target.protocol())?;
+        if session_lock.model.as_deref() != Some(target.member()) {
             if matches!(&s.state, State::Call(call) if call.grant.is_some()) {
                 return Err(Fail::refused_because(
                     refused::R_EXPIRED,
@@ -2924,7 +2922,7 @@ impl Plane for Streaming {
         match &mut s.state {
             State::CallGrant(_) => Err(Fail::refused(refused::R_DENIED)),
             State::Live(live) => {
-                let far = crate::dialect::far_door(live.door, target.protocol.get());
+                let far = crate::dialect::far_door(live.door, target.protocol());
                 live.far = far;
                 let mut lock = live.locked.clone();
                 lock.voice = self
@@ -2958,7 +2956,7 @@ impl Plane for Streaming {
                 live.refused_attempt = false;
                 let model = live.locked.model.as_deref();
                 let path = dial_target(
-                    target.base_path.get(),
+                    target.base_path(),
                     static_path(target),
                     far,
                     model,
