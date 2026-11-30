@@ -9,6 +9,8 @@ pub(crate) struct Decimal<'a> {
     coefficient: &'a str,
     exponent: &'a str,
     shift: i128,
+    /// The coefficient's digit count (its decimal point not counted), counted once at parse.
+    digits: i128,
 }
 
 impl<'a> Decimal<'a> {
@@ -39,10 +41,13 @@ impl<'a> Decimal<'a> {
             .chain(integer.bytes().rev())
             .take_while(|&b| b == b'0')
             .count();
+        let coefficient = mantissa.trim_matches(['0', '.']);
+        let coefficient_digits = coefficient.bytes().filter(|&b| b != b'.').count() as i128;
         Some(Self {
             negative,
-            coefficient: mantissa.trim_matches(['0', '.']),
+            coefficient,
             exponent,
+            digits: coefficient_digits,
             shift: trailing as i128 - fraction.len() as i128,
         })
     }
@@ -120,7 +125,7 @@ impl<'a> Decimal<'a> {
         if self.coefficient.is_empty() {
             return true;
         }
-        let digits = self.coefficient.bytes().filter(|&b| b != b'.').count() as i128;
+        let digits = self.digits;
         let power = self.power();
         !self.negative
             && (digits.saturating_add(power) <= 0 || (self.coefficient == "1" && power == 0))
