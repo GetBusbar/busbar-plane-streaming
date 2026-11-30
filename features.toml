@@ -1,0 +1,35 @@
+# What this plane supports, as claimed (busbar.plane.features/1; busbar-release docs/CONFORMANCE-FEATURES.md).
+# busbar-conformance runs third-party conformance cases for exactly these features. A case judging an unclaimed
+# feature does not count and is published as unclaimed.
+# DRAFT, PENDING OWNER REVIEW: ids and claims follow the claimed-surface proposal of 30 Nov (W9X-C). Ambiguous and
+# contradicted claims are commented out below, each naming the owner decision it waits on.
+schema = "busbar.plane.features/1"
+plane = "streaming"
+
+[[feature]]
+id = "streaming.openai_realtime.client_secrets"
+description = "POST /v1/realtime/client_secrets: provider mint, then a sealed ticket"
+claimed_in = ["README.md:18", "docs/voice.md:395"]
+
+[[feature]]
+id = "streaming.openai_realtime.websocket_session"
+description = "GET /v1/realtime, a server-to-server socket"
+claimed_in = ["docs/voice.md:398", "marketing:website/src/data/planes.ts:27"]
+
+[[feature]]
+id = "streaming.gemini_live.websocket"
+description = "/v1/realtime/gemini/{call_id}: Gemini Live over WebSocket"
+claimed_in = ["docs/voice.md:399", "marketing:website/src/pages/planes/streaming.astro:126"]
+
+[[feature]]
+id = "streaming.twilio.to_openai_realtime"
+description = "/twilio/{call_id}: Twilio Media Streams, mu-law to OpenAI Realtime"
+claimed_in = ["docs/voice.md:400", "README.md:21-22"]
+
+# Waiting on owner decision D5/F3 (disclaimed on the site, documented in voice.md:396-397):
+# [[feature]] id = "streaming.openai_realtime.webrtc_calls"
+# Waiting on owner decision D5/F1 (voice.md documents them; the site and README say unavailable):
+# [[feature]] id = "streaming.twilio.to_gemini_live"
+# [[feature]] id = "streaming.bridge.openai_caller_to_gemini_live"
+# [[feature]] id = "streaming.bridge.gemini_caller_to_openai_realtime"
+# Not claimed: realtime transcription client secrets (refused by design, voice.md:172), POST /v1/live/sessions.
