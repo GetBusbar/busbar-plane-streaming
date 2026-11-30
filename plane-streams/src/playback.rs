@@ -200,16 +200,19 @@ impl Playback {
     /// A checkpoint after all audio relayed so far of the newest item. Its echo acknowledges that
     /// item's playback position; with no item yet it names none, so its echo moves nothing.
     pub(crate) fn checkpoint(&self) -> Mark {
-        self.items.iter().max_by_key(|item| item.serial).map_or(
-            Mark {
-                item: 0,
-                position: Position::default(),
-            },
-            |item| Mark {
-                item: item.serial,
-                position: item.sent,
-            },
-        )
+        self.items
+            .iter()
+            .max_by_key(|item| item.serial)
+            .map_or_else(
+                || Mark {
+                    item: 0,
+                    position: Position::default(),
+                },
+                |item| Mark {
+                    item: item.serial,
+                    position: item.sent,
+                },
+            )
     }
 
     /// Media without provider item ids still gets a distinct mark after every frame. After a

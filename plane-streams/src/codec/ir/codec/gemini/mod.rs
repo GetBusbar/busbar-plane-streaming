@@ -283,7 +283,6 @@ impl DuplexReader for GeminiLiveCodec {
             }
             return;
         }
-        drop(arena);
         projection::meter(frame, out);
     }
 

@@ -388,7 +388,7 @@ impl LiveDuplex {
             Up::ActivityEnd => self.loss("realtimeInput.activityEnd", Direction::Request, to),
             Up::AudioStreamEnd => self.loss("realtimeInput.audioStreamEnd", Direction::Request, to),
             Up::Text(text) => {
-                dial::item(&dial::Item::UserText(*text), &mut self.buf, to);
+                dial::item(&dial::Item::UserText(text), &mut self.buf, to);
                 to.far_end(dial::RESPOND)
             }
             Up::Video(_) => self.loss("realtimeInput.video", Direction::Request, to),
@@ -406,9 +406,9 @@ impl LiveDuplex {
             match part {
                 Part::Text { text, .. } => {
                     let entry = if model {
-                        dial::Item::ModelText(*text)
+                        dial::Item::ModelText(text)
                     } else {
-                        dial::Item::UserText(*text)
+                        dial::Item::UserText(text)
                     };
                     dial::item(&entry, &mut self.buf, to)
                 }
@@ -593,10 +593,8 @@ impl LiveDuplex {
             }
             Down::TranscriptDone {
                 text, input: true, ..
-            } => {
-                if !std::mem::take(&mut self.heard) {
-                    serve::transcription(true, text, &mut self.buf, to)
-                }
+            } if !std::mem::take(&mut self.heard) => {
+                serve::transcription(true, text, &mut self.buf, to)
             }
             _ => {}
         }

@@ -1450,7 +1450,7 @@ fn carrier_audio_crosses_live_in_both_directions_and_only_playout_reaches_the_ph
             .map(|f| serde_json::from_slice(f).unwrap())
             .collect();
         assert_eq!(frames.len(), 4);
-        for pair in frames.chunks_exact(2) {
+        for pair in frames.as_chunks::<2>().0 {
             assert_eq!(pair[0]["event"], "media");
             assert_eq!(pair[1]["event"], "mark");
             assert_eq!(pair[0]["streamSid"], "MZ1");

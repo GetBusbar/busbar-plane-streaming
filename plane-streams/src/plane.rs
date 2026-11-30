@@ -1187,16 +1187,11 @@ impl Plugin for Streaming {
     }
 
     /// The call registry is host I/O: the instance joins the calls its configured name already shares.
-    fn opened(
-        self,
-        cx: Ctx<'static>,
-    ) -> impl std::future::Future<Output = Result<Self, Fail>> + Send {
-        async move {
-            Ok(Self {
-                calls: crate::call_registry::open(cx).await,
-                ..self
-            })
-        }
+    async fn opened(self, cx: Ctx<'static>) -> Result<Self, Fail> {
+        Ok(Self {
+            calls: crate::call_registry::open(cx).await,
+            ..self
+        })
     }
 
     fn check(_: Ctx<'static>, settings: &[u8], _: &mut Endpoints<'_>) -> Result<(), Fail> {
@@ -2377,7 +2372,7 @@ impl Streaming {
                         Some(output) => match output.caller_message(&frame, true) {
                             Some(Some(whole)) => {
                                 gated = whole;
-                                &*gated
+                                &gated
                             }
                             Some(None) => return Ok(()),
                             None => {
