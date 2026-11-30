@@ -19,14 +19,16 @@ each turn governed and metered as busbar meters a request. It speaks three calle
   and, on a host with browser WebRTC media support, SDP call placement (`POST /v1/realtime/calls`)
   and its sideband socket (`/v1/realtime/sideband/{call_id}`).
 - `gemini-live`: Gemini Live over a WebSocket (`/v1/realtime/gemini/{call_id}`).
-- `twilio-media-streams`: Twilio Media Streams telephony (`/twilio/{call_id}`), bridged to OpenAI
-  Realtime.
+- `twilio-media-streams`: Twilio Media Streams telephony (`/twilio/{call_id}`), carrying phone audio (µ-law 8 kHz) to
+  either an OpenAI Realtime or a Gemini Live backend.
 
 The plugin loads under `streams` and retains the compatibility alias `streaming`.
 
-It dials the catalog model the session names. OpenAI Realtime and Twilio doors require an
-OpenAI Realtime provider; the Gemini door requires Gemini Live. When the model's provider protocol
-is present in the handed settings, an incompatible door is refused before dialing.
+It dials the catalog model the session names, and bridges all three directions: an OpenAI Realtime
+client can use a Gemini Live backend, a Gemini Live client can use an OpenAI Realtime backend, and
+Twilio phone audio can reach a Gemini Live backend (as well as OpenAI Realtime). The router pairs
+by the member's `protocol`; no flag is needed. A pairing that cannot be carried is refused before
+dialing.
 
 ## Config
 
