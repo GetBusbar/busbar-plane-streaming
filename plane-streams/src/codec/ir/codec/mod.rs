@@ -18,7 +18,7 @@ pub(crate) mod openai_wire {
     pub(crate) const ITEM_TRUNCATE: &str = "conversation.item.truncate";
     pub(crate) const RESPONSE_CREATE: &str = "response.create";
     pub(crate) const INPUT_AUDIO_PART: &str = "input_audio";
-    pub const OUTPUT_ITEM_ADDED: &str = "response.output_item.added";
+    pub(crate) const OUTPUT_ITEM_ADDED: &str = "response.output_item.added";
     pub(crate) const RESPONSE_DONE: &str = "response.done";
     pub(crate) const RATE_LIMITS_UPDATED: &str = "rate_limits.updated";
     pub(crate) const ITEM_FN_CALL: &str = "function_call";
