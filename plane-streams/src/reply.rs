@@ -102,10 +102,6 @@ impl MintAsk {
 }
 
 impl MintRequest {
-    pub fn parse(body: &[u8]) -> Result<Self, &'static str> {
-        MintAsk::read(body)?.request()
-    }
-
     pub fn validate_session(&self, locked: &SessionConfig) -> Result<(), &'static str> {
         if let Some(session) = &self.session {
             if !session.is_empty()
@@ -500,7 +496,9 @@ pub(crate) struct ProviderGrant {
     pub provider_secret: String,
     pub expires_at: u64,
     pub target: MintTarget,
-    /// Public catalog member approved at issue. Earlier version-two records omit it.
+    /// Public catalog member approved at issue. Earlier version-two records omit it. Only the ticket fixtures
+    /// read it (the SDP door names a ticket's member by `entry`).
+    #[cfg(test)]
     pub member: Option<String>,
 }
 

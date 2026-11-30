@@ -38,6 +38,7 @@ pub const CLASSES: [&str; 10] = [
 ];
 
 /// The index of the output text tokens in [`CLASSES`].
+#[cfg(test)]
 pub const TEXT_TOKENS_OUT: u32 = 3;
 
 // A whole LEDGER count is converted to signed 64-bit ledger micro-units.
@@ -68,6 +69,7 @@ pub struct UsageUnread {
 
 impl CumulativeUnits {
     /// The units as the door reports them: (class index, amount), the zero classes left out.
+    #[cfg(test)]
     pub fn reported_counts(self) -> impl Iterator<Item = (u32, u64)> {
         (0u32..).zip(self.totals).filter(|&(_, n)| n != 0)
     }

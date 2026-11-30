@@ -539,7 +539,7 @@ impl TwilioBridge {
     }
 
     #[cfg(test)]
-    pub fn to_caller(&mut self, frame: &[u8]) -> Option<Bytes> {
+    pub fn carry_to_caller(&mut self, frame: &[u8]) -> Option<Bytes> {
         let mut plan = self.carry(frame);
         assert!(
             plan.to_far_end.is_empty() && plan.to_caller.len() <= 1,

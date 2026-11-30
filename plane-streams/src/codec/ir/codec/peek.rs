@@ -807,11 +807,9 @@ pub fn base64_len(b64: &str) -> Option<usize> {
 
 pub(crate) struct Base64Shape {
     pub decoded_len: usize,
-    pub has_whitespace: bool,
-    pub has_control: bool,
 }
 
-/// Count standard base64 and classify its whitespace while walking the payload once.
+/// Count standard base64 while walking the payload once.
 pub(crate) fn base64_shape(b64: &str) -> Option<Base64Shape> {
     #[cfg(test)]
     crate::counts::bump(&crate::counts::BASE64_LENS);
@@ -865,22 +863,15 @@ const ANY_DIGITS: [u8; 256] = readings(b"+/-_");
 fn digits_shape(b64: &str, readings: &[u8; 256]) -> Option<Base64Shape> {
     let mut digits = 0_usize;
     let mut padded = false;
-    let mut has_whitespace = false;
-    let mut has_control = false;
     for byte in b64.bytes() {
         match readings[usize::from(byte)] {
             DIGIT if !padded => digits += 1,
-            SPACE => {
-                has_whitespace = true;
-                has_control |= byte < 0x20;
-            }
+            SPACE => {}
             PAD => padded = true,
             _ => return None,
         }
     }
     (digits % 4 != 1).then_some(Base64Shape {
         decoded_len: digits / 4 * 3 + (digits % 4).saturating_sub(1),
-        has_whitespace,
-        has_control,
     })
 }

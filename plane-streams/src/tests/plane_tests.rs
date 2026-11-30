@@ -269,7 +269,8 @@ fn fixed_paths_preserve_provider_query_and_use_the_approved_socket_binding() {
         dial_target("", Some("/native?a&&"), Door::Sideband, None, Some("id")),
         "/native?a&&&call_id=id"
     );
-    let fixed = Some("/native?version=vendor%2Fv1&model=static&call_id=static&tag=a+b");
+    const FIXED: &str = "/native?version=vendor%2Fv1&model=static&call_id=static&tag=a+b";
+    let fixed = Some(FIXED);
     assert_eq!(
         dial_target("/unused", fixed, Door::Sideband, None, Some("current call")),
         "/native?version=vendor%2Fv1&tag=a+b&call_id=current+call"
@@ -278,17 +279,14 @@ fn fixed_paths_preserve_provider_query_and_use_the_approved_socket_binding() {
         dial_target("/unused", fixed, Door::Realtime, Some("selected"), None),
         "/native?version=vendor%2Fv1&tag=a+b&model=selected"
     );
-    assert_eq!(
-        provider_path("/unused", fixed, Door::Mint.pattern()),
-        fixed.unwrap()
-    );
+    assert_eq!(provider_path("/unused", fixed, Door::Mint.pattern()), FIXED);
     assert_eq!(
         provider_path("/unused", fixed, crate::door::CALLS_PATH),
-        fixed.unwrap()
+        FIXED
     );
     assert_eq!(
         dial_target("/unused", fixed, Door::Gemini, None, None),
-        fixed.unwrap()
+        FIXED
     );
 }
 

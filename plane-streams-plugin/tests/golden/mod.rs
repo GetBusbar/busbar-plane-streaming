@@ -3,8 +3,8 @@
 
 //! The wire golden recorder for a plane image (test code; the engine's busbar-plugin-test `golden`, which this
 //! repository does not link). It drives this plugin's linked image through its real entries, the crossings core
-//! makes (describe, check, open, then each session's `request` or `probe`, `upstream`, `piece`, `rewrite`, `channel`
-//! and `end`, and each sessionless `render`), and records every answer byte for byte, one line per crossing:
+//! makes (describe, check, open, then each session's `request`, `upstream`, `piece` and `end`, and each sessionless
+//! `render`), and records every answer byte for byte, one line per crossing:
 //! `<label> <status> <hex>`. Equal transcripts are identical wire bytes.
 //!
 //! The host is deterministic: both clocks read fixed values, `random` answers a counter's mix, and the crypto
@@ -276,7 +276,6 @@ impl Tgt<'_> {
 /// How a session opens.
 pub enum Open<'a> {
     Request(Req<'a>),
-    Probe(Tgt<'a>),
 }
 
 /// One call on an open session.
@@ -288,8 +287,6 @@ pub enum Step<'a> {
         flags: u32,
         bytes: Vec<u8>,
     },
-    Rewrite(&'a [u8]),
-    Channel(Tgt<'a>),
     End,
 }
 
@@ -323,16 +320,6 @@ pub fn up(flags: u32, bytes: Vec<u8>) -> Step<'static> {
 pub fn core(flags: u32, bytes: Vec<u8>) -> Step<'static> {
     Step::Piece {
         from: wire::FROM_CORE,
-        exchange: 0,
-        flags,
-        bytes,
-    }
-}
-
-/// A client piece on exchange 0.
-pub fn client(flags: u32, bytes: Vec<u8>) -> Step<'static> {
-    Step::Piece {
-        from: wire::FROM_CLIENT,
         exchange: 0,
         flags,
         bytes,
@@ -421,15 +408,6 @@ pub fn plane(
                     })
                 })
             }),
-            Open::Probe(tgt) => cross(&mut log, &format!("{label}.probe"), |lease| {
-                tgt.with(|t| {
-                    wire::pack::probe(MONO_NS, t, |call| {
-                        let (status, opened) = inst.open_session(wire::slot::probe, call, lease);
-                        session = opened;
-                        status
-                    })
-                })
-            }),
         }
         for (n, step) in script.steps.iter().enumerate() {
             let Some(s) = session.as_mut() else { break };
@@ -455,20 +433,6 @@ pub fn plane(
                         Bytes::new(bytes),
                         |call| s.call(wire::slot::piece, call, lease),
                     )
-                }),
-                Step::Rewrite(conversation) => {
-                    cross(&mut log, &format!("{label}.{n}.rewrite"), |lease| {
-                        wire::pack::rewrite(MONO_NS, Bytes::new(conversation), |call| {
-                            s.call(wire::slot::rewrite, call, lease)
-                        })
-                    })
-                }
-                Step::Channel(tgt) => cross(&mut log, &format!("{label}.{n}.channel"), |lease| {
-                    tgt.with(|t| {
-                        wire::pack::channel(MONO_NS, t, |call| {
-                            s.call(wire::slot::channel, call, lease)
-                        })
-                    })
                 }),
                 Step::End => {
                     let s = session.take().expect("an open session");
