@@ -26,10 +26,25 @@ id = "streaming.twilio.to_openai_realtime"
 description = "/twilio/{call_id}: Twilio Media Streams, mu-law to OpenAI Realtime"
 claimed_in = ["docs/voice.md:400", "README.md:21-22"]
 
-# Waiting on owner decision D5/F3 (disclaimed on the site, documented in voice.md:396-397):
-# [[feature]] id = "streaming.openai_realtime.webrtc_calls"
-# Waiting on owner decision D5/F1 (voice.md documents them; the site and README say unavailable):
-# [[feature]] id = "streaming.twilio.to_gemini_live"
-# [[feature]] id = "streaming.bridge.openai_caller_to_gemini_live"
-# [[feature]] id = "streaming.bridge.gemini_caller_to_openai_realtime"
+
+[[feature]]
+id = "streaming.openai_realtime.webrtc_calls"
+description = "POST /v1/realtime/calls (SDP) and /v1/realtime/sideband/{call_id}: browser WebRTC (owner ruling F3)"
+claimed_in = ["README.md:19-20", "docs/voice.md:396-397"]
+
+[[feature]]
+id = "streaming.twilio.to_gemini_live"
+description = "Twilio Media Streams bridged to Gemini Live (owner ruling F1)"
+claimed_in = ["docs/voice.md:69", "docs/voice.md:71-72"]
+
+[[feature]]
+id = "streaming.bridge.openai_caller_to_gemini_live"
+description = "The OpenAI Realtime door to a gemini_live member through the event IR (owner ruling F1)"
+claimed_in = ["docs/voice.md:72-74", "docs/voice.md:109", "docs/voice.md:571-618"]
+
+[[feature]]
+id = "streaming.bridge.gemini_caller_to_openai_realtime"
+description = "The Gemini Live door to an openai_realtime member (owner ruling F1)"
+claimed_in = ["docs/voice.md:74-75", "docs/voice.md:620-660"]
+
 # Not claimed: realtime transcription client secrets (refused by design, voice.md:172), POST /v1/live/sessions.
