@@ -460,22 +460,26 @@ fn openai_usage_projection_preserves_the_report_beyond_the_whole_frame_budget() 
 
 #[test]
 fn completion_projection_matches_escaped_native_field_names() {
+    let arena = bumpalo::Bump::new();
     let frame = br#"{"metadata":{"type":"other"},"t\u0079pe":"response.done"}"#;
     assert_eq!(
-        super::projected_openai_head(frame).unwrap().ty,
+        super::projected_openai_head(frame, &arena).unwrap().ty,
         Some("response.done")
     );
-    assert!(super::projected_openai_head(br#"{"type":"vendor.extension"}"#).is_none());
-    assert!(super::projected_openai_head(br#"{"type":"response.done"} trailing"#).is_none());
+    assert!(super::projected_openai_head(br#"{"type":"vendor.extension"}"#, &arena).is_none());
+    assert!(
+        super::projected_openai_head(br#"{"type":"response.done"} trailing"#, &arena).is_none()
+    );
 }
 
 #[test]
 fn deep_json_validator_accepts_mixed_containers_and_checks_closers() {
+    let arena = bumpalo::Bump::new();
     for valid in [
         r#"{"a":[{},[],"x",false,3e2,null]}"#,
         r#"["é",{"y":"\u0041"}]"#,
     ] {
-        assert!(crate::spans::valid_deep_document(valid.as_bytes()));
+        assert!(crate::spans::valid_deep_document(valid.as_bytes(), &arena));
     }
     for invalid in [
         r#"{"a":[1,]}"#,
@@ -485,13 +489,18 @@ fn deep_json_validator_accepts_mixed_containers_and_checks_closers() {
         r#"["\uD800"]"#,
         r#"{"a":1} x"#,
     ] {
-        assert!(!crate::spans::valid_deep_document(invalid.as_bytes()));
+        assert!(!crate::spans::valid_deep_document(
+            invalid.as_bytes(),
+            &arena
+        ));
     }
     let depth = busbar_plugin_sdk::json::MAX_JSON_DEPTH + 1;
     let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
     let frame = format!(r#"{{"type":"response.done","extension":{nested}}}"#);
     assert_eq!(
-        super::projected_openai_head(frame.as_bytes()).unwrap().ty,
+        super::projected_openai_head(frame.as_bytes(), &arena)
+            .unwrap()
+            .ty,
         Some("response.done")
     );
 }
