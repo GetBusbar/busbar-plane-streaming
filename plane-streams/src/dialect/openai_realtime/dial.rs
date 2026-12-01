@@ -219,7 +219,7 @@ pub(super) fn response_done(
             .get("response")
             .is_some_and(|r| r.str_at("status") == "cancelled")
     });
-    let mut metered = Vec::new();
+    let mut metered = bumpalo::collections::Vec::<Metered>::new_in(&arena);
     OpenAiRealtimeCodec.meter_head(Some(&head), frame, &mut metered);
     let usage = metered.iter().find_map(|m| match m {
         Metered::Usage(u) => Some(*u),

@@ -466,7 +466,7 @@ fn valid_secret(secret: &str) -> bool {
 
 /// The exact provider leg to which a minted secret belongs. A later walk cannot disclose it to
 /// another provider, even if both providers serve the same public model name.
-#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(crate) struct MintTarget {
     pub provider: String,
     pub upstream: String,
@@ -635,4 +635,33 @@ pub fn call_id_of(location: &str) -> Option<String> {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
         .map(crate::cold::owned)
+}
+
+/// A Gemini Live door's 400 or 403 refusal body, `{"error":{"code","message","status"}}`, in the
+/// Live API's own error shape (once per refusal).
+#[must_use]
+pub fn gemini_refusal_render(status: u32, text: &str) -> Vec<u8> {
+    let reason = if status == 400 {
+        "INVALID_ARGUMENT"
+    } else {
+        "PERMISSION_DENIED"
+    };
+    #[derive(serde::Serialize)]
+    struct Detail<'a> {
+        code: u32,
+        message: &'a str,
+        status: &'static str,
+    }
+    #[derive(serde::Serialize)]
+    struct Body<'a> {
+        error: Detail<'a>,
+    }
+    serde_json::to_vec(&Body {
+        error: Detail {
+            code: status,
+            message: text,
+            status: reason,
+        },
+    })
+    .unwrap_or_default()
 }
