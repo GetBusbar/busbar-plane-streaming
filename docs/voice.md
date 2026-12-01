@@ -193,12 +193,11 @@ Its billable classes are `audio_tokens_in`, `audio_tokens_out`, `text_tokens_in`
 `unitemized_tokens` and a per-session count (`per_session`, core's fee unit priced by
 `fees.per_session`).
 
-`tool_use_prompt_tokens` is the plane's one PRICE-OPTIONAL class. It is always counted, and it can
-be limited and budgeted by count. A present rate card may leave it unpriced, and then it costs
-nothing. To charge it, write a rate for it by name in `streams.rate_card`. Every other class is
-price-required, `unitemized_tokens` included, as in busbar-plane-llm: a present rate card that
-leaves one unpriced is refused at apply. Neither of these two classes counts toward the `tokens`
-sum.
+Every class is price-optional (core, SDK rc.2): each is always counted and can be limited and
+budgeted by count, and a present rate card may leave any of them unpriced, in which case it is
+recorded but never billed and never refuses the configuration. To charge a class, write a rate for
+it by name in `streams.rate_card`. Neither `tool_use_prompt_tokens` nor `unitemized_tokens` counts
+toward the `tokens` sum.
 
 - `tool_use_prompt_tokens` holds Gemini Live's `usageMetadata.toolUsePromptTokenCount`: the
   server-side tool-use prompt tokens Google reports beside the prompt. busbar-plane-llm ledgers the
