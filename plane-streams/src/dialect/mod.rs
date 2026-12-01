@@ -391,9 +391,23 @@ pub(crate) fn refusal(door: Option<Door>, status: u32, code: u32, text: &str) ->
         } else {
             "PERMISSION_DENIED"
         };
-        return crate::cold::json(
-            &serde_json::json!({"error":{"code":status,"message":text,"status":reason}}),
-        )
+        #[derive(serde::Serialize)]
+        struct Detail<'a> {
+            code: u32,
+            message: &'a str,
+            status: &'static str,
+        }
+        #[derive(serde::Serialize)]
+        struct Body<'a> {
+            error: Detail<'a>,
+        }
+        return crate::cold::json(&Body {
+            error: Detail {
+                code: status,
+                message: text,
+                status: reason,
+            },
+        })
         .unwrap_or_default();
     }
     crate::reply::refusal_render(status, code, text)

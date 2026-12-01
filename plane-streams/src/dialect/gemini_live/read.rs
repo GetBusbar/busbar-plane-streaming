@@ -535,7 +535,7 @@ impl<'f> Reader<'f> {
         original_events: &'f [T],
         batch: impl FnOnce(&'f [T]) -> T,
     ) -> Option<Frame<'f, T>> {
-        self.bound.sort_by_key(|bound| bound.start);
+        self.bound.sort_unstable_by_key(|bound| bound.start);
         if self
             .bound
             .windows(2)

@@ -7,11 +7,22 @@ use crate::ir::event::{Down, Field, Item, Part, ToolCall, ToolResult};
 use bumpalo::Bump;
 use std::collections::BTreeMap;
 
+/// A frame kept as its own bytes.
+fn copy(bytes: &[u8]) -> Vec<u8> {
+    #[cfg(test)]
+    crate::counts::bump(&crate::counts::GATE_FRAME_COPIES);
+    Vec::from(bytes)
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Items {
     pending: BTreeMap<String, Held>,
     input: BTreeMap<(String, u64), InputTranscript>,
     bytes: usize,
+    /// The arena every frame is read in, reset for each read.
+    arena: Bump,
+    /// The arena a held frame is read again in.
+    scratch: Bump,
 }
 
 #[derive(Debug, Default)]
@@ -46,7 +57,7 @@ impl Partial {
         if !self.agrees(text) {
             return None;
         }
-        self.final_text = Some(text.to_owned());
+        self.final_text = Some(String::from(text));
         Some(())
     }
 
@@ -182,7 +193,7 @@ impl Held {
                 return None;
             }
             if self.response.is_none() {
-                self.response = Some(id.to_owned());
+                self.response = Some(String::from(id));
             }
         }
         Some(())
@@ -195,7 +206,7 @@ impl Held {
                     return None;
                 }
                 if slot.is_none() {
-                    *slot = Some(value.to_owned());
+                    *slot = Some(String::from(value));
                 }
             }
         }
@@ -214,7 +225,7 @@ impl Held {
                         return None;
                     }
                 } else if let Some(args) = call.arguments {
-                    self.arguments.snapshots.push(args.to_owned());
+                    self.arguments.snapshots.push(String::from(args));
                 }
             }
             parts => {
@@ -238,7 +249,7 @@ impl Held {
                             return None;
                         }
                     } else {
-                        state.snapshots.push((*text).to_owned());
+                        state.snapshots.push(String::from(*text));
                     }
                 }
                 if done && self.parts.keys().any(|i| *i >= parts.len() as u64) {
@@ -256,20 +267,41 @@ impl Items {
     }
 
     fn hold(&mut self, id: &str, response: Option<&str>, bytes: &[u8]) -> Option<&mut Held> {
+        self.hold_frame(id, response, bytes, true)
+    }
+
+    /// Hold the item `id` for the frame `bytes`; the frame is kept with it only when `keep`.
+    fn hold_frame(
+        &mut self,
+        id: &str,
+        response: Option<&str>,
+        bytes: &[u8],
+        keep: bool,
+    ) -> Option<&mut Held> {
         self.bytes = self.bytes.checked_add(bytes.len())?;
         if self.bytes > LIMIT || id.is_empty() {
             return None;
         }
-        let held = self.pending.entry(id.to_owned()).or_default();
+        let held = self.pending.entry(String::from(id)).or_default();
         held.bind_response(response)?;
         held.bytes += bytes.len();
-        held.frames.push(bytes.to_vec());
+        if keep {
+            held.frames.push(copy(bytes));
+        }
         Some(held)
     }
 
     pub(crate) fn read(&mut self, bytes: &[u8]) -> Option<Delivery> {
-        let arena = Bump::new();
-        let top = Lite::read_in(bytes, &arena)?;
+        let mut arena = std::mem::take(&mut self.arena);
+        arena.reset();
+        let delivery = self.read_in(bytes, &arena);
+        self.arena = arena;
+        delivery
+    }
+
+    /// Read the frame `bytes` in `arena`, the gate's own.
+    fn read_in(&mut self, bytes: &[u8], arena: &Bump) -> Option<Delivery> {
+        let top = Lite::read_in(bytes, arena)?;
         if !unique(&top) {
             return None;
         }
@@ -324,7 +356,7 @@ impl Items {
                     ]
                 };
                 fields(&top, allowed)?;
-                let key = (item_id()?.to_owned(), index()?);
+                let key = (String::from(item_id()?), index()?);
                 let text = match text_or_call(&top, kind)?.0 {
                     Down::TranscriptDelta {
                         text: Some(text), ..
@@ -339,7 +371,7 @@ impl Items {
                     }
                     let held = self.input.entry(key).or_default();
                     held.text.push_str(text);
-                    held.frames.push(bytes.to_vec());
+                    held.frames.push(copy(bytes));
                     held.bytes += bytes.len();
                     return Some(out);
                 }
@@ -350,8 +382,8 @@ impl Items {
                     self.bytes -= held.bytes;
                     out.frames = held.frames;
                     for frame in &out.frames {
-                        let arena = Bump::new();
-                        let old = Lite::read_in(frame, &arena)?;
+                        self.scratch.reset();
+                        let old = Lite::read_in(frame, &self.scratch)?;
                         if let Some(logs) = old.get("logprobs") {
                             control_text(logs, &mut out.facts)?;
                         }
@@ -390,15 +422,16 @@ impl Items {
                     if self.pending.contains_key(id) {
                         return None;
                     }
-                    let (item, unread) = history_item(node, &arena)?;
+                    let (item, unread) = history_item(node, arena)?;
                     out.facts.item(&item)?;
                     out.unread = unread;
-                    out.frames.push(bytes.to_vec());
+                    out.current = true;
                     return Some(out);
                 }
                 let done = kind.ends_with(".done") || kind.ends_with(".retrieved");
-                let item = known_item(node, &arena, done)?;
-                let held = self.hold(id, response_id, bytes)?;
+                let item = known_item(node, arena, done)?;
+                // The frame that completes its item is delivered as it arrived, not held.
+                let held = self.hold_frame(id, response_id, bytes, !done)?;
                 held.snapshot(&item, done)?;
                 if done {
                     out.facts.item(&item)?;
@@ -406,6 +439,7 @@ impl Items {
                     let held = self.pending.remove(id)?;
                     self.bytes -= held.bytes;
                     out.frames = held.frames;
+                    out.current = true;
                 }
                 return Some(out);
             }
@@ -431,7 +465,7 @@ impl Items {
                     if self.bytes > LIMIT {
                         return None;
                     }
-                    self.pending.entry(id.to_owned()).or_default().bytes = id.len() + 1;
+                    self.pending.entry(String::from(id)).or_default().bytes = id.len() + 1;
                 }
                 let held = self.pending.get_mut(id)?;
                 if held.response.is_none() {
@@ -476,7 +510,7 @@ impl Items {
                 if kind.ends_with(".done") {
                     state.complete(part)?;
                 } else {
-                    state.snapshots.push(part.to_owned());
+                    state.snapshots.push(String::from(part));
                 }
                 return Some(out);
             }
@@ -615,7 +649,7 @@ impl Items {
                         return None;
                     }
                     for node in *items {
-                        let item = known_item(node, &arena, true)?;
+                        let item = known_item(node, arena, true)?;
                         out.facts.item(&item)?;
                         if let Some(mut held) = item.id.and_then(|id| self.pending.remove(id)) {
                             held.bind_response(closing)?;
@@ -689,7 +723,7 @@ impl Items {
             }
             _ => return None,
         }
-        out.frames.push(bytes.to_vec());
+        out.current = true;
         Some(out)
     }
 }

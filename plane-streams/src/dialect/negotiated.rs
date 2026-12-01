@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identi            tools: Tools(&self.functions),ier: Apache-2.0
 //! Project the negotiated fields once per setup and report exactly the fields the bridge serves.
 use super::wire::object;
 use crate::codec::ir::{
@@ -274,6 +274,15 @@ impl Negotiated {
             #[serde(flatten)]
             f: &'a Function,
         }
+        struct Tools<'a>(&'a [Function]);
+        impl Serialize for Tools<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.iter().map(|f| Tool {
+                    kind: "function",
+                    f,
+                }))
+            }
+        }
         Session {
             kind: "realtime",
             id: "sess_bb1",
@@ -283,14 +292,7 @@ impl Negotiated {
             output_modalities: self.modality.as_deref().map(|s| [s]),
             max_output_tokens: self.limit,
             audio: object!("input"=>Input{format:ga_format(self.input),turn_detection:vad},"output"=>Output{format:ga_format(self.output),voice:self.voice.as_deref()}),
-            tools: self
-                .functions
-                .iter()
-                .map(|f| Tool {
-                    kind: "function",
-                    f,
-                })
-                .collect::<Vec<_>>(),
+            tools: Tools(&self.functions),
         }
     }
 }
