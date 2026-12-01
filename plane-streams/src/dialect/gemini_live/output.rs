@@ -16,6 +16,12 @@ pub(crate) struct Turn {
     thought: String,
     held: Vec<HeldFrame>,
     bytes: usize,
+    /// The arena every frame (and every caller `setup`) is read in, reset for each read.
+    arena: Bump,
+    /// The turn boundaries of the frame being read, delivered after the turn's held frames.
+    boundaries: Vec<Vec<u8>>,
+    /// The held frames a `setup` sorts through, reused.
+    sorting: Vec<HeldFrame>,
 }
 
 #[derive(Debug)]
@@ -24,14 +30,120 @@ struct HeldFrame {
     output_transcript: bool,
 }
 
-// Re-envelope a borrowed member only where a coalesced message needs different
-// delivery times. The selected value is the reader's exact source span.
-fn envelope(prefix: &[u8], raw: &[u8], suffix: &[u8]) -> Vec<u8> {
-    let mut framed = Vec::with_capacity(prefix.len() + raw.len() + suffix.len());
-    framed.extend_from_slice(prefix);
-    framed.extend_from_slice(raw);
-    framed.extend_from_slice(suffix);
-    framed
+/// A selected member of the frame being read, re-enveloped only where a coalesced message needs
+/// different delivery times. The member is the reader's exact source span.
+#[derive(Clone, Copy)]
+enum Wrap<'f> {
+    /// `raw` between a literal prefix and suffix.
+    Envelope(&'static [u8], &'f [u8], &'static [u8]),
+    /// `raw` as the member `key` of an object, itself the member `parent` of one (when named).
+    Member(&'static str, &'f str, &'f [u8]),
+}
+
+impl Wrap<'_> {
+    fn len(self) -> usize {
+        match self {
+            Wrap::Envelope(prefix, raw, suffix) => prefix.len() + raw.len() + suffix.len(),
+            Wrap::Member(parent, key, raw) => {
+                let outer = if parent.is_empty() {
+                    0
+                } else {
+                    parent.len() + 5
+                };
+                outer + key.len() + raw.len() + 5
+            }
+        }
+    }
+
+    /// Write the frame at the end of `into`.
+    fn write(self, into: &mut Vec<u8>) {
+        match self {
+            Wrap::Envelope(prefix, raw, suffix) => {
+                into.extend_from_slice(prefix);
+                into.extend_from_slice(raw);
+                into.extend_from_slice(suffix);
+            }
+            Wrap::Member(parent, key, raw) => {
+                if !parent.is_empty() {
+                    into.extend_from_slice(b"{\"");
+                    into.extend_from_slice(parent.as_bytes());
+                    into.extend_from_slice(b"\":");
+                }
+                into.extend_from_slice(b"{\"");
+                into.extend_from_slice(key.as_bytes());
+                into.extend_from_slice(b"\":");
+                into.extend_from_slice(raw);
+                into.push(b'}');
+                if !parent.is_empty() {
+                    into.push(b'}');
+                }
+            }
+        }
+    }
+
+    /// Whether the frame is exactly `bytes`: then `bytes` is delivered as it arrived.
+    fn is(self, bytes: &[u8]) -> bool {
+        if bytes.len() != self.len() {
+            return false;
+        }
+        let mut rest = bytes;
+        let mut take = |piece: &[u8]| match rest.strip_prefix(piece) {
+            Some(after) => {
+                rest = after;
+                true
+            }
+            None => false,
+        };
+        match self {
+            Wrap::Envelope(prefix, raw, suffix) => take(prefix) && take(raw) && take(suffix),
+            Wrap::Member(parent, key, raw) => {
+                let opened = parent.is_empty()
+                    || (take(b"{\"".as_slice())
+                        && take(parent.as_bytes())
+                        && take(b"\":".as_slice()));
+                opened
+                    && take(b"{\"".as_slice())
+                    && take(key.as_bytes())
+                    && take(b"\":".as_slice())
+                    && take(raw)
+                    && take(b"}".as_slice())
+                    && (parent.is_empty() || take(b"}".as_slice()))
+            }
+        }
+    }
+
+    /// The frame, in a buffer of `out`'s.
+    fn frame(self, out: &mut Delivery) -> Vec<u8> {
+        let mut frame = out.buffer();
+        self.write(&mut frame);
+        frame
+    }
+}
+
+/// The frames a read delivers at once, in order. The first is kept unwritten until a second
+/// comes (or the read ends): a frame that is a single such member is delivered as it arrived.
+struct Immediate<'f> {
+    first: Option<Wrap<'f>>,
+}
+
+impl<'f> Immediate<'f> {
+    fn push(&mut self, wrap: Wrap<'f>, out: &mut Delivery) {
+        if self.first.is_none() && out.frames.is_empty() {
+            self.first = Some(wrap);
+            return;
+        }
+        self.flush(out);
+        let frame = wrap.frame(out);
+        out.frames.push(frame);
+    }
+
+    /// Write the kept first frame, if any.
+    fn flush(&mut self, out: &mut Delivery) {
+        if let Some(first) = self.first.take() {
+            let frame = first.frame(out);
+            out.frames.push(frame);
+        }
+    }
 }
 
 fn object(node: Node<'_>) -> Option<()> {
@@ -51,10 +163,25 @@ fn structured_call(node: Node<'_>, facts: &mut Document, arena: &Bump) -> Option
     facts.call(&function(node, arena)?)
 }
 
+/// Whether a caller frame can name `setup`: it spells the key, or escapes something (which a
+/// key may hide in). Audio and the other caller messages are not parsed for it.
+fn may_name_setup(bytes: &[u8]) -> bool {
+    bytes.contains(&b'\\') || bytes.windows(7).any(|window| window == b"\"setup\"")
+}
+
 impl Turn {
-    pub(crate) fn setup(&mut self, bytes: &[u8]) {
-        let arena = Bump::new();
-        if let Some(setup) = Lite::read_in(bytes, &arena)
+    pub(crate) fn setup(&mut self, bytes: &[u8], out: &mut Delivery) {
+        if !may_name_setup(bytes) {
+            return;
+        }
+        let mut arena = std::mem::take(&mut self.arena);
+        arena.reset();
+        self.setup_in(bytes, &arena, out);
+        self.arena = arena;
+    }
+
+    fn setup_in(&mut self, bytes: &[u8], arena: &Bump, out: &mut Delivery) {
+        if let Some(setup) = Lite::read_in(bytes, arena)
             .as_ref()
             .and_then(|top| top.get("setup"))
         {
@@ -63,9 +190,15 @@ impl Turn {
                     .iter()
                     .any(|k| matches!(setup.get(k), Some(Lite::Obj(_))));
             if !self.requested {
-                let held = std::mem::take(&mut self.held);
-                self.held
-                    .extend(held.into_iter().filter(|frame| !frame.output_transcript));
+                // The held output transcripts are dropped (their bytes stay counted).
+                std::mem::swap(&mut self.held, &mut self.sorting);
+                for frame in self.sorting.drain(..) {
+                    if frame.output_transcript {
+                        out.recycle(frame.bytes);
+                    } else {
+                        self.held.push(frame);
+                    }
+                }
             }
         }
     }
@@ -79,7 +212,24 @@ impl Turn {
         (self.bytes <= LIMIT).then_some(())
     }
 
-    fn model(&mut self, node: Node<'_>, arena: &Bump, out: &mut Delivery) -> Option<()> {
+    /// Hold `wrap`'s frame until the turn ends.
+    fn hold(&mut self, wrap: Wrap<'_>, output_transcript: bool, out: &mut Delivery) -> Option<()> {
+        self.account(wrap.len())?;
+        let frame = wrap.frame(out);
+        self.held.push(HeldFrame {
+            bytes: frame,
+            output_transcript,
+        });
+        Some(())
+    }
+
+    fn model<'f>(
+        &mut self,
+        node: Node<'f>,
+        arena: &'f Bump,
+        out: &mut Delivery,
+        now: &mut Immediate<'f>,
+    ) -> Option<()> {
         fields(node.value, &["parts", "role"])?;
         if node
             .get("role")
@@ -114,19 +264,15 @@ impl Turn {
             } else {
                 br#"{"serverContent":{"modelTurn":{"parts":["#
             };
-            let frame = envelope(prefix, part.raw, b"]}}}");
+            let wrap = Wrap::Envelope(prefix, part.raw, b"]}}}");
             match fact {
                 Part::Text { text, .. } => {
-                    self.account(frame.len())?;
                     if thought {
                         self.thought.push_str(text);
                     } else {
                         self.text.push_str(text);
                     }
-                    self.held.push(HeldFrame {
-                        bytes: frame,
-                        output_transcript: false,
-                    });
+                    self.hold(wrap, false, out)?;
                 }
                 Part::Audio { chunk, .. } if !thought => {
                     fields(field.value, &["mimeType", "data"])?;
@@ -136,12 +282,12 @@ impl Turn {
                     base64_len(audio)?;
                     self.audio = true;
                     out.unread = true;
-                    out.frames.push(frame);
+                    now.push(wrap, out);
                 }
                 Part::ToolCall(call) if !thought => {
                     call_fields(field)?;
                     out.facts.call(call)?;
-                    out.frames.push(frame);
+                    now.push(wrap, out);
                 }
                 _ => return None,
             }
@@ -149,6 +295,8 @@ impl Turn {
         facts.next().is_none().then_some(())
     }
 
+    /// The turn ended: its facts are stated and its held frames delivered (after the frames
+    /// already delivered); its text is cleared for the next turn, its storage kept.
     fn finish(&mut self, out: &mut Delivery) -> Option<()> {
         if self.audio && self.transcript.trim().is_empty() {
             return None;
@@ -166,32 +314,41 @@ impl Turn {
             out.facts.text("input_transcript", &self.input_transcript)?;
         }
         out.frames.extend(self.held.drain(..).map(|f| f.bytes));
-        *self = Self {
-            requested: self.requested,
-            ..Self::default()
-        };
+        self.audio = false;
+        self.transcript.clear();
+        self.input_transcript.clear();
+        self.text.clear();
+        self.thought.clear();
+        self.bytes = 0;
         Some(())
     }
 
-    pub(crate) fn read(&mut self, bytes: &[u8]) -> Option<Delivery> {
-        let arena = Bump::new();
-        let top = root(bytes, &arena)?;
+    pub(crate) fn read(&mut self, bytes: &[u8], out: &mut Delivery) -> Option<()> {
+        let mut arena = std::mem::take(&mut self.arena);
+        arena.reset();
+        let read = self.read_in(bytes, &arena, out);
+        self.arena = arena;
+        read
+    }
+
+    fn read_in<'f>(&mut self, bytes: &'f [u8], arena: &'f Bump, out: &mut Delivery) -> Option<()> {
+        let top = root(bytes, arena)?;
         if !unique(top.value) || top.children().is_empty() {
             return None;
         }
-        let mut out = Delivery::default();
-        let mut boundaries = Vec::new();
+        let mut now = Immediate { first: None };
+        self.boundaries.clear();
         for (key, node) in top.children() {
             match *key {
                 "serverContent" => {
                     object(*node)?;
                     for (key, field) in node.children() {
                         match *key {
-                            "modelTurn" => self.model(*field, &arena, &mut out)?,
+                            "modelTurn" => self.model(*field, arena, out, &mut now)?,
                             "outputTranscription" => {
                                 fields(field.value, &["text", "finished"])?;
                                 let Down::TranscriptDelta { text, .. } =
-                                    transcription(*field, &arena, false)?
+                                    transcription(*field, arena, false)?
                                 else {
                                     return None;
                                 };
@@ -212,28 +369,26 @@ impl Turn {
                                 self.account(field.raw.len())?;
                                 self.transcript.push_str(text);
                                 if self.requested {
-                                    let frame = envelope(
+                                    let wrap = Wrap::Envelope(
                                         br#"{"serverContent":{"outputTranscription":"#,
                                         field.raw,
                                         b"}}",
                                     );
-                                    self.account(frame.len())?;
-                                    self.held.push(HeldFrame {
-                                        bytes: frame,
-                                        output_transcript: true,
-                                    });
+                                    self.hold(wrap, true, out)?;
                                 }
                             }
                             "turnComplete" | "interrupted"
                                 if matches!(field.value, Lite::Bool(true)) =>
                             {
                                 // A boundary can precede the transcript in the same object.
-                                boundaries.push(member("serverContent", key, field.raw));
+                                let frame =
+                                    Wrap::Member("serverContent", key, field.raw).frame(out);
+                                self.boundaries.push(frame);
                             }
                             "inputTranscription" | "interimInputTranscription" => {
                                 fields(field.value, &["text", "finished"])?;
                                 let Down::TranscriptDelta { text, .. } =
-                                    transcription(*field, &arena, true)?
+                                    transcription(*field, arena, true)?
                                 else {
                                     return None;
                                 };
@@ -251,28 +406,23 @@ impl Turn {
                                 {
                                     return None;
                                 }
-                                let frame = member("serverContent", key, field.raw);
-                                self.account(frame.len())?;
                                 self.input_transcript.push_str(text.unwrap_or_default());
-                                self.held.push(HeldFrame {
-                                    bytes: frame,
-                                    output_transcript: false,
-                                });
+                                self.hold(
+                                    Wrap::Member("serverContent", key, field.raw),
+                                    false,
+                                    out,
+                                )?;
                             }
                             "generationComplete" | "waitingForInput" | "turnComplete"
                             | "interrupted"
                                 if matches!(field.value, Lite::Bool(_)) =>
                             {
                                 out.facts.text("control", key)?;
-                                let frame = member("serverContent", key, field.raw);
+                                let wrap = Wrap::Member("serverContent", key, field.raw);
                                 if self.held.is_empty() {
-                                    out.frames.push(frame);
+                                    now.push(wrap, out);
                                 } else {
-                                    self.account(frame.len())?;
-                                    self.held.push(HeldFrame {
-                                        bytes: frame,
-                                        output_transcript: false,
-                                    });
+                                    self.hold(wrap, false, out)?;
                                 }
                             }
                             _ => return None,
@@ -286,19 +436,19 @@ impl Turn {
                         return None;
                     }
                     for (_, call) in calls.children() {
-                        structured_call(*call, &mut out.facts, &arena)?;
+                        structured_call(*call, &mut out.facts, arena)?;
                     }
-                    out.frames.push(member("", key, node.raw));
+                    now.push(Wrap::Member("", key, node.raw), out);
                 }
                 "setupComplete" if node.children().is_empty() => {
                     object(*node)?;
                     out.facts.text("control", key)?;
-                    out.frames.push(member("", key, node.raw));
+                    now.push(Wrap::Member("", key, node.raw), out);
                 }
                 "goAway" => {
                     fields(node.value, &["timeLeft"])?;
                     out.facts.text("go_away", node.get("timeLeft")?.string()?)?;
-                    out.frames.push(member("", key, node.raw));
+                    now.push(Wrap::Member("", key, node.raw), out);
                 }
                 "usageMetadata"
                 | "voiceActivity"
@@ -327,38 +477,27 @@ impl Turn {
                     fields(node.value, allowed)?;
                     super::output::control_text(node.value, &mut out.facts)?;
                     out.facts.text("control", key)?;
-                    out.frames.push(member("", key, node.raw));
+                    now.push(Wrap::Member("", key, node.raw), out);
                 }
                 _ => return None,
             }
         }
-        if !boundaries.is_empty() {
-            self.finish(&mut out)?;
-            out.frames.append(&mut boundaries);
+        if !self.boundaries.is_empty() {
+            now.flush(out);
+            self.finish(out)?;
+            out.frames.append(&mut self.boundaries);
             out.facts.text("control", "turn_end")?;
             // A media-only caller renders no frame of the boundary: its transcript is screened
             // at a playback checkpoint instead.
             out.checkpoint = true;
+        } else if let Some(first) = now.first.take() {
+            if out.frames.is_empty() && first.is(bytes) {
+                out.current = true;
+            } else {
+                let frame = first.frame(out);
+                out.frames.push(frame);
+            }
         }
-        Some(out)
+        Some(())
     }
-}
-
-// Both keys are selected from the protocol literals above.
-fn member(parent: &str, key: &str, raw: &[u8]) -> Vec<u8> {
-    let mut framed = Vec::with_capacity(parent.len() + key.len() + raw.len() + 12);
-    if !parent.is_empty() {
-        framed.extend_from_slice(b"{\"");
-        framed.extend_from_slice(parent.as_bytes());
-        framed.extend_from_slice(b"\":");
-    }
-    framed.extend_from_slice(b"{\"");
-    framed.extend_from_slice(key.as_bytes());
-    framed.extend_from_slice(b"\":");
-    framed.extend_from_slice(raw);
-    framed.push(b'}');
-    if !parent.is_empty() {
-        framed.push(b'}');
-    }
-    framed
 }

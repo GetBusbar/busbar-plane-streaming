@@ -94,7 +94,7 @@ fn unfinished_data_channels_are_independent_and_released_at_fin() {
         parts.receive(2, complete, b"1").unwrap().as_deref(),
         Some(b"a1".as_slice())
     );
-    assert!(parts.streams.is_empty());
+    assert!(!parts.pending());
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn a_failed_rendezvous_write_releases_the_call_reservation() {
         "rtc_test".into(),
         "alice",
         0,
-        ("realtime".to_owned(), StreamsCfg::default().session, None),
+        ("realtime", StreamsCfg::default().session, None),
         b"",
         &mut out,
     );
@@ -188,7 +188,7 @@ fn the_accept_answer_states_its_walk_member_right_after_the_rendezvous() {
         "rtc_walk".into(),
         "alice",
         0,
-        ("voice-eu".to_owned(), StreamsCfg::default().session, None),
+        ("voice-eu", StreamsCfg::default().session, None),
         b"v=0",
         &mut accepted,
     )
@@ -233,7 +233,7 @@ fn a_rejected_duplicate_keeps_the_existing_call_reservation() {
         "rtc_test".into(),
         "alice",
         0,
-        ("realtime".to_owned(), StreamsCfg::default().session, None),
+        ("realtime", StreamsCfg::default().session, None),
         b"",
         &mut accepted,
     )
@@ -244,7 +244,7 @@ fn a_rejected_duplicate_keeps_the_existing_call_reservation() {
         "rtc_test".into(),
         "alice",
         1,
-        ("realtime".to_owned(), StreamsCfg::default().session, None),
+        ("realtime", StreamsCfg::default().session, None),
         b"",
         &mut duplicate,
     );
@@ -804,6 +804,7 @@ fn accepted_live(door: Door) -> Live {
         configure_at: None,
         ceiling_at: None,
         entry: "realtime".to_owned(),
+        dial: String::new(),
         drops: crate::ir::seam::Drops::default(),
         far: door,
         messages: DuplexMessages::default(),
@@ -1455,4 +1456,24 @@ fn a_bridged_frames_screening_copy_costs_no_allocation() {
     let allocs = get(&RENDER_ALLOCS) - before;
     println!("bridged gated session: 3 far frames, {allocs} screening allocations");
     assert_eq!(allocs, 0, "screening a rendered frame allocates nothing");
+}
+
+/// [`provider_path_into`] into a buffer of the test's own.
+fn provider_path(base: &str, fixed: Option<&str>, default: &str) -> String {
+    let mut path = String::new();
+    provider_path_into(base, fixed, default, &mut path);
+    path
+}
+
+/// [`dial_target_into`] into a buffer of the test's own.
+fn dial_target(
+    base: &str,
+    fixed: Option<&str>,
+    door: Door,
+    model: Option<&str>,
+    attach: Option<&str>,
+) -> String {
+    let mut path = String::new();
+    dial_target_into(base, fixed, door, model, attach, &mut path);
+    path
 }

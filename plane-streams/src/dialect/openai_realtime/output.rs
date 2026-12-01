@@ -7,18 +7,15 @@ use crate::ir::event::{Down, Field, Item, Part, ToolCall, ToolResult};
 use bumpalo::Bump;
 use std::collections::BTreeMap;
 
-/// A frame kept as its own bytes.
-fn copy(bytes: &[u8]) -> Vec<u8> {
-    #[cfg(test)]
-    crate::counts::bump(&crate::counts::GATE_FRAME_COPIES);
-    Vec::from(bytes)
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct Items {
     pending: BTreeMap<String, Held>,
     input: BTreeMap<(String, u64), InputTranscript>,
     bytes: usize,
+    /// Pending items bound to no response yet.
+    unbound: usize,
+    /// Pending items per response they are bound to (no zero entry is kept).
+    responses: BTreeMap<String, usize>,
     /// The arena every frame is read in, reset for each read.
     arena: Bump,
     /// The arena a held frame is read again in.
@@ -46,8 +43,11 @@ struct Held {
 #[derive(Debug, Default)]
 struct Partial {
     delta: String,
-    // added and done events can themselves contain text independently of the deltas.
-    snapshots: Vec<String>,
+    // added and done events can themselves contain text independently of the deltas. Every
+    // snapshot must be a prefix of the final text: they are kept as the longest one seen, and
+    // whether two seen were incompatible (neither a prefix of the other).
+    longest: String,
+    incompatible: bool,
     final_text: Option<String>,
     audio: bool,
 }
@@ -61,10 +61,46 @@ impl Partial {
         Some(())
     }
 
+    /// A snapshot of the text so far.
+    fn snapshot(&mut self, text: &str) {
+        if self.longest.starts_with(text) {
+            return;
+        }
+        if text.starts_with(self.longest.as_str()) {
+            self.longest.clear();
+            self.longest.push_str(text);
+        } else {
+            self.incompatible = true;
+        }
+    }
+
     fn agrees(&self, whole: &str) -> bool {
         whole.starts_with(&self.delta)
-            && self.snapshots.iter().all(|s| whole.starts_with(s))
+            && !self.incompatible
+            && whole.starts_with(self.longest.as_str())
             && self.final_text.as_deref().is_none_or(|s| s == whole)
+    }
+}
+
+/// One pending item fewer bound to `response` (`None`: to no response), in the counts.
+fn count_released(
+    unbound: &mut usize,
+    responses: &mut BTreeMap<String, usize>,
+    response: Option<&str>,
+) {
+    let Some(response) = response else {
+        *unbound = unbound.saturating_sub(1);
+        return;
+    };
+    let last = match responses.get_mut(response) {
+        Some(count) => {
+            *count = count.saturating_sub(1);
+            *count == 0
+        }
+        None => false,
+    };
+    if last {
+        responses.remove(response);
     }
 }
 
@@ -187,27 +223,37 @@ fn history_item<'f>(node: &'f Lite<'f>, arena: &'f Bump) -> Option<(Item<'f>, bo
 }
 
 impl Held {
-    fn bind_response(&mut self, response: Option<&str>) -> Option<()> {
-        if let Some(id) = response {
-            if self.response.as_deref().is_some_and(|old| old != id) {
-                return None;
-            }
-            if self.response.is_none() {
+    /// Bind the item to `response`. `Some(true)` when this binds it first; `None` when it is
+    /// bound to another.
+    fn bind_response(&mut self, response: Option<&str>) -> Option<bool> {
+        let Some(id) = response else {
+            return Some(false);
+        };
+        match self.response.as_deref() {
+            Some(old) if old != id => None,
+            Some(_) => Some(false),
+            None => {
                 self.response = Some(String::from(id));
+                Some(true)
             }
         }
-        Some(())
     }
 
     fn function(&mut self, name: Option<&str>, id: Option<&str>) -> Option<()> {
-        for (slot, value) in [(&mut self.function, name), (&mut self.call_id, id)] {
-            if let Some(value) = value {
-                if slot.as_deref().is_some_and(|old| old != value) {
-                    return None;
-                }
-                if slot.is_none() {
-                    *slot = Some(String::from(value));
-                }
+        if let Some(name) = name {
+            if self.function.as_deref().is_some_and(|old| old != name) {
+                return None;
+            }
+            if self.function.is_none() {
+                self.function = Some(String::from(name));
+            }
+        }
+        if let Some(id) = id {
+            if self.call_id.as_deref().is_some_and(|old| old != id) {
+                return None;
+            }
+            if self.call_id.is_none() {
+                self.call_id = Some(String::from(id));
             }
         }
         Some(())
@@ -225,7 +271,7 @@ impl Held {
                         return None;
                     }
                 } else if let Some(args) = call.arguments {
-                    self.arguments.snapshots.push(String::from(args));
+                    self.arguments.snapshot(args);
                 }
             }
             parts => {
@@ -249,10 +295,16 @@ impl Held {
                             return None;
                         }
                     } else {
-                        state.snapshots.push(String::from(*text));
+                        state.snapshot(text);
                     }
                 }
-                if done && self.parts.keys().any(|i| *i >= parts.len() as u64) {
+                // The parts are keyed in order: past the end exactly when the greatest key is.
+                if done
+                    && self
+                        .parts
+                        .last_key_value()
+                        .is_some_and(|(index, _)| *index >= parts.len() as u64)
+                {
                     return None;
                 }
             }
@@ -266,41 +318,75 @@ impl Items {
         !self.pending.is_empty() || !self.input.is_empty()
     }
 
-    fn hold(&mut self, id: &str, response: Option<&str>, bytes: &[u8]) -> Option<&mut Held> {
-        self.hold_frame(id, response, bytes, true)
+    fn hold(
+        &mut self,
+        id: &str,
+        response: Option<&str>,
+        bytes: &[u8],
+        out: &mut Delivery,
+    ) -> Option<&mut Held> {
+        self.hold_frame(id, response, bytes, Some(out))
     }
 
-    /// Hold the item `id` for the frame `bytes`; the frame is kept with it only when `keep`.
+    /// Hold the item `id` for the frame `bytes`; the frame is kept with it (in a buffer of `out`'s)
+    /// only when `keep` is given.
     fn hold_frame(
         &mut self,
         id: &str,
         response: Option<&str>,
         bytes: &[u8],
-        keep: bool,
+        keep: Option<&mut Delivery>,
     ) -> Option<&mut Held> {
         self.bytes = self.bytes.checked_add(bytes.len())?;
         if self.bytes > LIMIT || id.is_empty() {
             return None;
         }
+        if !self.pending.contains_key(id) {
+            self.unbound += 1;
+        }
         let held = self.pending.entry(String::from(id)).or_default();
-        held.bind_response(response)?;
+        if held.bind_response(response)? {
+            self.unbound = self.unbound.saturating_sub(1);
+            let response = response.unwrap_or_default();
+            match self.responses.get_mut(response) {
+                Some(count) => *count += 1,
+                None => {
+                    self.responses.insert(String::from(response), 1);
+                }
+            }
+        }
         held.bytes += bytes.len();
-        if keep {
-            held.frames.push(copy(bytes));
+        if let Some(out) = keep {
+            let mut frame = out.buffer();
+            frame.extend_from_slice(bytes);
+            #[cfg(test)]
+            crate::counts::bump(&crate::counts::GATE_FRAME_COPIES);
+            held.frames.push(frame);
         }
         Some(held)
     }
 
-    pub(crate) fn read(&mut self, bytes: &[u8]) -> Option<Delivery> {
+    /// Take the pending item `id` out, released from the response counts.
+    fn release(&mut self, id: &str) -> Option<Held> {
+        let held = self.pending.remove(id)?;
+        count_released(
+            &mut self.unbound,
+            &mut self.responses,
+            held.response.as_deref(),
+        );
+        Some(held)
+    }
+
+    pub(crate) fn read(&mut self, bytes: &[u8], out: &mut Delivery) -> Option<()> {
         let mut arena = std::mem::take(&mut self.arena);
         arena.reset();
-        let delivery = self.read_in(bytes, &arena);
+        let read = self.read_in(bytes, &arena, out);
         self.arena = arena;
-        delivery
+        read
     }
 
     /// Read the frame `bytes` in `arena`, the gate's own.
-    fn read_in(&mut self, bytes: &[u8], arena: &Bump) -> Option<Delivery> {
+    fn read_in(&mut self, bytes: &[u8], arena: &Bump, out: &mut Delivery) -> Option<()> {
         let top = Lite::read_in(bytes, arena)?;
         if !unique(&top) {
             return None;
@@ -322,7 +408,6 @@ impl Items {
             return None;
         }
         let kind = string(&top, "type")?;
-        let mut out = Delivery::default();
         let item_id = || string(&top, "item_id");
         let response_id = string(&top, "response_id");
         let index = || match top.get("content_index") {
@@ -330,7 +415,7 @@ impl Items {
             None => Some(0),
         };
         match kind {
-            "rate_limits.updated" => return Some(out),
+            "rate_limits.updated" => return Some(()),
             "conversation.item.input_audio_transcription.delta"
             | "conversation.item.input_audio_transcription.completed" => {
                 let delta = kind.ends_with(".delta");
@@ -371,16 +456,20 @@ impl Items {
                     }
                     let held = self.input.entry(key).or_default();
                     held.text.push_str(text);
-                    held.frames.push(copy(bytes));
+                    let mut frame = out.buffer();
+                    frame.extend_from_slice(bytes);
+                    #[cfg(test)]
+                    crate::counts::bump(&crate::counts::GATE_FRAME_COPIES);
+                    held.frames.push(frame);
                     held.bytes += bytes.len();
-                    return Some(out);
+                    return Some(());
                 }
-                if let Some(held) = self.input.remove(&key) {
+                if let Some(mut held) = self.input.remove(&key) {
                     if !text.starts_with(&held.text) {
                         return None;
                     }
                     self.bytes -= held.bytes;
-                    out.frames = held.frames;
+                    out.frames.append(&mut held.frames);
                     for frame in &out.frames {
                         self.scratch.reset();
                         let old = Lite::read_in(frame, &self.scratch)?;
@@ -426,22 +515,22 @@ impl Items {
                     out.facts.item(&item)?;
                     out.unread = unread;
                     out.current = true;
-                    return Some(out);
+                    return Some(());
                 }
                 let done = kind.ends_with(".done") || kind.ends_with(".retrieved");
                 let item = known_item(node, arena, done)?;
                 // The frame that completes its item is delivered as it arrived, not held.
-                let held = self.hold_frame(id, response_id, bytes, !done)?;
+                let held = self.hold_frame(id, response_id, bytes, (!done).then_some(&mut *out))?;
                 held.snapshot(&item, done)?;
                 if done {
                     out.facts.item(&item)?;
                     out.checkpoint = true;
-                    let held = self.pending.remove(id)?;
+                    let mut held = self.release(id)?;
                     self.bytes -= held.bytes;
-                    out.frames = held.frames;
+                    out.frames.append(&mut held.frames);
                     out.current = true;
                 }
-                return Some(out);
+                return Some(());
             }
             "response.audio.delta" | "response.output_audio.delta" => {
                 fields(
@@ -466,6 +555,7 @@ impl Items {
                         return None;
                     }
                     self.pending.entry(String::from(id)).or_default().bytes = id.len() + 1;
+                    self.unbound += 1;
                 }
                 let held = self.pending.get_mut(id)?;
                 if held.response.is_none() {
@@ -476,7 +566,16 @@ impl Items {
                         return None;
                     }
                 }
-                held.bind_response(response_id)?;
+                if held.bind_response(response_id)? {
+                    self.unbound = self.unbound.saturating_sub(1);
+                    let response = response_id.unwrap_or_default();
+                    match self.responses.get_mut(response) {
+                        Some(count) => *count += 1,
+                        None => {
+                            self.responses.insert(String::from(response), 1);
+                        }
+                    }
+                }
                 let index = index()?;
                 if !held.parts.contains_key(&index) {
                     self.bytes += std::mem::size_of::<Partial>();
@@ -503,16 +602,16 @@ impl Items {
                 )?;
                 let part = part_text(top.get("part")?)?;
                 let state = self
-                    .hold(item_id()?, response_id, bytes)?
+                    .hold(item_id()?, response_id, bytes, out)?
                     .parts
                     .entry(index()?)
                     .or_default();
                 if kind.ends_with(".done") {
                     state.complete(part)?;
                 } else {
-                    state.snapshots.push(String::from(part));
+                    state.snapshot(part);
                 }
-                return Some(out);
+                return Some(());
             }
             "response.output_text.delta"
             | "response.output_text.done"
@@ -556,7 +655,7 @@ impl Items {
                     _ => return None,
                 };
                 let part = self
-                    .hold(item_id()?, response_id, bytes)?
+                    .hold(item_id()?, response_id, bytes, out)?
                     .parts
                     .entry(index()?)
                     .or_default();
@@ -565,7 +664,7 @@ impl Items {
                 } else {
                     part.complete(text)?;
                 }
-                return Some(out);
+                return Some(());
             }
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
                 let delta = kind.ends_with(".delta");
@@ -584,7 +683,7 @@ impl Items {
                     ],
                 )?;
                 let id = item_id()?;
-                let held = self.hold(id, response_id, bytes)?;
+                let held = self.hold(id, response_id, bytes, out)?;
                 let Down::ToolCall { call, .. } = text_or_call(&top, kind)?.0 else {
                     return None;
                 };
@@ -607,12 +706,12 @@ impl Items {
                         };
                         out.facts.call(&call)?;
                         out.checkpoint = true;
-                        let held = self.pending.remove(id)?;
+                        let mut held = self.release(id)?;
                         self.bytes -= held.bytes;
-                        out.frames = held.frames;
+                        out.frames.append(&mut held.frames);
                     }
                 }
-                return Some(out);
+                return Some(());
             }
             "response.created" | "response.done" => {
                 fields(&top, &["type", "event_id", "response"])?;
@@ -651,7 +750,7 @@ impl Items {
                     for node in *items {
                         let item = known_item(node, arena, true)?;
                         out.facts.item(&item)?;
-                        if let Some(mut held) = item.id.and_then(|id| self.pending.remove(id)) {
+                        if let Some(mut held) = item.id.and_then(|id| self.release(id)) {
                             held.bind_response(closing)?;
                             held.snapshot(&item, true)?;
                             self.bytes -= held.bytes;
@@ -660,13 +759,13 @@ impl Items {
                         out.checkpoint = true;
                     }
                 }
-                if kind == "response.done"
-                    && self.pending.values().any(|held| {
-                        closing
-                            .zip(held.response.as_deref())
-                            .is_none_or(|(id, pending)| id == pending)
-                    })
-                {
+                // A response closes only with none of its items pending: none bound to it, and none
+                // bound to no response yet (with no id, none at all).
+                let open = match closing {
+                    Some(id) => self.unbound > 0 || self.responses.contains_key(id),
+                    None => !self.pending.is_empty(),
+                };
+                if kind == "response.done" && open {
                     return None;
                 }
                 out.facts.text("control", kind)?;
@@ -724,6 +823,6 @@ impl Items {
             _ => return None,
         }
         out.current = true;
-        Some(out)
+        Some(())
     }
 }

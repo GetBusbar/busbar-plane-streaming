@@ -704,6 +704,13 @@ fn nested_envelope<'f, T>(
     )
 }
 
+/// Where the next name or value of `rest` (the frame not yet walked) starts: past the whitespace
+/// and the separators before it. A scan of the current input, never of held state.
+fn next_member(rest: &[u8]) -> Option<usize> {
+    rest.iter()
+        .position(|b| !b.is_ascii_whitespace() && !matches!(b, b',' | b':'))
+}
+
 // Lite has already validated the JSON. Walk its members in source order,
 // locating each value without allocating another tree or reserializing it.
 struct Spans<'f>(&'f [u8]);
@@ -715,10 +722,7 @@ impl<'f> Spans<'f> {
     }
 
     fn next(&mut self) -> Option<&'f [u8]> {
-        let start = self
-            .0
-            .iter()
-            .position(|b| !b.is_ascii_whitespace() && !matches!(b, b',' | b':'))?;
+        let start = next_member(self.0)?;
         let end = span_end(self.0, start)?;
         let span = &self.0[start..end];
         self.0 = &self.0[end..];

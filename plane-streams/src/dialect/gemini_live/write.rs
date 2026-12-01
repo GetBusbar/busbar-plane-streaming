@@ -431,26 +431,19 @@ fn render<'f>(
                     .map_err(|_| Unrepresentable)?,
                 Value::Raw(raw) => output.extend_from_slice(raw),
                 Value::PcmRate { original, rate } => {
-                    // Keep unrelated MIME parameters when the session changes the rate.
+                    // Keep unrelated MIME parameters when the session changes the rate. Checked
+                    // whole first, then written once as one JSON string straight into the output.
                     let mut parts = crate::codec::ir::media::mime_parts(original);
-                    let mut mime =
-                        String::from(parts.next().and_then(Result::ok).ok_or(Unrepresentable)?);
+                    let base = parts.next().and_then(Result::ok).ok_or(Unrepresentable)?;
                     for parameter in parts {
-                        let parameter = parameter.map_err(|()| Unrepresentable)?;
-                        if !parameter
-                            .split_once('=')
-                            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("rate"))
-                        {
-                            mime.push(';');
-                            mime.push_str(parameter);
-                        }
+                        parameter.map_err(|()| Unrepresentable)?;
                     }
-                    mime.push_str(if rate == 16000 {
-                        ";rate=16000"
-                    } else {
-                        ";rate=24000"
-                    });
-                    serde_json::to_writer((&mut *output).writer(), &mime)
+                    let mime = RatedMime {
+                        original,
+                        base,
+                        rate,
+                    };
+                    serde_json::to_writer((&mut *output).writer(), &format_args!("{mime}"))
                         .map_err(|_| Unrepresentable)?;
                 }
             },
@@ -512,4 +505,35 @@ pub fn down(frame: &Frame<'_, Down<'_>>, output: &mut BytesMut) -> Result<(), Un
         return Err(Unrepresentable);
     }
     Ok(())
+}
+
+/// A MIME type at a session rate: `base`, each parameter of `original` but its rate, then the rate.
+/// Displayed straight into the writer that escapes it (no owned copy of the type).
+struct RatedMime<'a> {
+    original: &'a str,
+    base: &'a str,
+    rate: u32,
+}
+
+impl std::fmt::Display for RatedMime<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.base)?;
+        for parameter in crate::codec::ir::media::mime_parts(self.original)
+            .skip(1)
+            .flatten()
+        {
+            if !parameter
+                .split_once('=')
+                .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("rate"))
+            {
+                f.write_str(";")?;
+                f.write_str(parameter)?;
+            }
+        }
+        f.write_str(if self.rate == 16000 {
+            ";rate=16000"
+        } else {
+            ";rate=24000"
+        })
+    }
 }

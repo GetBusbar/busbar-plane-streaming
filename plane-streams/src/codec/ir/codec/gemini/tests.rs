@@ -309,7 +309,7 @@ fn partial_reports_ledger_the_stated_counts_and_attribute_no_remainder() {
             "{frame}"
         );
         assert_eq!(apart(u), extra, "{frame}");
-        let mut projected = Vec::new();
+        let mut projected = Vec::<Metered>::new();
         projection::meter(frame.as_bytes(), &mut projected);
         assert_eq!(projected, metered);
     }
@@ -404,7 +404,7 @@ fn reports_that_cannot_stand_as_stated_are_unread_never_zeroed() {
             matches!(metered.as_slice(), [Metered::Unread(UNREAD_DECODE)]),
             "{frame}: {metered:?}"
         );
-        let mut projected = Vec::new();
+        let mut projected = Vec::<Metered>::new();
         projection::meter(frame.as_bytes(), &mut projected);
         assert_eq!(projected, metered, "{frame}");
     }
@@ -1117,7 +1117,7 @@ fn gemini_requires_each_wire_count_to_fit_signed_int32_before_summing() {
     ] {
         let frame = json!({"usageMetadata":metadata}).to_string();
         let full = GeminiLiveCodec.meter_down(frame.as_bytes());
-        let mut projected = Vec::new();
+        let mut projected = Vec::<Metered>::new();
         projection::meter(frame.as_bytes(), &mut projected);
         assert!(
             matches!(full.as_slice(), [Metered::Unread(UNREAD_DECODE)]),
@@ -1148,7 +1148,7 @@ fn quoted_gemini_counts_state_nothing_and_mark_the_report_unread() {
     for text in ["12", "1.2e1", "2147483648", "-2", "1.1", "twelve"] {
         let frame = json!({"usageMetadata":{"responseTokensDetails":[{"modality":"AUDIO","tokenCount":text}]}}).to_string();
         let facts = GeminiLiveCodec.meter_down(frame.as_bytes());
-        let mut projected = Vec::new();
+        let mut projected = Vec::<Metered>::new();
         projection::meter(frame.as_bytes(), &mut projected);
         assert!(
             matches!(facts.as_slice(), [Metered::Unread(_)]),
