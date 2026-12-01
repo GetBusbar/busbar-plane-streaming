@@ -22,12 +22,13 @@ Cross-references: [Circuit breaker](https://github.com/GetBusbar/busbar/blob/mai
 
 | Connection | Media or control path |
 | --- | --- |
-| Browser WebRTC media | On a host with a media carrier, the browser connects to Busbar. Busbar places a separate call to the provider and bridges media between the two calls. |
+| Browser WebRTC media | On a route with a media listener, the browser connects to Busbar. Busbar places a separate call to the provider and bridges media between the two calls. |
 | Browser call sideband | The application connects to Busbar’s sideband socket to exchange control messages for an existing brokered call. |
 | Native WebSocket session | The caller connects to Busbar. Busbar opens a WebSocket to the provider and relays messages, including audio, in both directions. |
 
-The core revision in `.busbar-ref` starts without a browser media carrier. See
-[SDP media and host support](#sdp-media-and-host-support) for the requirements for browser calls.
+Core carries browser WebRTC media itself. See
+[SDP media and host support](#sdp-media-and-host-support) for the requirements for browser calls and
+their qualification in this release.
 
 ### Output gates and media
 
@@ -289,13 +290,29 @@ counts, so a marked session points to a malformed report worth raising with Open
 
 ### SDP media and host support
 
-The SDP route needs a host media carrier to accept the browser's offer and bridge the call. The
-production bootstrap in the core revision pinned by `.busbar-ref` starts without that carrier, so
-the HTTP route can be present while SDP offers fail at media setup. The pinned route grammar
-rejects `streams.routes.<id>.media`.
+**Qualification (1.6.0):** browser WebRTC calls are not qualified in 1.6.0 (the `webrtc-browser` interop suite, headless Chromium and Firefox, has not yet passed against this release).
+OpenAI Realtime over a WebSocket, the client-secret mint, Gemini Live and Twilio are supported.
+
+Core carries the media: it accepts the browser's offer, binds a UDP port per call, judges every
+address the call names with the destination policy, runs DTLS with its own certificate and checks the
+far certificate against the digest in the description. The linked webrtc transport runs ICE, SRTP
+and data channels. Core then places the separate provider call and bridges the two. The SDP route
+serves calls once it has a media listener, written as core configuration under the plane's section:
+
+```yaml
+streams:
+  routes:
+    "2": { media: { listen: "203.0.113.5" } }   # POST /v1/realtime/calls
+```
+
+`listen` is an IP address with no port: each call binds its own UDP port on it. Without a listener,
+or without the build's webrtc transport or a crypto provider with datagram TLS, the HTTP route is
+present but every offer is refused as unavailable before any provider call. Core refuses a media
+route that hooks reach (BUSBAR-3174), and the SDP route refuses output-gated calls (see
+[Output gates and media](#output-gates-and-media)).
 
 The plane converts no older shape: a section `media` key (the former `streams.media.listen`) is
-refused at load. Browser SDP and its sideband require a host that supplies the media carrier.
+refused at load.
 
 ### Session deadlines
 
@@ -304,9 +321,8 @@ from the upgrade request, including the dial and handshake. A configured `sessio
 requests a timer after provider acceptance. Pending socket I/O can delay delivery of that timer.
 
 The plane includes the same timer request (`WAKE_AT`) in the HTTP response it generates after
-placing an SDP call. The pinned core drops that request on the HTTP response path. A host with
-the same response handling and a media carrier can therefore keep a live call beyond the configured
-duration. Its held-carrier loop has a separate 3600-second limit from the start of that loop.
+placing an SDP call, and core keeps it for the held call, so `session_max_secs` applies to browser
+calls too. The held call is also bounded by the plane's 3600-second ceiling.
 
 ---
 
@@ -392,7 +408,7 @@ Five doors accept credential holders. The SDP door also accepts the single-use b
 | Route | Method | What it does |
 |---|---|---|
 | `/v1/realtime/client_secrets` | POST | Checks the caller's grant of the session's model, mints the provider's own client secret over core's walk (a unit: the key's limits run, and a gate hook refuses before any provider is dialled), and asks core to seal it in the browser's short-lived, single-use ticket (at most 600 seconds), so neither the long-lived provider key nor the provider's secret reaches a browser. The requested lifetime defaults to 600 seconds, is capped at 600 seconds, and can be shortened by either issuer. |
-| `/v1/realtime/calls` | POST | With a host media carrier, accepts the browser's SDP offer under a key or a ticket issued by core, terminates the media and places a separate provider call. Calls are tracked per caller. A full table refuses new calls (`429`) and keeps live calls. |
+| `/v1/realtime/calls` | POST | On a route with a media listener, accepts the browser's SDP offer under a key or a ticket issued by core, terminates the media and places a separate provider call. Calls are tracked per caller. A full table refuses new calls (`429`) and keeps live calls. |
 | `/v1/realtime/sideband/{call_id}` | GET (upgrade) | The browser session's control socket. It attaches only to a call the same caller's offer placed (otherwise `404`), inherits that call's lock and does not bill mirrored provider usage again. |
 | `/v1/realtime` | GET (upgrade) | Plain server-to-server OpenAI Realtime over a socket. |
 | `/v1/realtime/gemini/{call_id}` | GET (upgrade) | Gemini Live: a native full-duplex proxy, client socket on one side, the provider's on the other, Busbar metering and governing in the middle. Gemini has no mint or SDP concept, so it gains one route. |
@@ -449,8 +465,9 @@ separate registry. In those cases a sideband routed to the new registry cannot f
 
 ### Admission and route hooks
 
-Core applies access checks to mounted routes. The pinned core leaves WebSocket routes unmounted
-when a route hook is bound through `streams.hooks`. It logs the reason at boot and on apply.
+Core applies access checks to mounted routes. In 1.6.0, core does not mount a WebSocket route that
+gate, rewrite or routing hooks reach (a global hook, the section's `hooks`, or a member set it walks).
+It logs the reason at boot and on apply.
 Live sessions that are admitted open a metered unit and retain their admission configuration across
 refreshes. The client-secret mint checks the caller's member grant before dialing the provider
 and asking core for a ticket. The mint opens no metered unit.

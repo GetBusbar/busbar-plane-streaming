@@ -16,17 +16,19 @@ each turn governed and metered as busbar meters a request. It speaks three calle
 
 - `openai-realtime`: OpenAI Realtime over a WebSocket (`GET /v1/realtime`), the browser's ephemeral
   ticket (`POST /v1/realtime/client_secrets`, issued by Busbar after the provider mints a credential),
-  and, on a host with browser WebRTC media support, SDP call placement (`POST /v1/realtime/calls`)
+  and browser WebRTC SDP call placement (`POST /v1/realtime/calls`)
   and its sideband socket (`/v1/realtime/sideband/{call_id}`).
 - `gemini-live`: Gemini Live over a WebSocket (`/v1/realtime/gemini/{call_id}`).
-- `twilio-media-streams`: Twilio Media Streams telephony (`/twilio/{call_id}`), bridged to OpenAI
-  Realtime.
+- `twilio-media-streams`: Twilio Media Streams telephony (`/twilio/{call_id}`), carrying phone audio (µ-law 8 kHz) to
+  either an OpenAI Realtime or a Gemini Live backend.
 
 The plugin loads under `streams` and retains the compatibility alias `streaming`.
 
-It dials the catalog model the session names. OpenAI Realtime and Twilio doors require an
-OpenAI Realtime provider; the Gemini door requires Gemini Live. When the model's provider protocol
-is present in the handed settings, an incompatible door is refused before dialing.
+It dials the catalog model the session names, and bridges all three directions: an OpenAI Realtime
+client can use a Gemini Live backend, a Gemini Live client can use an OpenAI Realtime backend, and
+Twilio phone audio can reach a Gemini Live backend (as well as OpenAI Realtime). The router pairs
+by the member's `protocol`; no flag is needed. A pairing that cannot be carried is refused before
+dialing.
 
 ## Config
 
@@ -47,19 +49,22 @@ model's provider and wire model.
   policy is refused instead of being silently ignored; OpenAI Realtime supports this setting.
 - `session_max_secs` accepts 1–3600 seconds. The listener enforces the plane's 3600-second
   WebSocket limit from the upgrade request. A configured value requests a timer after provider
-  acceptance, and pending socket writes can delay delivery. The pinned core drops the equivalent
-  timer request from the HTTP reply that places an SDP call.
+  acceptance, and pending socket writes can delay delivery. Core keeps the same timer request on
+  the HTTP reply that places an SDP call, so the configured duration applies to browser calls too.
 - `context_window_tokens`: the basis for the provider's history management threshold after
   reserving output tokens. Default 32768. See [provider-specific limits](docs/voice.md#the-streams-section).
 - `max_output_tokens`: the output ceiling per response. Default 4096. Must be below
   `context_window_tokens`.
 
-The core revision in `.busbar-ref` starts without a WebRTC media carrier, so it cannot place
-browser SDP calls. Its route grammar rejects `streams.routes.<id>.media`. A section `media` key (the former `streams.media.listen`) is refused at
-load: the plane converts no older shape.
-See [SDP media and host support](docs/voice.md#sdp-media-and-host-support).
+Core carries browser WebRTC media itself (ICE, DTLS-SRTP and data channels through the linked webrtc
+transport). An SDP route serves calls once core has a media listener for it:
+`streams.routes."2".media.listen: <IP address>` (no port: each call binds its own UDP port). A section
+`media` key (the former `streams.media.listen`) is refused at load: the plane converts no older shape.
+Core refuses a media route that hooks reach (BUSBAR-3174), and the SDP route refuses output-gated calls.
+Browser WebRTC qualification for this release is stated once, in
+[SDP media and host support](docs/voice.md#sdp-media-and-host-support).
 
-The pinned core leaves WebSocket routes with bound hooks unmounted. Twilio also needs a signature
+In 1.6.0, core does not mount WebSocket routes that gate, rewrite or routing hooks reach. Twilio also needs a signature
 verifier bound to `streams.routes.5.auth_instances`. Each bound verifier must have a role with a
 `group` in `auth.role_bindings` for the route to mount. See
 [Twilio request signatures and replay](docs/voice.md#twilio-request-signatures-and-replay).
