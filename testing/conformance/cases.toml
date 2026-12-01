@@ -77,3 +77,73 @@ expect = { settled = {} }
 name = "a canonical bag converts nothing"
 bag = { public_url = "https://gw.example", models = { realtime = { provider = "rt" }, live = { provider = "g", upstream_model = "gemini-live" } }, doors = { realtime = "realtime", twilio = "realtime", sdp = "realtime", gemini = "live" } }
 expect = { settled = {} }
+
+# The mint door's request-side exchanges (route 1, POST /v1/realtime/client_secrets), run through the real plane image.
+# Request bodies follow OpenAI's "Create client secret" reference (expires_after.anchor = "created_at", seconds 10..7200,
+# an optional session object): https://platform.openai.com/docs/api-reference/realtime-sessions/create-realtime-client-secret
+# Every case ends before the provider is dialled. The runner's plane driver cannot yet play a provider exchange of
+# the live doors (no 101 upgrade head, no WebSocket message pieces, no Target member/protocol, no issue intent); that
+# is the SDKCRATE runner extension the recorded OpenAI/Gemini/Twilio replay leg waits for.
+# CALLER_HOLDER = 1; the grant the mint door checks is `streams:<entry>` (ROOT_TERM:entry), here the default entry "voice".
+[[plane]]
+name = "the mint door judges the caller's grant and the request body before any provider is dialled"
+settings = '{"doors":{"sdp":"voice"},"models":{"voice":{"provider":"rt"}}}'
+needs.grants = [{ subject = "alice", grant = "streams:voice" }]
+
+[[plane.cases]]
+# the documented body, a granted caller whose request names a session setting the locked session does not say
+route = 1
+auth = 1
+method = "POST"
+path = "/v1/realtime/client_secrets"
+headers = [["content-type", "application/json"]]
+body = '{"expires_after":{"anchor":"created_at","seconds":600},"session":{"type":"realtime","instructions":"not the locked session"}}'
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 400
+
+[[plane.cases]]
+# the documented anchor is created_at alone
+route = 1
+auth = 1
+method = "POST"
+path = "/v1/realtime/client_secrets"
+headers = [["content-type", "application/json"]]
+body = '{"expires_after":{"anchor":"last_active","seconds":600}}'
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 400
+
+[[plane.cases]]
+# the documented lifetime floor is 10 seconds
+route = 1
+auth = 1
+method = "POST"
+path = "/v1/realtime/client_secrets"
+headers = [["content-type", "application/json"]]
+body = '{"expires_after":{"anchor":"created_at","seconds":5}}'
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 400
+
+[[plane.cases]]
+# a body that is not a JSON object
+route = 1
+auth = 1
+method = "POST"
+path = "/v1/realtime/client_secrets"
+headers = [["content-type", "application/json"]]
+body = "not json"
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 400
+
+[[plane]]
+name = "a caller without the session model's grant is refused 403 and nothing is minted"
+settings = '{"doors":{"sdp":"voice"},"models":{"voice":{"provider":"rt"}}}'
+
+[[plane.cases]]
+route = 1
+auth = 1
+method = "POST"
+path = "/v1/realtime/client_secrets"
+headers = [["content-type", "application/json"]]
+body = '{"expires_after":{"anchor":"created_at","seconds":600}}'
+identity = { hex = "50 00 00 00 05 00 00 00 61 6c 69 63 65 00 00 00" }
+status = 403
