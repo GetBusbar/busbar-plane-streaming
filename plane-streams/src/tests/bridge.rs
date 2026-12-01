@@ -81,7 +81,7 @@ fn errors_correlate_each_request_but_only_audit_each_loss_once() {
             assert_eq!(out[0]["error"]["event_id"], id);
             assert_eq!(out[0]["error"]["type"], "invalid_request_error");
             assert_eq!(
-                busbar_plugin_abi::records::Records::new(&p.audit).count(),
+                busbar_plugin_sdk::records::Records::new(&p.audit).count(),
                 usize::from(i == 0)
             );
         }
@@ -152,7 +152,7 @@ fn setup_refusal_limit_and_overflow_end_in_caller_dialect_once() {
 }
 
 fn rows(p: &Plan) -> usize {
-    busbar_plugin_abi::records::Records::new(&p.audit).count()
+    busbar_plugin_sdk::records::Records::new(&p.audit).count()
 }
 fn kinds(p: &Plan) -> Vec<String> {
     frames(p, true)
@@ -583,7 +583,7 @@ fn a_later_lower_member_report_never_lowers_the_stated_units() {
     assert_eq!(u.units().totals[3], 7, "nor does a lower closing report");
 }
 
-/// CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED), the bridge door (designer ruling 1A, 24 Nov 21:52,
+/// CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED), the bridge door (designer ruling 1A, 24 Nov 21:52,
 /// s6): a session that ends with a turn open whose report never came (the turn counted a tool call
 /// or caller audio and has no report, or a completed turn's report is still owed) is marked once,
 /// truncated; the rows it did read stand. A session whose open turn has its report, or that has no

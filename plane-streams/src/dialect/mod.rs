@@ -3,7 +3,8 @@
 use crate::codec::ir::config::{gemini_dropped_vad, SessionConfig};
 use crate::door::Door;
 use crate::ir::seam::{Direction, Drops, Seam};
-use busbar_plugin_abi::records::{Full, Writer};
+use busbar_plugin_sdk::typed::plane::Sink;
+use busbar_plugin_sdk::typed::Full;
 
 pub(crate) fn note_locked(
     door: Door,
@@ -11,7 +12,7 @@ pub(crate) fn note_locked(
     configured: &SessionConfig,
     locked: &SessionConfig,
     drops: &mut Drops,
-    out: &mut impl Writer,
+    out: &mut impl Sink,
 ) -> Result<(), Full> {
     let ingress = match door {
         Door::Gemini => crate::reply::GEMINI_EGRESS,
@@ -234,10 +235,10 @@ pub(crate) fn far_door(door: Door, dialect: &str) -> Door {
 
 /// Additive engine facts assigned in STREAMS-P3-ENGINE-PROBE-S1, plane ABI: the caller's
 /// dialect and the member's, once per bridged session.
-pub(crate) fn translation(door: Door, far: Door, out: &mut impl Writer) -> Result<(), Full> {
+pub(crate) fn translation(door: Door, far: Door, out: &mut impl Sink) -> Result<(), Full> {
     if let (Some(from), Some(to)) = (door.provider(), far.provider()) {
-        out.put_fact_text(0x20c, from)?;
-        out.put_fact_text(0x20d, to)?;
+        out.fact_text(0x20c, from)?;
+        out.fact_text(0x20d, to)?;
     }
     Ok(())
 }
@@ -251,7 +252,7 @@ pub(crate) fn project_lock(
     lock: &mut SessionConfig,
     door: Door,
     far: Door,
-) -> Result<(), busbar_plugin_abi::fail::Fail> {
+) -> Result<(), busbar_plugin_sdk::fail::Fail> {
     if far == Door::Gemini {
         let carrier = is_carrier(door).then(|| {
             (
@@ -265,8 +266,8 @@ pub(crate) fn project_lock(
             lock.output_audio_format = output;
         }
         checked.map_err(|why| {
-            busbar_plugin_abi::fail::Fail::refused_because(
-                busbar_plugin_abi::fail::refused::R_CONFIG,
+            busbar_plugin_sdk::fail::Fail::refused_because(
+                busbar_plugin_sdk::fail::refused::R_CONFIG,
                 why,
             )
         })?;
@@ -359,9 +360,9 @@ pub(crate) fn check_selection(
     bytes: &[u8],
     entry: &str,
     wire: &str,
-) -> Result<(), busbar_plugin_abi::fail::Fail> {
+) -> Result<(), busbar_plugin_sdk::fail::Fail> {
     use crate::codec::ir::codec::gemini::{check_setup_model, SetupRefusal};
-    use busbar_plugin_abi::fail::{refused, Fail};
+    use busbar_plugin_sdk::fail::{refused, Fail};
     if !selects_in_setup(door) {
         return Ok(());
     }

@@ -23,15 +23,7 @@ pub fn string_end(b: &[u8], open_quote: usize) -> Option<usize> {
     if b.get(open_quote) != Some(&b'"') {
         return None;
     }
-    let mut i = open_quote + 1;
-    while let Some(c) = b.get(i) {
-        match c {
-            b'\\' => i += 2,
-            b'"' => return Some(i + 1),
-            _ => i += 1,
-        }
-    }
-    None
+    busbar_plugin_sdk::json::past_string_body(b, open_quote + 1)
 }
 
 /// One past the JSON value that starts at `start` (whitespace before it allowed), respecting nested
@@ -223,13 +215,14 @@ fn valid_strings(frame: &[u8]) -> bool {
 
 /// Validate a skipped-value projection, including UTF-8, escaped scalars and nesting.
 pub(crate) fn valid_document(frame: &[u8]) -> bool {
-    busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(frame).is_ok()
+    busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(frame).is_ok()
         && valid_strings(frame)
 }
 
 /// Check opaque JSON beyond the ordinary tree-depth limit without recursion. A bit per open
-/// container records whether its closer must be a brace. The normal parser checks each scalar.
-pub(crate) fn valid_deep_document(frame: &[u8]) -> bool {
+/// container records whether its closer must be a brace; the bits live in the frame's `arena`, the
+/// op's scratch, like every other tree read of the frame. The normal parser checks each scalar.
+pub(crate) fn valid_deep_document(frame: &[u8], arena: &bumpalo::Bump) -> bool {
     if std::str::from_utf8(frame).is_err() || !valid_strings(frame) {
         return false;
     }
@@ -244,7 +237,7 @@ pub(crate) fn valid_deep_document(frame: &[u8]) -> bool {
     }
     let mut next = Next::Value;
     let mut depth = 0usize;
-    let mut objects: Vec<u8> = Vec::new();
+    let mut objects = bumpalo::collections::Vec::<u8>::new_in(arena);
     let mut at = 0;
     loop {
         at = past_ws(frame, at);

@@ -1351,8 +1351,8 @@ fn compare_carrier_audit<C: DuplexReader + LockedKeys>(
     far: &str,
     fixture: &str,
 ) {
-    use busbar_plugin_abi::plane::{self as p, tag};
-    use busbar_plugin_abi::records::Records;
+    use busbar_plugin_sdk::plane::{self as p, tag};
+    use busbar_plugin_sdk::records::Records;
     let case: serde_json::Value = serde_json::from_str(fixture).unwrap();
     let mut audit = Vec::new();
     for (side, dialect) in [("caller", "twilio_media_streams"), ("upstream", far)] {
@@ -1450,7 +1450,7 @@ fn carrier_audio_crosses_live_in_both_directions_and_only_playout_reaches_the_ph
             .map(|f| serde_json::from_slice(f).unwrap())
             .collect();
         assert_eq!(frames.len(), 4);
-        for pair in frames.chunks_exact(2) {
+        for pair in frames.as_chunks::<2>().0 {
             assert_eq!(pair[0]["event"], "media");
             assert_eq!(pair[1]["event"], "mark");
             assert_eq!(pair[0]["streamSid"], "MZ1");
@@ -1583,7 +1583,7 @@ fn a_wide_provider_control_still_interrupts_carrier_playback() {
     );
 }
 
-/// CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED): a session cut with a turn open whose report never
+/// CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED): a session cut with a turn open whose report never
 /// came is marked once, truncated; the rows it did read stand. A session whose open turn has its
 /// report, or that has no open turn, is not marked.
 #[test]

@@ -6,8 +6,8 @@
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use busbar_plugin_abi::host::{level, Host, HostExt};
-use busbar_plugin_abi::need::need::{record, Record, RecordOut};
+use busbar_plugin_sdk::host::{level, HostExt};
+use busbar_plugin_sdk::typed::{Ctx, Record, RecordOut};
 use foldhash::HashMap;
 
 use crate::calls::Calls;
@@ -18,9 +18,10 @@ type Registries = HashMap<([u8; 16], Marker), Weak<Mutex<Calls>>>;
 
 /// The host scopes records to the verified plugin and configured instance name. Only a real
 /// open reaches this code. A host without persistent records can still serve every door.
-pub(crate) async fn open(host: &Host) -> Arc<Mutex<Calls>> {
+pub(crate) async fn open(cx: Ctx<'static>) -> Arc<Mutex<Calls>> {
+    let host = cx.services();
     if let Some(deployment) = host.deployment_id() {
-        if let Some(marker) = namespace_marker(host).await {
+        if let Some(marker) = namespace_marker(cx, host).await {
             return shared(deployment.0, marker);
         }
         host.log(level::WARN, "The configured instance's call registry is unavailable. This generation will track its own calls.");
@@ -28,19 +29,20 @@ pub(crate) async fn open(host: &Host) -> Arc<Mutex<Calls>> {
     Arc::default()
 }
 
-async fn namespace_marker(host: &Host) -> Option<Marker> {
-    if let Some(marker) = read_marker().await.ok()? {
+async fn namespace_marker(cx: Ctx<'static>, host: &impl HostExt) -> Option<Marker> {
+    if let Some(marker) = read_marker(cx).await.ok()? {
         return Some(marker);
     }
     let candidate = host.random::<32>().ok().filter(|m| *m != [0; 32])?;
-    let outcome = record(Record::Claim {
-        key: MARKER_KEY,
-        value: &candidate,
-        ttl_s: 0,
-    })
-    .await
-    .ok()?;
-    claimed_marker(outcome, candidate, read_marker()).await
+    let outcome = cx
+        .need(Record::Claim {
+            key: MARKER_KEY,
+            value: &candidate,
+            ttl_s: 0,
+        })
+        .await
+        .ok()?;
+    claimed_marker(outcome, candidate, read_marker(cx)).await
 }
 
 async fn claimed_marker(
@@ -56,8 +58,9 @@ async fn claimed_marker(
     }
 }
 
-async fn read_marker() -> Result<Option<Marker>, ()> {
-    let RecordOut::Value(value) = record(Record::Get { key: MARKER_KEY })
+async fn read_marker(cx: Ctx<'static>) -> Result<Option<Marker>, ()> {
+    let RecordOut::Value(value) = cx
+        .need(Record::Get { key: MARKER_KEY })
         .await
         .map_err(|_| ())?
     else {

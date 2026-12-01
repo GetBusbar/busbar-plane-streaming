@@ -8,7 +8,9 @@
 
 use super::*;
 use crate::session_unit::TEXT_TOKENS_OUT;
-use busbar_plugin_abi::records::{Reply, U32Rec};
+use crate::tests::wirekit::{Block, Put, Reply};
+use busbar_plugin_sdk::plane::{self as p, tag as t};
+use busbar_plugin_sdk::records::{tag as gt, Records, U32Rec};
 
 /// The records of one answer, built the way core builds them.
 fn records(build: impl FnOnce(&mut Reply) -> Result<(), Full>) -> Reply {
@@ -104,15 +106,15 @@ fn unfinished_empty_rtc_messages_have_a_stream_limit() {
     let error = parts
         .receive(PARTIAL_STREAMS as u64, p::P_TEXT, b"")
         .unwrap_err();
-    assert_eq!(error.code(), busbar_plugin_abi::fail::failed::F_LIMIT);
+    assert_eq!(error.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
 }
 
 #[test]
 fn a_failed_rendezvous_write_releases_the_call_reservation() {
-    use busbar_plugin_abi::{fail::failed, records::Fixed};
+    use busbar_plugin_sdk::{fail::failed, records::Fixed};
 
     let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
-    let mut out = Fixed::new(&mut []);
+    let mut out = Block(Fixed::new(&mut []));
     let result = Streaming::accept_call(
         &calls,
         "rtc_test".into(),
@@ -131,7 +133,7 @@ fn a_failed_rendezvous_write_releases_the_call_reservation() {
 /// FORWARD restates that same walk (W_MEMBER = the entry, no other want).
 #[test]
 fn the_accept_answer_states_its_walk_member_right_after_the_rendezvous() {
-    use busbar_plugin_abi::records::FactTextRec;
+    use busbar_plugin_sdk::records::FactTextRec;
 
     let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
     let mut accepted = Reply::new();
@@ -210,16 +212,6 @@ fn a_rejected_duplicate_keeps_the_existing_call_reservation() {
     assert!(lock(&calls).is_empty());
 }
 
-/// A pod of words followed by its tail is the record body core reads: little-endian words, then bytes.
-#[test]
-fn a_pod_is_its_words_in_field_order_then_its_tail() {
-    assert_eq!(
-        pod_tail(&[1, 0x0102_0304], b"ab"),
-        [1, 0, 0, 0, 4, 3, 2, 1, b'a', b'b']
-    );
-    assert!(pod_tail(&[], &[]).is_empty());
-}
-
 /// The plane states its session ceiling as OpenAI Realtime's specification states the longest
 /// session (60 minutes): one whole-seconds `U64Rec`, the item the engine bounds every upgraded
 /// session by.
@@ -227,7 +219,6 @@ fn a_pod_is_its_words_in_field_order_then_its_tail() {
 fn the_plane_states_the_providers_session_ceiling() {
     assert_eq!(crate::config::SESSION_CEILING_SECS, 3600);
     assert_eq!(t::D_SESSION_CEILING_S, 0x019C);
-    assert_eq!(session_ceiling_item(), 3600u64.to_le_bytes());
 }
 
 /// Every door dials its own socket under the member's base path: the model rides the query of the
@@ -278,7 +269,8 @@ fn fixed_paths_preserve_provider_query_and_use_the_approved_socket_binding() {
         dial_target("", Some("/native?a&&"), Door::Sideband, None, Some("id")),
         "/native?a&&&call_id=id"
     );
-    let fixed = Some("/native?version=vendor%2Fv1&model=static&call_id=static&tag=a+b");
+    const FIXED: &str = "/native?version=vendor%2Fv1&model=static&call_id=static&tag=a+b";
+    let fixed = Some(FIXED);
     assert_eq!(
         dial_target("/unused", fixed, Door::Sideband, None, Some("current call")),
         "/native?version=vendor%2Fv1&tag=a+b&call_id=current+call"
@@ -287,17 +279,14 @@ fn fixed_paths_preserve_provider_query_and_use_the_approved_socket_binding() {
         dial_target("/unused", fixed, Door::Realtime, Some("selected"), None),
         "/native?version=vendor%2Fv1&tag=a+b&model=selected"
     );
-    assert_eq!(
-        provider_path("/unused", fixed, Door::Mint.pattern()),
-        fixed.unwrap()
-    );
+    assert_eq!(provider_path("/unused", fixed, Door::Mint.pattern()), FIXED);
     assert_eq!(
         provider_path("/unused", fixed, crate::door::CALLS_PATH),
-        fixed.unwrap()
+        FIXED
     );
     assert_eq!(
         dial_target("/unused", fixed, Door::Gemini, None, None),
-        fixed.unwrap()
+        FIXED
     );
 }
 
@@ -440,18 +429,6 @@ fn a_rendezvous_piece_leads_with_its_stream_id() {
     assert_eq!(split_stream(&bytes[..8]), Some((7, &b""[..])));
 }
 
-/// The SDP door's D_ROUTE_MEDIA (0x01C9) item is the one the engine's loader admits: its own route,
-/// `accepts` 1, MS_REMOTE with MS_MIRROR_ONLY (MS_REMOTE needs it) and no other bit, `_r` 0.
-#[test]
-fn the_sdp_door_declares_its_media_sessions() {
-    assert_eq!(t::D_ROUTE_MEDIA, 0x01C9);
-    let item = route_media_item();
-    assert_eq!(item.route, Door::Sdp.route());
-    assert_eq!(item.accepts, 1);
-    assert_eq!(item.flags, p::MS_REMOTE | p::MS_MIRROR_ONLY);
-    assert_eq!(item._r, 0);
-}
-
 /// A rendezvous stream's head is read by the core-written STREAM_KIND alone: the first record after
 /// the stream id. The transport's own pairs after it are not read, and a head whose first record is
 /// anything else (a transport pair naming itself a channel included) states no kind.
@@ -529,48 +506,39 @@ fn the_subject_is_the_identitys_first_subject() {
         r.put_text(gt::ID_SUBJECT, "alice")?;
         r.put_text(gt::ID_SUBJECT, "mallory")
     });
-    assert_eq!(subject_of(Bytes::new(identity.as_bytes())), "alice");
-    assert_eq!(subject_of(Bytes::EMPTY), "");
+    assert_eq!(subject_of(identity.as_bytes()), "alice");
+    assert_eq!(subject_of(&[]), "");
 }
 
-/// Records are found by tag, with the pod and its tail taken apart.
-#[test]
-fn a_record_is_found_by_tag_with_its_tail() {
-    let answer = records(|r| {
-        r.put_pod_tail(
-            t::I_ISSUED,
-            &p::IssuedRec {
-                check: 1,
-                status: 0,
-                expires_at_s: 99,
-            },
-            b"ek_ticket",
-        )
-    });
-    let (issued, tail) = first::<p::IssuedRec>(answer.as_bytes(), t::I_ISSUED).expect("found");
-    assert_eq!(
-        (issued.check, issued.status, issued.expires_at_s),
-        (1, 0, 99)
+/// The `LEDGER` rows of an answer, as (thing, total_micros), in the order stated. No retired USAGE (0x0118) or
+/// LEDGER_UNREAD (0x0202) is ever stated.
+fn ledger_rows(r: &Reply) -> Vec<(String, u64)> {
+    let recs: Vec<_> = Records::new(r.as_bytes()).filter_map(Result::ok).collect();
+    assert!(
+        !recs
+            .iter()
+            .any(|rec| rec.tag == 0x0118 || rec.tag == 0x0202),
+        "no retired plane money record"
     );
-    assert_eq!(tail, b"ek_ticket");
-    assert!(first::<p::IssuedRec>(answer.as_bytes(), t::USAGE).is_none());
+    recs.iter()
+        .filter(|rec| rec.tag == crate::ledger::LEDGER)
+        .filter_map(|rec| crate::ledger::row(rec.body))
+        .map(|(thing, total)| (thing.to_owned(), total))
+        .collect()
 }
 
-/// The running totals are stated when they moved from what core was last told, whole (core keeps
-/// the last amount per class and source), and not again until they move: an answer whose usage is unchanged
-/// carries no USAGE record.
+/// Each LEDGER row is the session's total so far for its thing, in millionths (SDK rc.2): an answer states
+/// each total that moved since core was last told, and nothing when none did.
 #[test]
-fn usage_is_stated_only_when_it_moved() {
-    let stated = |r: &Reply| {
-        Records::new(r.as_bytes())
-            .filter_map(Result::ok)
-            .filter(|rec| rec.tag == t::USAGE)
-            .count()
-    };
+fn usage_states_each_total_that_moved() {
+    const M: u64 = crate::ledger::MICROS;
     let mut told = Told::default();
     let mut out = Reply::new();
     assert!(usage(&mut out, &mut told, Told::default()).is_ok());
-    assert_eq!(stated(&out), 0, "nothing counted, nothing stated");
+    assert!(
+        ledger_rows(&out).is_empty(),
+        "nothing counted, nothing stated"
+    );
 
     let mut units = CumulativeUnits::default();
     units.totals[0] = 7;
@@ -579,23 +547,205 @@ fn usage_is_stated_only_when_it_moved() {
         accepted: true,
         session_ms: 0,
     };
+    let mut out = Reply::new();
     assert!(usage(&mut out, &mut told, first).is_ok());
-    assert_eq!(stated(&out), 2, "the class that moved and the fee unit");
-    assert_eq!(told, first);
+    assert_eq!(
+        ledger_rows(&out),
+        [(CLASSES[0].to_owned(), 7 * M), (PER_SESSION.to_owned(), M)],
+        "the class that moved and the fee unit"
+    );
+    let mut out = Reply::new();
     assert!(usage(&mut out, &mut told, first).is_ok());
-    assert_eq!(stated(&out), 2, "the same totals are not stated again");
+    assert!(ledger_rows(&out).is_empty(), "the same totals say nothing");
 
     units.totals[TEXT_TOKENS_OUT as usize] = 3;
-    let moved = Told { units, ..first };
-    assert!(usage(&mut out, &mut told, moved).is_ok());
-    assert_eq!(stated(&out), 5, "one class moved: every total is restated");
-    units.totals[TEXT_TOKENS_OUT as usize] += 2;
+    let mut out = Reply::new();
     assert!(usage(&mut out, &mut told, Told { units, ..first }).is_ok());
     assert_eq!(
-        stated(&out),
-        8,
-        "one source only (row 20): the two moved classes and the fee unit, restated whole"
+        ledger_rows(&out),
+        [(meta::CLASS_TEXT_TOKENS_OUT.to_owned(), 3 * M)],
+        "only the class that moved, as its running total"
     );
+    units.totals[TEXT_TOKENS_OUT as usize] += 2;
+    let mut out = Reply::new();
+    assert!(usage(
+        &mut out,
+        &mut told,
+        Told {
+            units,
+            session_ms: 1_500,
+            ..first
+        }
+    )
+    .is_ok());
+    assert_eq!(
+        ledger_rows(&out),
+        [
+            (meta::CLASS_TEXT_TOKENS_OUT.to_owned(), 5 * M),
+            (SESSION_MS.to_owned(), 1_500 * M)
+        ],
+        "the totals, not what they grew by; the fee is not stated again"
+    );
+}
+
+/// A total that reads lower is a correction: it is stated as the lower total (core bills the latest row),
+/// never skipped and never a negative.
+#[test]
+fn a_lower_total_is_stated_as_it_is() {
+    const M: u64 = crate::ledger::MICROS;
+    let mut units = CumulativeUnits::default();
+    units.totals[0] = 7;
+    let mut told = Told {
+        units,
+        ..Told::default()
+    };
+    units.totals[0] = 5;
+    let mut out = Reply::new();
+    let now = Told { units, ..told };
+    assert!(usage(&mut out, &mut told, now).is_ok());
+    assert_eq!(ledger_rows(&out), [(CLASSES[0].to_owned(), 5 * M)]);
+    units.totals[0] = 0;
+    let mut out = Reply::new();
+    let now = Told { units, ..told };
+    assert!(usage(&mut out, &mut told, now).is_ok());
+    assert_eq!(
+        ledger_rows(&out),
+        [(CLASSES[0].to_owned(), 0)],
+        "a total taken back to zero is a zero row"
+    );
+}
+
+/// An answer that fills partway leaves `told` where it was, so the next answer states again what it must:
+/// restating a total is harmless, and the latest row per thing over both answers is the true total.
+#[test]
+fn a_partly_filled_answer_is_completed_by_the_next() {
+    use busbar_plugin_sdk::records::Fixed;
+    const M: u64 = crate::ledger::MICROS;
+    let mut units = CumulativeUnits::default();
+    units.totals[0] = 7;
+    units.totals[TEXT_TOKENS_OUT as usize] = 3;
+    let now = Told {
+        units,
+        accepted: true,
+        session_ms: 40,
+    };
+    // Room for exactly one row: the first class's.
+    let mut one = Reply::new();
+    one.put_ledger(CLASSES[0], 7 * M).expect("room");
+    let mut room = vec![0u8; one.as_bytes().len()];
+    let mut told = Told::default();
+    let mut partial = Block(Fixed::new(&mut room));
+    assert!(
+        usage(&mut partial, &mut told, now).is_err(),
+        "the answer fills"
+    );
+    assert_eq!(told, Told::default(), "nothing is claimed as told");
+    let taken = partial.0.len();
+    let mut kept = Reply::new();
+    for rec in Records::new(&room[..taken]).filter_map(Result::ok) {
+        kept.put(rec.tag, rec.body).expect("room");
+    }
+    let mut next = Reply::new();
+    assert!(usage(&mut next, &mut told, now).is_ok());
+    let mut latest = std::collections::BTreeMap::new();
+    for (thing, total) in ledger_rows(&kept).into_iter().chain(ledger_rows(&next)) {
+        latest.insert(thing, total);
+    }
+    assert_eq!(latest[CLASSES[0]], 7 * M, "{latest:?}");
+    assert_eq!(latest[meta::CLASS_TEXT_TOKENS_OUT], 3 * M, "{latest:?}");
+    assert_eq!(latest[PER_SESSION], M, "{latest:?}");
+    assert_eq!(latest[SESSION_MS], 40 * M, "{latest:?}");
+}
+
+/// A session's last word (`end`) states only totals that moved since core was last told: a fee already
+/// stated is not stated again.
+#[test]
+fn the_final_answer_states_nothing_already_told() {
+    let mut live = accepted_live(Door::Realtime);
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut live, &mut out).is_ok());
+    assert_eq!(
+        ledger_rows(&out),
+        vec![(PER_SESSION.to_owned(), crate::ledger::MICROS)]
+    );
+    let mut last = Reply::new();
+    assert!(Streaming::live_final_usage(&mut live, 0, &mut last).is_ok());
+    assert!(
+        !ledger_rows(&last)
+            .iter()
+            .any(|(thing, _)| thing == PER_SESSION),
+        "the fee is not stated twice: {:?}",
+        ledger_rows(&last)
+    );
+}
+
+/// THE PLANE'S LEDGER (SDK rc.2, money out of the plane ABI): describe states the twelve things a session
+/// counts as generic `D_LEDGER` items, each once by name alone (the loader marks every ledger thing price-optional),
+/// and ONE `D_LEDGER_SUM`, `tokens`; no retired plane class item
+/// (D_USAGE_CLASS 0x0183, D_UNIT_SUM 0x01C8).
+#[test]
+fn the_plane_describes_its_ledger_things_and_the_tokens_sum() {
+    use busbar_plugin_sdk::host::{Host, HostFns};
+    use busbar_plugin_sdk::plugin::__rt::{host::OutLease, image::Admitted};
+    use busbar_plugin_sdk::types::Status;
+
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    let image = Admitted::linked(&crate::PLUGIN).expect("linked plane");
+    let mut lease = OutLease::new(vec![0; 1 << 16], 1 << 16).expect("answer storage");
+    assert_eq!(image.describe(&HOST, &mut lease), Status::OK);
+    let (things, sums, retired) = lease.with_answer(|bytes| {
+        let recs: Vec<_> = Records::new(bytes).map(|r| r.expect("framed")).collect();
+        let things: Vec<String> = recs
+            .iter()
+            .filter(|r| r.tag == crate::ledger::D_LEDGER)
+            .map(|r| {
+                crate::ledger::decl(r.body)
+                    .expect("a D_LEDGER body")
+                    .to_owned()
+            })
+            .collect();
+        let sums = recs
+            .iter()
+            .filter(|r| r.tag == crate::ledger::D_LEDGER_SUM)
+            .count();
+        let retired = recs
+            .iter()
+            .filter(|r| r.tag == 0x0183 || r.tag == 0x01C8)
+            .count();
+        (things, sums, retired)
+    });
+    let names: Vec<&str> = things.iter().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "audio_tokens_in",
+            "audio_tokens_out",
+            "text_tokens_in",
+            "text_tokens_out",
+            "audio_seconds_in",
+            "tool_calls",
+            "image_tokens_in",
+            "video_tokens_in",
+            "per_session",
+            "session_ms",
+            "tool_use_prompt_tokens",
+            "unitemized_tokens",
+        ]
+    );
+    assert_eq!((sums, retired), (1, 0));
 }
 
 /// A socket door's session whose far end accepted it and whose client has its 101, as `upstream`
@@ -625,13 +775,11 @@ fn accepted_live(door: Door) -> Live {
     }
 }
 
-/// Every `USAGE` record of an answer, as (class, amount), in the order stated.
+/// Every `LEDGER` row of an answer, as (thing, whole units), in the order stated.
 fn usage_stated(r: &Reply) -> Vec<(String, u64)> {
-    Records::new(r.as_bytes())
-        .filter_map(Result::ok)
-        .filter(|rec| rec.tag == t::USAGE)
-        .filter_map(|rec| rec.pod_tail::<p::UsageRec>().ok())
-        .map(|(rec, class)| (String::from_utf8_lossy(class).into_owned(), rec.amount))
+    ledger_rows(r)
+        .into_iter()
+        .map(|(thing, micros)| (thing, micros / crate::ledger::MICROS))
         .collect()
 }
 
@@ -733,57 +881,39 @@ fn a_bridged_live_caller_pays_the_session_fee_only_once_its_setup_is_sent() {
     assert_eq!(usage_stated(&out), vec![(PER_SESSION.to_owned(), 1)]);
 }
 
-/// Cumulative units are reported by class name, every class a declared one.
+/// Cumulative units are stated by class name, every class a declared ledger thing.
 #[test]
 fn the_billable_classes_are_the_declared_ones() {
     for class in CLASSES {
-        assert!(
-            USAGE_CLASSES.iter().any(|(declared, _)| *declared == class),
-            "{class}"
-        );
+        assert!(LEDGER_THINGS.contains(&class), "{class}");
     }
-    assert!(USAGE_CLASSES
-        .iter()
-        .any(|(declared, _)| *declared == PER_SESSION));
+    assert!(LEDGER_THINGS.contains(&PER_SESSION));
     // A33A-S: Gemini Live's tool-use prompt tokens and the part of a stated total its itemized
-    // counts do not reach are each a declared count class of their own, turn counted.
+    // counts do not reach are each a declared thing of their own, turn counted.
     for class in ["tool_use_prompt_tokens", "unitemized_tokens"] {
         assert!(CLASSES.contains(&class), "{class} is a turn class");
         assert!(
-            USAGE_CLASSES.contains(&(class, p::UNIT_COUNT)),
-            "{class} is a declared count class"
+            LEDGER_THINGS.contains(&class),
+            "{class} is a declared thing"
         );
     }
     assert_eq!(
         CLASSES[TEXT_TOKENS_OUT as usize],
         meta::CLASS_TEXT_TOKENS_OUT
     );
-}
-
-/// A33A-S (owner ruling: a count the plane states beside its token classes is its own counted,
-/// price-optional class, $0 until an operator rates it): `tool_use_prompt_tokens` is declared
-/// `UC_PRICE_OPTIONAL`. J3: one rule per class name across planes, so `unitemized_tokens` is
-/// price-required as busbar-plane-llm declares it, like every other class.
-#[test]
-fn only_the_tool_use_class_is_price_optional() {
-    for (class, _) in USAGE_CLASSES {
-        let optional = class == "tool_use_prompt_tokens";
-        assert_eq!(
-            usage_class_flags(class),
-            if optional { p::UC_PRICE_OPTIONAL } else { 0 },
-            "{class}"
-        );
+    for thing in LEDGER_THINGS {
+        assert!(crate::ledger::valid_thing(thing), "{thing}");
     }
 }
 
-/// THE PLANE DECLARES ONE UNIT SUM (D_UNIT_SUM 0x01C8): `tokens` over exactly its token classes (every
-/// class of `TOKEN_CLASSES`, each once), read back by the engine's own loader rule
-/// (`unit_sum::read`). The members keep the unit they are declared in.
+/// THE PLANE DECLARES ONE LEDGER SUM (D_LEDGER_SUM 0x0051, the old D_UNIT_SUM grammar): `tokens` over exactly
+/// its token classes (every class of `TOKEN_CLASSES`, each once), read back by the engine's own loader rule
+/// (`unit_sum::read`).
 #[test]
 fn the_tokens_sum_is_the_token_classes() {
-    use busbar_plugin_abi::unit_sum;
-    assert_eq!(t::D_UNIT_SUM, 0x01C8);
-    let declared = |class: &str| USAGE_CLASSES.iter().any(|(c, _)| *c == class);
+    use busbar_plugin_sdk::unit_sum;
+    assert_eq!(crate::ledger::D_LEDGER_SUM, 0x0051);
+    let declared = |thing: &str| LEDGER_THINGS.contains(&thing);
     let body = tokens_sum_item();
     let sum = unit_sum::read(&body, &declared).expect("a loadable sum");
     assert_eq!(sum.name, "tokens");
@@ -802,15 +932,13 @@ fn the_tokens_sum_is_the_token_classes() {
             "video_tokens_in",
         ]
     );
-    let token_classes: Vec<&str> = USAGE_CLASSES
-        .iter()
-        .filter(|(class, unit)| {
+    let token_classes: Vec<&str> = LEDGER_THINGS
+        .into_iter()
+        .filter(|thing| {
             // The tool-use prompt and unitemized counts are outside the sum (A33A-S, as plane-llm).
-            *unit == p::UNIT_COUNT
-                && class.contains("tokens")
-                && !["tool_use_prompt_tokens", "unitemized_tokens"].contains(class)
+            thing.contains("tokens")
+                && !["tool_use_prompt_tokens", "unitemized_tokens"].contains(thing)
         })
-        .map(|(class, _)| *class)
         .collect();
     assert_eq!(
         members, token_classes,
@@ -895,7 +1023,11 @@ fn a_spent_budget_is_answered_with_the_dialects_status() {
             records(|r| r.put_pod_tail(t::REFUSAL, &p::RefusalRec { status, code }, b"spent"));
         let mut out = Reply::new();
         assert!(refusal_answer(Some(Door::Realtime), &mut out, arg.as_bytes()).is_ok());
-        let (respond, _) = first::<p::Respond>(out.as_bytes(), t::RESPOND).expect("an answer");
+        let (respond, _) = Records::new(out.as_bytes())
+            .filter_map(Result::ok)
+            .find(|rec| rec.tag == t::RESPOND)
+            .and_then(|rec| rec.pod_tail::<p::Respond>().ok())
+            .expect("an answer");
         let body = Records::new(out.as_bytes())
             .filter_map(Result::ok)
             .find(|rec| rec.tag == t::BODY)
@@ -1020,16 +1152,15 @@ fn live_selection_errors_use_google_status_fields() {
     }
 }
 
-/// GENERIC UNITS: a session's duration is a unit, `session_ms`, declared in `UNIT_MILLISECONDS` beside the
+/// GENERIC UNITS: a session's duration is a thing, `session_ms` (its unit in its name), declared beside the
 /// classes a session reports, and outside the turn counters (`CLASSES`, whose index ties to turn counts).
 #[test]
 fn session_ms_is_a_declared_millisecond_class_outside_the_turn_counters() {
     assert_eq!(SESSION_MS, "session_ms");
-    assert!(USAGE_CLASSES.contains(&(SESSION_MS, p::UNIT_MILLISECONDS)));
     assert_eq!(
-        USAGE_CLASSES
+        LEDGER_THINGS
             .iter()
-            .filter(|(class, _)| *class == SESSION_MS)
+            .filter(|thing| **thing == SESSION_MS)
             .count(),
         1
     );
@@ -1059,7 +1190,7 @@ fn the_session_clock_counts_from_acceptance_and_never_decreases() {
     assert_eq!(clock.measure(), 4000);
 }
 
-/// The `session_ms` USAGE records an answer states, in order.
+/// The `session_ms` LEDGER rows an answer states, in order.
 fn session_ms_stated(r: &Reply) -> Vec<u64> {
     usage_stated(r)
         .into_iter()
@@ -1107,8 +1238,8 @@ fn a_session_states_its_duration_at_checkpoints_and_at_end() {
     let stated = usage_stated(&out);
     assert_eq!(session_ms_stated(&out), [T], "the whole duration, once");
     assert!(
-        stated.contains(&(PER_SESSION.to_owned(), 1)),
-        "the last word restates every total"
+        !stated.iter().any(|(thing, _)| thing == PER_SESSION),
+        "the fee, told at acceptance, is not stated again"
     );
     assert!(T >= *seen.last().expect("a checkpoint"));
 }

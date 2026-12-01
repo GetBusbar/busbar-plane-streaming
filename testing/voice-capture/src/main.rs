@@ -161,7 +161,7 @@ fn call_id(ev: &Value) -> Option<String> {
 /// Replace every string equal to `$tool_call_id` with the last call id seen.
 fn substitute(v: &mut Value, id: &str) {
     match v {
-        Value::String(s) if s == "$tool_call_id" => *s = id.to_owned(),
+        Value::String(s) if s == "$tool_call_id" => id.clone_into(s),
         Value::Array(a) => a.iter_mut().for_each(|x| substitute(x, id)),
         Value::Object(o) => o.values_mut().for_each(|x| substitute(x, id)),
         _ => {}

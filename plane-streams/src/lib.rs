@@ -40,6 +40,8 @@ pub mod calls;
 mod codec;
 mod config;
 pub mod dialect;
+// The generic ledger words (the sdk's) and the test row readers.
+mod ledger;
 mod log_bridge;
 // Once-per-failure, -refusal or -open allocations: the sanctioned cold module, unmarked.
 mod cold;

@@ -102,10 +102,6 @@ impl MintAsk {
 }
 
 impl MintRequest {
-    pub fn parse(body: &[u8]) -> Result<Self, &'static str> {
-        MintAsk::read(body)?.request()
-    }
-
     pub fn validate_session(&self, locked: &SessionConfig) -> Result<(), &'static str> {
         if let Some(session) = &self.session {
             if !session.is_empty()
@@ -301,7 +297,7 @@ fn error_envelope(status: u32, message: &str, code: Option<&str>) -> Vec<u8> {
 #[must_use]
 pub const fn refusal_status(status: u32, code: u32) -> u32 {
     match code {
-        busbar_plugin_abi::fail::refused::R_BUDGET => 429,
+        busbar_plugin_sdk::fail::refused::R_BUDGET => 429,
         _ => status,
     }
 }
@@ -311,7 +307,7 @@ pub const fn refusal_status(status: u32, code: u32) -> u32 {
 /// refusal as the status and text core chose.
 #[must_use]
 pub fn refusal_render(status: u32, code: u32, text: &str) -> Vec<u8> {
-    use busbar_plugin_abi::fail::refused;
+    use busbar_plugin_sdk::fail::refused;
     match code {
         refused::R_AUTH_REQUIRED | refused::R_BAD_CREDENTIAL | refused::R_EXPIRED => {
             error_envelope(status, AUTH_FAILURE_MESSAGE, Some(AUTH_FAILURE_CODE))
@@ -500,7 +496,9 @@ pub(crate) struct ProviderGrant {
     pub provider_secret: String,
     pub expires_at: u64,
     pub target: MintTarget,
-    /// Public catalog member approved at issue. Earlier version-two records omit it.
+    /// Public catalog member approved at issue. Earlier version-two records omit it. Only the ticket fixtures
+    /// read it (the SDP door names a ticket's member by `entry`).
+    #[cfg(test)]
     pub member: Option<String>,
 }
 

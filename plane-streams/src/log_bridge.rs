@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Coded tracing events forwarded to the host, copied from plane-llm's host bridge.
-use busbar_plugin_abi::host::{level, Host, HostExt};
+use busbar_plugin_sdk::host::{level, HostExt};
 use std::cell::RefCell;
 use std::fmt::{self, Write as _};
 /// THE LOG BRIDGE: a `tracing` subscriber over the host the instance was opened with. The plane runs
@@ -8,13 +8,32 @@ use std::fmt::{self, Write as _};
 /// and a coded one (`diag = <number>`, a number of [`crate::reply::ERRORS`]) carries that number.
 /// Spans are not kept.
 pub struct LogBridge {
-    host: &'static Host,
+    host: &'static dyn HostLog,
+}
+
+/// The host's log calls, object-safe: what the bridge needs of the host the instance was opened with.
+trait HostLog: Send + Sync {
+    fn line(&self, at: u32, number: Option<u16>, message: &str);
+    fn enabled(&self, at: u32) -> bool;
+}
+
+impl<H: HostExt + Send + Sync> HostLog for H {
+    fn line(&self, at: u32, number: Option<u16>, message: &str) {
+        match number {
+            Some(number) => self.log_error(at, number, message),
+            None => self.log(at, message),
+        }
+    }
+
+    fn enabled(&self, at: u32) -> bool {
+        self.log_enabled(at)
+    }
 }
 
 impl LogBridge {
     /// The bridge over `host`, as a dispatcher.
     #[must_use]
-    pub fn dispatch(host: &'static Host) -> tracing::Dispatch {
+    pub fn dispatch(host: &'static (impl HostExt + Send + Sync)) -> tracing::Dispatch {
         tracing::Dispatch::new(LogBridge { host })
     }
 }
@@ -30,7 +49,7 @@ thread_local! {
 
 /// One of the plane's own lines, as the host takes it.
 struct Held {
-    host: &'static Host,
+    host: &'static dyn HostLog,
     at: u32,
     number: Option<u16>,
     message: String,
@@ -39,10 +58,7 @@ struct Held {
 impl Held {
     /// Hand the line to the host: with its declared number, where it has one.
     fn send(self) {
-        match self.number {
-            Some(number) => self.host.log_error(self.at, number, &self.message),
-            None => self.host.log(self.at, &self.message),
-        }
+        self.host.line(self.at, self.number, &self.message);
     }
 
     /// Hold the line where the running piece holds the plane's own lines, or send it now where
@@ -182,7 +198,7 @@ impl tracing::field::Visit for Line {
 
 impl tracing::Subscriber for LogBridge {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        self.host.log_enabled(level_of(metadata.level()))
+        self.host.enabled(level_of(metadata.level()))
     }
 
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {

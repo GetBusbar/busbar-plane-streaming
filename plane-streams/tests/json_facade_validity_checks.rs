@@ -22,7 +22,7 @@ fn the_gemini_validity_check_reads_through_the_json_facade() {
     );
     assert!(
         spans.contains(
-            "fnvalid_document(frame:&[u8])->bool{busbar_contract::json::parse_foreign::<serde::de::IgnoredAny>(frame).is_ok()"
+            "fnvalid_document(frame:&[u8])->bool{busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(frame).is_ok()"
         ),
         "the shared document check must read through the common facade"
     );

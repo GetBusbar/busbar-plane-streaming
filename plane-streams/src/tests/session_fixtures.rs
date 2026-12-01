@@ -6,7 +6,7 @@ use crate::door::Door;
 use crate::plane::{locked_for, Unit};
 use crate::session_unit::Plan;
 use crate::tests::session_recording::{self, session_case};
-use busbar_plugin_abi::records::Reply;
+use busbar_plugin_sdk::typed::plane::Staged;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 
@@ -53,7 +53,7 @@ fn accepted(door: Door, cfg: &StreamsCfg, model: Option<&str>) -> Unit {
 
 fn accepted_on(door: Door, far: Door, cfg: &StreamsCfg, model: Option<&str>) -> Unit {
     let locked = locked_for(door, cfg, cfg.session.clone(), model);
-    let mut audit = Reply::new();
+    let mut audit = Staged::new();
     crate::dialect::note_locked(
         door,
         far.provider().unwrap(),

@@ -64,15 +64,18 @@ pub(crate) fn check_setup_model(frame: &[u8], entry: &str, wire: &str) -> Result
     }
 
     let message: Message = serde_json::from_slice(frame).map_err(|_| SetupRefusal::Unreadable)?;
-    if let Some(name) = message.setup.model {
-        let name = name.strip_prefix("models/").unwrap_or(&name);
+    if let Some(mut name) = message.setup.model {
+        // The name the frame already owns, its `models/` prefix cut in place: no second copy.
+        if name.starts_with("models/") {
+            name.replace_range(.."models/".len(), "");
+        }
         if name.is_empty() {
             return Err(SetupRefusal::Empty);
         }
         if name != entry.strip_prefix("models/").unwrap_or(entry)
             && name != wire.strip_prefix("models/").unwrap_or(wire)
         {
-            return Err(SetupRefusal::Other(crate::cold::owned(name)));
+            return Err(SetupRefusal::Other(name));
         }
     }
     Ok(())
@@ -283,7 +286,6 @@ impl DuplexReader for GeminiLiveCodec {
             }
             return;
         }
-        drop(arena);
         projection::meter(frame, out);
     }
 

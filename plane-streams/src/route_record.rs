@@ -8,11 +8,9 @@
 //!
 //! The wire layout is shared by every plane; this plane states only the forms its routes use.
 
-const SCOPE_NONE: u32 = 1;
-const SCOPE_WALK: u32 = 2;
-const MONEY_UNIT: u32 = 2;
-/// No route of this plane keeps state per caller: the callers word is always "shared".
-const CALLERS_SHARED: u32 = 1;
+use busbar_plugin_sdk::plane::{CALLERS_SHARED, MONEY_UNIT, SCOPE_NONE, SCOPE_WALK};
+use busbar_plugin_sdk::typed::plane::Items;
+use busbar_plugin_sdk::typed::Describe;
 
 /// What the key is judged against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,8 +52,8 @@ impl Admission {
         }
     }
 
-    /// The body of this route's `D_ROUTE_ADMISSION` item.
-    pub(crate) fn item(&self, route: u32) -> Vec<u8> {
+    /// This route's `D_ROUTE_ADMISSION` item: its scope word, money word and the kind a walk judges under.
+    pub(crate) fn describe(&self, d: &mut Describe<'_>, route: u32) {
         let (scope, kind) = match self.scope {
             Scope::None => (SCOPE_NONE, ""),
             Scope::Walk(kind) => (SCOPE_WALK, kind),
@@ -63,38 +61,6 @@ impl Admission {
         let money = match self.money {
             Money::Unit => MONEY_UNIT,
         };
-        let mut body = Vec::with_capacity(16 + kind.len());
-        for word in [route, scope, money, CALLERS_SHARED] {
-            body.extend_from_slice(&word.to_le_bytes());
-        }
-        body.extend_from_slice(kind.as_bytes());
-        body
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::door::Door;
-    use busbar_plugin_abi::plane as wire;
-
-    #[test]
-    fn the_session_and_mint_admission_records_use_the_host_wire_words() {
-        for (door, scope, money, kind) in [
-            (
-                Door::Realtime,
-                wire::SCOPE_WALK,
-                wire::MONEY_UNIT,
-                crate::settings::ROOT_TERM,
-            ),
-            (Door::Sdp, wire::SCOPE_NONE, wire::MONEY_UNIT, ""),
-            (Door::Mint, wire::SCOPE_NONE, wire::MONEY_UNIT, ""),
-        ] {
-            let mut expected = Vec::new();
-            for word in [door.route(), scope, money, wire::CALLERS_SHARED] {
-                expected.extend_from_slice(&word.to_le_bytes());
-            }
-            expected.extend_from_slice(kind.as_bytes());
-            assert_eq!(door.admission().item(door.route()), expected, "{door:?}");
-        }
+        d.route_admission(route, scope, money, CALLERS_SHARED, kind);
     }
 }

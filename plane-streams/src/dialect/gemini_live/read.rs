@@ -421,7 +421,7 @@ impl<'f> Reader<'f> {
                         names.push(name);
                     }
                 }
-                modalities = Field::Value(&*names.into_bump_slice());
+                modalities = Field::Value(names.into_bump_slice());
             }
             if let Some(n) = generation
                 .get("speechConfig")
@@ -476,7 +476,7 @@ impl<'f> Reader<'f> {
                     }
                 }
             }
-            tools = Field::Value(&*functions.into_bump_slice());
+            tools = Field::Value(functions.into_bump_slice());
         }
         SessionPatch {
             model,

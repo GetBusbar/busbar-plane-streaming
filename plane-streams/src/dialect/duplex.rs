@@ -162,7 +162,7 @@ impl Duplex {
             .turn_closed(self.report.take().as_ref(), self.turn.close());
         self.owed = false;
     }
-    /// The session ends: its open turn settles once. CUT RULE (INTERFACE-MOVE row 11, UR_TRUNCATED),
+    /// The session ends: its open turn settles once. CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED),
     /// the session door's own rule ([`mark_cut`]): where the member's report never came (the open
     /// turn counted caller audio or a tool call and has none, or a completed turn's report is still
     /// owed) the unit is marked truncated, once; the counters it did read still settle.
