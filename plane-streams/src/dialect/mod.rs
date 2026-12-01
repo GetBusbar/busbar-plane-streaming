@@ -3,7 +3,8 @@
 use crate::codec::ir::config::{gemini_dropped_vad, SessionConfig};
 use crate::door::Door;
 use crate::ir::seam::{Direction, Drops, Seam};
-use busbar_plugin_sdk::records::{Full, Writer};
+use busbar_plugin_sdk::typed::plane::Sink;
+use busbar_plugin_sdk::typed::Full;
 
 pub(crate) fn note_locked(
     door: Door,
@@ -11,7 +12,7 @@ pub(crate) fn note_locked(
     configured: &SessionConfig,
     locked: &SessionConfig,
     drops: &mut Drops,
-    out: &mut impl Writer,
+    out: &mut impl Sink,
 ) -> Result<(), Full> {
     let ingress = match door {
         Door::Gemini => crate::reply::GEMINI_EGRESS,
@@ -234,10 +235,10 @@ pub(crate) fn far_door(door: Door, dialect: &str) -> Door {
 
 /// Additive engine facts assigned in STREAMS-P3-ENGINE-PROBE-S1, plane ABI: the caller's
 /// dialect and the member's, once per bridged session.
-pub(crate) fn translation(door: Door, far: Door, out: &mut impl Writer) -> Result<(), Full> {
+pub(crate) fn translation(door: Door, far: Door, out: &mut impl Sink) -> Result<(), Full> {
     if let (Some(from), Some(to)) = (door.provider(), far.provider()) {
-        out.put_fact_text(0x20c, from)?;
-        out.put_fact_text(0x20d, to)?;
+        out.fact_text(0x20c, from)?;
+        out.fact_text(0x20d, to)?;
     }
     Ok(())
 }

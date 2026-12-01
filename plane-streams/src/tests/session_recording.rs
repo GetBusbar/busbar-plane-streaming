@@ -59,7 +59,6 @@ thread_local! {
 // These are the counters incremented by the frame reader, splice and render paths.
 fn operations() -> BTreeMap<&'static str, usize> {
     use crate::counts::*;
-    use crate::counts_read::get;
     [
         ("head_reads", &HEAD_READS),
         ("lite_reads", &LITE_READS),

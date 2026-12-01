@@ -268,13 +268,13 @@ fn the_frames_sent_to_twilio_carry_exactly_the_documented_members() {
     let mut sent = vec![(
         "media from the model",
         bridge
-            .caller_frame(br#"{"type":"response.output_audio.delta","delta":"AQID"}"#)
+            .carry_to_caller(br#"{"type":"response.output_audio.delta","delta":"AQID"}"#)
             .expect("model audio is sent to the carrier"),
     )];
     sent.push((
         "clear at barge-in",
         bridge
-            .caller_frame(br#"{"type":"input_audio_buffer.speech_started"}"#)
+            .carry_to_caller(br#"{"type":"input_audio_buffer.speech_started"}"#)
             .expect("a barge-in clears the carrier's buffer"),
     ));
     for (what, frame) in sent {

@@ -28,6 +28,7 @@ pub mod ir {
 }
 #[path = "../src/dialect/openai_realtime/mod.rs"]
 pub mod openai;
+mod peek_shared;
 
 use bumpalo::Bump;
 use bytes::BytesMut;

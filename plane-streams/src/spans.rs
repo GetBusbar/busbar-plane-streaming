@@ -220,8 +220,9 @@ pub(crate) fn valid_document(frame: &[u8]) -> bool {
 }
 
 /// Check opaque JSON beyond the ordinary tree-depth limit without recursion. A bit per open
-/// container records whether its closer must be a brace. The normal parser checks each scalar.
-pub(crate) fn valid_deep_document(frame: &[u8]) -> bool {
+/// container records whether its closer must be a brace; the bits live in the frame's `arena`, the
+/// op's scratch, like every other tree read of the frame. The normal parser checks each scalar.
+pub(crate) fn valid_deep_document(frame: &[u8], arena: &bumpalo::Bump) -> bool {
     if std::str::from_utf8(frame).is_err() || !valid_strings(frame) {
         return false;
     }
@@ -236,7 +237,7 @@ pub(crate) fn valid_deep_document(frame: &[u8]) -> bool {
     }
     let mut next = Next::Value;
     let mut depth = 0usize;
-    let mut objects: Vec<u8> = Vec::new();
+    let mut objects = bumpalo::collections::Vec::<u8>::new_in(arena);
     let mut at = 0;
     loop {
         at = past_ws(frame, at);

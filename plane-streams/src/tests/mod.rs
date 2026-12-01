@@ -77,3 +77,5 @@ mod gemini_usage_equal;
 mod promised;
 
 pub(crate) mod session_recording;
+
+pub(crate) mod wirekit;

@@ -8,8 +8,6 @@ use std::fmt;
 use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
 
-pub(crate) mod arena;
-pub(crate) mod field;
 pub mod peek;
 use peek::{base64_len, Head, Lite, Spelled};
 
@@ -20,7 +18,7 @@ pub(crate) mod openai_wire {
     pub(crate) const ITEM_TRUNCATE: &str = "conversation.item.truncate";
     pub(crate) const RESPONSE_CREATE: &str = "response.create";
     pub(crate) const INPUT_AUDIO_PART: &str = "input_audio";
-    pub const OUTPUT_ITEM_ADDED: &str = "response.output_item.added";
+    pub(crate) const OUTPUT_ITEM_ADDED: &str = "response.output_item.added";
     pub(crate) const RESPONSE_DONE: &str = "response.done";
     pub(crate) const RATE_LIMITS_UPDATED: &str = "rate_limits.updated";
     pub(crate) const ITEM_FN_CALL: &str = "function_call";
@@ -192,7 +190,7 @@ impl<R: DuplexReader + ?Sized> MeterDown for R {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OpenAiRealtimeCodec;
 
-fn projected_openai_head(frame: &[u8]) -> Option<Head<'static>> {
+fn projected_openai_head(frame: &[u8], arena: &bumpalo::Bump) -> Option<Head<'static>> {
     // Only these provider event kinds can change state or emit carrier output.
     // Bound escape decoding by the longest recognized spelling.
     const KINDS: &[&str] = &[
@@ -225,7 +223,7 @@ fn projected_openai_head(frame: &[u8]) -> Option<Head<'static>> {
         if crate::spans::past_ws(frame, close + 1) != frame.len() {
             return None;
         }
-    } else if !valid_provider_document(frame) {
+    } else if !valid_provider_document(frame, arena) {
         return None;
     }
     Some(Head {
@@ -234,16 +232,16 @@ fn projected_openai_head(frame: &[u8]) -> Option<Head<'static>> {
     })
 }
 
-fn valid_provider_document(frame: &[u8]) -> bool {
+fn valid_provider_document(frame: &[u8], arena: &bumpalo::Bump) -> bool {
     if busbar_plugin_sdk::json::exceeds_max_depth(frame, busbar_plugin_sdk::json::MAX_JSON_DEPTH) {
-        crate::spans::valid_deep_document(frame)
+        crate::spans::valid_deep_document(frame, arena)
     } else {
         crate::spans::valid_document(frame)
     }
 }
 
-fn projected_usage(frame: &[u8]) -> Option<IrDuplexUsage> {
-    if !valid_provider_document(frame) {
+fn projected_usage(frame: &[u8], arena: &bumpalo::Bump) -> Option<IrDuplexUsage> {
+    if !valid_provider_document(frame, arena) {
         return None;
     }
     let response = crate::spans::last_member(frame, "response")??;
@@ -261,7 +259,7 @@ impl DuplexReader for OpenAiRealtimeCodec {
 
     fn provider_head<'a>(frame: &'a [u8], arena: &'a bumpalo::Bump) -> Option<Head<'a>> {
         Head::read_naming_in(frame, Self::METERED_MEMBERS, arena)
-            .or_else(|| projected_openai_head(frame))
+            .or_else(|| projected_openai_head(frame, arena))
     }
 
     /// A `response.done` (its usage) and a `response.output_item.added` that adds a function call are the billable events.
@@ -279,7 +277,7 @@ impl DuplexReader for OpenAiRealtimeCodec {
         let Some(v) = Lite::read_in(frame, &arena) else {
             if head.is_some_and(|h| h.ty == Some(openai_wire::RESPONSE_DONE)) {
                 // The response still ends its turn when its usage cannot be read.
-                match projected_usage(frame) {
+                match projected_usage(frame, &arena) {
                     Some(usage) => out.push(Metered::Usage(usage)),
                     None => {
                         out.push(unread_usage(

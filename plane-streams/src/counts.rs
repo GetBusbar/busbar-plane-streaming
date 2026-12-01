@@ -35,3 +35,8 @@ thread_local! {
 pub(crate) fn bump(counter: &'static std::thread::LocalKey<Cell<usize>>) {
     counter.with(|c| c.set(c.get() + 1));
 }
+
+/// The occurrences counted on `counter` so far on this thread.
+pub(crate) fn get(counter: &'static std::thread::LocalKey<Cell<usize>>) -> usize {
+    counter.with(Cell::get)
+}
