@@ -19,6 +19,52 @@ fn records(build: impl FnOnce(&mut Reply) -> Result<(), Full>) -> Reply {
     r
 }
 
+/// One answer states its screened facts once (the frozen ABI: at most one OUTPUT per answer). A
+/// bridged far frame the bridge renders as two caller frames (a cancelled response's interruption,
+/// then its turn's end) sends both, and one OUTPUT after them.
+#[test]
+fn a_bridged_piece_rendered_as_two_frames_states_one_output() {
+    let cfg = StreamsCfg::default();
+    let mut live = accepted_live(Door::Gemini);
+    live.far = Door::Realtime;
+    live.unit = Some(Unit::for_provider(
+        Door::Gemini,
+        Door::Realtime,
+        live.locked.clone(),
+        cfg.bridge,
+    ));
+    live.output = Some(Box::new(SocketOutput::new(Door::Gemini)));
+    let Some(Unit::Translated(bridge)) = live.unit.as_mut() else {
+        unreachable!("the Live door on a Realtime member is bridged")
+    };
+    let mut plan = crate::session_unit::Plan::default();
+    assert!(!bridge.caller_piece_into(br#"{"setup":{"model":"models/realtime"}}"#, &mut plan));
+    let mut out = Reply::new();
+    for far in [
+        &br#"{"type":"session.updated","event_id":"e_up","session":{"type":"realtime"}}"#[..],
+        br#"{"type":"response.created","event_id":"e_cr","response":{"id":"r1","object":"realtime.response","status":"in_progress","output":[]}}"#,
+    ] {
+        let _ = Streaming::screen_piece(&mut live, p::P_TEXT | p::P_FIN, far, &mut out);
+    }
+    let mut out = Reply::new();
+    let cancelled = br#"{"type":"response.done","event_id":"e_done","response":{"id":"r1","object":"realtime.response","status":"cancelled","output":[],"usage":{"total_tokens":30,"input_tokens":20,"output_tokens":10,"input_token_details":{"text_tokens":5,"audio_tokens":15},"output_token_details":{"text_tokens":4,"audio_tokens":6}}}}"#;
+    let screened = Streaming::screen_piece(&mut live, p::P_TEXT | p::P_FIN, cancelled, &mut out);
+    assert!(
+        matches!(screened, Ok(true)),
+        "the cancelled response is screened"
+    );
+    let tags: Vec<_> = Records::new(out.as_bytes())
+        .map(|record| record.expect("the answer's records read").tag)
+        .collect();
+    let frames = tags.iter().filter(|&&tag| tag == t::MSG).count();
+    let outputs = tags.iter().filter(|&&tag| tag == t::OUTPUT).count();
+    assert!(
+        frames >= 2,
+        "the interruption and the turn's end are both sent: {tags:?}"
+    );
+    assert_eq!(outputs, 1, "the answer states its facts once: {tags:?}");
+}
+
 #[test]
 fn control_response_pieces_share_one_bound() {
     let mut body = Vec::new();
