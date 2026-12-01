@@ -680,8 +680,8 @@ fn the_final_answer_states_nothing_already_told() {
 }
 
 /// THE PLANE'S LEDGER (SDK rc.2, money out of the plane ABI): describe states the twelve things a session
-/// counts as generic `D_LEDGER` items, each once, price-required (flags 0) but `tool_use_prompt_tokens`
-/// (LD_PRICE_OPTIONAL, A33A-S), and ONE `D_LEDGER_SUM`, `tokens`; no retired plane class item
+/// counts as generic `D_LEDGER` items, each once by name alone (the loader marks every ledger thing price-optional),
+/// and ONE `D_LEDGER_SUM`, `tokens`; no retired plane class item
 /// (D_USAGE_CLASS 0x0183, D_UNIT_SUM 0x01C8).
 #[test]
 fn the_plane_describes_its_ledger_things_and_the_tokens_sum() {
