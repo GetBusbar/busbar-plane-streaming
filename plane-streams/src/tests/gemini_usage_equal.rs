@@ -139,7 +139,7 @@ fn after(frames: &[&[u8]]) -> Duplex {
 /// refusal's cause):
 /// - the meter reads its report: the report is stated, equal to the same report read whole, and the
 ///   unit is not marked;
-/// - the meter cannot read its report: nothing is stated and the unit carries one USAGE_UNREAD mark
+/// - the meter cannot read its report: nothing is stated and the unit carries one LEDGER_UNREAD mark
 ///   (s5's mark, `decode` on `gemini_live`); never a statement and a mark for one report, never two
 ///   marks.
 ///

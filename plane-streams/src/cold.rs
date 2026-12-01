@@ -49,7 +49,7 @@ struct TicketBytes(Vec<u8>);
 impl std::io::Write for TicketBytes {
     #[cold]
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        const LIMIT: usize = busbar_plugin_abi::plane::MAX_ISSUED_RECORD as usize;
+        const LIMIT: usize = busbar_plugin_sdk::plane::MAX_ISSUED_RECORD as usize;
         if bytes.len() > LIMIT - self.0.len() {
             return Err(std::io::ErrorKind::FileTooLarge.into());
         }

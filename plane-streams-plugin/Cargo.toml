@@ -20,11 +20,11 @@ crate-type = ["cdylib", "rlib"]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-plane-streams = { path = "../plane-streams" }
 # `export!` is busbar-ffi's, re-exported by the SDK: the cdylib's only busbar edge besides the logic crate.
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 
 [dev-dependencies]
-# The one busbar dev-dependency (rule 1b): the safe test host, MemIo, FakeNeeds and the plane and migrate suites.
-busbar-plugin-test = { workspace = true }
+# The wire golden recorder (tests/golden) drives this image through its real entries over the host side.
+busbar-plane-streams = { path = "../plane-streams", features = ["golden"] }
 # The vendor-document suite (tests/vendor_spec.rs): the pinned documents' SHA-256 (ring, already in the lock),
 # the fixtures as JSON, and the OpenAI event schemas as JSON Schema.
 ring = { workspace = true }

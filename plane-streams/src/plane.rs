@@ -33,14 +33,13 @@ use std::time::Duration;
 
 use std::{borrow::Cow, sync::Mutex};
 
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::host::{level, Host, HostExt};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plane::{self as p, tag as t};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{tag as gt, Full, Out, Records, Writer};
-use busbar_plugin_abi::types::Bytes;
-use busbar_plugin_abi::Plane;
+use busbar_plugin_sdk::fail::refused;
+use busbar_plugin_sdk::host::{level, HostExt};
+use busbar_plugin_sdk::plane as p;
+use busbar_plugin_sdk::typed::plane::{
+    Answer, Answers, Body, Items, Out, Piece, Plane, Req, Sink, Target,
+};
+use busbar_plugin_sdk::typed::{Ctx, Describe, Endpoints, Fail, Full, Plugin};
 
 use crate::calls::{Attachment, Calls};
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
@@ -50,6 +49,7 @@ use crate::codec::ir::media::AudioFormat;
 use crate::config::StreamsCfg;
 use crate::dialect::output::{Gate, SocketOutput};
 use crate::door::{sideband_call_id, Door};
+use crate::ledger;
 use crate::meta;
 use crate::reply;
 use crate::session_unit::{Carry, CumulativeUnits, SessionUnit, CLASSES};
@@ -60,20 +60,11 @@ use crate::settings;
 /// schema is describe surface, so those rows go with ABI wave 2.
 const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
-/// `D_METRIC_LABEL` (plane kind, 1.6 growth, describe): one metric word the plane owns; nested `ML_SLOT` then
-/// `ML_WORD`. The pinned SDK does not expose these tags yet, so they are stated raw (as the other 1.6 growth
-/// tags are by the planes that need them).
-const D_METRIC_LABEL: u16 = 0x01B6;
-/// `ML_SLOT`: the slot core names (TEXT).
-const ML_SLOT: u16 = 0x01B7;
-/// `ML_WORD`: the plane's word for it (TEXT).
-const ML_WORD: u16 = 0x01B8;
-
 /// Why a gated voice session refuses a member reached through a protocol bridge.
 pub(crate) const GATED_TRANSLATION_TEXT: &str =
     "the gated voice session requires a far end that speaks the door's own protocol";
 
-fn rendered_cut(h: &Host) {
+fn rendered_cut(h: &impl HostExt) {
     h.log_error(
         level::INFO,
         reply::SESSION_END_RENDERED,
@@ -84,8 +75,8 @@ fn rendered_cut(h: &Host) {
 /// The class key the per-session fee is counted under.
 pub const PER_SESSION: &str = meta::CLASS_SESSION;
 
-/// The session-duration unit (`UNIT_MILLISECONDS`): the whole milliseconds a session ran from its far end's
-/// acceptance, stated as the running total. It is a class of `USAGE_CLASSES` but not of the turn counters
+/// The session-duration thing (its unit in its name): the whole milliseconds a session ran from its far end's
+/// acceptance, stated as it grows. It is a thing of `LEDGER_THINGS` but not of the turn counters
 /// (`session_unit::CLASSES`): a session's time grows without any frame, so the plane measures it on its own
 /// clock (`SessionClock`), not per turn.
 pub const SESSION_MS: &str = meta::CLASS_SESSION_MS;
@@ -135,39 +126,23 @@ pub(crate) const WEBSOCKET_PROTOCOL: &str = "websocket";
 pub(crate) const PROVIDER_SCHEMA: &str =
     r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
 
-/// The declared classes a present rate card may leave unpriced (`UC_PRICE_OPTIONAL`): each is always
-/// counted and costs nothing until an operator writes a rate for it by name. One: the tool-use prompt
-/// count Google states beside the prompt (A33A-S, as busbar-plane-llm declares it). Every other
-/// class is price-required (no flag, judged at config apply: fail closed), `unitemized_tokens`
-/// among them (one rule per class name across planes, as busbar-plane-llm declares it, J3).
-pub(crate) const PRICE_OPTIONAL_CLASSES: [&str; 1] = [meta::CLASS_TOOL_USE_PROMPT_TOKENS];
-
-/// `UsageClassRec.flags` of a class this plane states (INTERFACE-MOVE row 10).
-pub(crate) fn usage_class_flags(class: &str) -> u32 {
-    if PRICE_OPTIONAL_CLASSES.contains(&class) {
-        p::UC_PRICE_OPTIONAL
-    } else {
-        0
-    }
-}
-
-/// The unit and name of each billable class a session may report.
-const USAGE_CLASSES: [(&str, u32); 12] = [
-    (meta::CLASS_AUDIO_TOKENS_IN, p::UNIT_COUNT),
-    (meta::CLASS_AUDIO_TOKENS_OUT, p::UNIT_COUNT),
-    (meta::CLASS_TEXT_TOKENS_IN, p::UNIT_COUNT),
-    (meta::CLASS_TEXT_TOKENS_OUT, p::UNIT_COUNT),
-    (meta::CLASS_AUDIO_SECONDS_IN, p::UNIT_COUNT),
-    (meta::CLASS_TOOL_CALLS, p::UNIT_COUNT),
-    (meta::CLASS_IMAGE_TOKENS_IN, p::UNIT_COUNT),
-    (meta::CLASS_VIDEO_TOKENS_IN, p::UNIT_COUNT),
-    (PER_SESSION, p::UNIT_COUNT),
-    (SESSION_MS, p::UNIT_MILLISECONDS),
-    (meta::CLASS_TOOL_USE_PROMPT_TOKENS, p::UNIT_COUNT),
-    (meta::CLASS_UNITEMIZED_TOKENS, p::UNIT_COUNT),
+/// The things a session may state (generic D_LEDGER, SDK rc.2), in declared order.
+const LEDGER_THINGS: [&str; 12] = [
+    meta::CLASS_AUDIO_TOKENS_IN,
+    meta::CLASS_AUDIO_TOKENS_OUT,
+    meta::CLASS_TEXT_TOKENS_IN,
+    meta::CLASS_TEXT_TOKENS_OUT,
+    meta::CLASS_AUDIO_SECONDS_IN,
+    meta::CLASS_TOOL_CALLS,
+    meta::CLASS_IMAGE_TOKENS_IN,
+    meta::CLASS_VIDEO_TOKENS_IN,
+    PER_SESSION,
+    SESSION_MS,
+    meta::CLASS_TOOL_USE_PROMPT_TOKENS,
+    meta::CLASS_UNITEMIZED_TOKENS,
 ];
 
-/// The token classes a session reports (each a `UNIT_COUNT` class of [`USAGE_CLASSES`] named in [`TOKENS_SUM`]), in the order the plane
+/// The token classes a session reports (each a thing of [`LEDGER_THINGS`] named in [`TOKENS_SUM`]), in the order the plane
 /// declares them: the members of the one unit sum this plane declares.
 const TOKEN_CLASSES: [&str; 6] = [
     meta::CLASS_AUDIO_TOKENS_IN,
@@ -178,13 +153,15 @@ const TOKEN_CLASSES: [&str; 6] = [
     meta::CLASS_VIDEO_TOKENS_IN,
 ];
 
-/// The one unit sum this plane declares (D_UNIT_SUM): the count of its six token classes together, a
+/// The one ledger sum this plane declares (D_LEDGER_SUM): the count of its six token classes together, a
 /// unit in the same list as the classes, priced, limited and budgeted under this name.
 const TOKENS_SUM: &str = "tokens";
 
-/// The body of the `D_UNIT_SUM` item: [`TOKENS_SUM`] over exactly [`TOKEN_CLASSES`].
+/// The body of the `D_LEDGER_SUM` item: [`TOKENS_SUM`] over exactly [`TOKEN_CLASSES`] (the tests read it back with
+/// the engine's loader rule; describe writes it with `Describe::ledger_sum`).
+#[cfg(test)]
 fn tokens_sum_item() -> Vec<u8> {
-    busbar_plugin_abi::unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES)
+    busbar_plugin_sdk::unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES)
         .expect("each text fits one length byte")
 }
 
@@ -274,13 +251,13 @@ macro_rules! each {
 /// The screened facts of a delivery whose frames reached the client.
 fn state_output(
     delivery: &crate::dialect::output::Delivery,
-    out: &mut Out<'_>,
+    out: &mut impl Sink,
 ) -> Result<(), Full> {
     if !delivery.facts.bytes().is_empty() {
-        out.put(t::OUTPUT, delivery.facts.bytes())?;
+        out.output(delivery.facts.bytes())?;
     }
     if delivery.unread {
-        out.put(t::OUTPUT_UNREAD, &[])?;
+        out.output_unread()?;
     }
     Ok(())
 }
@@ -345,7 +322,7 @@ const CHECKPOINT_SECS: u32 = 10;
 
 /// Ask core for the session's next wake: the earliest of the bridge's configure timer, the wall-clock
 /// ceiling and the next checkpoint. An ended session asks for none.
-fn arm(live: &Live, out: &mut impl Writer) -> Result<(), Full> {
+fn arm(live: &Live, out: &mut impl Sink) -> Result<(), Full> {
     if live.ended {
         return Ok(());
     }
@@ -356,7 +333,7 @@ fn arm(live: &Live, out: &mut impl Writer) -> Result<(), Full> {
         .chain(live.checkpoint_at)
         .min()
     {
-        out.put_pod(t::WAKE_AT, &p::WakeAt { mono_ns })?;
+        out.wake_at(mono_ns)?;
     }
     Ok(())
 }
@@ -487,12 +464,12 @@ struct Call {
 impl Call {
     /// Ask core for the call's next wake: the earlier of its ceiling and its next checkpoint (core
     /// holds one wake per session and clears it once it fires). An ended call asks for none.
-    fn arm(&self, out: &mut impl Writer) -> Result<(), Full> {
+    fn arm(&self, out: &mut impl Sink) -> Result<(), Full> {
         if self.ended {
             return Ok(());
         }
         if let Some(mono_ns) = self.ceiling_at.into_iter().chain(self.checkpoint_at).min() {
-            out.put_pod(t::WAKE_AT, &p::WakeAt { mono_ns })?;
+            out.wake_at(mono_ns)?;
         }
         Ok(())
     }
@@ -504,19 +481,19 @@ impl Call {
 }
 
 impl reply::MintTarget {
-    fn from_attempt(target: &p::Target<'_>) -> Self {
+    fn from_attempt(target: &Target<'_>) -> Self {
         Self {
-            provider: crate::cold::owned(target.provider.get()),
-            upstream: crate::cold::owned(target.upstream.get()),
-            base_path: crate::cold::owned(target.base_path.get()),
+            provider: crate::cold::owned(target.provider()),
+            upstream: crate::cold::owned(target.upstream()),
+            base_path: crate::cold::owned(target.base_path()),
             path: static_path(target).map(crate::cold::owned),
         }
     }
 
-    fn matches(&self, target: &p::Target<'_>) -> bool {
-        self.provider == target.provider.get()
-            && self.upstream == target.upstream.get()
-            && self.base_path == target.base_path.get()
+    fn matches(&self, target: &Target<'_>) -> bool {
+        self.provider == target.provider()
+            && self.upstream == target.upstream()
+            && self.base_path == target.base_path()
             && self.path.as_deref() == static_path(target)
     }
 }
@@ -613,17 +590,10 @@ enum MintStage {
 }
 
 impl Mint {
-    fn failed_provider(&mut self, reason: &'static str, out: &mut impl Writer) -> Result<(), Full> {
+    fn failed_provider(&mut self, reason: &'static str, out: &mut impl Sink) -> Result<(), Full> {
         self.remote = Vec::new();
         self.stage = MintStage::FailedProvider(reason);
-        out.put_pod(
-            t::ATTEMPT,
-            &p::AttemptRec {
-                verdict: p::ATT_RETRY,
-                class: p::FC_PROTOCOL,
-                retry_after_s: 0,
-            },
-        )
+        out.attempt(p::ATT_RETRY, p::FC_PROTOCOL, 0, "")
     }
 }
 
@@ -663,6 +633,9 @@ impl std::fmt::Debug for PendingCall {
     }
 }
 
+/// The fixed head of a RENDEZVOUS record (its exchange and flags words), before its description.
+const RENDEZVOUS_HEAD: usize = 8;
+
 /// The check id the plane's one `ENTITLE`, `I_ISSUE_FOR_RESOURCE` or `RENDEZVOUS` intent carries.
 const CHECK: u32 = 1;
 
@@ -700,47 +673,26 @@ fn config_refusal(text: String) -> Fail {
 const ANONYMOUS_SUBJECT: &str = "anonymous";
 
 /// Whether `identity` is no verified caller: the anonymous principal, or no subject at all.
-fn is_anonymous(identity: Bytes<'_>) -> bool {
+fn is_anonymous(identity: &[u8]) -> bool {
     let subject = subject_of(identity);
     subject.is_empty() || subject == ANONYMOUS_SUBJECT
 }
 
 /// The verified subject of a request (the identity's `ID_SUBJECT`), empty for a public request.
-fn subject_of(identity: Bytes<'_>) -> String {
-    Records::new(identity.get())
-        .filter_map(Result::ok)
-        .find(|rec| rec.tag == gt::ID_SUBJECT)
-        .and_then(|rec| rec.text().ok())
-        .map(crate::cold::owned)
+fn subject_of(identity: &[u8]) -> String {
+    Answers::new(identity)
+        .flatten()
+        .find_map(|answer| match answer {
+            Answer::IdSubject(subject) => Some(crate::cold::owned(subject)),
+            _ => None,
+        })
         .unwrap_or_default()
 }
 
-/// Resolve the public member that core retained with an already-issued ticket. A nonempty
-/// ticket record and its identity prefix are delivered together after core's verification.
-/// The SDP door names a ticket's member by its recorded `entry` (or its locked wire model); this
-/// recovery from the verified scope claim is kept for the ticket fixtures that exercise it.
-#[cfg_attr(not(test), allow(dead_code))]
-fn restore_ticket_member(grant: &mut reply::ProviderGrant, identity: &[u8]) -> Result<(), Fail> {
-    if grant.member.is_none() {
-        let member = Records::new(identity)
-            .map_while(Result::ok)
-            .filter(|rec| rec.tag == gt::ID_CLAIM)
-            .filter_map(|rec| rec.pair().ok())
-            .find(|(name, _)| *name == "scope")
-            .and_then(|(_, value)| std::str::from_utf8(value).ok())
-            .and_then(|scope| scope.split_once(':'))
-            .filter(|(kind, member)| *kind == settings::ROOT_TERM && !member.is_empty())
-            .map(|(_, member)| crate::cold::owned(member))
-            .ok_or_else(|| Fail::refused_because(refused::R_EXPIRED, reply::TICKET_UNREAD_TEXT))?;
-        grant.member = Some(member);
-    }
-    Ok(())
-}
-
-fn forward_call(out: &mut impl Writer, member: Option<&str>) -> Result<(), Full> {
-    out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
+fn forward_call(out: &mut impl Sink, member: Option<&str>) -> Result<(), Full> {
+    out.forward(0)?;
     if let Some(member) = member {
-        out.put_fact_text(p::W_MEMBER, member)?;
+        out.fact_text(p::W_MEMBER, member)?;
     }
     Ok(())
 }
@@ -861,95 +813,68 @@ impl MessageParts {
 }
 
 /// One whole answer: status, content type and a body, then END.
-fn respond(
-    out: &mut impl Writer,
-    status: u32,
-    content_type: &str,
-    body: &[u8],
-) -> Result<(), Full> {
-    out.put_pod(t::RESPOND, &p::Respond { status, flags: 0 })?;
-    out.put_pair(gt::PAIR, "content-type", content_type.as_bytes())?;
+fn respond(out: &mut impl Sink, status: u32, content_type: &str, body: &[u8]) -> Result<(), Full> {
+    out.respond(status, 0)?;
+    out.pair("content-type", content_type.as_bytes())?;
     if !body.is_empty() {
-        out.put(t::BODY, body)?;
+        out.body(body)?;
     }
-    out.put(t::END, &[])
+    out.end()
 }
 
 /// One JSON answer.
-fn respond_json(out: &mut impl Writer, status: u32, body: &[u8]) -> Result<(), Full> {
+fn respond_json(out: &mut impl Sink, status: u32, body: &[u8]) -> Result<(), Full> {
     respond(out, status, reply::JSON_CONTENT_TYPE, body)
 }
 
 /// One message to the client (core writes it as the dialect's one frame): every frame the session
 /// emits is one TEXT message.
-fn to_client(out: &mut Out<'_>, frame: &[u8]) -> Result<(), Full> {
-    out.put_pod_tail(
-        t::MSG,
-        &p::MsgRec {
-            flags: p::MSG_TEXT | p::MSG_FIN,
-            _r: 0,
-        },
-        frame,
-    )
+fn to_client(out: &mut impl Sink, frame: &[u8]) -> Result<(), Full> {
+    out.msg(p::MSG_TEXT | p::MSG_FIN, frame)
 }
 
 /// A session ending was rendered if its caller frame was written.
-fn to_client_rendered(h: &Host, out: &mut Out<'_>, frame: &[u8]) -> Result<(), Full> {
+fn to_client_rendered(h: &impl HostExt, out: &mut impl Sink, frame: &[u8]) -> Result<(), Full> {
     to_client(out, frame)?;
     rendered_cut(h);
     Ok(())
 }
 
 /// One message to the upstream on exchange 0.
-fn to_far(out: &mut Out<'_>, frame: &[u8]) -> Result<(), Full> {
-    out.put_pod_tail(
-        t::UP_MSG,
-        &p::MsgRec {
-            flags: p::MSG_TEXT | p::MSG_FIN,
-            _r: 0,
-        },
-        frame,
-    )
+fn to_far(out: &mut impl Sink, frame: &[u8]) -> Result<(), Full> {
+    out.up_msg(p::MSG_TEXT | p::MSG_FIN, frame)
 }
 
 /// One message on a data channel of `exchange`, `stream` its channel.
-fn on_exchange(out: &mut Out<'_>, exchange: u32, stream: u64, frame: &[u8]) -> Result<(), Full> {
-    out.put_pod_tail(
-        t::EX_MSG,
-        &p::ExMsg {
-            exchange,
-            flags: p::MSG_TEXT | p::MSG_FIN,
-            stream,
-        },
-        frame,
-    )
+fn on_exchange(out: &mut impl Sink, exchange: u32, stream: u64, frame: &[u8]) -> Result<(), Full> {
+    out.ex_msg(exchange, p::MSG_TEXT | p::MSG_FIN, stream, frame)
 }
 
 /// The session is over: close the upstream and the client, then ask core to end it.
-fn finish(out: &mut Out<'_>) -> Result<(), Full> {
-    out.put(t::UP_END, &[])?;
-    out.put(t::END, &[])?;
-    out.put(t::FINISH, &[])
+fn finish(out: &mut impl Sink) -> Result<(), Full> {
+    out.up_end()?;
+    out.end()?;
+    out.finish()
 }
 
 /// At most this many distinct (dialect, reason) pairs are remembered for the unread-usage WARN; both
 /// sets are closed and far smaller, so the bound only keeps the set finite.
 const UNREAD_WARN_KEYS: usize = 64;
 
-/// The session's one USAGE_UNREAD record (INTERFACE-MOVE row 11: THE one form of "this usage could
+/// The session's one LEDGER_UNREAD record (INTERFACE-MOVE row 11: THE one form of "this usage could
 /// not be read"; it replaces the interim `usage.unread` audit row), and its log line: WARN the first
 /// time this process sees the (dialect, reason) pair, debug after, so a provider format change across
 /// many sessions writes one WARN line per pair. A report present but not readable (`decode`) is
-/// UR_UNREADABLE on the wire; a session cut before its report came (`truncated`) is UR_TRUNCATED; the
+/// LU_UNREADABLE on the wire; a session cut before its report came (`truncated`) is LU_TRUNCATED; the
 /// dialect stays in the log only.
-fn unread_usage(out: &mut impl Writer, mark: crate::session_unit::UsageUnread) -> Result<(), Full> {
+fn unread_usage(out: &mut impl Sink, mark: crate::session_unit::UsageUnread) -> Result<(), Full> {
     let (dialect, reason) = (mark.dialect, mark.reason);
     if unread_warn_fresh(dialect, reason) {
         tracing::warn!(
             dialect,
             reason,
             "a far-end usage report could not be read or never came; nothing is stated for it \
-             (never an estimate), the session states USAGE_UNREAD; later cases of this dialect \
+             (never an estimate), the session states LEDGER_UNREAD; later cases of this dialect \
              and reason log at debug"
         );
     } else {
@@ -959,14 +884,14 @@ fn unread_usage(out: &mut impl Writer, mark: crate::session_unit::UsageUnread) -
             "a far-end usage report could not be read or never came"
         );
     }
-    // A session cut before its report came is UR_TRUNCATED (the CUT RULE); every other reason the
-    // readers mark is UR_UNREADABLE.
+    // A session cut before its report came is LU_TRUNCATED (the CUT RULE); every other reason the
+    // readers mark is LU_UNREADABLE.
     let wire = if reason == crate::codec::ir::codec::UNREAD_TRUNCATED {
-        p::UR_TRUNCATED
+        ledger::LU_TRUNCATED
     } else {
-        p::UR_UNREADABLE
+        ledger::LU_UNREADABLE
     };
-    out.put(t::USAGE_UNREAD, &[wire])
+    out.ledger_unread(wire)
 }
 
 /// Whether the unread-usage pair is the first this process saw. Memory only: one short list of
@@ -985,7 +910,7 @@ fn unread_warn_fresh(dialect: &'static str, reason: &'static str) -> bool {
     true
 }
 
-/// What a session last told core of its usage: its units by class and source, and whether it owes the fee.
+/// What a session last told core of its usage: its units by class, whether it owes the fee, and its duration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Told {
     units: CumulativeUnits,
@@ -994,81 +919,54 @@ struct Told {
     session_ms: u64,
 }
 
-/// Core keeps the last amount for each (class, source) pair. Whenever the session's totals
-/// change, restate all nonzero subtotals. The accepted session's fee is one unit; the session's
-/// duration ([`SESSION_MS`]) is its running total in milliseconds, stated once it is above 0.
-fn usage(out: &mut impl Writer, told: &mut Told, now: Told) -> Result<(), Full> {
+/// Each LEDGER row is the session's total so far for its thing, in millionths (SDK rc.2): core keeps the
+/// latest per thing, so an answer states each total that moved since core was last told (`told`) and nothing
+/// when none did. The accepted session's fee is one unit ([`PER_SESSION`]); the session's duration
+/// ([`SESSION_MS`]) is its whole milliseconds. A total that reads lower is stated as it is (a correction).
+/// `told` moves only once every row is written, so an answer that fills partway leaves the rest to the next
+/// one, which restates what it must (restating a total is harmless).
+fn usage(out: &mut impl Sink, told: &mut Told, now: Told) -> Result<(), Full> {
     if *told == now {
         return Ok(());
     }
-    let Told {
-        units,
-        accepted,
-        session_ms,
-    } = now;
-    for (index, amount) in units.reported_counts() {
-        let Some(class) = usize::try_from(index).ok().and_then(|i| CLASSES.get(i)) else {
-            continue;
-        };
-        // INTERFACE-MOVE row 20: usage the plane read is SRC_REPORTED, its one source; usage it could
-        // not read is never floored or estimated, it is marked with USAGE_UNREAD below.
-        out.put_pod_tail(
-            t::USAGE,
-            &p::UsageRec {
-                amount,
-                scale: 0,
-                source: p::SRC_REPORTED,
-            },
-            class.as_bytes(),
-        )?;
+    for ((class, said), total) in CLASSES.iter().zip(told.units.totals).zip(now.units.totals) {
+        // INTERFACE-MOVE row 20: usage the plane read is stated as read, never floored or estimated; usage it
+        // could not read is marked with LEDGER_UNREAD below.
+        if total != said {
+            out.ledger(class, total.saturating_mul(ledger::MICROS))?;
+        }
     }
-    if accepted {
-        out.put_pod_tail(
-            t::USAGE,
-            &p::UsageRec {
-                amount: 1,
-                scale: 0,
-                source: p::SRC_REPORTED,
-            },
-            PER_SESSION.as_bytes(),
-        )?;
+    if now.accepted != told.accepted {
+        out.ledger(PER_SESSION, u64::from(now.accepted) * ledger::MICROS)?;
     }
-    if session_ms != 0 {
-        out.put_pod_tail(
-            t::USAGE,
-            &p::UsageRec {
-                amount: session_ms,
-                scale: 0,
-                source: p::SRC_REPORTED,
-            },
-            SESSION_MS.as_bytes(),
-        )?;
+    if now.session_ms != told.session_ms {
+        out.ledger(SESSION_MS, now.session_ms.saturating_mul(ledger::MICROS))?;
     }
     // MONEY, owner rule UNREADABLE USAGE (INTERFACE-MOVE rows 11, 20): the session's first unreadable
-    // report is marked once, with USAGE_UNREAD in the answer that first sees it.
-    if let (None, Some(mark)) = (told.units.unread, units.unread) {
+    // report is marked once, with LEDGER_UNREAD in the answer that first sees it.
+    if let (None, Some(mark)) = (told.units.unread, now.units.unread) {
         unread_usage(out, mark)?;
     }
     *told = now;
     Ok(())
 }
-
 /// A piece's frames written straight into the ABI buffer as the session lends them: `far` is how a
 /// frame bound for the far end is written, `near` how one bound for the client is. Keep the first
 /// output failure so the session finishes processing the piece before the driver returns it.
-struct PieceWriter<'a, 'b, F, N> {
-    out: &'a mut Out<'b>,
+struct PieceWriter<'a, S, F, N> {
+    out: &'a mut S,
     far: F,
     near: N,
     result: Result<(), Full>,
 }
 
-impl<'a, 'b, F, N> PieceWriter<'a, 'b, F, N>
+impl<'a, S, F, N> PieceWriter<'a, S, F, N>
 where
-    F: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
-    N: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
+    S: Sink,
+    F: FnMut(&mut S, &[u8]) -> Result<(), Full>,
+    N: FnMut(&mut S, &[u8]) -> Result<(), Full>,
 {
-    fn new(out: &'a mut Out<'b>, far: F, near: N) -> Self {
+    fn new(out: &'a mut S, far: F, near: N) -> Self {
         Self {
             out,
             far,
@@ -1078,10 +976,11 @@ where
     }
 }
 
-impl<F, N> Carry for PieceWriter<'_, '_, F, N>
+impl<S, F, N> Carry for PieceWriter<'_, S, F, N>
 where
-    F: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
-    N: FnMut(&mut Out<'_>, &[u8]) -> Result<(), Full>,
+    S: Sink,
+    F: FnMut(&mut S, &[u8]) -> Result<(), Full>,
+    N: FnMut(&mut S, &[u8]) -> Result<(), Full>,
 {
     fn degraded(&mut self, dropped: crate::ir::seam::Dropped) {
         if self.result.is_ok() {
@@ -1112,17 +1011,13 @@ fn split_stream(bytes: &[u8]) -> Option<(u64, &[u8])> {
 fn read_head(bytes: &[u8]) -> (u32, Option<&str>) {
     let mut status = 0;
     let mut location = None;
-    for rec in Records::new(bytes).filter_map(Result::ok) {
-        if rec.tag == gt::H_STATUS {
-            status = rec
-                .pod::<busbar_plugin_abi::records::U32Rec>()
-                .map_or(0, |v| v.value);
-        } else if rec.tag == gt::PAIR {
-            if let Ok((name, value)) = rec.pair() {
-                if name.eq_ignore_ascii_case("location") {
-                    location = std::str::from_utf8(value).ok();
-                }
+    for answer in Answers::new(bytes).flatten() {
+        match answer {
+            Answer::HeadStatus(value) => status = value,
+            Answer::Pair(name, value) if name.eq_ignore_ascii_case("location") => {
+                location = std::str::from_utf8(value).ok();
             }
+            _ => {}
         }
     }
     (status, location)
@@ -1191,25 +1086,15 @@ fn require_protocol(door: Door, dialect: &str) -> Result<(), Fail> {
     }
 }
 
-fn decline(out: &mut impl Writer, reason: &str) -> Result<(), Full> {
-    out.put_pod_tail(
-        t::ATTEMPT,
-        &p::AttemptRec {
-            verdict: p::ATT_DECLINE,
-            class: p::FC_NONE,
-            retry_after_s: 0,
-        },
-        reason.as_bytes(),
-    )
+fn decline(out: &mut impl Sink, reason: &str) -> Result<(), Full> {
+    out.attempt(p::ATT_DECLINE, p::FC_NONE, 0, reason)
 }
 
-fn static_path<'a>(target: &'a p::Target<'_>) -> Option<&'a str> {
+fn static_path<'a>(target: &'a Target<'_>) -> Option<&'a str> {
     target
-        .params
-        .get()
-        .iter()
-        .find(|param| param.name.get() == "path")
-        .and_then(|param| std::str::from_utf8(param.value.get()).ok())
+        .params()
+        .find(|(name, _)| *name == "path")
+        .and_then(|(_, value)| std::str::from_utf8(value).ok())
 }
 
 fn provider_path(base: &str, fixed: Option<&str>, default: &str) -> String {
@@ -1288,68 +1173,66 @@ fn dial_target(
     result
 }
 
-impl Open for Streaming {
-    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let read = config.with(settings::read).map_err(config_refusal)?;
+impl Plugin for Streaming {
+    const SCHEMA: &'static str = SETTINGS_SCHEMA;
+
+    fn open(cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
+        let read = settings::read(settings).map_err(config_refusal)?;
         Ok(Self {
-            log: crate::log_bridge::LogBridge::dispatch(h),
+            log: crate::log_bridge::LogBridge::dispatch(cx.host()),
             cfg: read.cfg,
             selection: read.selection,
-            calls: crate::call_registry::open(h).await,
+            calls: std::sync::Arc::default(),
         })
     }
 
-    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        settings::read(config).map(|_| ()).map_err(config_refusal)
+    /// The call registry is host I/O: the instance joins the calls its configured name already shares.
+    async fn opened(self, cx: Ctx<'static>) -> Result<Self, Fail> {
+        Ok(Self {
+            calls: crate::call_registry::open(cx).await,
+            ..self
+        })
+    }
+
+    fn check(_: Ctx<'static>, settings: &[u8], _: &mut Endpoints<'_>) -> Result<(), Fail> {
+        settings::read(settings).map(|_| ()).map_err(config_refusal)
     }
 
     fn describe(d: &mut Describe<'_>) {
-        d.methods(p::REQUIRED | p::M_RENDER)
-            .schema(SETTINGS_SCHEMA)
-            .public_url_path("/public_url");
-        d.item(t::D_ENDING, &[]);
-        d.item_text(
-            t::D_OUTPUT_CONTENT_TYPE,
-            crate::dialect::output::CONTENT_TYPE,
-        );
-        d.item_text(t::D_ROOT_TERM, settings::ROOT_TERM);
+        d.public_url_path("/public_url");
+        d.ending();
+        d.output_content_type(crate::dialect::output::CONTENT_TYPE);
+        d.root_term(settings::ROOT_TERM);
         d.errors(reply::ERRORS);
         for door in Door::ALL {
-            d.item(
-                t::D_ROUTE,
-                &pod_tail(&route_words(door), door.pattern().as_bytes()),
-            );
+            d.route_decl(door.route(), door.methods(), door.flags(), door.pattern());
         }
         // Every door states its record, so none can be mounted unadmitted, and who it admits; how
         // that caller is verified is core's binding of the route.
         for door in Door::ALL {
-            d.item(t::D_ROUTE_ADMISSION, &door.admission().item(door.route()));
-            d.item(t::D_ROUTE_CALLER, &caller_item(door));
+            door.admission().describe(d, door.route());
+            d.route_caller(door.route(), door.caller());
             // Sidebands mirror a primary session. RTC placement on this ABI has no
-            // positive remote-application receipt. Both keep their original usage classes.
+            // positive remote-application receipt. Both keep their original ledger things.
             if matches!(door, Door::Sideband | Door::Sdp) {
-                let names = USAGE_CLASSES.map(|(class, _)| class);
-                if let Some(body) =
-                    busbar_plugin_abi::vocab::route1::charges_body(door.route(), &names)
-                {
-                    d.item(t::D_ROUTE_CHARGES, &body);
-                }
+                d.route_charges(door.route(), &LEDGER_THINGS);
             }
         }
         // The doors whose units issue a credential (the mint door's ticket): stated, so core judges the caller
         // and reserves the ticket-quota place before money and before the provider is dialled.
         for door in Door::ALL {
             if door.issues() {
-                p::route_issues(d, door.route());
+                d.route_issues(door.route());
             }
         }
         // Media sessions are a declared capability of the SDP door alone: one accepted offer per
-        // session, and a dialled leg that opens by `mirror` only and takes the provider's answer.
-        d.item_pod_nested(t::D_ROUTE_MEDIA, &route_media_item(), |_| Ok(()));
+        // session (the browser's offer, on the client exchange), and a dialled leg that opens by `mirror`
+        // only (MS_MIRROR_ONLY) and takes the provider's answer (MS_REMOTE).
+        d.route_media(Door::Sdp.route(), 1, p::MS_REMOTE | p::MS_MIRROR_ONLY);
         for dialect in DIALECTS {
-            d.item_text(t::D_PROVIDER_PROTOCOL, dialect);
+            d.provider_protocol(dialect);
         }
-        d.item_text(t::D_PROVIDER_SCHEMA, PROVIDER_SCHEMA);
+        d.provider_schema(PROVIDER_SCHEMA);
         // Where this plane's members sit in its block: every `streams.models` entry is one member,
         // read by core with its member grammar and served on this plane alone (ROOT-TERM-CUT G4).
         // A session dials the member its model names; with no member path no model reaches here.
@@ -1357,72 +1240,16 @@ impl Open for Streaming {
         // The words core publishes its series under and names its members by. No member-set path: no member
         // set sits in the `streams:` block.
         for &(slot, word) in settings::METRIC_WORDS {
-            d.item_nested(D_METRIC_LABEL, |n| {
-                n.put_text(ML_SLOT, slot)?;
-                n.put_text(ML_WORD, word)
-            });
+            d.metric_label(slot, word);
         }
         for (word, style, bound) in PROTOCOL_AUTH {
-            d.item_nested(t::D_PROTOCOL_AUTH, |n| {
-                n.put_text(gt::TEXT, word)?;
-                n.put_text(gt::TEXT, style)?;
-                n.put_text(gt::TEXT, bound)
-            });
+            d.protocol_auth(word, style, bound);
         }
-        d.item(t::D_SESSION_CEILING_S, &session_ceiling_item());
-        for (class, unit) in USAGE_CLASSES {
-            // No class states an expected amount: NaN leaves it out of candidate cost recipes. The
-            // UsageClassRec flags word (INTERFACE-MOVE row 10) is 0 for every class but the
-            // price-optional ones (`PRICE_OPTIONAL_CLASSES`): a lane whose rate card leaves a
-            // price-required class unpriced is refused at config apply (fail closed).
-            let mut body = pod_tail(&[unit, usage_class_flags(class)], &[]);
-            body.extend_from_slice(&f64::NAN.to_le_bytes());
-            body.extend_from_slice(class.as_bytes());
-            d.item(t::D_USAGE_CLASS, &body);
+        d.session_ceiling_s(u64::from(crate::config::SESSION_CEILING_SECS));
+        for thing in LEDGER_THINGS {
+            d.ledger(thing);
         }
-        d.item(t::D_UNIT_SUM, &tokens_sum_item());
-        for name in HEAD_READ {
-            p::head_read(d, name);
-        }
-        for name in UPSTREAM_CARRIERS {
-            p::upstream_carrier(d, name);
-        }
-    }
-}
-
-/// The client head fields this plane reads (D_HEAD_READ): none. No door reads a request head field: a media
-/// session is opened from the body and the route, the signature of a telephony door is verified by core's
-/// binding, and the plane writes its own upstream head (`content-type`, the credential core seals). A plane
-/// that states none is lent no client head field (fail closed), which is exactly what this plane needs.
-pub const HEAD_READ: &[&str] = &[];
-
-/// The head fields this plane's upstream protocols carry a credential in (D_UPSTREAM_CARRIER): Gemini Live's
-/// `x-goog-api-key` (the `header` of its PROTOCOL_AUTH binding; OpenAI Realtime presents `authorization`, core's
-/// own carrier). Core adds them to its declared carrier set: never lent, never labelled, never seen by a hook.
-pub const UPSTREAM_CARRIERS: &[&str] = &["x-goog-api-key"];
-
-/// The body of the plane's `D_SESSION_CEILING_S` item: [`crate::config::SESSION_CEILING_SECS`] as
-/// one little-endian `u64`.
-fn session_ceiling_item() -> [u8; 8] {
-    u64::from(crate::config::SESSION_CEILING_SECS).to_le_bytes()
-}
-
-/// The words of `door`'s `RouteRec`: route, methods, flags, and the auth word (who may call is the
-/// door's `D_ROUTE_CALLER`; the retired AUTH_* mask word is always 0: a holder route admits the
-/// credentials core issued for it by its class alone).
-fn route_words(door: Door) -> [u32; 4] {
-    [door.route(), door.methods(), door.flags(), 0]
-}
-
-/// The plane's one `D_ROUTE_MEDIA` item: the SDP door opens media sessions, states RV_ACCEPT at most
-/// once per session (the browser's offer, on the client exchange), and its dialled leg opens by
-/// `mirror` only (MS_MIRROR_ONLY) and takes the provider's answer as RV_REMOTE (MS_REMOTE).
-fn route_media_item() -> p::RouteMediaRec {
-    p::RouteMediaRec {
-        route: Door::Sdp.route(),
-        accepts: 1,
-        flags: p::MS_REMOTE | p::MS_MIRROR_ONLY,
-        _r: 0,
+        d.ledger_sum(TOKENS_SUM, &TOKEN_CLASSES);
     }
 }
 
@@ -1433,12 +1260,10 @@ fn route_media_item() -> p::RouteMediaRec {
 /// Answered as (stream, kind, line): `line` is the stream's index in the opening's order.
 fn stream_kind(bytes: &[u8]) -> Option<(u64, u32, u32)> {
     let (stream, records) = split_stream(bytes)?;
-    let rec = Records::new(records).next()?.ok()?;
-    if rec.tag != t::STREAM_KIND {
-        return None;
+    match Answers::new(records).next()?.ok()? {
+        Answer::StreamKind { kind, line, .. } => Some((stream, kind, line)),
+        _ => None,
     }
-    let (kind, _word) = rec.pod_tail::<p::StreamKindRec>().ok()?;
-    Some((stream, kind.kind, kind.line))
 }
 
 /// The most events held for a leg whose channel has not been named yet; later ones are dropped.
@@ -1464,7 +1289,7 @@ struct Leg {
 
 impl Leg {
     /// Take one stream head of this leg (on `exchange`): a channel sends the events held for its line.
-    fn head(&mut self, out: &mut Out<'_>, exchange: u32, bytes: &[u8]) -> Result<(), Full> {
+    fn head(&mut self, out: &mut impl Sink, exchange: u32, bytes: &[u8]) -> Result<(), Full> {
         let Some((stream, kind, line)) = stream_kind(bytes) else {
             return Ok(());
         };
@@ -1505,7 +1330,7 @@ impl Leg {
     /// head arrives. Never sent on a stream the leg did not name a channel.
     fn event(
         &mut self,
-        out: &mut Out<'_>,
+        out: &mut impl Sink,
         exchange: u32,
         line: u32,
         frame: &[u8],
@@ -1533,7 +1358,7 @@ impl Leg {
 /// MSG_TEXT and MSG_FIN as the piece said) or, when `to` has not named that line, dropped; then
 /// `true`. Any other stream: `false`, nothing written.
 fn relay_media(
-    out: &mut Out<'_>,
+    out: &mut impl Sink,
     from: &Leg,
     to: &Leg,
     exchange: u32,
@@ -1556,80 +1381,60 @@ fn relay_media(
         if flags & p::P_FIN != 0 {
             msg |= p::MSG_FIN;
         }
-        out.put_pod_tail(
-            t::EX_MSG,
-            &p::ExMsg {
-                exchange,
-                flags: msg,
-                stream: peer,
-            },
-            frame,
-        )?;
+        out.ex_msg(exchange, msg, peer, frame)?;
     }
     Ok(true)
 }
 
-/// The body of `door`'s `D_ROUTE_CALLER` item: a `RouteCallerRec` (route, class), no tail.
-fn caller_item(door: Door) -> Vec<u8> {
-    pod_tail(&[door.route(), door.caller()], &[])
-}
-
-/// A pod of `u32` words (in the order its fields lie) followed by its tail: a record body.
-fn pod_tail(words: &[u32], tail: &[u8]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(words.len() * 4 + tail.len());
-    for word in words {
-        body.extend_from_slice(&word.to_le_bytes());
-    }
-    body.extend_from_slice(tail);
-    body
-}
-
-/// The first record tagged `tag` in `bytes`, as pod `T` and its tail.
-fn first<T: busbar_plugin_abi::records::Pod>(bytes: &[u8], tag: u16) -> Option<(T, &[u8])> {
-    Records::new(bytes)
-        .filter_map(Result::ok)
-        .find(|rec| rec.tag == tag)
-        .and_then(|rec| rec.pod_tail::<T>().ok())
-}
-
 /// `render(RENDER_REFUSAL)`: core's REFUSAL record in `arg` answered as one JSON refusal in the
 /// realtime dialects' terms.
-fn refusal_answer(door: Option<Door>, out: &mut impl Writer, arg: &[u8]) -> Result<(), Fail> {
-    let (refusal, text) =
-        first::<p::RefusalRec>(arg, t::REFUSAL).ok_or_else(|| Fail::refused(refused::R_INVALID))?;
-    write_refusal(door, out, refusal, text)?;
+fn refusal_answer(door: Option<Door>, out: &mut impl Sink, arg: &[u8]) -> Result<(), Fail> {
+    let (status, code, text) =
+        core_refusal(arg).ok_or_else(|| Fail::refused(refused::R_INVALID))?;
+    write_refusal(door, out, status, code, text)?;
     Ok(())
+}
+
+/// The first REFUSAL record of core's answer: its status, code and text.
+fn core_refusal(bytes: &[u8]) -> Option<(u32, u32, &[u8])> {
+    Answers::new(bytes)
+        .flatten()
+        .find_map(|answer| match answer {
+            Answer::Refusal { status, code, text } => Some((status, code, text)),
+            _ => None,
+        })
 }
 
 /// Write a decoded core refusal with the dialect's status and error body.
 fn write_refusal(
     door: Option<Door>,
-    out: &mut impl Writer,
-    refusal: p::RefusalRec,
+    out: &mut impl Sink,
+    refusal_status: u32,
+    code: u32,
     text: &[u8],
 ) -> Result<(), Full> {
     let text = std::str::from_utf8(text).unwrap_or_default();
-    let status = reply::refusal_status(refusal.status, refusal.code);
+    let status = reply::refusal_status(refusal_status, code);
     respond_json(
         out,
         status,
-        &crate::dialect::refusal(door, status, refusal.code, text),
+        &crate::dialect::refusal(door, status, code, text),
     )
 }
 
 /// Render the host's pre-commit walk or media refusal, then finish the request.
-fn finish_refused(door: Option<Door>, out: &mut impl Writer, bytes: &[u8]) -> Result<(), Full> {
-    if let Some((refusal, text)) = first::<p::RefusalRec>(bytes, t::REFUSAL) {
-        write_refusal(door, out, refusal, text)?;
+fn finish_refused(door: Option<Door>, out: &mut impl Sink, bytes: &[u8]) -> Result<(), Full> {
+    if let Some((status, code, text)) = core_refusal(bytes) {
+        write_refusal(door, out, status, code, text)?;
     } else {
         respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(0))?;
     }
-    out.put(t::FINISH, &[])
+    out.finish()
 }
 
 /// The failure of an `Out` that is full, or of a host that cannot draw randomness.
 fn internal() -> Fail {
-    Fail::failed(busbar_plugin_abi::fail::failed::F_INTERNAL)
+    Fail::failed(busbar_plugin_sdk::fail::failed::F_INTERNAL)
 }
 
 /// The intent that asks core to issue the browser's ticket: one single-use credential good only
@@ -1639,7 +1444,7 @@ fn internal() -> Fail {
 /// cannot be asked (no member to bind it to, a record that does not serialize or exceeds
 /// `MAX_ISSUED_RECORD`), the caller is answered instead.
 fn ask_issue(
-    out: &mut impl Writer,
+    out: &mut impl Sink,
     locked: &SessionConfig,
     entry: Option<&str>,
     minted: &reply::ProviderMint,
@@ -1669,46 +1474,37 @@ fn ask_issue(
         }
     };
     let resource = reply::entry_resource(entry);
-    out.put_pod_nested(
-        t::I_ISSUE_FOR_RESOURCE,
-        &p::IssueRec {
-            check: CHECK,
-            flags: p::ISSUE_ONCE,
-            ttl_s,
-        },
-        |n| {
-            n.put_text(t::IR_RESOURCE, &resource)?;
-            n.put(t::IR_RECORD, &record)
-        },
-    )
+    out.issue_for_resource(CHECK, p::ISSUE_ONCE, ttl_s, &resource, &record)
 }
 
 /// Ask core whether the presenting principal may use this public session member. Minting a
 /// ticket and reserving a direct SDP call use the same root grant as the socket walk.
-fn ask_entitle(out: &mut impl Writer, entry: &str) -> Result<(), Full> {
-    out.put_pod_tail(
-        t::ENTITLE,
-        &p::EntitleRec {
-            check: CHECK,
-            _r: 0,
-        },
-        reply::entry_resource(entry).as_bytes(),
-    )
+fn ask_entitle(out: &mut impl Sink, entry: &str) -> Result<(), Full> {
+    out.entitle(CHECK, &reply::entry_resource(entry))
 }
 
 /// Core's answer to the issue intent (`I_ISSUED`): the credential and its expiry as the dialect's
 /// ephemeral secret, or the dialect's mint failure when core refused or answered nothing readable.
 fn answer_issued(
-    out: &mut impl Writer,
+    out: &mut impl Sink,
     minted: &reply::ProviderMint,
     bytes: &[u8],
     now_s: u64,
 ) -> Result<(), Full> {
-    match first::<p::IssuedRec>(bytes, t::I_ISSUED) {
-        Some((issued, credential))
-            if issued.status == 0 && issued.check == CHECK && !credential.is_empty() =>
-        {
-            let expires_at = issued.expires_at_s.min(minted.expires_at);
+    let issued = Answers::new(bytes)
+        .flatten()
+        .find_map(|answer| match answer {
+            Answer::Issued {
+                check,
+                status,
+                expires_at_s,
+                credential,
+            } => Some((check, status, expires_at_s, credential)),
+            _ => None,
+        });
+    match issued {
+        Some((check, 0, expires_at_s, credential)) if check == CHECK && !credential.is_empty() => {
+            let expires_at = expires_at_s.min(minted.expires_at);
             if expires_at <= now_s {
                 return respond_json(
                     out,
@@ -1716,7 +1512,7 @@ fn answer_issued(
                     &reply::mint_failed("issued ticket expired"),
                 );
             }
-            match std::str::from_utf8(credential) {
+            match std::str::from_utf8(&credential) {
                 Ok(credential) => respond_json(
                     out,
                     200,
@@ -1753,13 +1549,18 @@ fn session_base(
 }
 
 fn granted(bytes: &[u8]) -> bool {
-    first::<p::EntitleAns>(bytes, t::ENTITLE_ANS)
-        .is_some_and(|(ans, _)| ans.check == CHECK && ans.granted == 1)
+    Answers::new(bytes)
+        .flatten()
+        .find_map(|answer| match answer {
+            Answer::EntitleAns { check, granted } => Some(check == CHECK && granted == 1),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 impl Streaming {
     /// The host's monotonic clock in milliseconds: the broker's age.
-    fn now_ms(h: &Host) -> u64 {
+    fn now_ms(h: &impl HostExt) -> u64 {
         h.mono_ns() / 1_000_000
     }
 
@@ -1774,7 +1575,7 @@ impl Streaming {
         admit_lock(door, &self.cfg, base)
     }
 
-    fn open_mint(&self, body: &[u8], out: &mut Out<'_>) -> Result<Session, Fail> {
+    fn open_mint(&self, body: &[u8], out: &mut impl Sink) -> Result<Session, Fail> {
         let invalid = |reason| Fail::refused_because(refused::R_INVALID, reason);
         let mut ask = reply::MintAsk::read(body).map_err(invalid)?;
         let model = ask.take_model().map_err(invalid)?;
@@ -1801,22 +1602,22 @@ impl Streaming {
 
     fn open_call(
         &self,
-        h: &Host,
-        req: &p::PlaneReq<'_>,
-        body: Bytes<'_>,
-        out: &mut Out<'_>,
+        h: &impl HostExt,
+        req: &Req<'_>,
+        body: Body<'_>,
+        out: &mut impl Sink,
     ) -> Result<Session, Fail> {
         // The SDP media path is separate from the socket pump. Until it can state
         // screened output, refuse before allocating a call or opening either peer.
-        if req.flags & p::RQ_OUTPUT != 0 {
+        if req.flags() & p::RQ_OUTPUT != 0 {
             return Err(Fail::refused_because(
                 refused::R_POLICY,
                 reply::OUTPUT_GATE_SDP_UNSUPPORTED_TEXT,
             ));
         }
-        let subject = subject_of(req.identity);
+        let subject = subject_of(req.identity());
         let (base, grant) =
-            session_base(req.ticket_record.get(), &self.cfg.session).inspect_err(|_| {
+            session_base(req.ticket_record(), &self.cfg.session).inspect_err(|_| {
                 h.log(
                     level::WARN,
                     "the realtime call's ticket could not be redeemed",
@@ -1859,7 +1660,7 @@ impl Streaming {
             // credential with a non-empty IR_RECORD, so a ticket core admitted always arrives
             // with one, and an unreadable one was refused by `session_base` above.
             None => {
-                let model = crate::selection::query_model(req.query.get())?;
+                let model = crate::selection::query_model(req.query())?;
                 let entry = self.selection.requested(Door::Sdp, model.as_deref())?;
                 (
                     crate::cold::owned(entry),
@@ -1867,7 +1668,7 @@ impl Streaming {
                 )
             }
         };
-        locked.output_transcription = req.flags & p::RQ_OUTPUT != 0;
+        locked.output_transcription = req.flags() & p::RQ_OUTPUT != 0;
         let offer = std::str::from_utf8(body.get())
             .map_err(|_| Fail::refused_because(refused::R_INVALID, "the SDP offer is not text"))?;
         if grant.is_none() {
@@ -1875,7 +1676,7 @@ impl Streaming {
             // is reserved or media peer opened. Core has already bounded this body by the
             // configured request limit; it must also fit the u32 body length of the eventual
             // rendezvous record.
-            if offer.len() > u32::MAX as usize - std::mem::size_of::<p::RendezvousRec>() {
+            if offer.len() > u32::MAX as usize - RENDEZVOUS_HEAD {
                 return Err(Full.into());
             }
             ask_entitle(out, &entry)?;
@@ -1897,13 +1698,13 @@ impl Streaming {
     #[allow(clippy::too_many_arguments)]
     fn start_call(
         &self,
-        h: &Host,
+        h: &impl HostExt,
         subject: &str,
         entry: String,
         locked: SessionConfig,
         grant: Option<reply::ProviderGrant>,
         offer: &[u8],
-        out: &mut Out<'_>,
+        out: &mut impl Sink,
     ) -> Result<Session, Fail> {
         let random = h.random::<16>().map_err(|_| internal())?;
         Self::accept_call(
@@ -1925,7 +1726,7 @@ impl Streaming {
         now_ms: u64,
         (entry, locked, grant): (String, SessionConfig, Option<reply::ProviderGrant>),
         offer: &[u8],
-        out: &mut impl Writer,
+        out: &mut impl Sink,
     ) -> Result<Session, Fail> {
         let recorded = lock(calls).record(&id, subject, now_ms);
         if !recorded {
@@ -1961,35 +1762,28 @@ impl Streaming {
                 checkpoint_at: None,
             })),
         };
-        out.put_pod_tail(
-            t::RENDEZVOUS,
-            &p::RendezvousRec {
-                exchange: CLIENT_EXCHANGE,
-                flags: p::RV_ACCEPT,
-            },
-            offer,
-        )?;
+        out.rendezvous(CLIENT_EXCHANGE, p::RV_ACCEPT, offer)?;
         // MEDIA-ANSWER-FIRST (INTERFACE-MOVE row 25): the walk the call forwards after its answer is
         // stated once, right after the one RV_ACCEPT of this answer, so core admits it (grant, money,
         // an issued ticket's member) with the request; a ticketed call with no W_MEMBER here is refused.
         // The one want is W_MEMBER = the entry; the deferred FORWARD (`forward_call`, `Call::member`)
         // restates exactly this walk, nothing more.
-        out.put_fact_text(p::W_MEMBER, &member)?;
+        out.fact_text(p::W_MEMBER, &member)?;
         Ok(session)
     }
 
     fn open_live(
         &self,
-        h: &Host,
+        h: &impl HostExt,
         door: Door,
-        req: &p::PlaneReq<'_>,
-        out: &mut Out<'_>,
+        req: &Req<'_>,
+        out: &mut impl Sink,
     ) -> Result<Session, Fail> {
         // Resolve ownership before reading the sideband's session settings.
         let attach = if door == Door::Sideband {
-            let call = sideband_call_id(req.path.get())
-                .ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
-            let subject = subject_of(req.identity);
+            let call =
+                sideband_call_id(req.path()).ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
+            let subject = subject_of(req.identity());
             let provider = lock(&self.calls).attach(call, &subject, Self::now_ms(h));
             Some(provider.ok_or_else(|| {
                 Fail::refused_because(
@@ -2001,7 +1795,7 @@ impl Streaming {
             None
         };
         let model = if door == Door::Realtime {
-            crate::selection::query_model(req.query.get())?
+            crate::selection::query_model(req.query())?
         } else {
             None
         };
@@ -2019,19 +1813,13 @@ impl Streaming {
                 (self.selected_lock(door, entry)?, crate::cold::owned(entry))
             }
         };
-        locked.output_transcription = req.flags & p::RQ_OUTPUT != 0;
+        locked.output_transcription = req.flags() & p::RQ_OUTPUT != 0;
         // FORWARD: core picks the member and calls `upstream`. The upgrade route's commit, RESPOND(101),
         // is the answer to the far end's acceptance (the attempt rule): a request answer never carries
         // both a FORWARD and a to-client record (IF §8.6, FAULT BadRecords naming FORWARD).
-        out.put_pod(
-            t::FORWARD,
-            &p::Forward {
-                flags: p::FWD_STREAM,
-                _r: 0,
-            },
-        )?;
-        out.put_fact_text(p::W_MEMBER, &entry)?;
-        out.put_fact(p::W_STREAM, 1)?;
+        out.forward(p::FWD_STREAM)?;
+        out.fact_text(p::W_MEMBER, &entry)?;
+        out.fact(p::W_STREAM, 1)?;
         Ok(Session {
             state: State::Live(Box::new(Live {
                 output: locked
@@ -2065,7 +1853,7 @@ impl Streaming {
         flags: u32,
         bytes: &[u8],
         now_s: u64,
-        out: &mut Out<'_>,
+        out: &mut impl Sink,
     ) -> Result<(), Fail> {
         if from == p::FROM_CORE && flags & p::P_ENTITLE != 0 && m.stage == MintStage::Grant {
             let request = m.request.take().ok_or_else(internal)?;
@@ -2080,21 +1868,13 @@ impl Streaming {
                     return Ok(());
                 }
                 m.stage = MintStage::Upstream;
-                out.put_pod(t::FORWARD, &p::Forward { flags: 0, _r: 0 })?;
-                out.put_fact_text(p::W_MEMBER, &m.entry)?;
+                out.forward(0)?;
+                out.fact_text(p::W_MEMBER, &m.entry)?;
             } else {
                 m.stage = MintStage::Done;
                 let entry = &m.entry;
                 let resource = reply::entry_resource(entry);
-                out.put_pod_tail(
-                    t::AUDIT,
-                    &p::AuditRec {
-                        verdict: p::AUDIT_REJECTED,
-                        action_len: u32::try_from(reply::MINT_AUDIT_ACTION.len())
-                            .map_err(|_| internal())?,
-                    },
-                    &[reply::MINT_AUDIT_ACTION.as_bytes(), resource.as_bytes()].concat(),
-                )?;
+                out.audit(p::AUDIT_REJECTED, reply::MINT_AUDIT_ACTION, &resource)?;
                 respond_json(
                     out,
                     reply::MINT_NOT_GRANTED_STATUS,
@@ -2173,12 +1953,12 @@ impl Streaming {
     /// The SDP door's piece.
     fn piece_call(
         &self,
-        h: &Host,
+        h: &impl HostExt,
         call: &mut Call,
         source: (u32, u32),
         flags: u32,
         bytes: &[u8],
-        out: &mut Out<'_>,
+        out: &mut impl Sink,
     ) -> Result<(), Fail> {
         let (from, exchange) = source;
         if call.ended {
@@ -2254,12 +2034,7 @@ impl Streaming {
                 // MEDIA-ANSWER-FIRST: FAULT, the call refused 502): core is asked to wake the
                 // session now, and the FORWARD is stated alone in that FROM_CORE P_TIMER answer.
                 if !call.forwarded {
-                    out.put_pod(
-                        t::WAKE_AT,
-                        &p::WakeAt {
-                            mono_ns: h.mono_ns(),
-                        },
-                    )?;
+                    out.wake_at(h.mono_ns())?;
                 }
             }
             p::FROM_CORE
@@ -2278,34 +2053,30 @@ impl Streaming {
                     crate::cold::words(format_args!("\r\n--{}--\r\n", reply::FORM_BOUNDARY))
                         .as_bytes(),
                 );
-                out.put_pod(
-                    t::UP_NEW,
-                    &p::UpNew {
-                        exchange: CALL_EXCHANGE,
-                        carrier: p::CARRIER_DEFAULT,
-                        outbound: if call.grant.is_some() {
-                            p::OUTBOUND_NONE
-                        } else {
-                            p::OUTBOUND_DEFAULT
-                        },
-                        _r: 0,
+                out.up_new(
+                    CALL_EXCHANGE,
+                    p::CARRIER_DEFAULT,
+                    if call.grant.is_some() {
+                        p::OUTBOUND_NONE
+                    } else {
+                        p::OUTBOUND_DEFAULT
                     },
                 )?;
-                out.put_text(gt::H_METHOD, "POST")?;
+                out.method("POST")?;
                 let path = provider_path(
                     &origin.base_path,
                     origin.path.as_deref(),
                     crate::door::CALLS_PATH,
                 );
-                out.put_text(gt::H_PATH, &path)?;
+                out.path(&path)?;
                 if let Some(grant) = &call.grant {
                     let bearer =
                         crate::cold::words(format_args!("Bearer {}", grant.provider_secret));
-                    out.put_pair(gt::PAIR, "authorization", bearer.as_bytes())?;
+                    out.pair("authorization", bearer.as_bytes())?;
                 }
-                out.put_pair(gt::PAIR, "content-type", reply::CALL_FORM_TYPE.as_bytes())?;
-                out.put(t::UP_BODY, &form)?;
-                out.put(t::UP_END, &[])?;
+                out.pair("content-type", reply::CALL_FORM_TYPE.as_bytes())?;
+                out.up_body(&form)?;
+                out.up_end()?;
             }
             p::FROM_UPSTREAM if exchange == CALL_EXCHANGE && !call.told.accepted => {
                 if flags & p::P_HEAD != 0 {
@@ -2425,10 +2196,10 @@ impl Streaming {
 
     /// Settle the call and let core close the transports after any final browser frame.
     fn finish_call(
-        h: &Host,
+        h: &impl HostExt,
         call: &mut Call,
         reason: Option<(&str, Duration)>,
-        out: &mut Out<'_>,
+        out: &mut impl Sink,
     ) -> Result<(), Fail> {
         if let Some((code, window)) = reason {
             let near = call.client.first_channel();
@@ -2451,25 +2222,30 @@ impl Streaming {
         }
         Self::call_usage(call, out)?;
         call.ended = true;
-        out.put(t::FINISH, &[])?;
+        out.finish()?;
         Ok(())
     }
 
     /// End a call that failed before the provider accepted it: a browser not yet answered is told
     /// why; one that already has its answer ends in-session (core closes both legs) and the fee was
     /// never incurred.
-    fn fail_call(call: &mut Call, status: u32, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn fail_call(call: &mut Call, status: u32, out: &mut impl Sink) -> Result<(), Fail> {
         if !call.answered {
             respond_json(out, reply::CALL_FAILED_STATUS, &reply::call_failed(status))?;
         }
-        out.put(t::FINISH, &[])?;
+        out.finish()?;
         call.ended = true;
         Ok(())
     }
 
     /// The provider's answer to busbar's call is whole: handed to the dialled leg as RV_REMOTE, or
     /// the session ends.
-    fn call_placed(&self, h: &Host, call: &mut Call, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn call_placed(
+        &self,
+        h: &impl HostExt,
+        call: &mut Call,
+        out: &mut impl Sink,
+    ) -> Result<(), Fail> {
         if call.told.accepted {
             return Ok(());
         }
@@ -2485,14 +2261,7 @@ impl Streaming {
         if !lock(&call.calls).activate(&call.id, now_ms) {
             return Self::fail_call(call, 0, out);
         }
-        out.put_pod_tail(
-            t::RENDEZVOUS,
-            &p::RendezvousRec {
-                exchange: RTC_EXCHANGE,
-                flags: p::RV_REMOTE,
-            },
-            remote.as_bytes(),
-        )?;
+        out.rendezvous(RTC_EXCHANGE, p::RV_REMOTE, remote.as_bytes())?;
         // The provider's call id binds sidebands to the call the browser's `Location` named.
         if let (Some(call_id), Some(origin)) = (call.provider_call.take(), call.origin.take()) {
             let attachment = Attachment {
@@ -2521,26 +2290,16 @@ impl Streaming {
 
     /// Core's answer to the browser's offer (its RV_ACCEPT description): the browser is answered
     /// 201 `application/sdp` with it, `Location` naming busbar's own call, once.
-    fn answer_browser(call: &mut Call, out: &mut Out<'_>, answer: &str) -> Result<(), Full> {
+    fn answer_browser(call: &mut Call, out: &mut impl Sink, answer: &str) -> Result<(), Full> {
         if call.answered {
             return Ok(());
         }
         call.answered = true;
-        out.put_pod(
-            t::RESPOND,
-            &p::Respond {
-                status: 201,
-                flags: 0,
-            },
-        )?;
-        out.put_pair(gt::PAIR, "content-type", reply::SDP_CONTENT_TYPE.as_bytes())?;
-        out.put_pair(
-            gt::PAIR,
-            "location",
-            reply::call_location(&call.id).as_bytes(),
-        )?;
-        out.put(t::BODY, answer.as_bytes())?;
-        out.put(t::END, &[])
+        out.respond(201, 0)?;
+        out.pair("content-type", reply::SDP_CONTENT_TYPE.as_bytes())?;
+        out.pair("location", reply::call_location(&call.id).as_bytes())?;
+        out.body(answer.as_bytes())?;
+        out.end()
     }
 
     fn call_totals(call: &Call) -> Told {
@@ -2551,7 +2310,7 @@ impl Streaming {
         }
     }
 
-    fn call_usage(call: &mut Call, out: &mut Out<'_>) -> Result<(), Full> {
+    fn call_usage(call: &mut Call, out: &mut impl Sink) -> Result<(), Full> {
         let mut now = Self::call_totals(call);
         // Another total moved, so the totals are stated: the duration rides along, measured now.
         if now != call.told {
@@ -2564,7 +2323,7 @@ impl Streaming {
     /// this `P_TIMER`): the next checkpoint is a period from now, the next wake is asked for (the
     /// earlier of it and the ceiling), and the totals are stated with the running duration. Core
     /// clears a wake once it fires, so this is what keeps a quiet call's checkpoints coming.
-    fn call_checkpoint(call: &mut Call, now_ns: u64, out: &mut Out<'_>) -> Result<(), Full> {
+    fn call_checkpoint(call: &mut Call, now_ns: u64, out: &mut impl Sink) -> Result<(), Full> {
         call.checkpoint_at = Some(deadline(now_ns, CHECKPOINT_SECS));
         call.arm(out)?;
         Self::call_usage(call, out)
@@ -2573,12 +2332,12 @@ impl Streaming {
     /// A socket door's piece.
     fn piece_live(
         &self,
-        h: &Host,
+        h: &impl HostExt,
         live: &mut Live,
         from: u32,
         flags: u32,
         bytes: &[u8],
-        out: &mut Out<'_>,
+        out: &mut impl Sink,
     ) -> Result<(), Fail> {
         if live.ended {
             return Ok(());
@@ -2613,7 +2372,7 @@ impl Streaming {
                         Some(output) => match output.caller_message(&frame, true) {
                             Some(Some(whole)) => {
                                 gated = whole;
-                                &*gated
+                                &gated
                             }
                             Some(None) => return Ok(()),
                             None => {
@@ -2691,30 +2450,20 @@ impl Streaming {
                     live.refused_attempt = true;
                     live.messages.replace_provider();
                     let (verdict, class) = attempt_verdict(status);
-                    out.put_pod_tail(
-                        t::ATTEMPT,
-                        &p::AttemptRec {
-                            verdict,
-                            class,
-                            retry_after_s: 0,
-                        },
-                        crate::cold::words(format_args!(
+                    out.attempt(
+                        verdict,
+                        class,
+                        0,
+                        &crate::cold::words(format_args!(
                             "the far end refused the upgrade (status {status})"
-                        ))
-                        .as_bytes(),
+                        )),
                     )?;
                     return Ok(());
                 }
                 // The far end accepted: the client's upgrade commits now (ATT_OK implied), and the
                 // same session continues on the adopted socket.
                 if !live.committed {
-                    out.put_pod(
-                        t::RESPOND,
-                        &p::Respond {
-                            status: 101,
-                            flags: 0,
-                        },
-                    )?;
+                    out.respond(101, 0)?;
                     if let Some(Unit::Translated(bridge)) = live.unit.as_mut() {
                         let mut writer = PieceWriter::new(out, to_far, to_client);
                         bridge.opened(&mut writer);
@@ -2879,7 +2628,7 @@ impl Streaming {
         live: &mut Live,
         flags: u32,
         bytes: &[u8],
-        out: &mut Out<'_>,
+        out: &mut impl Sink,
     ) -> Result<bool, Fail> {
         let unit = live.unit.as_mut().ok_or_else(internal)?;
         let output = live.output.as_mut().ok_or_else(internal)?;
@@ -2893,7 +2642,7 @@ impl Streaming {
             // The bridge meters the far end's frame on arrival; the gate screens what it
             // renders for the caller, in the caller's dialect, before any of it is sent.
             let mut rendered = Vec::new();
-            let mut writer = PieceWriter::new(out, to_far, |_: &mut Out<'_>, frame: &[u8]| {
+            let mut writer = PieceWriter::new(out, to_far, |_: &mut _, frame: &[u8]| {
                 rendered.push(frame.to_vec());
                 Ok(())
             });
@@ -2955,7 +2704,7 @@ impl Streaming {
     /// admitted to) refuses the committed session: the unit ends with nothing sent to the far end and
     /// no session fee owed, and the REFUSED answer has core end the caller's side refused in its own
     /// words (transport-ws: close 1008 with the reason), not as a failure.
-    fn refuse_live(h: &Host, unit: &mut Unit, ended: &mut bool, refusal: Fail) -> Fail {
+    fn refuse_live(h: &impl HostExt, unit: &mut Unit, ended: &mut bool, refusal: Fail) -> Fail {
         h.log(level::WARN, refusal.text());
         each!(unit, |u| u.end_session());
         *ended = true;
@@ -2963,10 +2712,10 @@ impl Streaming {
     }
 
     fn end_live(
-        h: &Host,
+        h: &impl HostExt,
         live: &mut Live,
         reason: Option<(&str, Duration)>,
-        out: &mut Out<'_>,
+        out: &mut impl Sink,
     ) -> Result<(), Fail> {
         let gated = live.output.take().is_some();
         live.ended = true;
@@ -2978,7 +2727,7 @@ impl Streaming {
                         let Some(last) = Gate::new(live.door).read(frame) else {
                             return Ok(());
                         };
-                        o.put(t::OUTPUT, last.facts.bytes())?;
+                        o.output(last.facts.bytes())?;
                     }
                     to_client(o, frame)?;
                     rendered_cut(h);
@@ -3005,13 +2754,13 @@ impl Streaming {
                 ))
             )
         {
-            out.put(t::END, &[])?;
+            out.end()?;
         }
-        out.put(t::FINISH, &[])?;
+        out.finish()?;
         Ok(())
     }
 
-    fn live_usage(live: &mut Live, out: &mut impl Writer) -> Result<(), Full> {
+    fn live_usage(live: &mut Live, out: &mut impl Sink) -> Result<(), Full> {
         let Some(unit) = live.unit.as_ref() else {
             return Ok(());
         };
@@ -3037,7 +2786,7 @@ impl Streaming {
     /// at `now_ns`, the next checkpoint is a period from now, the next wake is asked for (the earliest
     /// pending), and the totals are stated. Core clears a wake once it fires, so this is what keeps a quiet
     /// session's checkpoints coming.
-    fn checkpoint(live: &mut Live, now_ns: u64, out: &mut impl Writer) -> Result<(), Full> {
+    fn checkpoint(live: &mut Live, now_ns: u64, out: &mut impl Sink) -> Result<(), Full> {
         live.clock.read(now_ns);
         live.clock.measure();
         schedule_checkpoint(live, now_ns);
@@ -3045,40 +2794,36 @@ impl Streaming {
         Self::live_usage(live, out)
     }
 
-    /// A socket session's last word (`end`): its totals whole, whatever core was told before, its
-    /// duration measured at `now_ns` unless it already ended at a piece ([`SessionClock::last`]).
-    fn live_final_usage(live: &mut Live, now_ns: u64, out: &mut impl Writer) -> Result<(), Full> {
+    /// A socket session's last word (`end`): the totals that moved since core was last told (the latest
+    /// row per thing stands), its duration measured at `now_ns` unless it already ended at a piece
+    /// ([`SessionClock::last`]).
+    fn live_final_usage(live: &mut Live, now_ns: u64, out: &mut impl Sink) -> Result<(), Full> {
         if let Some(unit) = live.unit.as_mut() {
             each!(unit, |u| u.end_session());
             live.clock.last(now_ns, live.ended);
-            live.told = Told {
-                units: live.told.units.mark_only(),
-                ..Told::default()
-            };
             Self::live_usage(live, out)
         } else {
-            // P_ENDING released the unit after settling its final counters (its duration measured
-            // on that piece).
-            let mut said = Told {
-                units: live.told.units.mark_only(),
-                ..Told::default()
-            };
-            usage(out, &mut said, live.told)
+            // P_ENDING released the unit after settling and stating its final counters (its duration measured
+            // on that piece): nothing is left to state.
+            Ok(())
         }
     }
 }
 
 impl Plane for Streaming {
     type Session = Session;
+    const METHODS: u64 = p::REQUIRED | p::M_RENDER;
 
     fn request(
         &self,
-        h: &Host,
-        req: &p::PlaneReq<'_>,
-        body: Bytes<'_>,
-        out: &mut Out<'_>,
+        cx: Ctx<'_>,
+        req: &Req<'_>,
+        body: Body<'_>,
+        out: &mut Out<'_, '_>,
     ) -> Result<Session, Fail> {
-        let door = Door::of_route(req.route).ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
+        let h = cx.services();
+        let door =
+            Door::of_route(req.route()).ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
         self.selection.requested(door, None)?;
         match door {
             Door::Mint => {
@@ -3086,7 +2831,7 @@ impl Plane for Streaming {
                 // the anonymous principal. Refuse that caller here, before the grant is asked and
                 // before anything dials the provider: no outbound mint, no provider-side session,
                 // no cost. Core's own ISSUE refusal stays the backstop.
-                if is_anonymous(req.identity) {
+                if is_anonymous(req.identity()) {
                     return Err(Fail::refused_because(
                         refused::R_POLICY,
                         reply::MINT_ANONYMOUS_TEXT,
@@ -3101,11 +2846,12 @@ impl Plane for Streaming {
 
     fn upstream(
         &self,
-        h: &Host,
+        cx: Ctx<'_>,
         s: &mut Session,
-        target: &p::Target<'_>,
-        out: &mut Out<'_>,
+        target: &Target<'_>,
+        out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
+        let h = cx.services();
         let (door, session_lock) = match &s.state {
             State::Live(live) => (live.door, &live.locked),
             State::Call(call) => (Door::Sdp, &call.locked),
@@ -3126,8 +2872,7 @@ impl Plane for Streaming {
         // An unstated dialect establishes no transcription capability. Both supported
         // dialects supply output transcripts: OpenAI intrinsically, Gemini by the forced
         // setup setting. A provider unable to honor that setup must refuse the session.
-        if session_lock.output_transcription && !crate::dialect::speaks(door, target.protocol.get())
-        {
+        if session_lock.output_transcription && !crate::dialect::speaks(door, target.protocol()) {
             decline(
                 out,
                 "the gated voice session requires a far end with output transcription",
@@ -3139,8 +2884,7 @@ impl Plane for Streaming {
         // model of another dialect than its door's (`?model=` naming a bridged entry), no
         // candidate can serve it and the session is refused (31d8441); on the door's own model,
         // an off-protocol candidate is declined so core walks on (audit 6f81f08).
-        if session_lock.output_transcription
-            && crate::dialect::translated(door, target.protocol.get())
+        if session_lock.output_transcription && crate::dialect::translated(door, target.protocol())
         {
             let bridged_selection = match &s.state {
                 State::Live(live) => {
@@ -3157,8 +2901,8 @@ impl Plane for Streaming {
             decline(out, GATED_TRANSLATION_TEXT)?;
             return Ok(());
         }
-        require_protocol(door, target.protocol.get())?;
-        if session_lock.model.as_deref() != Some(target.member.get()) {
+        require_protocol(door, target.protocol())?;
+        if session_lock.model.as_deref() != Some(target.member()) {
             if matches!(&s.state, State::Call(call) if call.grant.is_some()) {
                 return Err(Fail::refused_because(
                     refused::R_EXPIRED,
@@ -3173,7 +2917,7 @@ impl Plane for Streaming {
         match &mut s.state {
             State::CallGrant(_) => Err(Fail::refused(refused::R_DENIED)),
             State::Live(live) => {
-                let far = crate::dialect::far_door(live.door, target.protocol.get());
+                let far = crate::dialect::far_door(live.door, target.protocol());
                 live.far = far;
                 let mut lock = live.locked.clone();
                 lock.voice = self
@@ -3207,7 +2951,7 @@ impl Plane for Streaming {
                 live.refused_attempt = false;
                 let model = live.locked.model.as_deref();
                 let path = dial_target(
-                    target.base_path.get(),
+                    target.base_path(),
                     static_path(target),
                     far,
                     model,
@@ -3215,18 +2959,12 @@ impl Plane for Streaming {
                         .as_ref()
                         .map(|attachment| attachment.call_id.as_str()),
                 );
-                out.put_pod(
-                    t::UP_CARRIER,
-                    &p::UpCarrier {
-                        carrier: p::CARRIER_DEFAULT,
-                        outbound: p::OUTBOUND_DEFAULT,
-                    },
-                )?;
+                out.up_carrier(p::CARRIER_DEFAULT, p::OUTBOUND_DEFAULT)?;
                 // The far end is a socket: the exchange names the protocol word, and core dials it
                 // on the transport that declares that word (T_PROTOCOL, right after its opener).
-                out.put_text(t::T_PROTOCOL, WEBSOCKET_PROTOCOL)?;
-                out.put_text(gt::H_METHOD, "GET")?;
-                out.put_text(gt::H_PATH, &path)?;
+                out.t_protocol(WEBSOCKET_PROTOCOL)?;
+                out.method("GET")?;
+                out.path(&path)?;
                 Ok(())
             }
             State::Call(call) => {
@@ -3250,14 +2988,8 @@ impl Plane for Streaming {
                 call.provider_call = None;
                 call.origin = Some(reply::MintTarget::from_attempt(target));
                 // Exchange 0 is the RTC leg busbar dials, mirroring the browser's accepted leg.
-                out.put_pod(
-                    t::UP_CARRIER,
-                    &p::UpCarrier {
-                        carrier: p::CARRIER_DATAGRAM,
-                        outbound: p::OUTBOUND_DEFAULT,
-                    },
-                )?;
-                out.put_pair(gt::PAIR, "mirror", CLIENT_EXCHANGE.to_string().as_bytes())?;
+                out.up_carrier(p::CARRIER_DATAGRAM, p::OUTBOUND_DEFAULT)?;
+                out.pair("mirror", CLIENT_EXCHANGE.to_string().as_bytes())?;
                 Ok(())
             }
             State::Mint(m) => {
@@ -3277,27 +3009,17 @@ impl Plane for Streaming {
                 m.target = Some(reply::MintTarget::from_attempt(target));
                 m.status = 0;
                 m.remote.clear();
-                out.put_pod(
-                    t::UP_CARRIER,
-                    &p::UpCarrier {
-                        carrier: p::CARRIER_DEFAULT,
-                        outbound: p::OUTBOUND_DEFAULT,
-                    },
-                )?;
-                out.put_text(gt::H_METHOD, "POST")?;
+                out.up_carrier(p::CARRIER_DEFAULT, p::OUTBOUND_DEFAULT)?;
+                out.method("POST")?;
                 let path = provider_path(
-                    target.base_path.get(),
+                    target.base_path(),
                     static_path(target),
                     Door::Mint.pattern(),
                 );
-                out.put_text(gt::H_PATH, &path)?;
-                out.put_pair(
-                    gt::PAIR,
-                    "content-type",
-                    reply::JSON_CONTENT_TYPE.as_bytes(),
-                )?;
-                out.put(t::UP_BODY, &reply::mint_request(&m.locked, m.ttl_s))?;
-                out.put(t::UP_END, &[])?;
+                out.path(&path)?;
+                out.pair("content-type", reply::JSON_CONTENT_TYPE.as_bytes())?;
+                out.up_body(&reply::mint_request(&m.locked, m.ttl_s))?;
+                out.up_end()?;
                 Ok(())
             }
         }
@@ -3305,15 +3027,18 @@ impl Plane for Streaming {
 
     fn piece(
         &self,
-        h: &Host,
+        cx: Ctx<'_>,
         s: &mut Session,
-        from: u32,
-        exchange: u32,
-        flags: u32,
-        bytes: Bytes<'_>,
-        out: &mut Out<'_>,
+        piece: Piece<'_>,
+        out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
-        let bytes = bytes.get();
+        let h = cx.services();
+        let Piece {
+            from,
+            exchange,
+            flags,
+            bytes,
+        } = piece;
         crate::log_bridge::within(&self.log, || match &mut s.state {
             State::CallGrant(pending) => {
                 if flags & p::P_CLIENT_GONE != 0
@@ -3322,7 +3047,7 @@ impl Plane for Streaming {
                     // The browser left (or core ended the request) before the grant: no call was
                     // reserved, so nothing is released.
                     if pending.take().is_some() {
-                        out.put(t::FINISH, &[])?;
+                        out.finish()?;
                     }
                     return Ok(());
                 }
@@ -3332,16 +3057,14 @@ impl Plane for Streaming {
                 let Some(pending) = pending.take() else {
                     return Ok(());
                 };
-                let mut records = Records::new(bytes);
-                let granted = records
-                    .next()
-                    .and_then(Result::ok)
-                    .filter(|record| record.tag == t::ENTITLE_ANS)
-                    .and_then(|record| record.pod_tail::<p::EntitleAns>().ok())
-                    .is_some_and(|(answer, tail)| {
-                        answer.check == CHECK && answer.granted == 1 && tail.is_empty()
-                    })
-                    && records.next().is_none();
+                let mut answers = Answers::new(bytes);
+                let granted = matches!(
+                    answers.next(),
+                    Some(Ok(Answer::EntitleAns {
+                        check: CHECK,
+                        granted: 1
+                    }))
+                ) && answers.next().is_none();
                 // A denied member grant is core's REFUSED answer, with no intent and no call
                 // reserved (audit 6513365, lost in merge 20cdd17).
                 if !granted {
@@ -3395,38 +3118,36 @@ impl Plane for Streaming {
         })
     }
 
-    fn end(&self, h: &Host, s: Session, out: &mut Out<'_>) -> Result<(), Fail> {
+    fn end(&self, cx: Ctx<'_>, s: Session, out: &mut Out<'_, '_>) -> Result<(), Fail> {
+        let h = cx.services();
         tracing::dispatcher::with_default(&self.log, || match s.state {
             State::Mint(_) | State::CallGrant(_) => Ok(()),
-            // The session's last word states its totals whole, whatever core was told before, its
-            // duration measured where it ended ([`SessionClock::last`]).
+            // The session's last word states the totals that moved since core was last told, its duration measured where
+            // it ended ([`SessionClock::last`]).
             State::Live(mut live) => {
                 Self::live_final_usage(&mut live, h.mono_ns(), out).map_err(Fail::from)
             }
             State::Call(mut call) => {
                 each!(&mut call.unit, |u| u.end_session());
                 call.clock.last(h.mono_ns(), call.ended);
-                let mut said = Told {
-                    units: call.told.units.mark_only(),
-                    ..Told::default()
-                };
-                usage(out, &mut said, Self::call_totals(&call)).map_err(Fail::from)
+                let now = Self::call_totals(&call);
+                usage(out, &mut call.told, now).map_err(Fail::from)
             }
         })
     }
 
     fn render(
         &self,
-        _h: &Host,
-        req: &p::PlaneReq<'_>,
+        _: Ctx<'_>,
+        req: &Req<'_>,
         what: u32,
-        arg: Bytes<'_>,
-        out: &mut Out<'_>,
+        arg: &[u8],
+        out: &mut Out<'_, '_>,
     ) -> Result<(), Fail> {
         if what != p::RENDER_REFUSAL {
             return Err(Fail::unsupported());
         }
-        refusal_answer(Door::of_route(req.route), out, arg.get())
+        refusal_answer(Door::of_route(req.route()), out, arg)
     }
 }
 
@@ -3434,7 +3155,7 @@ impl Plane for Streaming {
 pub(crate) const ROOT_TERM: &str = "streams";
 // Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
 // plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
-busbar_plugin_abi::plugin!(Plane, Streaming, former_names: "streams,streaming,busbar-plane-streaming");
+busbar_plugin_sdk::typed_plugin!(Plane, Streaming, former_names: "streams,streaming,busbar-plane-streaming");
 
 #[cfg(test)]
 #[path = "tests/plane_tests.rs"]
@@ -3448,134 +3169,6 @@ mod ticket_by_core;
 #[path = "tests/own_members.rs"]
 mod own_members;
 
-/// The plane has one grant kind, its root term (ARCH-DECISIONS 7): the walk of its socket doors,
-/// the mint's grant ask, the refused mint's audit resource and the ticket's resource all name it.
 #[cfg(test)]
-mod root_term {
-    use super::*;
-    use busbar_plugin_abi::records::Reply;
-
-    /// The mint asks core one question, under the root term `describe` states and the member the
-    /// ticket will be bound to: never under another plane's kind.
-    #[test]
-    fn the_mint_asks_under_the_root_term() {
-        let mut out = Reply::new();
-        assert!(ask_entitle(&mut out, "voice-eu").is_ok());
-        let records: Vec<_> = Records::new(out.as_bytes())
-            .filter_map(Result::ok)
-            .collect();
-        assert_eq!(records.len(), 1, "one ask and nothing else");
-        assert_eq!(records[0].tag, t::ENTITLE);
-        let (head, tail) = records[0].pod_tail::<p::EntitleRec>().expect("the head");
-        assert_eq!(head.check, CHECK);
-        assert_eq!(tail, format!("{}:voice-eu", settings::ROOT_TERM).as_bytes());
-        assert_eq!(tail, b"streams:voice-eu");
-    }
-
-    /// The refused mint's audit resource and the ticket's resource name the same grant the mint
-    /// asked under.
-    #[test]
-    fn the_audit_and_the_ticket_name_the_root_term() {
-        assert_eq!(reply::entry_resource("voice-eu"), "streams:voice-eu");
-        let mut cfg = StreamsCfg::default();
-        cfg.session.model = Some("voice-eu".to_owned());
-        let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
-        let mut out = Reply::new();
-        let minted = reply::ProviderMint {
-            value: "ek_provider_fixture".to_owned(),
-            expires_at: 1_800_000_000,
-            session: locked.ga_session(),
-        };
-        let target = reply::MintTarget {
-            provider: "rt".to_owned(),
-            upstream: "rt-upstream".to_owned(),
-            base_path: String::new(),
-            path: None,
-        };
-        assert!(ask_issue(
-            &mut out,
-            &locked,
-            Some("voice-eu"),
-            &minted,
-            &target,
-            1_799_999_400,
-            reply::TTL_SECS
-        )
-        .is_ok());
-
-        let intent = Records::new(out.as_bytes())
-            .filter_map(Result::ok)
-            .find(|rec| rec.tag == t::I_ISSUE_FOR_RESOURCE)
-            .expect("the issue intent");
-        let (_, tail) = intent.pod_tail::<p::IssueRec>().expect("the head");
-        let resource = Records::new(tail)
-            .filter_map(Result::ok)
-            .find(|rec| rec.tag == t::IR_RESOURCE)
-            .and_then(|rec| rec.text().ok().map(str::to_owned))
-            .expect("the resource");
-        assert_eq!(resource, reply::entry_resource("voice-eu"));
-    }
-
-    /// The plane's non-codec source spells its grant kind once, as the root term; it names no
-    /// other plane's kind and writes no wire grant name (forming `allowed_<term>` is core's).
-    #[test]
-    fn the_root_term_is_the_one_kind_text_in_source() {
-        let sources = [
-            ("calls.rs", include_str!("calls.rs")),
-            ("cold.rs", include_str!("cold.rs")),
-            ("config.rs", include_str!("config.rs")),
-            ("counts.rs", include_str!("counts.rs")),
-            ("door.rs", include_str!("door.rs")),
-            ("lib.rs", include_str!("lib.rs")),
-            ("media.rs", include_str!("media.rs")),
-            ("meta.rs", include_str!("meta.rs")),
-            ("plane.rs", include_str!("plane.rs")),
-            ("provider.rs", include_str!("provider.rs")),
-            ("reply.rs", include_str!("reply.rs")),
-            ("route_record.rs", include_str!("route_record.rs")),
-            ("session.rs", include_str!("session.rs")),
-            ("session_pump.rs", include_str!("session_pump.rs")),
-            ("session_unit.rs", include_str!("session_unit.rs")),
-            ("settings.rs", include_str!("settings.rs")),
-            ("spans.rs", include_str!("spans.rs")),
-            ("splice.rs", include_str!("splice.rs")),
-        ];
-        let term = format!("\"{}\"", settings::ROOT_TERM);
-        let foreign = [
-            concat!("\"po", "ol\""),
-            concat!("\"po", "ol:"),
-            concat!("\"strea", "ming:"),
-            concat!("KIND_", "STREAMING"),
-        ];
-        // A wire grant name starts a word (`disallowed_macros` is a lint, not a grant).
-        let grant = concat!("allo", "wed_");
-        let mut definitions = 0;
-        for (file, text) in sources {
-            for (at, line) in text.lines().enumerate() {
-                let code = line.trim_start();
-                if code.starts_with("//") {
-                    continue;
-                }
-                definitions += code.matches(term.as_str()).count();
-                // The one exception: the member-set metric label key core publishes is 1.5.5's
-                // word, kept byte-identical (D_METRIC_LABEL, settings::METRIC_WORDS); it is a
-                // label name, not a plane kind or grant.
-                let label = code.starts_with(concat!("(\"member_set_", "label\", "));
-                for bad in foreign {
-                    assert!(label || !code.contains(bad), "{file}:{}: {bad}", at + 1);
-                }
-                for (start, _) in code.match_indices(grant) {
-                    let word_start = code[..start]
-                        .chars()
-                        .next_back()
-                        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
-                    assert!(!word_start, "{file}:{}: {grant}", at + 1);
-                }
-            }
-        }
-        assert_eq!(
-            definitions, 1,
-            "the kind text is defined once: settings::ROOT_TERM"
-        );
-    }
-}
+#[path = "tests/root_term.rs"]
+mod root_term;

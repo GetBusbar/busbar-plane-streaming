@@ -20,14 +20,16 @@ path = "src/lib.rs"
 # `streaming` row (no symbol is exported from here); the dropped-in cdylib is `busbar-plane-streams-plugin`.
 crate-type = ["rlib"]
 
-# NO FEATURES, ON PURPOSE. A plane compiled two ways is two planes, and the kernel would have no way to
+# NO PRODUCT FEATURES, ON PURPOSE. A plane compiled two ways is two planes, and the kernel would have no way to
 # tell which one it registered.
+
+[features]
+# Test-only: the wire golden recorder (the plugin crate's tests/golden) drives this image over the SDK host side.
+golden = ["busbar-plugin-sdk/host"]
 
 [dependencies]
 # Plugin ABI and host records, pinned to the revision in `.busbar-ref`.
-busbar-plugin-abi = { workspace = true }
-# Shared JSON depth and validity checks and the reserved session fee class.
-busbar-contract = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 # THE CODECS. Folded IN as the `codec` module (owner ruling R7, 2026-09-27: no `busbar-*-codec` crate);
 # the codecs' own dependencies (serde/serde_json/bytes) are this crate's own.
 serde = { workspace = true }

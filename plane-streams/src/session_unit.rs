@@ -38,12 +38,13 @@ pub const CLASSES: [&str; 10] = [
 ];
 
 /// The index of the output text tokens in [`CLASSES`].
+#[cfg(test)]
 pub const TEXT_TOKENS_OUT: u32 = 3;
 
-// A scale-zero USAGE is converted to signed 64-bit ledger micro-units.
+// A whole LEDGER count is converted to signed 64-bit ledger micro-units.
 const MAX_WHOLE_UNITS: u64 = i64::MAX as u64 / 1_000_000;
 
-/// The session's units so far, per class, all SRC_REPORTED (INTERFACE-MOVE row 20: no floor source).
+/// The session's units so far, per class, each as the far end reported it (INTERFACE-MOVE row 20: no floor).
 /// Each class must fit the host ledger.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CumulativeUnits {
@@ -51,7 +52,7 @@ pub struct CumulativeUnits {
     pub totals: [u64; CLASSES.len()],
     /// A far-end usage report could not be read (owner rule UNREADABLE USAGE): nothing was stated for
     /// it, and this is the session's one mark, the first such report's reason and dialect. The plane
-    /// states it as one USAGE_UNREAD record (INTERFACE-MOVE row 11).
+    /// states it as one LEDGER_UNREAD record (INTERFACE-MOVE row 11).
     pub unread: Option<UsageUnread>,
     /// A settled class exceeded the largest cumulative amount the host can record.
     overflowed: bool,
@@ -67,17 +68,8 @@ pub struct UsageUnread {
 }
 
 impl CumulativeUnits {
-    /// No units, the session's unread mark kept: what core was already told when a final answer
-    /// restates the totals whole, so the one USAGE_UNREAD record is not stated again.
-    #[must_use]
-    pub fn mark_only(self) -> Self {
-        Self {
-            unread: self.unread,
-            ..Self::default()
-        }
-    }
-
     /// The units as the door reports them: (class index, amount), the zero classes left out.
+    #[cfg(test)]
     pub fn reported_counts(self) -> impl Iterator<Item = (u32, u64)> {
         (0u32..).zip(self.totals).filter(|&(_, n)| n != 0)
     }
@@ -138,7 +130,7 @@ pub struct Plan {
 #[cfg(test)]
 impl Carry for Plan {
     fn degraded(&mut self, dropped: crate::ir::seam::Dropped) {
-        let mut out = busbar_plugin_abi::records::Reply::new();
+        let mut out = busbar_plugin_sdk::typed::plane::Staged::new();
         dropped.audit(&mut out).expect("audit fits");
         self.audit.extend_from_slice(out.as_bytes());
     }

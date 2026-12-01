@@ -3,7 +3,7 @@
 /// What a request path matches: the doors the plane declares.
 mod doors {
     use crate::door::{sideband_call_id, Door, GET, POST};
-    use busbar_plugin_abi::plane::{CALLER_HOLDER, CALLER_SIGNED, ROUTE_UPGRADE};
+    use busbar_plugin_sdk::plane::{CALLER_HOLDER, CALLER_SIGNED, ROUTE_UPGRADE};
 
     /// Route ids count from 1 in declaration order, and round-trip through `of_route`.
     #[test]
@@ -77,3 +77,5 @@ mod gemini_usage_equal;
 mod promised;
 
 pub(crate) mod session_recording;
+
+pub(crate) mod wirekit;
