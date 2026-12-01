@@ -5,8 +5,6 @@
 
 #[path = "../src/counts.rs"]
 pub mod counts;
-#[path = "../src/counts_read.rs"]
-pub mod counts_read;
 #[path = "../src/codec/ir/codec/peek.rs"]
 pub mod peek;
 #[path = "../src/codec/ir/usage.rs"]
@@ -30,6 +28,7 @@ pub mod ir {
 }
 #[path = "../src/dialect/openai_realtime/mod.rs"]
 pub mod openai;
+mod peek_shared;
 
 use bumpalo::Bump;
 use bytes::BytesMut;
@@ -70,7 +69,7 @@ fn assert_reconstruction(input: &Value) {
     let frame = serde_json::to_vec(input).expect("JSON");
     let arena = Bump::new();
     let mut out = BytesMut::new();
-    let before = counts_read::get(&counts::LITE_READS);
+    let before = counts::get(&counts::LITE_READS);
     if input["type"] == "session.update" {
         let mut event = openai::read::up(&frame, &arena, pcm()).expect("caller patch");
         assert!(matches!(event.kind, Up::Configure(_)));
@@ -82,7 +81,7 @@ fn assert_reconstruction(input: &Value) {
         event.origin.bytes = &[];
         openai::write::down(&event, &mut out).expect("write Ready");
     }
-    assert_eq!(counts_read::get(&counts::LITE_READS) - before, 1);
+    assert_eq!(counts::get(&counts::LITE_READS) - before, 1);
     assert_eq!(serde_json::from_slice::<Value>(&out).expect("JSON"), *input);
 }
 

@@ -8,7 +8,9 @@
 
 use super::*;
 use crate::session_unit::TEXT_TOKENS_OUT;
-use busbar_plugin_sdk::records::{Reply, U32Rec};
+use crate::tests::wirekit::{Block, Put, Reply};
+use busbar_plugin_sdk::plane::{self as p, tag as t};
+use busbar_plugin_sdk::records::{tag as gt, Records, U32Rec};
 
 /// The records of one answer, built the way core builds them.
 fn records(build: impl FnOnce(&mut Reply) -> Result<(), Full>) -> Reply {
@@ -112,7 +114,7 @@ fn a_failed_rendezvous_write_releases_the_call_reservation() {
     use busbar_plugin_sdk::{fail::failed, records::Fixed};
 
     let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
-    let mut out = Fixed::new(&mut []);
+    let mut out = Block(Fixed::new(&mut []));
     let result = Streaming::accept_call(
         &calls,
         "rtc_test".into(),
@@ -210,16 +212,6 @@ fn a_rejected_duplicate_keeps_the_existing_call_reservation() {
     assert!(lock(&calls).is_empty());
 }
 
-/// A pod of words followed by its tail is the record body core reads: little-endian words, then bytes.
-#[test]
-fn a_pod_is_its_words_in_field_order_then_its_tail() {
-    assert_eq!(
-        pod_tail(&[1, 0x0102_0304], b"ab"),
-        [1, 0, 0, 0, 4, 3, 2, 1, b'a', b'b']
-    );
-    assert!(pod_tail(&[], &[]).is_empty());
-}
-
 /// The plane states its session ceiling as OpenAI Realtime's specification states the longest
 /// session (60 minutes): one whole-seconds `U64Rec`, the item the engine bounds every upgraded
 /// session by.
@@ -227,7 +219,6 @@ fn a_pod_is_its_words_in_field_order_then_its_tail() {
 fn the_plane_states_the_providers_session_ceiling() {
     assert_eq!(crate::config::SESSION_CEILING_SECS, 3600);
     assert_eq!(t::D_SESSION_CEILING_S, 0x019C);
-    assert_eq!(session_ceiling_item(), 3600u64.to_le_bytes());
 }
 
 /// Every door dials its own socket under the member's base path: the model rides the query of the
@@ -278,8 +269,8 @@ fn fixed_paths_preserve_provider_query_and_use_the_approved_socket_binding() {
         dial_target("", Some("/native?a&&"), Door::Sideband, None, Some("id")),
         "/native?a&&&call_id=id"
     );
-    let fixed_path = "/native?version=vendor%2Fv1&model=static&call_id=static&tag=a+b";
-    let fixed = Some(fixed_path);
+    const FIXED: &str = "/native?version=vendor%2Fv1&model=static&call_id=static&tag=a+b";
+    let fixed = Some(FIXED);
     assert_eq!(
         dial_target("/unused", fixed, Door::Sideband, None, Some("current call")),
         "/native?version=vendor%2Fv1&tag=a+b&call_id=current+call"
@@ -288,17 +279,14 @@ fn fixed_paths_preserve_provider_query_and_use_the_approved_socket_binding() {
         dial_target("/unused", fixed, Door::Realtime, Some("selected"), None),
         "/native?version=vendor%2Fv1&tag=a+b&model=selected"
     );
-    assert_eq!(
-        provider_path("/unused", fixed, Door::Mint.pattern()),
-        fixed_path
-    );
+    assert_eq!(provider_path("/unused", fixed, Door::Mint.pattern()), FIXED);
     assert_eq!(
         provider_path("/unused", fixed, crate::door::CALLS_PATH),
-        fixed_path
+        FIXED
     );
     assert_eq!(
         dial_target("/unused", fixed, Door::Gemini, None, None),
-        fixed_path
+        FIXED
     );
 }
 
@@ -441,18 +429,6 @@ fn a_rendezvous_piece_leads_with_its_stream_id() {
     assert_eq!(split_stream(&bytes[..8]), Some((7, &b""[..])));
 }
 
-/// The SDP door's D_ROUTE_MEDIA (0x01C9) item is the one the engine's loader admits: its own route,
-/// `accepts` 1, MS_REMOTE with MS_MIRROR_ONLY (MS_REMOTE needs it) and no other bit, `_r` 0.
-#[test]
-fn the_sdp_door_declares_its_media_sessions() {
-    assert_eq!(t::D_ROUTE_MEDIA, 0x01C9);
-    let item = route_media_item();
-    assert_eq!(item.route, Door::Sdp.route());
-    assert_eq!(item.accepts, 1);
-    assert_eq!(item.flags, p::MS_REMOTE | p::MS_MIRROR_ONLY);
-    assert_eq!(item._r, 0);
-}
-
 /// A rendezvous stream's head is read by the core-written STREAM_KIND alone: the first record after
 /// the stream id. The transport's own pairs after it are not read, and a head whose first record is
 /// anything else (a transport pair naming itself a channel included) states no kind.
@@ -530,31 +506,8 @@ fn the_subject_is_the_identitys_first_subject() {
         r.put_text(gt::ID_SUBJECT, "alice")?;
         r.put_text(gt::ID_SUBJECT, "mallory")
     });
-    assert_eq!(subject_of(Bytes::new(identity.as_bytes())), "alice");
-    assert_eq!(subject_of(Bytes::EMPTY), "");
-}
-
-/// Records are found by tag, with the pod and its tail taken apart.
-#[test]
-fn a_record_is_found_by_tag_with_its_tail() {
-    let answer = records(|r| {
-        r.put_pod_tail(
-            t::I_ISSUED,
-            &p::IssuedRec {
-                check: 1,
-                status: 0,
-                expires_at_s: 99,
-            },
-            b"ek_ticket",
-        )
-    });
-    let (issued, tail) = first::<p::IssuedRec>(answer.as_bytes(), t::I_ISSUED).expect("found");
-    assert_eq!(
-        (issued.check, issued.status, issued.expires_at_s),
-        (1, 0, 99)
-    );
-    assert_eq!(tail, b"ek_ticket");
-    assert!(first::<p::IssuedRec>(answer.as_bytes(), crate::ledger::LEDGER).is_none());
+    assert_eq!(subject_of(identity.as_bytes()), "alice");
+    assert_eq!(subject_of(&[]), "");
 }
 
 /// The `LEDGER` rows of an answer, as (thing, total_micros), in the order stated. No retired USAGE (0x0118) or
@@ -666,7 +619,7 @@ fn a_lower_total_is_stated_as_it_is() {
 /// restating a total is harmless, and the latest row per thing over both answers is the true total.
 #[test]
 fn a_partly_filled_answer_is_completed_by_the_next() {
-    use busbar_plugin_sdk::records::{Fixed, Writer};
+    use busbar_plugin_sdk::records::Fixed;
     const M: u64 = crate::ledger::MICROS;
     let mut units = CumulativeUnits::default();
     units.totals[0] = 7;
@@ -681,13 +634,13 @@ fn a_partly_filled_answer_is_completed_by_the_next() {
     one.put_ledger(CLASSES[0], 7 * M).expect("room");
     let mut room = vec![0u8; one.as_bytes().len()];
     let mut told = Told::default();
-    let mut partial = Fixed::new(&mut room);
+    let mut partial = Block(Fixed::new(&mut room));
     assert!(
         usage(&mut partial, &mut told, now).is_err(),
         "the answer fills"
     );
     assert_eq!(told, Told::default(), "nothing is claimed as told");
-    let taken = partial.len();
+    let taken = partial.0.len();
     let mut kept = Reply::new();
     for rec in Records::new(&room[..taken]).filter_map(Result::ok) {
         kept.put(rec.tag, rec.body).expect("room");
@@ -724,6 +677,75 @@ fn the_final_answer_states_nothing_already_told() {
         "the fee is not stated twice: {:?}",
         ledger_rows(&last)
     );
+}
+
+/// THE PLANE'S LEDGER (SDK rc.2, money out of the plane ABI): describe states the twelve things a session
+/// counts as generic `D_LEDGER` items, each once by name alone (the loader marks every ledger thing price-optional),
+/// and ONE `D_LEDGER_SUM`, `tokens`; no retired plane class item
+/// (D_USAGE_CLASS 0x0183, D_UNIT_SUM 0x01C8).
+#[test]
+fn the_plane_describes_its_ledger_things_and_the_tokens_sum() {
+    use busbar_plugin_sdk::host::{Host, HostFns};
+    use busbar_plugin_sdk::plugin::__rt::{host::OutLease, image::Admitted};
+    use busbar_plugin_sdk::types::Status;
+
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    let image = Admitted::linked(&crate::PLUGIN).expect("linked plane");
+    let mut lease = OutLease::new(vec![0; 1 << 16], 1 << 16).expect("answer storage");
+    assert_eq!(image.describe(&HOST, &mut lease), Status::OK);
+    let (things, sums, retired) = lease.with_answer(|bytes| {
+        let recs: Vec<_> = Records::new(bytes).map(|r| r.expect("framed")).collect();
+        let things: Vec<String> = recs
+            .iter()
+            .filter(|r| r.tag == crate::ledger::D_LEDGER)
+            .map(|r| {
+                crate::ledger::decl(r.body)
+                    .expect("a D_LEDGER body")
+                    .to_owned()
+            })
+            .collect();
+        let sums = recs
+            .iter()
+            .filter(|r| r.tag == crate::ledger::D_LEDGER_SUM)
+            .count();
+        let retired = recs
+            .iter()
+            .filter(|r| r.tag == 0x0183 || r.tag == 0x01C8)
+            .count();
+        (things, sums, retired)
+    });
+    let names: Vec<&str> = things.iter().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "audio_tokens_in",
+            "audio_tokens_out",
+            "text_tokens_in",
+            "text_tokens_out",
+            "audio_seconds_in",
+            "tool_calls",
+            "image_tokens_in",
+            "video_tokens_in",
+            "per_session",
+            "session_ms",
+            "tool_use_prompt_tokens",
+            "unitemized_tokens",
+        ]
+    );
+    assert_eq!((sums, retired), (1, 0));
 }
 
 /// A socket door's session whose far end accepted it and whose client has its 101, as `upstream`
@@ -1001,7 +1023,11 @@ fn a_spent_budget_is_answered_with_the_dialects_status() {
             records(|r| r.put_pod_tail(t::REFUSAL, &p::RefusalRec { status, code }, b"spent"));
         let mut out = Reply::new();
         assert!(refusal_answer(Some(Door::Realtime), &mut out, arg.as_bytes()).is_ok());
-        let (respond, _) = first::<p::Respond>(out.as_bytes(), t::RESPOND).expect("an answer");
+        let (respond, _) = Records::new(out.as_bytes())
+            .filter_map(Result::ok)
+            .find(|rec| rec.tag == t::RESPOND)
+            .and_then(|rec| rec.pod_tail::<p::Respond>().ok())
+            .expect("an answer");
         let body = Records::new(out.as_bytes())
             .filter_map(Result::ok)
             .find(|rec| rec.tag == t::BODY)

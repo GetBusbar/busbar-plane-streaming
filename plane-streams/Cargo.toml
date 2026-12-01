@@ -20,8 +20,12 @@ path = "src/lib.rs"
 # `streaming` row (no symbol is exported from here); the dropped-in cdylib is `busbar-plane-streams-plugin`.
 crate-type = ["rlib"]
 
-# NO FEATURES, ON PURPOSE. A plane compiled two ways is two planes, and the kernel would have no way to
+# NO PRODUCT FEATURES, ON PURPOSE. A plane compiled two ways is two planes, and the kernel would have no way to
 # tell which one it registered.
+
+[features]
+# Test-only: the wire golden recorder (the plugin crate's tests/golden) drives this image over the SDK host side.
+golden = ["busbar-plugin-sdk/host"]
 
 [dependencies]
 # Plugin ABI and host records, pinned to the revision in `.busbar-ref`.

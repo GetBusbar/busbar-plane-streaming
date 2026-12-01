@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Session-owned translation losses: one coded warning and audit per direction and type.
 //! Copied in purpose from plane-llm's codec/drops.rs; no thread-local scope crosses driver calls.
-use busbar_plugin_sdk::plane::{self as p, tag as t};
-use busbar_plugin_sdk::records::{Full, Writer};
+use busbar_plugin_sdk::plane as p;
+use busbar_plugin_sdk::typed::plane::Sink;
+use busbar_plugin_sdk::typed::Full;
 use std::collections::BTreeSet;
 
 /// The side of the translation that lost a member.
@@ -35,7 +36,7 @@ pub struct Dropped {
 }
 impl Dropped {
     /// Record this loss on the request's audit chain.
-    pub fn audit(self, out: &mut impl Writer) -> Result<(), Full> {
+    pub fn audit(self, out: &mut impl Sink) -> Result<(), Full> {
         let (action, preposition, dialect) = match self.seam.direction {
             Direction::Request => (
                 crate::reply::REQUEST_UNREPRESENTABLE_ACTION,
@@ -45,12 +46,7 @@ impl Dropped {
             Direction::Response => ("streams.response_unrepresentable", "from", self.seam.egress),
         };
         let text = crate::cold::words(format_args!("{} {preposition} {dialect}", self.path));
-        let verdict = p::AUDIT_DEGRADED.to_le_bytes();
-        let action_len = u32::try_from(action.len()).map_err(|_| Full)?.to_le_bytes();
-        out.put_parts(
-            t::AUDIT,
-            &[&verdict, &action_len, action.as_bytes(), text.as_bytes()],
-        )
+        out.audit(p::AUDIT_DEGRADED, action, &text)
     }
 }
 

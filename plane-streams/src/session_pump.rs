@@ -11,8 +11,7 @@ use std::sync::Arc;
 use bumpalo::Bump;
 
 use crate::calls::CallInputFormat;
-use crate::codec::ir::codec::arena::reset_frame_arena;
-use crate::codec::ir::codec::peek::{Head, Lite};
+use crate::codec::ir::codec::peek::{reset_frame_arena, Head, Lite};
 use crate::codec::ir::codec::{DuplexReader, Metered, WireEvent, UNREAD_TRUNCATED};
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::media::AudioFormat;

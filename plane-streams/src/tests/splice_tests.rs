@@ -145,8 +145,7 @@ fn the_bytes_around_the_governed_object_are_copied_as_they_arrived() {
 
 #[test]
 fn a_frame_without_the_governed_object_is_unchanged() {
-    use crate::counts::SPLICE_COPIES;
-    use crate::counts_read::get;
+    use crate::counts::{get, SPLICE_COPIES};
     let frame = br#"{"type":"response.create"}"#;
     let copies = get(&SPLICE_COPIES);
     let out = splice(frame, &rule(serde_json::json!({}))).expect("spliced");

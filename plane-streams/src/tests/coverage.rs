@@ -35,7 +35,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use busbar_plugin_sdk::records::{Records, Reply};
+use busbar_plugin_sdk::records::Records;
+use busbar_plugin_sdk::typed::plane::Staged;
 use serde_json::value::RawValue;
 use serde_json::Value;
 
@@ -178,7 +179,7 @@ struct Tape {
 
 impl Carry for Tape {
     fn degraded(&mut self, dropped: crate::ir::seam::Dropped) {
-        let mut out = Reply::new();
+        let mut out = Staged::new();
         dropped.audit(&mut out).expect("an audit row fits");
         for rec in Records::new(out.as_bytes()).filter_map(Result::ok) {
             let body = rec.body;

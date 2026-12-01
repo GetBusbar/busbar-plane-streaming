@@ -20,6 +20,15 @@ use std::fmt;
 /// memory before anything judges it. Far above any frame a dialect writes.
 pub const MAX_LITE_NODES: usize = 1 << 16;
 
+/// Maximum parser backing storage kept for the next frame, including chunk metadata.
+pub(crate) const MAX_RETAINED_ARENA_BYTES: usize = 4 * 1024;
+pub(crate) fn reset_frame_arena(arena: &mut Bump) {
+    arena.reset();
+    if arena.allocated_bytes_including_metadata() > MAX_RETAINED_ARENA_BYTES {
+        *arena = Bump::new();
+    }
+}
+
 /// One JSON value, read as a whole-frame `serde_json::Value` read takes it, with its strings
 /// borrowed from the frame where they hold no escape and from the read's arena where they do;
 /// its objects and arrays live in the arena. Nothing in it owns heap memory.
@@ -771,6 +780,22 @@ impl<'de, K: HeadKeys<'de>> Visitor<'de> for KeySeed<'_, K> {
         self.keys.push_lent(v);
         Ok(v == "type")
     }
+}
+
+// Compare a known lowerCamelCase schema field to either ProtoJSON spelling.
+// Unknown names and arbitrary JSON values never pass through a case conversion.
+pub(crate) fn proto_field_matches(wire: &str, name: &str) -> bool {
+    if wire == name {
+        return true;
+    }
+    if !wire.as_bytes().contains(&b'_') {
+        return false;
+    }
+    let mut bytes = wire.bytes();
+    name.bytes().all(|letter| {
+        (!letter.is_ascii_uppercase() || bytes.next() == Some(b'_'))
+            && bytes.next() == Some(letter.to_ascii_lowercase())
+    }) && bytes.next().is_none()
 }
 
 /// The length standard base64 (padding optional, whitespace ignored) decodes `b64` to, counted

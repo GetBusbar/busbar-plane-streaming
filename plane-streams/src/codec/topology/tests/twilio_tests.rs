@@ -169,12 +169,12 @@ fn audit_bridge_preserves_base64_without_decode_encode() {
     let value: serde_json::Value = serde_json::from_slice(&wire.0).unwrap();
     assert_eq!(value["audio"], "AQID");
     let wire = bridge
-        .caller_frame(br#"{"type":"response.output_audio.delta","delta":"AQID"}"#)
+        .carry_to_caller(br#"{"type":"response.output_audio.delta","delta":"AQID"}"#)
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&wire).unwrap();
     assert_eq!(value["media"]["payload"], "AQID");
     assert!(bridge
-        .caller_frame(br#"{"type":"response.output_audio.delta","delta":"!"}"#)
+        .carry_to_caller(br#"{"type":"response.output_audio.delta","delta":"!"}"#)
         .is_none());
 }
 
@@ -189,7 +189,7 @@ fn audit_twilio_owned_decode_and_item_paths_enforce_node_budget() {
     assert!(matches!(bridge.caller_event(&start), CallerStep::Refused));
     assert!(!bridge.started());
     let item = serde_json::to_vec(&serde_json::json!({"type":"response.output_item.added","item":{"type":"function_call"},"padding":padding})).unwrap();
-    assert!(bridge.caller_frame(&item).is_none());
+    assert!(bridge.carry_to_caller(&item).is_none());
 }
 
 /// The envelopes the bridge writes are, byte for byte, the ones its templates wrote: the uplink
@@ -217,7 +217,7 @@ fn the_written_envelopes_are_the_templates_bytes() {
             let delta = format!(r#"{{"type":"response.output_audio.delta","delta":"{audio}"}}"#);
             let decoded: serde_json::Value = serde_json::from_str(&delta).expect("json");
             let decoded = decoded["delta"].as_str().expect("a string");
-            let written = bridge.caller_frame(delta.as_bytes());
+            let written = bridge.carry_to_caller(delta.as_bytes());
             let template = crate::codec::ir::codec::peek::base64_len(decoded).map(|_| {
                 format!(
                     r#"{{"event":"media","streamSid":{},"media":{{"payload":"{}"}}}}"#,
@@ -298,7 +298,7 @@ fn model_audio_with_escaped_control_bytes_cannot_write_invalid_carrier_json() {
     let mut bridge = TwilioBridge::default();
     bridge.caller_event(&start_of("MZ1", "audio/x-mulaw", 8000));
     assert!(bridge
-        .caller_frame(br#"{"type":"response.output_audio.delta","delta":"AQ\nID"}"#)
+        .carry_to_caller(br#"{"type":"response.output_audio.delta","delta":"AQ\nID"}"#)
         .is_none());
 }
 
@@ -335,7 +335,7 @@ fn ordinary_carrier_audio_after_large_frame_releases_peak_capacity() {
     bridge.caller_event(&start_of("MZ1", "audio/x-mulaw", 8000));
     let audio = "AQID".repeat(MAX_RETAINED_FRAME_BYTES / 4 + 1);
     let event = frame(serde_json::json!({"type":"response.output_audio.delta", "delta":audio}));
-    let wire = bridge.caller_frame(&event).unwrap();
+    let wire = bridge.carry_to_caller(&event).unwrap();
     let delivered: serde_json::Value = serde_json::from_slice(&wire).unwrap();
     assert_eq!(delivered["media"]["payload"], audio);
     assert!(bridge.out.capacity() <= MAX_RETAINED_FRAME_BYTES);
