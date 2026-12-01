@@ -35,10 +35,16 @@ Env the capture uses: `GEMINI_API_KEY`, `BUSBAR_CAPTURE_GEMINI_25_MODEL`, `BUSBA
 through busbar `BUSBAR_CAPTURE_URL`, `BUSBAR_CAPTURE_TOKEN`. Check the result is free of keys before committing it.
 
 ## Agents SDK slot: `transcripts/agents-sdk/`
-Not scripted here (it needs the Python Agents SDK and real keys). Steps: point an OpenAI Agents SDK realtime agent
-(tools and one interruption) at busbar's realtime door with a busbar token, record every frame the SDK sends and
-receives with timestamps into the schema above, and save it as `transcripts/agents-sdk/transcript.jsonl`. The test
-fails if that file is present and does not parse.
+`capture-agents-sdk.sh` records it with the OpenAI Agents SDK for JS (`agents-sdk/`, versions locked) and an
+OpenAI key; nothing is compiled locally. It resolves `.busbar-ref` to the engine sha once, takes the engine and
+`busbar-plugin-pack` from `busbar-dev-build/<sha>` and every plugin image from a green `build-linux` job whose
+pipeline's `engine-sha` job resolved that same sha, seals them with a throwaway first-party root for the test-harness
+engine, boots busbar in a linux/arm64 container and runs one session through its realtime door: a `get_weather` tool
+turn, then a long answer that `agents-sdk/barge-in.wav` talks over. Every frame the SDK sends and receives is recorded
+into the schema above, scrubbed and checked for credentials, and written to `transcripts/agents-sdk/transcript.jsonl`.
+`CAPTURE_DRY=1` stops after the boot and the key mint, before any provider traffic. The key is read from the macOS
+Keychain (`openai-ci-capture`, account `ci`) or `OPENAI_API_KEY`, never from argv. The test fails if the transcript is
+present and does not parse.
 
 ## Own check (origin ours, not third-party conformance)
 
