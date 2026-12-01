@@ -1,1 +1,1 @@
-streams-third-party-conformance	bash testing/conformance/third-party-streams/run.sh
+streams-replay	bash testing/conformance/own-streams/run.sh
