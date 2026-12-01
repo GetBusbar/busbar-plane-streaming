@@ -1354,6 +1354,22 @@ const HELD_EVENTS: usize = 8;
 /// relayed.
 const MEDIA_LINES_MAX: usize = 16;
 
+/// The line of `stream` among a leg's named `lines` (at most [`MEDIA_LINES_MAX`]).
+fn line_of_stream(lines: &[(u32, u64)], stream: u64) -> Option<u32> {
+    lines
+        .iter()
+        .find(|&&(_, s)| s == stream)
+        .map(|&(line, _)| line)
+}
+
+/// The stream of `line` among a leg's named `lines` (at most [`MEDIA_LINES_MAX`]).
+fn stream_of_line(lines: &[(u32, u64)], line: u32) -> Option<u64> {
+    lines
+        .iter()
+        .find(|&&(l, _)| l == line)
+        .map(|&(_, stream)| stream)
+}
+
 /// One leg of an SDP call's media session, as core's STREAM_KIND heads named its streams.
 #[derive(Debug, Default)]
 struct Leg {
@@ -1418,11 +1434,7 @@ impl Leg {
 
     /// The STREAM_KIND line of `stream` when it is one of this leg's named event channels.
     fn channel_line(&self, stream: u64) -> Option<u32> {
-        self.channels
-            .iter()
-            .take(self.channel_count)
-            .find(|&&(_, s)| s == stream)
-            .map(|&(line, _)| line)
+        line_of_stream(self.channels(), stream)
     }
 
     /// The leg's first named event channel (where a final notice to it goes).
@@ -1439,13 +1451,8 @@ impl Leg {
         line: u32,
         frame: &[u8],
     ) -> Result<(), Full> {
-        let named = self
-            .channels
-            .iter()
-            .take(self.channel_count)
-            .find(|&&(l, _)| l == line);
-        match named {
-            Some(&(_, stream)) => on_exchange(out, exchange, stream, frame),
+        match stream_of_line(self.channels(), line) {
+            Some(stream) => on_exchange(out, exchange, stream, frame),
             None => {
                 if self.held.len() < HELD_EVENTS {
                     self.held.push((line, Vec::from(frame)));
