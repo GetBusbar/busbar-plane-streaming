@@ -40,9 +40,9 @@ Not scripted here (it needs the Python Agents SDK and real keys). Steps: point a
 receives with timestamps into the schema above, and save it as `transcripts/agents-sdk/transcript.jsonl`. The test
 fails if that file is present and does not parse.
 
-## Third-party conformance
+## Own check (origin ours, not third-party conformance)
 
-The shared GitLab conformance job runs the registered suite `streams-third-party-conformance`.
+The shared GitLab conformance job runs the registered suite `streams-replay`.
 It installs the hash-locked wheels for openai-python and OpenAI Agents SDK in an isolated
 environment. The SDK replay uses an in-memory WebSocket sink and the captured playback offset.
 It requires no provider credentials. The suite fails on a missing dependency, replay or recording.

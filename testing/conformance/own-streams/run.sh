@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-suite=streams-third-party-conformance
+# Busbar's own check, not third-party conformance: Robot files of ours replay captures we recorded; Robot Framework, openai-python
+# and the OpenAI Agents SDK are only the instruments (origin ours).
+suite=streams-replay
 out=${CONFORMANCE_OUT:?the conformance job supplies its verdict directory}
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$out"
@@ -20,6 +22,6 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 "${CONFORMANCE_PYTHON:?the conformance job requires its pinned Python}" -I -m venv "$work/venv"
 "$work/venv/bin/python" -I -m pip --isolated install --disable-pip-version-check --only-binary=:all: --require-hashes -r "$here/requirements.lock"
-OPENAI_AGENTS_DISABLE_TRACING=true "$work/venv/bin/python" -I -m robot --name 'Streams third-party conformance' --output NONE --log NONE --report NONE \
+OPENAI_AGENTS_DISABLE_TRACING=true "$work/venv/bin/python" -I -m robot --name 'Streams replay (Busbar own check)' --output NONE --log NONE --report NONE \
     "$here/controls.robot" "$here/bridge.robot" "$here/agents.robot"
 verdict pass
