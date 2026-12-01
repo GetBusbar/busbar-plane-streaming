@@ -35,3 +35,16 @@ fn an_item_completion_retains_only_the_two_earlier_frames() {
     assert_eq!(delivery.frames[1], delta);
     assert!(!gate.incomplete());
 }
+
+/// A Gemini frame that is exactly one member the gate would re-envelope is delivered as it
+/// arrived: no envelope is rebuilt for it.
+#[test]
+fn a_gemini_frame_of_one_member_is_delivered_as_it_arrived() {
+    let mut gate = Gate::new(Door::Gemini);
+    let frame = br#"{"setupComplete":{}}"#;
+    let delivery = gate.read(frame).expect("valid control frame");
+    assert!(
+        delivery.frames.is_empty(),
+        "the frame must not be rebuilt into owned delivery storage"
+    );
+}
