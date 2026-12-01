@@ -79,3 +79,5 @@ mod promised;
 pub(crate) mod session_recording;
 
 pub(crate) mod wirekit;
+
+mod gate_frame_ownership;

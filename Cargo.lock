@@ -109,6 +109,7 @@ version = "1.6.0"
 dependencies = [
  "base64",
  "bumpalo",
+ "busbar-plane-streams",
  "busbar-plugin-sdk",
  "bytes",
  "foldhash",
