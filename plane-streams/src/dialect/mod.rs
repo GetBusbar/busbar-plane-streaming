@@ -386,7 +386,7 @@ pub(crate) fn check_selection(
 
 pub(crate) fn refusal(door: Option<Door>, status: u32, code: u32, text: &str) -> Vec<u8> {
     if door == Some(Door::Gemini) && matches!(status, 400 | 403) {
-        return crate::reply::gemini_refusal_render(status, text);
+        return crate::reply::status_error_render(status, text);
     }
     crate::reply::refusal_render(status, code, text)
 }

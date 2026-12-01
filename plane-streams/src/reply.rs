@@ -637,11 +637,11 @@ pub fn call_id_of(location: &str) -> Option<String> {
         .map(crate::cold::owned)
 }
 
-/// A Gemini Live door's 400 or 403 refusal body, `{"error":{"code","message","status"}}`, in the
-/// Live API's own error shape (once per refusal).
+/// A 400 or 403 refusal body in the `{"error":{"code","message","status"}}` shape: `code` the HTTP
+/// status and `status` its canonical status word (once per refusal).
 #[must_use]
-pub fn gemini_refusal_render(status: u32, text: &str) -> Vec<u8> {
-    let reason = if status == 400 {
+pub fn status_error_render(code: u32, text: &str) -> Vec<u8> {
+    let status = if code == 400 {
         "INVALID_ARGUMENT"
     } else {
         "PERMISSION_DENIED"
@@ -650,7 +650,7 @@ pub fn gemini_refusal_render(status: u32, text: &str) -> Vec<u8> {
     struct Detail<'a> {
         code: u32,
         message: &'a str,
-        status: &'static str,
+        status: &'a str,
     }
     #[derive(serde::Serialize)]
     struct Body<'a> {
@@ -658,9 +658,9 @@ pub fn gemini_refusal_render(status: u32, text: &str) -> Vec<u8> {
     }
     serde_json::to_vec(&Body {
         error: Detail {
-            code: status,
+            code,
             message: text,
-            status: reason,
+            status,
         },
     })
     .unwrap_or_default()
