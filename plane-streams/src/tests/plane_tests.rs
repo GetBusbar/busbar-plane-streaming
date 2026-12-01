@@ -1422,3 +1422,37 @@ fn no_checkpoint_wake_after_end_or_for_a_sideband() {
     assert!(arm(&sideband, &mut out).is_ok());
     assert!(wakes(&out).is_empty(), "a sideband's time is its call's");
 }
+
+/// A bridged far end's frame is kept for screening in the gate's own buffer: once the buffer is
+/// open, a piece's rendered frames cost no allocation.
+#[test]
+fn a_bridged_frames_screening_copy_costs_no_allocation() {
+    use crate::counts::{get, RENDER_ALLOCS};
+    let cfg = StreamsCfg::default();
+    let mut live = accepted_live(Door::Gemini);
+    live.far = Door::Realtime;
+    live.unit = Some(Unit::for_provider(
+        Door::Gemini,
+        Door::Realtime,
+        live.locked.clone(),
+        cfg.bridge,
+    ));
+    live.output = Some(Box::new(SocketOutput::new(Door::Gemini)));
+    let Some(Unit::Translated(bridge)) = live.unit.as_mut() else {
+        unreachable!("the Live door on a Realtime member is bridged")
+    };
+    let mut plan = crate::session_unit::Plan::default();
+    assert!(!bridge.caller_piece_into(br#"{"setup":{"model":"models/realtime"}}"#, &mut plan));
+    let before = get(&RENDER_ALLOCS);
+    let mut out = Reply::new();
+    for far in [
+        &br#"{"type":"session.updated","event_id":"e_up","session":{"type":"realtime"}}"#[..],
+        br#"{"type":"response.created","event_id":"e_cr","response":{"id":"r1","object":"realtime.response","status":"in_progress","output":[]}}"#,
+        br#"{"type":"response.done","event_id":"e_done","response":{"id":"r1","object":"realtime.response","status":"completed","output":[],"usage":{"total_tokens":30,"input_tokens":20,"output_tokens":10,"input_token_details":{"text_tokens":5,"audio_tokens":15},"output_token_details":{"text_tokens":4,"audio_tokens":6}}}}"#,
+    ] {
+        let _ = Streaming::screen_piece(&mut live, p::P_TEXT | p::P_FIN, far, &mut out);
+    }
+    let allocs = get(&RENDER_ALLOCS) - before;
+    println!("bridged gated session: 3 far frames, {allocs} screening allocations");
+    assert_eq!(allocs, 0, "screening a rendered frame allocates nothing");
+}

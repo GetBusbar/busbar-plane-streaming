@@ -27,7 +27,11 @@ struct HeldFrame {
 // Re-envelope a borrowed member only where a coalesced message needs different
 // delivery times. The selected value is the reader's exact source span.
 fn envelope(prefix: &[u8], raw: &[u8], suffix: &[u8]) -> Vec<u8> {
-    [prefix, raw, suffix].concat()
+    let mut framed = Vec::with_capacity(prefix.len() + raw.len() + suffix.len());
+    framed.extend_from_slice(prefix);
+    framed.extend_from_slice(raw);
+    framed.extend_from_slice(suffix);
+    framed
 }
 
 fn object(node: Node<'_>) -> Option<()> {
@@ -59,7 +63,9 @@ impl Turn {
                     .iter()
                     .any(|k| matches!(setup.get(k), Some(Lite::Obj(_))));
             if !self.requested {
-                self.held.retain(|frame| !frame.output_transcript);
+                let held = std::mem::take(&mut self.held);
+                self.held
+                    .extend(held.into_iter().filter(|frame| !frame.output_transcript));
             }
         }
     }
@@ -340,10 +346,19 @@ impl Turn {
 
 // Both keys are selected from the protocol literals above.
 fn member(parent: &str, key: &str, raw: &[u8]) -> Vec<u8> {
-    let field = [b"{\"".as_slice(), key.as_bytes(), b"\":", raw, b"}"].concat();
-    if parent.is_empty() {
-        field
-    } else {
-        [b"{\"".as_slice(), parent.as_bytes(), b"\":", &field, b"}"].concat()
+    let mut framed = Vec::with_capacity(parent.len() + key.len() + raw.len() + 12);
+    if !parent.is_empty() {
+        framed.extend_from_slice(b"{\"");
+        framed.extend_from_slice(parent.as_bytes());
+        framed.extend_from_slice(b"\":");
     }
+    framed.extend_from_slice(b"{\"");
+    framed.extend_from_slice(key.as_bytes());
+    framed.extend_from_slice(b"\":");
+    framed.extend_from_slice(raw);
+    framed.push(b'}');
+    if !parent.is_empty() {
+        framed.push(b'}');
+    }
+    framed
 }

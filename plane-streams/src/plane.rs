@@ -223,7 +223,7 @@ fn admit_lock(door: Door, cfg: &StreamsCfg, base: SessionConfig) -> Result<Sessi
         Door::Gemini => locked.validate_gemini(),
         _ => locked.validate_openai(),
     };
-    validation.map_err(|why| config_refusal(why.to_owned()))?;
+    validation.map_err(|why| config_refusal(crate::cold::owned(why)))?;
     Ok(locked)
 }
 
@@ -1339,7 +1339,7 @@ impl Leg {
             Some(&(_, stream)) => on_exchange(out, exchange, stream, frame),
             None => {
                 if self.held.len() < HELD_EVENTS {
-                    self.held.push((line, frame.to_vec()));
+                    self.held.push((line, Vec::from(frame)));
                 }
                 Ok(())
             }
@@ -1692,17 +1692,14 @@ impl Streaming {
                 }))),
             });
         }
-        self.start_call(h, &subject, entry, locked, grant, offer.as_bytes(), out)
+        self.start_call(h, &subject, (entry, locked, grant), offer.as_bytes(), out)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn start_call(
         &self,
         h: &impl HostExt,
         subject: &str,
-        entry: String,
-        locked: SessionConfig,
-        grant: Option<reply::ProviderGrant>,
+        chosen: (String, SessionConfig, Option<reply::ProviderGrant>),
         offer: &[u8],
         out: &mut impl Sink,
     ) -> Result<Session, Fail> {
@@ -1712,7 +1709,7 @@ impl Streaming {
             reply::call_id(&random),
             subject,
             Self::now_ms(h),
-            (entry, locked, grant),
+            chosen,
             offer,
             out,
         )
@@ -2641,25 +2638,28 @@ impl Streaming {
         if let Unit::Translated(bridge) = unit {
             // The bridge meters the far end's frame on arrival; the gate screens what it
             // renders for the caller, in the caller's dialect, before any of it is sent.
-            let mut rendered = Vec::new();
-            let mut writer = PieceWriter::new(out, to_far, |_: &mut _, frame: &[u8]| {
-                rendered.push(frame.to_vec());
+            // Each rendered frame is screened as the bridge writes it: none is kept.
+            let gate = &mut output.gate;
+            let mut refused = false;
+            let mut writer = PieceWriter::new(out, to_far, |o: &mut _, frame: &[u8]| {
+                if refused {
+                    return Ok(());
+                }
+                let Some(delivery) = gate.read(frame) else {
+                    refused = true;
+                    return Ok(());
+                };
+                for piece in delivery.each(frame) {
+                    to_client(o, piece)?;
+                }
+                if delivery.delivers() {
+                    state_output(&delivery, o)?;
+                }
                 Ok(())
             });
             bridge.far_end_piece_into(&frame, &mut writer);
             writer.result?;
-            for frame in &rendered {
-                let Some(delivery) = output.gate.read(frame) else {
-                    return Ok(false);
-                };
-                for frame in &delivery.frames {
-                    to_client(out, frame)?;
-                }
-                if !delivery.frames.is_empty() {
-                    state_output(&delivery, out)?;
-                }
-            }
-            return Ok(true);
+            return Ok(!refused);
         }
         // A unit whose metering or delivery ends the session (a counter or playback ledger past
         // its bound) is marked ended; the caller finishes it once usage is stated.
@@ -2673,8 +2673,8 @@ impl Streaming {
                 sent = true;
                 to_client(o, frame)
             });
-            for frame in &delivery.frames {
-                ended |= unit.deliver_output(frame, &mut writer);
+            for piece in delivery.each(&frame) {
+                ended |= unit.deliver_output(piece, &mut writer);
             }
             writer.result?;
         }
@@ -2989,7 +2989,10 @@ impl Plane for Streaming {
                 call.origin = Some(reply::MintTarget::from_attempt(target));
                 // Exchange 0 is the RTC leg busbar dials, mirroring the browser's accepted leg.
                 out.up_carrier(p::CARRIER_DATAGRAM, p::OUTBOUND_DEFAULT)?;
-                out.pair("mirror", CLIENT_EXCHANGE.to_string().as_bytes())?;
+                out.pair(
+                    "mirror",
+                    crate::cold::words(format_args!("{CLIENT_EXCHANGE}")).as_bytes(),
+                )?;
                 Ok(())
             }
             State::Mint(m) => {
@@ -3079,7 +3082,7 @@ impl Plane for Streaming {
                     locked,
                     offer,
                 } = *pending;
-                *s = self.start_call(h, &subject, entry, locked, None, &offer, out)?;
+                *s = self.start_call(h, &subject, (entry, locked, None), &offer, out)?;
                 Ok(())
             }
             State::Mint(m) => Self::piece_mint(m, from, flags, bytes, h.now_s(), out),

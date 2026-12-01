@@ -81,3 +81,6 @@ pub(crate) mod session_recording;
 pub(crate) mod wirekit;
 
 mod gate_frame_ownership;
+
+/// The realtime output gate copies only frames it must retain.
+mod hotpath_copies;

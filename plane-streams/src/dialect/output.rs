@@ -53,10 +53,29 @@ impl Gate {
 
 #[derive(Default)]
 pub(crate) struct Delivery {
+    /// Frames held back earlier that this read delivers, in order.
     pub(crate) frames: Vec<Vec<u8>>,
+    /// The frame just read follows `frames` as it arrived, uncopied.
+    pub(crate) current: bool,
     pub(crate) facts: Document,
     pub(crate) unread: bool,
     pub(crate) checkpoint: bool,
+}
+
+impl Delivery {
+    /// The frames to deliver for the read of `input`: the held ones, then `input` itself when it
+    /// is delivered as it arrived.
+    pub(crate) fn each<'a>(&'a self, input: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        self.frames
+            .iter()
+            .map(Vec::as_slice)
+            .chain(self.current.then_some(input))
+    }
+
+    /// Whether any frame is delivered.
+    pub(crate) fn delivers(&self) -> bool {
+        self.current || !self.frames.is_empty()
+    }
 }
 
 #[derive(Default, Debug)]
