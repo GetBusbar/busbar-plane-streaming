@@ -25,7 +25,7 @@ fn a_frame_delivered_as_it_arrived_is_not_copied() {
     let (copies, arenas) = (get(&GATE_FRAME_COPIES), get(&GATE_ARENAS));
     for _ in 0..10 {
         let delivery = gate.read(SPEECH).expect("read");
-        assert_eq!(delivered(&delivery, SPEECH), vec![SPEECH.to_vec()]);
+        assert_eq!(delivered(delivery, SPEECH), vec![SPEECH.to_vec()]);
     }
     let (copied, built) = (get(&GATE_FRAME_COPIES) - copies, get(&GATE_ARENAS) - arenas);
     println!("as-is frames: 10 reads, {copied} frame copies, {built} arenas built");
@@ -40,12 +40,12 @@ fn held_frames_are_copied_once_and_the_completing_frame_not_at_all() {
     let mut gate = Gate::new(Door::Realtime);
     let copies = get(&GATE_FRAME_COPIES);
     let first = gate.read(ADDED).expect("added");
-    assert!(delivered(&first, ADDED).is_empty());
+    assert!(delivered(first, ADDED).is_empty());
     let second = gate.read(DELTA).expect("delta");
-    assert!(delivered(&second, DELTA).is_empty());
+    assert!(delivered(second, DELTA).is_empty());
     let last = gate.read(DONE).expect("done");
     assert_eq!(
-        delivered(&last, DONE),
+        delivered(last, DONE),
         vec![ADDED.to_vec(), DELTA.to_vec(), DONE.to_vec()]
     );
     assert!(!gate.incomplete());
