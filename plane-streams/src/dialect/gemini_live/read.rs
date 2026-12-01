@@ -1031,7 +1031,7 @@ impl<'f> Reader<'f> {
         });
         let reported_prompt = native
             .prompt_count
-            .or(has_prompt_details.then_some(native.prompt.total));
+            .or_else(|| has_prompt_details.then_some(native.prompt.total));
         let prompt_limit = match (reported_prompt, residual_prompt) {
             (Some(prompt), Some(residual)) => prompt.min(residual),
             (Some(limit), None) | (None, Some(limit)) => limit,

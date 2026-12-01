@@ -493,6 +493,7 @@ fn envelope<'f, T>(
     )
 }
 
+#[derive(Clone, Copy)]
 struct Projection<'a> {
     modeled: &'a [&'a str],
     optional: &'a [&'a str],
