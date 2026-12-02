@@ -76,3 +76,13 @@ The recorded `transcripts/agents-sdk/transcript.jsonl` supplies the tool and int
 scenarios. Additional `transcript.jsonl` files under that slot are replayed too. Each session
 gets a fresh Agents SDK realtime model. The suite checks its outgoing frames against the
 recording, correlates tool results by call ID, and fails on SDK error or exception events.
+
+## Paid-capture guard (`paid-guard.mjs`)
+A paid provider call happens once, from the Mac with the owner's Keychain key (then revoked), and is replayed forever; CI
+never holds a paid key (busbar-ci's `paid-guard` self-check refuses any job that names one or a live paid endpoint). The
+live driver (`capture-agents-sdk.sh`) goes through the guard: it refuses to run in CI (`CI`, `GITLAB_CI`); it digests
+what the session sends (locked session, node config, conversation script, barge-in audio, SDK lock) and refuses when
+`captures/agents-sdk.json` already holds that digest, or a transcript exists with no record, unless `CAPTURE_FORCE=1`;
+it aborts the run at the first frame past `CAPTURE_MAX_REQUESTS` (default 8 responses), `CAPTURE_MAX_TOKENS` (50000) or
+`CAPTURE_MAX_USD` (1.00, gpt-realtime list prices, cached input at full rate; `CAPTURE_RATES` overrides). It writes
+`captures/agents-sdk.json` (digest, usage, estimate, caps) beside the transcript: commit both.

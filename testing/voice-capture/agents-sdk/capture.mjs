@@ -21,6 +21,7 @@ import path from 'node:path';
 import util from 'node:util';
 import WebSocket from 'ws';
 import { RealtimeAgent, RealtimeSession, OpenAIRealtimeWebSocket, tool } from '@openai/agents-realtime';
+import { Budget, refuseIfCaptured, refuseInCi, requestDigest, writeSidecar } from './paid-guard.mjs';
 
 const env = (name) => {
     const v = process.env[name];
@@ -30,6 +31,9 @@ const env = (name) => {
 const REPO = env('CAPTURE_REPO');
 const WORK = env('CAPTURE_WORK');
 const OUT = path.join(REPO, 'testing/voice-capture/transcripts/agents-sdk/transcript.jsonl');
+// The paid-guard record beside the transcript: the request digest it holds, the usage and the USD estimate.
+const SIDECAR = path.join(REPO, 'testing/voice-capture/captures/agents-sdk.json'); // outside transcripts/ (coverage.rs: transcripts only)
+let BUDGET; // the paid-guard per-run cap (CAPTURE_MAX_REQUESTS, CAPTURE_MAX_TOKENS, CAPTURE_MAX_USD)
 const WAV = path.join(REPO, 'testing/voice-capture/agents-sdk/barge-in.wav');
 const GITLAB = process.env.CAPTURE_GITLAB_API ?? 'https://github.com/api/v4';
 const IMAGE = process.env.CAPTURE_IMAGE ?? 'ubuntu:24.04';
@@ -308,19 +312,30 @@ async function converse(port, token, meta) {
     const ms = () => Date.now() - t0;
     const seen = []; // server event types, in order
     const waiters = [];
+    let socket; // the provider socket, closed by the first frame past a paid-guard cap
+    let capped; // that cap's error: every wait, now and later, fails with it
     const record = (dir, raw) => {
         const event = JSON.parse(typeof raw === 'string' ? raw : raw.toString('utf8'));
         rows.push({ dir, t_ms: ms(), event });
         if (dir === 'server') {
             seen.push(event);
+            try {
+                BUDGET.observe(event);
+            } catch (e) {
+                capped ??= e;
+                socket?.terminate();
+                for (const w of waiters.splice(0)) w.reject(capped);
+                return;
+            }
             for (const w of [...waiters]) if (w.test(event)) { waiters.splice(waiters.indexOf(w), 1); w.resolve(event); }
         }
     };
     const until = (test, what, timeout = 60000) => {
+        if (capped) return Promise.reject(capped);
         const hit = seen.find(test);
         if (hit) return Promise.resolve(hit);
         return new Promise((resolve, reject) => {
-            const w = { test, resolve };
+            const w = { test, resolve, reject };
             waiters.push(w);
             setTimeout(() => { if (waiters.includes(w)) reject(new Error(`timed out waiting for ${what}`)); }, timeout);
         });
@@ -332,6 +347,7 @@ async function converse(port, token, meta) {
         // before the SDK does and each client frame as the SDK writes it.
         createWebSocket: async ({ url, apiKey }) => {
             const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${apiKey}`, ...transport.getCommonRequestHeaders() } });
+            socket = ws;
             ws.addEventListener('message', (m) => record('server', m.data));
             const send = ws.send.bind(ws);
             ws.send = (data, ...rest) => { record('client', data); return send(data, ...rest); };
@@ -414,6 +430,14 @@ async function converse(port, token, meta) {
 // ---------------------------------------------------------------- main
 async function main() {
     for (const d of ['bin', 'lib', 'unsigned', 'plugins', 'seal']) fs.mkdirSync(path.join(WORK, d), { recursive: true });
+    // paid-guard: never in CI; once per request digest (what the session sends: the locked session, the node config,
+    // the conversation script, the barge-in audio and the SDK lock); capped per run.
+    refuseInCi();
+    const digest = requestDigest([SESSION_LOCK, config.toString(), converse.toString(), fs.readFileSync(WAV),
+        fs.readFileSync(path.join(WORK, 'package-lock.json')), 'openai_realtime https://api.openai.com']);
+    if (!DRY) refuseIfCaptured(OUT, SIDECAR, digest);
+    BUDGET = new Budget();
+    log(`request ${digest.slice(0, 16)}; caps ${JSON.stringify(BUDGET.summary().caps)}`);
     ENGINE = await resolveEngine();
     log(`engine ${PIN} = ${ENGINE}`);
     await engine(path.join(WORK, 'bin'));
@@ -461,6 +485,8 @@ async function main() {
         assertClean(text);
         fs.mkdirSync(path.dirname(OUT), { recursive: true });
         fs.writeFileSync(OUT, text);
+        fs.mkdirSync(path.dirname(SIDECAR), { recursive: true });
+        writeSidecar(SIDECAR, digest, BUDGET, `@openai/agents-realtime ${sdk} -> busbar ${ENGINE.slice(0, 12)} -> OpenAI gpt-realtime`);
         log(`wrote ${OUT}: ${rows.length} frames, ${text.length} bytes`);
     } catch (e) {
         // The node's own account of the failure, scrubbed, before the container goes.
@@ -468,6 +494,7 @@ async function main() {
         throw e;
     } finally {
         if (ROWS.length) spend();
+        if (BUDGET) log(`paid-guard: ${JSON.stringify(BUDGET.summary())}`);
         if (process.env.CAPTURE_KEEP_LOG === '1') {
             fs.writeFileSync(path.join(WORK, 'busbar.log'), scrub(logsOf(container)));
         }
