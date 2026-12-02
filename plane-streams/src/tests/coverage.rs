@@ -1145,10 +1145,37 @@ fn errors(rig: &Rig) -> Vec<Value> {
         .collect()
 }
 
+/// A recorded client frame as the SDK would send it to this session: a `conversation.item.truncate`
+/// or `conversation.item.retrieve` names the item the SDK is playing, which is the last assistant
+/// item this session rendered to it, not the id the recording's server gave. Every other frame, and
+/// one sent before any assistant item, is the recording's own.
+fn playing_item(rig: &Rig, bytes: &[u8]) -> Vec<u8> {
+    let Ok(mut event) = serde_json::from_slice::<Value>(bytes) else {
+        return bytes.to_vec();
+    };
+    if !matches!(
+        event["type"].as_str(),
+        Some("conversation.item.truncate" | "conversation.item.retrieve")
+    ) {
+        return bytes.to_vec();
+    }
+    let Some(playing) = rig
+        .to_caller()
+        .into_iter()
+        .rev()
+        .find(|e| e["type"] == "response.output_item.added" && e["item"]["role"] == "assistant")
+        .and_then(|e| e["item"]["id"].as_str().map(String::from))
+    else {
+        return bytes.to_vec();
+    };
+    event["item_id"] = Value::String(playing);
+    serde_json::to_vec(&event).expect("a JSON value serializes")
+}
+
 /// Recorded Agents SDK client transcripts replay with zero `error` events: on an OpenAI member
-/// (its recorded server frames) and bridged to a Live member that answers each turn. The slot holds
-/// no recording yet (`transcripts/agents-sdk/SLOT.md`); the GA corpus's client side, the same tools
-/// and interruption scenario, stands in and is held to the same rule.
+/// (its recorded server frames) and bridged to a Live member that answers each turn. The recorded
+/// capture (`transcripts/agents-sdk/transcript.jsonl`) and the GA corpus's client side, the same
+/// tools and interruption scenario, are held to the same rule.
 #[test]
 fn agents_sdk_transcripts_replay_with_zero_error_events() {
     let (_, agents) = captures();
@@ -1183,7 +1210,7 @@ fn agents_sdk_transcripts_replay_with_zero_error_events() {
             if !client || rig.ended || rig.closed() {
                 continue;
             }
-            rig.caller(bytes);
+            rig.caller(&playing_item(&rig, bytes));
             loop {
                 let far: Vec<Value> = rig
                     .tape
