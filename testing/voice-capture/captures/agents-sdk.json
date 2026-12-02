@@ -1,0 +1,19 @@
+{
+  "request_digest": "18e187dfce8b9017ecbcec2bb69296d509a0c43e0352949deec1a9aaf3d412d5",
+  "captured_on": "2026-12-02",
+  "note": "@openai/agents-realtime 0.22.0 -> busbar 5088c7acf4d8 -> OpenAI gpt-realtime",
+  "requests": 4,
+  "usage": {
+    "text_in": 528,
+    "audio_in": 110,
+    "image_in": 0,
+    "text_out": 80,
+    "audio_out": 143
+  },
+  "usd_estimate": 0.0161,
+  "caps": {
+    "requests": 8,
+    "tokens": 50000,
+    "usd": 1
+  }
+}
