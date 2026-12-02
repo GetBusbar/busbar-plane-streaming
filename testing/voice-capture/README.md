@@ -86,3 +86,6 @@ what the session sends (locked session, node config, conversation script, barge-
 it aborts the run at the first frame past `CAPTURE_MAX_REQUESTS` (default 8 responses), `CAPTURE_MAX_TOKENS` (50000) or
 `CAPTURE_MAX_USD` (1.00, gpt-realtime list prices, cached input at full rate; `CAPTURE_RATES` overrides). It writes
 `captures/agents-sdk.json` (digest, usage, estimate, caps) beside the transcript: commit both.
+
+## Recorded Agents SDK fixture (one paid capture, owner-approved)
+`transcripts/agents-sdk/transcript.jsonl` was recorded once on 2026-12-02 with `@openai/agents-realtime` 0.22.0 through busbar engine-green 5088c7acf4d8 to OpenAI `gpt-realtime` (4 responses, about US$0.016), by `capture-agents-sdk.sh`. It holds no keys, organization ids or request ids. CI replays it offline (`streams-replay`) and never re-records it. A re-record needs the owner's approval again; `captures/agents-sdk.json` is the paid-guard record of this one.
