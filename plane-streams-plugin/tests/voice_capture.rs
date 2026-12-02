@@ -259,3 +259,68 @@ fn the_checker_rejects_each_kind_of_bad_scenario() {
     let no_setup = r#"{"scenario":"s","dialect":"gemini","steps":[{"wait_ms":1}]}"#;
     assert!(check_scenario("s", "gemini", no_setup).is_err());
 }
+
+/// paid-guard (W-PAID-GUARD; owner 30 Nov and 1 Dec): a paid provider call happens once, from the Mac with the Keychain
+/// key, and is replayed forever. The live driver refuses to run in CI, refuses a request digest whose transcript is
+/// already committed (unless CAPTURE_FORCE=1), and aborts past a per-run cap on requests, tokens and estimated USD; a
+/// committed live transcript carries its capture record (digest, usage, estimate under its cap).
+#[test]
+fn the_paid_capture_runs_once_under_a_cap_and_never_in_ci() {
+    let guard = fs::read_to_string(kit().join("paid-guard.mjs"))
+        .expect("testing/voice-capture/paid-guard.mjs");
+    for want in [
+        "export function refuseInCi",
+        "'CI', 'GITLAB_CI'",
+        "export function requestDigest",
+        "export function refuseIfCaptured",
+        "CAPTURE_FORCE",
+        "export class Budget",
+        "CAPTURE_MAX_REQUESTS",
+        "CAPTURE_MAX_TOKENS",
+        "CAPTURE_MAX_USD",
+        "export function writeSidecar",
+    ] {
+        assert!(guard.contains(want), "paid-guard.mjs lacks {want}");
+    }
+    let driver =
+        fs::read_to_string(kit().join("agents-sdk/capture.mjs")).expect("agents-sdk/capture.mjs");
+    for want in [
+        "from './paid-guard.mjs'",
+        "refuseInCi();",
+        "refuseIfCaptured(OUT, SIDECAR, digest)",
+        "BUDGET = new Budget()",
+        "BUDGET.observe(event)",
+        "socket?.terminate()",
+        "writeSidecar(SIDECAR, digest, BUDGET",
+    ] {
+        assert!(
+            driver.contains(want),
+            "the live driver does not go through the paid guard: {want}"
+        );
+    }
+    let launcher =
+        fs::read_to_string(kit().join("capture-agents-sdk.sh")).expect("capture-agents-sdk.sh");
+    assert!(
+        launcher.contains("\"$here/paid-guard.mjs\""),
+        "capture-agents-sdk.sh does not ship paid-guard.mjs"
+    );
+    if kit()
+        .join("transcripts/agents-sdk/transcript.jsonl")
+        .exists()
+    {
+        let text = fs::read_to_string(kit().join("captures/agents-sdk.json"))
+            .expect("a live transcript needs its captures/agents-sdk.json record");
+        let rec: Value = serde_json::from_str(&text).expect("captures/agents-sdk.json parses");
+        let digest = rec["request_digest"].as_str().unwrap_or("");
+        assert!(
+            digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+            "request_digest is not a sha256: {digest}"
+        );
+        let usd = rec["usd_estimate"].as_f64().expect("usd_estimate");
+        let cap = rec["caps"]["usd"].as_f64().expect("caps.usd");
+        assert!(
+            usd <= cap,
+            "the capture estimate {usd} is over its cap {cap}"
+        );
+    }
+}
