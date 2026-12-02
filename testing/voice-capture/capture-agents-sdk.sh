@@ -9,6 +9,6 @@ trap 'docker run --rm -v "$work:/w" ubuntu:24.04 rm -rf /w/bin /w/lib /w/unsigne
 if [[ -z ${OPENAI_API_KEY:-} ]]; then OPENAI_API_KEY=$(security find-generic-password -s "${CAPTURE_OPENAI_ITEM:-openai-ci-capture}" -a ci -w); fi
 if [[ -z ${GITLAB_TOKEN:-} ]]; then GITLAB_TOKEN=$(security find-generic-password -s "${CAPTURE_GITLAB_ITEM:-gitlab-sa-token:automation}" -w); fi
 export OPENAI_API_KEY GITLAB_TOKEN CAPTURE_WORK=$work CAPTURE_REPO=$(cd "$here/../.." && pwd)
-cp "$here/agents-sdk/package.json" "$here/agents-sdk/package-lock.json" "$here/agents-sdk/capture.mjs" "$work/"
+cp "$here/agents-sdk/package.json" "$here/agents-sdk/package-lock.json" "$here/agents-sdk/capture.mjs" "$here/paid-guard.mjs" "$work/"
 npm ci --prefix "$work" --ignore-scripts --no-audit --no-fund --loglevel=error >&2
 node "$work/capture.mjs"
