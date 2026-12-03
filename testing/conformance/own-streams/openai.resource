@@ -48,9 +48,25 @@ Validate Bridge Transcript
                 Validate OpenAI Event    ${client}    ${frame}[event]
             ELSE
                 Should Be True    $pair in ("openai-gemini", "openai-openai")
-                Validate OpenAI Event    ${server}    ${frame}[event]
+                IF    $frame["event"].get("type") in ("session.created", "session.updated")
+                    Validate OpenAI Session Event    ${frame}[event]
+                ELSE
+                    Validate OpenAI Event    ${server}    ${frame}[event]
+                END
             END
         EXCEPT    AS    ${why}
             Fail    ${file} frame ${index}: ${why}
         END
     END
+
+Validate OpenAI Session Event
+    [Arguments]    ${event}
+    # openai-python types the session of session.created and session.updated as the session.update request
+    # (RealtimeSessionCreateRequest: no id, no object), but the OpenAPI spec (RealtimeServerEventSessionCreated,
+    # RealtimeServerEventSessionUpdated: RealtimeSessionCreateResponseGA, id and object required) and the live
+    # server (transcripts/agents-sdk) answer the session object. The envelope is held to exactly its three members
+    # and the session to the SDK's RealtimeSessionCreateResponse, the spec's type: strict, extra fields forbidden.
+    Should Be True    sorted($event) == ["event_id", "session", "type"] and isinstance($event["event_id"], str)
+    ...    session event envelope is not exactly event_id, session, type: ${event}
+    ${session}=    Event Adapter    RealtimeSessionCreateResponse
+    Validate OpenAI Event    ${session}    ${event}[session]

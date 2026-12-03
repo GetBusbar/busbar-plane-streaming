@@ -35,10 +35,16 @@ Env the capture uses: `GEMINI_API_KEY`, `BUSBAR_CAPTURE_GEMINI_25_MODEL`, `BUSBA
 through busbar `BUSBAR_CAPTURE_URL`, `BUSBAR_CAPTURE_TOKEN`. Check the result is free of keys before committing it.
 
 ## Agents SDK slot: `transcripts/agents-sdk/`
-Not scripted here (it needs the Python Agents SDK and real keys). Steps: point an OpenAI Agents SDK realtime agent
-(tools and one interruption) at busbar's realtime door with a busbar token, record every frame the SDK sends and
-receives with timestamps into the schema above, and save it as `transcripts/agents-sdk/transcript.jsonl`. The test
-fails if that file is present and does not parse.
+`capture-agents-sdk.sh` records it with the OpenAI Agents SDK for JS (`agents-sdk/`, versions locked) and an
+OpenAI key; nothing is compiled locally. It resolves `.busbar-ref` to the engine sha once, takes the engine and
+`busbar-plugin-pack` from `busbar-dev-build/<sha>` and every plugin image from a green `build-linux` job whose
+pipeline's `engine-sha` job resolved that same sha, seals them with a throwaway first-party root for the test-harness
+engine, boots busbar in a linux/arm64 container and runs one session through its realtime door: a `get_weather` tool
+turn, then a long answer that `agents-sdk/barge-in.wav` talks over. Every frame the SDK sends and receives is recorded
+into the schema above, scrubbed and checked for credentials, and written to `transcripts/agents-sdk/transcript.jsonl`.
+`CAPTURE_DRY=1` stops after the boot and the key mint, before any provider traffic. The key is read from the macOS
+Keychain (`openai-ci-capture`, account `ci`) or `OPENAI_API_KEY`, never from argv. The test fails if the transcript is
+present and does not parse.
 
 ## Own check (origin ours, not third-party conformance)
 
@@ -70,3 +76,16 @@ The recorded `transcripts/agents-sdk/transcript.jsonl` supplies the tool and int
 scenarios. Additional `transcript.jsonl` files under that slot are replayed too. Each session
 gets a fresh Agents SDK realtime model. The suite checks its outgoing frames against the
 recording, correlates tool results by call ID, and fails on SDK error or exception events.
+
+## Paid-capture guard (`paid-guard.mjs`)
+A paid provider call happens once, from the Mac with the owner's Keychain key (then revoked), and is replayed forever; CI
+never holds a paid key (busbar-ci's `paid-guard` self-check refuses any job that names one or a live paid endpoint). The
+live driver (`capture-agents-sdk.sh`) goes through the guard: it refuses to run in CI (`CI`, `GITLAB_CI`); it digests
+what the session sends (locked session, node config, conversation script, barge-in audio, SDK lock) and refuses when
+`captures/agents-sdk.json` already holds that digest, or a transcript exists with no record, unless `CAPTURE_FORCE=1`;
+it aborts the run at the first frame past `CAPTURE_MAX_REQUESTS` (default 8 responses), `CAPTURE_MAX_TOKENS` (50000) or
+`CAPTURE_MAX_USD` (1.00, gpt-realtime list prices, cached input at full rate; `CAPTURE_RATES` overrides). It writes
+`captures/agents-sdk.json` (digest, usage, estimate, caps) beside the transcript: commit both.
+
+## Recorded Agents SDK fixture (one paid capture, owner-approved)
+`transcripts/agents-sdk/transcript.jsonl` was recorded once on 2026-12-02 with `@openai/agents-realtime` 0.22.0 through busbar engine-green 5088c7acf4d8 to OpenAI `gpt-realtime` (4 responses, about US$0.016), by `capture-agents-sdk.sh`. It holds no keys, organization ids or request ids. CI replays it offline (`streams-replay`) and never re-records it. A re-record needs the owner's approval again; `captures/agents-sdk.json` is the paid-guard record of this one.

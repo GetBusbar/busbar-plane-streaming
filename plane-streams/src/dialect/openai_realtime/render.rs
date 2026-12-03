@@ -103,6 +103,9 @@ pub(super) struct Caller {
     history: VecDeque<String>,
     user: Option<String>,
     response: Option<Response>,
+    /// The closed responses' items, newest last, kept as rendered (no audio) to answer
+    /// `conversation.item.retrieve`; bounded like `history`.
+    kept: VecDeque<Item>,
     pub metadata: Option<Box<RawValue>>,
     history_limit: usize,
 }
@@ -154,6 +157,32 @@ impl Caller {
             object!("error"=>Error{kind:"invalid_request_error",code,message,event_id:event}),
             to,
         )
+    }
+    /// Answer `conversation.item.retrieve` for an item this caller was rendered, open or closed, as
+    /// it was rendered. `None` when no such item is held; else whether its audio is left out (the
+    /// bridge relays audio and keeps none).
+    pub fn retrieve(&mut self, id: &str, to: &mut dyn Carry) -> Option<bool> {
+        let open = self.response.as_ref().map_or(&[][..], |r| &r.output[..]);
+        let item = open
+            .iter()
+            .chain(self.kept.iter())
+            .find(|item| item.id == id)?;
+        let audio = matches!(&item.body, Body::Message { content, .. }
+            if content.iter().any(|c| matches!(c, Content::OutputAudio { .. })));
+        self.events
+            .send("conversation.item.retrieved", object!("item"=>item), to);
+        Some(audio)
+    }
+    fn keep(&mut self, items: Vec<Item>) {
+        for item in items {
+            if self.history_limit == 0 {
+                return;
+            }
+            if self.kept.len() == self.history_limit {
+                self.kept.pop_front();
+            }
+            self.kept.push_back(item);
+        }
     }
     pub fn call_id(&mut self) -> String {
         self.id("call")
@@ -439,7 +468,8 @@ impl Caller {
                 ),
             );
             self.events
-                .send("response.done", object!("response"=>response), to)
+                .send("response.done", object!("response"=>response), to);
+            self.keep(r.output)
         }
     }
 }

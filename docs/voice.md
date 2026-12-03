@@ -610,7 +610,8 @@ echoing its `event_id`.
 - `input_audio_buffer.commit` with turn detection off: approximated as Live `activityEnd`; the member answers without a `response.create`.
 - `input_audio_buffer.clear`: dropped; audio already sent stays in the member's context.
 - `conversation.item.truncate`: dropped; unheard audio stays in the member's context.
-- `conversation.item.retrieve` and `conversation.item.delete`: no Live peer; dropped with an `invalid_request_error`.
+- `conversation.item.retrieve`: no Live peer. The bridge answers `conversation.item.retrieved` itself with an item it rendered (an open response's, or one of the last `item_ids` closed ones) as it rendered it, without audio (the bridge relays audio and keeps none; an item with audio raises the row). Any other item is dropped with an `invalid_request_error`.
+- `conversation.item.delete`: no Live peer; dropped with an `invalid_request_error`.
 - `previous_item_id` naming an item other than the last one: Live history is append-only; the item is dropped with an `invalid_request_error`.
 - `conversation.item.role` other than `user` or `assistant`: dropped.
 - `conversation.item.content` the Live API cannot carry: the item is dropped.
