@@ -15,3 +15,15 @@ A synthesized OpenAI client event rejects a nested extra field
     Validate OpenAI Event    ${client}    ${update}
     Set To Dictionary    ${session}    undeclared=extra
     Run Keyword And Expect Error    *extra_forbidden*    Validate OpenAI Event    ${client}    ${update}
+
+A synthesized OpenAI session event rejects a session without its id or with an extra field
+    &{session}=    Create Dictionary    type=realtime    id=sess_1    object=realtime.session
+    &{created}=    Create Dictionary    event_id=e1    type=session.created    session=${session}
+    Validate OpenAI Session Event    ${created}
+    Remove From Dictionary    ${session}    id
+    Run Keyword And Expect Error    *id*missing*    Validate OpenAI Session Event    ${created}
+    Set To Dictionary    ${session}    id=sess_1    undeclared=extra
+    Run Keyword And Expect Error    *extra_forbidden*    Validate OpenAI Session Event    ${created}
+    Remove From Dictionary    ${session}    undeclared
+    Set To Dictionary    ${created}    undeclared=extra
+    Run Keyword And Expect Error    *envelope*    Validate OpenAI Session Event    ${created}
