@@ -1,0 +1,13 @@
+{
+  "name": "busbar-voice-capture-agents-sdk",
+  "private": true,
+  "description": "Live capture driver for testing/voice-capture/transcripts/agents-sdk (run by ../capture-agents-sdk.sh).",
+  "type": "module",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@openai/agents-core": "0.22.0",
+    "@openai/agents-realtime": "0.22.0",
+    "ws": "8.23.1",
+    "zod": "4.6.7"
+  }
+}

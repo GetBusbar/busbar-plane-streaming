@@ -382,7 +382,12 @@ impl Duplex {
                 self.loss("input_audio_buffer.clear", Direction::Request, to)
             }
             Up::Truncate { .. } => self.loss("conversation.item.truncate", Direction::Request, to),
-            Up::Retrieve(_) => self.invalid("conversation.item.retrieve", e.event_id, to),
+            // The bridge answers from the items it rendered; the Live API has no peer.
+            Up::Retrieve(id) => match self.caller.retrieve(id, to) {
+                Some(true) => self.loss("conversation.item.retrieve", Direction::Request, to),
+                Some(false) => {}
+                None => self.invalid("conversation.item.retrieve", e.event_id, to),
+            },
             Up::Delete(_) => self.invalid("conversation.item.delete", e.event_id, to),
             Up::Item(item) => {
                 if matches!(item.previous_id,Field::Value(id) if self.caller.last()!=Some(id))

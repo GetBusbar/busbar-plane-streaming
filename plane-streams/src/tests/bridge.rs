@@ -346,6 +346,53 @@ fn far_events_synthesize_openai_events_and_drop_what_has_no_peer() {
     }
 }
 
+// The Agents SDK's barge-in: it truncates the interrupted assistant item, then retrieves it. The
+// bridge answers the retrieve from the item it rendered (the audio it relayed is not kept, one
+// response-direction row), with no error and nothing sent to the member.
+#[test]
+fn an_interrupted_item_the_bridge_rendered_is_retrieved_without_an_error() {
+    let mut u = bridge();
+    ready(&mut u);
+    send(
+        &mut u,
+        false,
+        json!({"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAAAAAAA"}}]}}}),
+    );
+    send(
+        &mut u,
+        false,
+        json!({"serverContent":{"outputTranscription":{"text":"hello"}}}),
+    );
+    let p = send(&mut u, false, json!({"serverContent":{"interrupted":true}}));
+    let rendered = frames(&p, true)
+        .into_iter()
+        .find(|e| e["type"] == "response.output_item.done")
+        .expect("the interrupted item was closed")["item"]
+        .clone();
+    assert_eq!(rendered["status"], "incomplete");
+    let id = rendered["id"]
+        .as_str()
+        .expect("the item has an id")
+        .to_owned();
+    send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.truncate","item_id":id,"content_index":0,"audio_end_ms":10}),
+    );
+    for i in 0..2 {
+        let p = send(
+            &mut u,
+            true,
+            json!({"type":"conversation.item.retrieve","item_id":id,"event_id":"r"}),
+        );
+        assert!(p.to_far_end.is_empty(), "nothing reaches the member");
+        assert_eq!(kinds(&p), ["conversation.item.retrieved"]);
+        assert_eq!(frames(&p, true)[0]["item"], rendered);
+        assert_eq!(rows(&p), usize::from(i == 0), "one row per session");
+        assert!(!p.end, "the session continues");
+    }
+}
+
 // Invariant: exactly one response.done per response.created, whatever ends the response.
 #[test]
 fn every_response_created_is_closed_by_exactly_one_response_done() {

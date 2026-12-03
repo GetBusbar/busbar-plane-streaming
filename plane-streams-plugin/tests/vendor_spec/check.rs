@@ -46,7 +46,7 @@ pub const TWILIO_DOC: &[u8] = include_bytes!("twilio-media-streams-websocket-mes
 const TWILIO_DOC_SHA256: &str = "d0a0e79629f3cebd1484558f22e5f872e392dea6a93d05e3587fe897c0e22b2c";
 
 /// The SHA-256 of `bytes`, in lower-case hex.
-pub fn sha256_hex(bytes: &[u8]) -> String {
+fn sha256_hex(bytes: &[u8]) -> String {
     let mut hex = String::new();
     for b in ring::digest::digest(&ring::digest::SHA256, bytes).as_ref() {
         write!(hex, "{b:02x}").expect("a String takes any text");
@@ -269,7 +269,7 @@ impl OpenAi {
     /// The members of `event` (JSON pointers) the schema `schema` does not name. An object schema
     /// with no `properties`, or whose `additionalProperties` admits more, is free-form and names
     /// every member; the branches of `allOf`, `anyOf` and `oneOf` name the union of theirs.
-    pub fn undocumented(&self, schema: &str, event: &Value) -> Vec<String> {
+    fn undocumented(&self, schema: &str, event: &Value) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(root) = self.schemas().get(schema) {
             self.unnamed(&[root], event, "", &mut out);
@@ -465,7 +465,7 @@ impl GeminiDoc {
 
     /// Every member of `value` (an instance of the data model `id`) the document does not name, as
     /// paths. Descends through each member whose type the document itself defines.
-    pub fn undocumented(&self, id: &str, value: &Value, path: &str, out: &mut Vec<String>) {
+    fn undocumented(&self, id: &str, value: &Value, path: &str, out: &mut Vec<String>) {
         let Some(fields) = self.fields(id) else {
             out.push(format!("{path}: the document has no data model {id}"));
             return;
