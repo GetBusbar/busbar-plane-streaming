@@ -47,6 +47,7 @@ allow-wildcard-paths = true
 # version outside the line(s) busbar's own Cargo.lock resolves it to, at the pin. A range a
 # [bans].deny row already bans is listed once, as that row.
 deny = [
+    { crate = "pin-project-lite:<0.2.19", reason = "Aikido 66266449: pin-project-lite below 0.2.19 is rejected fleet-wide" },
     # Core owns signing and verification through its crypto facade. These rows exclude
     # obsolete dalek releases and alternative Ed25519 crates from plugin dependencies.
     { crate = "ed25519-dalek@1", reason = "obsolete dalek versions and additional Ed25519 crates are excluded from plugin dependencies" },
