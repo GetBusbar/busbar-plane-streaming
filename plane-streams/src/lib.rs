@@ -32,6 +32,7 @@
 //! `SessionUnit`, owned by the request's slot.
 
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
 
 mod call_registry;
