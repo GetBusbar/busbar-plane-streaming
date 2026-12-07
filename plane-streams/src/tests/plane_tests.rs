@@ -1477,3 +1477,27 @@ fn dial_target(
     dial_target_into(base, fixed, door, model, attach, &mut path);
     path
 }
+
+/// Gemini Live has no tool_choice: a locked `streams.session.tool_choice` is refused with its name
+/// when the Gemini door admits the session and when any door dials a Gemini Live member, never
+/// silently dropped; OpenAI Realtime keeps it.
+#[test]
+fn gemini_live_refuses_a_locked_tool_choice_and_openai_keeps_it() {
+    let lock = SessionConfig {
+        tool_choice: Some(serde_json::json!("required")),
+        ..Default::default()
+    };
+    let why = lock
+        .validate_gemini()
+        .expect_err("Gemini Live has no tool_choice");
+    assert!(why.contains("tool_choice"), "{why}");
+    assert!(lock.validate_openai().is_ok());
+    let mut projected = lock.clone();
+    assert!(
+        crate::dialect::project_lock(&mut projected, Door::Realtime, Door::Gemini).is_err(),
+        "a locked tool_choice never reaches a Gemini Live member"
+    );
+    let mut openai = lock;
+    assert!(crate::dialect::project_lock(&mut openai, Door::Realtime, Door::Realtime).is_ok());
+    assert_eq!(openai.tool_choice, Some(serde_json::json!("required")));
+}
