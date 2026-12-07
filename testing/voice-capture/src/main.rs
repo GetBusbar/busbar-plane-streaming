@@ -19,12 +19,14 @@
 //! - openai (through busbar): `BUSBAR_CAPTURE_URL` (the `ws://` or `wss://` realtime URL of the busbar door) and
 //!   `BUSBAR_CAPTURE_TOKEN` (the bearer token busbar accepts).
 
+mod paid_guard;
 mod scenario;
 
 use scenario::Step;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -54,6 +56,7 @@ struct Capture {
     start: Instant,
     last_call_id: Option<String>,
     credential: String,
+    budget: paid_guard::Budget,
 }
 
 impl Capture {
@@ -128,6 +131,12 @@ impl Capture {
                 }
                 Incoming::Event(ev) => ev,
             };
+            if let Err(e) = self.budget.observe(&ev) {
+                self.line("server", "event", ev)?;
+                self.line("meta", "note", json!(e.clone()))?;
+                let _ = self.ws.close(None);
+                return Err(e);
+            }
             if let Some(id) = call_id(&ev) {
                 self.last_call_id = Some(id);
             }
@@ -183,11 +192,13 @@ fn env(name: &str) -> Result<String, String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
+    // paid-guard: never in CI, once per request digest, capped per run.
+    paid_guard::refuse_in_ci(|k| std::env::var(k).ok())?;
     let path = arg(args, "--scenario").ok_or("--scenario PATH is required")?;
     let out_dir = arg(args, "--out").ok_or("--out DIR is required")?;
+    let scenario_text = fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
     let scenario: Value =
-        serde_json::from_str(&fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?)
-            .map_err(|e| format!("{path}: {e}"))?;
+        serde_json::from_str(&scenario_text).map_err(|e| format!("{path}: {e}"))?;
     let dialect = scenario["dialect"]
         .as_str()
         .ok_or("scenario has no dialect")?
@@ -236,6 +247,40 @@ fn run(args: &[String]) -> Result<(), String> {
         .map_err(|_| "the key is not a valid header value".to_owned())?;
     hv.set_sensitive(true);
     request.headers_mut().insert(header, hv);
+    // The digest of what the capture sends: the scenario, its dialect and family, and the setup (with the model). The
+    // record is committed under the kit's captures/ (scenarios/<dialect>/<name>.json -> captures/<dialect>-<name>[-<family>].json).
+    let family = arg(args, "--family").unwrap_or_default();
+    let setup_text = setup.as_ref().map(Value::to_string).unwrap_or_default();
+    let digest = paid_guard::request_digest(&[
+        scenario_text.as_bytes(),
+        dialect.as_bytes(),
+        family.as_bytes(),
+        setup_text.as_bytes(),
+    ]);
+    let scenario_path = Path::new(&path);
+    let kit = scenario_path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or("the scenario is not under <kit>/scenarios/<dialect>/")?;
+    let stem = scenario_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("the scenario has no name")?;
+    let suffix = if family.is_empty() {
+        String::new()
+    } else {
+        format!("-{family}")
+    };
+    let record = kit
+        .join("captures")
+        .join(format!("{dialect}-{stem}{suffix}.json"));
+    paid_guard::refuse_if_captured(
+        &record,
+        &digest,
+        std::env::var("CAPTURE_FORCE").is_ok_and(|v| v == "1"),
+    )?;
+    let budget = paid_guard::Budget::from_env(|k| std::env::var(k).ok())?;
     let (ws, _) =
         tungstenite::connect(request).map_err(|_| "WebSocket connect failed".to_owned())?;
 
@@ -248,6 +293,7 @@ fn run(args: &[String]) -> Result<(), String> {
         start: Instant::now(),
         last_call_id: None,
         credential: value.strip_prefix("Bearer ").unwrap_or(&value).to_owned(),
+        budget,
     };
 
     cap.line("meta", "note", json!("WebSocket connected"))?;
@@ -306,6 +352,13 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     cap.line("meta", "note", json!("scenario finished"))?;
     let _ = cap.ws.close(None);
+    let note = format!("{dialect} {stem}{suffix}: transcript in {out_dir}");
+    fs::create_dir_all(kit.join("captures")).map_err(|e| format!("captures: {e}"))?;
+    fs::write(
+        &record,
+        format!("{:#}\n", cap.budget.record(&digest, &note)),
+    )
+    .map_err(|e| format!("{}: {e}", record.display()))?;
     Ok(())
 }
 
