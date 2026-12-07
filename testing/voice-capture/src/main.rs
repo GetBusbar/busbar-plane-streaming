@@ -19,6 +19,9 @@
 //! - openai (through busbar): `BUSBAR_CAPTURE_URL` (the `ws://` or `wss://` realtime URL of the busbar door) and
 //!   `BUSBAR_CAPTURE_TOKEN` (the bearer token busbar accepts).
 
+#![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
+
 mod paid_guard;
 mod scenario;
 
