@@ -223,7 +223,7 @@ fn admit_lock(door: Door, cfg: &StreamsCfg, base: SessionConfig) -> Result<Sessi
         Door::Gemini => locked.validate_gemini(),
         _ => locked.validate_openai(),
     };
-    validation.map_err(|why| config_refusal(why.to_owned()))?;
+    validation.map_err(|why| config_refusal(crate::cold::words(format_args!("{why}"))))?;
     Ok(locked)
 }
 
@@ -246,6 +246,24 @@ macro_rules! each {
             Unit::Gemini($u) => $body,
         }
     };
+}
+
+/// The facts an answer gathered from every delivery it sent, stated once (one OUTPUT and at most
+/// one OUTPUT_UNREAD), after its client records. `always`: stated even with no facts (the answer
+/// sends frames whose screening found none, as a last word may).
+fn state_answer(
+    answer: &mut crate::dialect::output::Answer,
+    out: &mut impl Sink,
+    always: bool,
+) -> Result<(), Full> {
+    if always || !answer.facts().is_empty() {
+        out.output(answer.facts())?;
+    }
+    if answer.unread() {
+        out.output_unread()?;
+    }
+    answer.clear();
+    Ok(())
 }
 
 /// The screened facts of a delivery whose frames reached the client.
@@ -378,6 +396,8 @@ struct Live {
     configure_at: Option<u64>,
     ceiling_at: Option<u64>,
     entry: String,
+    /// The path each attempt dials, written anew per attempt into this one buffer.
+    dial: String,
     messages: DuplexMessages,
     drops: crate::ir::seam::Drops,
     door: Door,
@@ -424,6 +444,8 @@ impl Live {
 /// The SDP door's call: busbar terminates the browser's media and places its own call.
 struct Call {
     entry: String,
+    /// The path each placement posts to, written anew per placement into this one buffer.
+    dial: String,
     messages: DuplexMessages,
     locked: SessionConfig,
     /// Core-redeemed provider credential, presented only on the matching provider leg.
@@ -468,7 +490,11 @@ impl Call {
         if self.ended {
             return Ok(());
         }
-        if let Some(mono_ns) = self.ceiling_at.into_iter().chain(self.checkpoint_at).min() {
+        let next = match (self.ceiling_at, self.checkpoint_at) {
+            (Some(ceiling), Some(checkpoint)) => Some(ceiling.min(checkpoint)),
+            (ceiling, checkpoint) => ceiling.or(checkpoint),
+        };
+        if let Some(mono_ns) = next {
             out.wake_at(mono_ns)?;
         }
         Ok(())
@@ -481,12 +507,23 @@ impl Call {
 }
 
 impl reply::MintTarget {
-    fn from_attempt(target: &Target<'_>) -> Self {
-        Self {
-            provider: crate::cold::owned(target.provider()),
-            upstream: crate::cold::owned(target.upstream()),
-            base_path: crate::cold::owned(target.base_path()),
-            path: static_path(target).map(crate::cold::owned),
+    /// Record `target` as the attempt's leg, written into this record's own text (kept across redials).
+    fn record(&mut self, target: &Target<'_>) {
+        for (slot, value) in [
+            (&mut self.provider, target.provider()),
+            (&mut self.upstream, target.upstream()),
+            (&mut self.base_path, target.base_path()),
+        ] {
+            slot.clear();
+            slot.push_str(value);
+        }
+        match static_path(target) {
+            Some(path) => {
+                let slot = self.path.get_or_insert_with(String::new);
+                slot.clear();
+                slot.push_str(path);
+            }
+            None => self.path = None,
         }
     }
 
@@ -567,6 +604,8 @@ struct Mint {
     locked: SessionConfig,
     /// The member the ticket's call will be routed to, when the section names a model.
     entry: String,
+    /// The path the provider mint posts to, written per attempt into this one buffer.
+    dial: String,
     /// Retained only until the member entitlement decision.
     request: Option<reply::MintRequest>,
     /// The validated client lifetime, also enforced if the provider returns a longer expiry.
@@ -678,12 +717,31 @@ fn is_anonymous(identity: &[u8]) -> bool {
     subject.is_empty() || subject == ANONYMOUS_SUBJECT
 }
 
+/// `slot` holding `text`: written into the text it already holds, where it holds one.
+fn keep_text(slot: &mut Option<String>, text: &str) {
+    let held = slot.get_or_insert_with(String::new);
+    held.clear();
+    held.push_str(text);
+}
+
+/// `slot` naming the voice `name`: written into the name it already holds, where it holds one.
+fn keep_voice(slot: &mut Option<crate::codec::ir::config::Voice>, name: &str) {
+    use crate::codec::ir::config::Voice;
+    if !matches!(slot, Some(Voice::Name(_))) {
+        *slot = Some(Voice::Name(String::new()));
+    }
+    if let Some(Voice::Name(held)) = slot {
+        held.clear();
+        held.push_str(name);
+    }
+}
+
 /// The verified subject of a request (the identity's `ID_SUBJECT`), empty for a public request.
-fn subject_of(identity: &[u8]) -> String {
+fn subject_of(identity: &[u8]) -> &str {
     Answers::new(identity)
         .flatten()
         .find_map(|answer| match answer {
-            Answer::IdSubject(subject) => Some(crate::cold::owned(subject)),
+            Answer::IdSubject(subject) => Some(subject),
             _ => None,
         })
         .unwrap_or_default()
@@ -726,7 +784,8 @@ impl std::fmt::Debug for DuplexMessages {
 
 #[derive(Default)]
 struct MessageParts {
-    streams: Vec<PartialMessage>,
+    /// The unfinished message of each stream, in at most [`PARTIAL_STREAMS`] slots.
+    streams: [Option<PartialMessage>; PARTIAL_STREAMS],
     spare: Vec<u8>,
 }
 
@@ -749,6 +808,11 @@ impl MessageParts {
         }
     }
 
+    /// Whether a message is still unfinished on any stream.
+    fn pending(&self) -> bool {
+        self.streams.iter().any(Option::is_some)
+    }
+
     /// Buffer through FIN. A complete unfragmented event borrows the incoming bytes.
     /// Full cancels the session at the pinned host, so no discarded prefix can ever be
     /// mistaken for a complete event. Invalid complete binary text is skipped on its own.
@@ -763,21 +827,25 @@ impl MessageParts {
         if piece.len() > MESSAGE_BYTES {
             return Err(Full.into());
         }
-        let position = self.streams.iter().position(|part| part.stream == stream);
+        let position = self
+            .streams
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|part| part.stream == stream));
         let frame = match position {
             None if fin => Cow::Borrowed(piece),
             _ => {
-                let mut part = if let Some(index) = position {
-                    self.streams.swap_remove(index)
-                } else {
-                    if self.streams.len() == PARTIAL_STREAMS {
-                        return Err(Full.into());
-                    }
-                    self.streams.try_reserve(1).map_err(|_| Full)?;
-                    PartialMessage {
-                        stream,
-                        kind,
-                        bytes: std::mem::take(&mut self.spare),
+                let held = position.and_then(|index| self.streams.get_mut(index)?.take());
+                let mut part = match held {
+                    Some(part) => part,
+                    None => {
+                        if !self.streams.iter().any(Option::is_none) {
+                            return Err(Full.into());
+                        }
+                        PartialMessage {
+                            stream,
+                            kind,
+                            bytes: std::mem::take(&mut self.spare),
+                        }
                     }
                 };
                 if part.kind != kind {
@@ -786,9 +854,13 @@ impl MessageParts {
                         "message kind changed before FIN",
                     ));
                 }
-                let available = self.streams.iter().fold(MESSAGE_BYTES, |remaining, other| {
-                    remaining.saturating_sub(other.bytes.capacity())
-                });
+                let available = self
+                    .streams
+                    .iter()
+                    .flatten()
+                    .fold(MESSAGE_BYTES, |remaining, other| {
+                        remaining.saturating_sub(other.bytes.capacity())
+                    });
                 let mut limit = available.saturating_sub(self.spare.capacity());
                 if part.bytes.len().saturating_add(piece.len()) > limit {
                     self.spare = Vec::new();
@@ -798,7 +870,12 @@ impl MessageParts {
                     return Err(Full.into());
                 }
                 if !fin {
-                    self.streams.push(part);
+                    // The part was taken from its slot (or is new with a slot free): one is free.
+                    let free = self.streams.iter_mut().find(|slot| slot.is_none());
+                    let Some(free) = free else {
+                        return Err(Full.into());
+                    };
+                    *free = Some(part);
                     return Ok(None);
                 }
                 Cow::Owned(part.bytes)
@@ -1097,11 +1174,13 @@ fn static_path<'a>(target: &'a Target<'_>) -> Option<&'a str> {
         .and_then(|(_, value)| std::str::from_utf8(value).ok())
 }
 
-fn provider_path(base: &str, fixed: Option<&str>, default: &str) -> String {
+/// The provider path `into`, written into the session's own dial buffer: the fixed path
+/// percent-encoded where the member names one, else `base` then `default`.
+fn provider_path_into(base: &str, fixed: Option<&str>, default: &str, into: &mut String) {
+    into.clear();
     match fixed {
         Some(path) => {
             let bytes = path.as_bytes();
-            let mut encoded = String::with_capacity(bytes.len());
             const HEX: &[u8; 16] = b"0123456789ABCDEF";
             for (at, &byte) in bytes.iter().enumerate() {
                 let escape = byte == b'%'
@@ -1110,45 +1189,48 @@ fn provider_path(base: &str, fixed: Option<&str>, default: &str) -> String {
                         .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit));
                 if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(&byte) || escape
                 {
-                    encoded.push(char::from(byte));
+                    into.push(char::from(byte));
                 } else {
-                    encoded.push('%');
-                    encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-                    encoded.push(char::from(HEX[usize::from(byte & 15)]));
+                    into.push('%');
+                    into.push(char::from(HEX[usize::from(byte >> 4)]));
+                    into.push(char::from(HEX[usize::from(byte & 15)]));
                 }
             }
-            encoded
         }
-        None => crate::cold::words(format_args!("{}{default}", base.trim_end_matches('/'))),
+        None => {
+            into.push_str(base.trim_end_matches('/'));
+            into.push_str(default);
+        }
     }
 }
 
-/// Use the configured endpoint and preserve its unrelated query fields byte-for-byte.
-/// OpenAI's model and sideband call selection come from the current governed session.
-fn dial_target(
+/// Use the configured endpoint and preserve its unrelated query fields byte-for-byte, written
+/// `into` the session's own dial buffer. OpenAI's model and sideband call selection come from the
+/// current governed session.
+fn dial_target_into(
     base: &str,
     fixed: Option<&str>,
     door: Door,
     model: Option<&str>,
     attach: Option<&str>,
-) -> String {
-    let path = provider_path(base, fixed, door.dial_path());
+    into: &mut String,
+) {
+    provider_path_into(base, fixed, door.dial_path(), into);
     if door == Door::Gemini {
-        return path;
+        return;
     }
     let binding = attach.map(|call| ("call_id", call)).or_else(|| {
         model
             .filter(|v| !v.is_empty())
             .map(|value| ("model", value))
     });
-    let mut result = path;
     let mut configured = String::new();
-    if let Some(at) = result.find('?') {
-        configured = result.split_off(at);
+    if let Some(at) = into.find('?') {
+        configured = into.split_off(at);
     }
     let mut separator = "?";
     if let Some(query) = configured.strip_prefix('?') {
-        result.push('?');
+        into.push('?');
         separator = "";
         for field in query.split('&').filter(|_| !query.is_empty()) {
             let name = url::form_urlencoded::parse(field.as_bytes())
@@ -1159,18 +1241,17 @@ fn dial_target(
             {
                 continue;
             }
-            result.push_str(separator);
-            result.push_str(field);
+            into.push_str(separator);
+            into.push_str(field);
             separator = "&";
         }
     }
     if let Some((name, value)) = binding {
-        result.push_str(separator);
-        result.push_str(name);
-        result.push('=');
-        result.extend(url::form_urlencoded::byte_serialize(value.as_bytes()));
+        into.push_str(separator);
+        into.push_str(name);
+        into.push('=');
+        into.extend(url::form_urlencoded::byte_serialize(value.as_bytes()));
     }
-    result
 }
 
 impl Plugin for Streaming {
@@ -1273,15 +1354,37 @@ const HELD_EVENTS: usize = 8;
 /// relayed.
 const MEDIA_LINES_MAX: usize = 16;
 
+/// The line of `stream` among a leg's named `lines` (at most [`MEDIA_LINES_MAX`]).
+fn line_of_stream(lines: &[(u32, u64)], stream: u64) -> Option<u32> {
+    lines
+        .iter()
+        .find(|&&(_, s)| s == stream)
+        .map(|&(line, _)| line)
+}
+
+/// The stream of `line` among a leg's named `lines` (at most [`MEDIA_LINES_MAX`]).
+fn stream_of_line(lines: &[(u32, u64)], line: u32) -> Option<u64> {
+    lines
+        .iter()
+        .find(|&&(l, _)| l == line)
+        .map(|&(_, stream)| stream)
+}
+
 /// One leg of an SDP call's media session, as core's STREAM_KIND heads named its streams.
 #[derive(Debug, Default)]
 struct Leg {
-    /// The leg's event channels, (STREAM_KIND line, stream), in the order their heads arrived, at
-    /// most [`MEDIA_LINES_MAX`]. The dialled leg mirrors the browser's, so a channel's events reach
-    /// the other leg's channel of the same line (the mirrored channel identity).
-    channels: Vec<(u32, u64)>,
-    /// Its media lines, (STREAM_KIND line, stream), at most [`MEDIA_LINES_MAX`].
-    media: Vec<(u32, u64)>,
+    /// The leg's event channels, (STREAM_KIND line, stream), in the order their heads arrived: the
+    /// first `channel_count`, at most [`MEDIA_LINES_MAX`]. The dialled leg mirrors the browser's, so
+    /// a channel's events reach the other leg's channel of the same line (the mirrored channel
+    /// identity).
+    channels: [(u32, u64); MEDIA_LINES_MAX],
+    /// How many of `channels` are named.
+    channel_count: usize,
+    /// Its media lines, (STREAM_KIND line, stream): the first `media_count`, at most
+    /// [`MEDIA_LINES_MAX`].
+    media: [(u32, u64); MEDIA_LINES_MAX],
+    /// How many of `media` are named.
+    media_count: usize,
     /// Events bound for this leg's channel of a line not named yet, (line, frame), oldest first, at
     /// most [`HELD_EVENTS`].
     held: Vec<(u32, Vec<u8>)>,
@@ -1294,11 +1397,14 @@ impl Leg {
             return Ok(());
         };
         let named = |lines: &[(u32, u64)]| lines.iter().any(|&(l, s)| l == line || s == stream);
-        if named(&self.channels) || named(&self.media) {
+        if named(self.channels()) || named(self.media()) {
             return Ok(());
         }
-        if kind == p::SK_CHANNEL && self.channels.len() < MEDIA_LINES_MAX {
-            self.channels.push((line, stream));
+        if kind == p::SK_CHANNEL && self.channel_count < MEDIA_LINES_MAX {
+            if let Some(slot) = self.channels.get_mut(self.channel_count) {
+                *slot = (line, stream);
+                self.channel_count += 1;
+            }
             let held = std::mem::take(&mut self.held);
             for (for_line, frame) in held {
                 if for_line == line {
@@ -1307,23 +1413,33 @@ impl Leg {
                     self.held.push((for_line, frame));
                 }
             }
-        } else if kind == p::SK_MEDIA && self.media.len() < MEDIA_LINES_MAX {
-            self.media.push((line, stream));
+        } else if kind == p::SK_MEDIA && self.media_count < MEDIA_LINES_MAX {
+            if let Some(slot) = self.media.get_mut(self.media_count) {
+                *slot = (line, stream);
+                self.media_count += 1;
+            }
         }
         Ok(())
     }
 
+    /// The named event channels, in the order their heads arrived.
+    fn channels(&self) -> &[(u32, u64)] {
+        self.channels.get(..self.channel_count).unwrap_or_default()
+    }
+
+    /// The named media lines, in the order their heads arrived.
+    fn media(&self) -> &[(u32, u64)] {
+        self.media.get(..self.media_count).unwrap_or_default()
+    }
+
     /// The STREAM_KIND line of `stream` when it is one of this leg's named event channels.
     fn channel_line(&self, stream: u64) -> Option<u32> {
-        self.channels
-            .iter()
-            .find(|&&(_, s)| s == stream)
-            .map(|&(line, _)| line)
+        line_of_stream(self.channels(), stream)
     }
 
     /// The leg's first named event channel (where a final notice to it goes).
     fn first_channel(&self) -> Option<u64> {
-        self.channels.first().map(|&(_, stream)| stream)
+        self.channels().first().map(|&(_, stream)| stream)
     }
 
     /// One event for this leg's channel of `line` (on `exchange`): sent on it, or held until its
@@ -1335,11 +1451,11 @@ impl Leg {
         line: u32,
         frame: &[u8],
     ) -> Result<(), Full> {
-        match self.channels.iter().find(|&&(l, _)| l == line) {
-            Some(&(_, stream)) => on_exchange(out, exchange, stream, frame),
+        match stream_of_line(self.channels(), line) {
+            Some(stream) => on_exchange(out, exchange, stream, frame),
             None => {
                 if self.held.len() < HELD_EVENTS {
-                    self.held.push((line, frame.to_vec()));
+                    self.held.push((line, Vec::from(frame)));
                 }
                 Ok(())
             }
@@ -1348,8 +1464,8 @@ impl Leg {
 
     /// The far end is dialled anew: its streams are named again; events held for it stay held.
     fn redial(&mut self) {
-        self.channels.clear();
-        self.media.clear();
+        self.channel_count = 0;
+        self.media_count = 0;
     }
 }
 
@@ -1368,10 +1484,14 @@ fn relay_media(
     let Some((stream, frame)) = split_stream(bytes) else {
         return Ok(false);
     };
-    let Some(&(line, _)) = from.media.iter().find(|&&(_, s)| s == stream) else {
+    let Some(&(line, _)) = from.media().iter().find(|&&(_, s)| s == stream) else {
         return Ok(false);
     };
-    let peer = to.media.iter().find(|&&(l, _)| l == line).map(|&(_, s)| s);
+    let peer = to
+        .media()
+        .iter()
+        .find(|&&(l, _)| l == line)
+        .map(|&(_, s)| s);
     if let (Some(peer), false) = (peer, frame.is_empty()) {
         let mut msg = if flags & p::P_BINARY != 0 {
             p::MSG_BINARY
@@ -1568,9 +1688,9 @@ impl Streaming {
     /// wire model and the door's voice, admitted (and validated) for the door.
     fn selected_lock(&self, door: Door, entry: &str) -> Result<SessionConfig, Fail> {
         let mut base = self.cfg.session.clone();
-        base.model = Some(crate::cold::owned(self.selection.wire_name(entry)));
+        keep_text(&mut base.model, self.selection.wire_name(entry));
         if let Some(voice) = self.selection.voice(door) {
-            base.voice = Some(crate::cold::owned(voice).into());
+            keep_voice(&mut base.voice, voice);
         }
         admit_lock(door, &self.cfg, base)
     }
@@ -1585,18 +1705,22 @@ impl Streaming {
         // Nothing is dialled or issued until the caller's grant has been checked; the body's
         // session constraints are judged after that grant.
         ask_entitle(out, entry)?;
+        let mut mint = Box::new(Mint {
+            locked,
+            entry: String::new(),
+            dial: String::new(),
+            ttl_s: request.ttl_s,
+            request: Some(request),
+            target: None,
+            status: 0,
+            remote: Vec::new(),
+            minted: None,
+            stage: MintStage::Grant,
+        });
+        // The entry is kept in the mint's own record (once per mint).
+        mint.entry.push_str(entry);
         Ok(Session {
-            state: State::Mint(Box::new(Mint {
-                locked,
-                entry: crate::cold::owned(entry),
-                ttl_s: request.ttl_s,
-                request: Some(request),
-                target: None,
-                status: 0,
-                remote: Vec::new(),
-                minted: None,
-                stage: MintStage::Grant,
-            })),
+            state: State::Mint(mint),
         })
     }
 
@@ -1634,8 +1758,16 @@ impl Streaming {
         }
         let (entry, mut locked) = match &grant {
             Some(grant) => {
+                // The entry is the catalog's own name (borrowed from the selection, not the grant,
+                // which the call takes over).
                 let entry = match grant.entry.as_deref() {
-                    Some(entry) if self.selection.resolve(Door::Sdp, entry) == Some(entry) => entry,
+                    Some(named) => self
+                        .selection
+                        .resolve(Door::Sdp, named)
+                        .filter(|&resolved| resolved == named)
+                        .ok_or_else(|| {
+                            Fail::refused_because(refused::R_EXPIRED, reply::TICKET_UNREAD_TEXT)
+                        })?,
                     None => base
                         .model
                         .as_deref()
@@ -1643,17 +1775,8 @@ impl Streaming {
                         .ok_or_else(|| {
                             Fail::refused_because(refused::R_EXPIRED, reply::TICKET_UNREAD_TEXT)
                         })?,
-                    _ => {
-                        return Err(Fail::refused_because(
-                            refused::R_EXPIRED,
-                            reply::TICKET_UNREAD_TEXT,
-                        ))
-                    }
                 };
-                (
-                    crate::cold::owned(entry),
-                    admit_lock(Door::Sdp, &self.cfg, base)?,
-                )
+                (entry, admit_lock(Door::Sdp, &self.cfg, base)?)
             }
             // No ticket record: a key holder's own call. A ticket is known by its record alone
             // (`PlaneReq.ticket_record`, never the caller class): the mint door issues every
@@ -1662,10 +1785,7 @@ impl Streaming {
             None => {
                 let model = crate::selection::query_model(req.query())?;
                 let entry = self.selection.requested(Door::Sdp, model.as_deref())?;
-                (
-                    crate::cold::owned(entry),
-                    self.selected_lock(Door::Sdp, entry)?,
-                )
+                (entry, self.selected_lock(Door::Sdp, entry)?)
             }
         };
         locked.output_transcription = req.flags() & p::RQ_OUTPUT != 0;
@@ -1679,30 +1799,33 @@ impl Streaming {
             if offer.len() > u32::MAX as usize - RENDEZVOUS_HEAD {
                 return Err(Full.into());
             }
-            ask_entitle(out, &entry)?;
-            let mut held = Vec::new();
-            held.try_reserve_exact(offer.len()).map_err(|_| Full)?;
-            held.extend_from_slice(offer.as_bytes());
+            ask_entitle(out, entry)?;
+            // The pending call keeps its subject, entry and offer in its own record until the grant.
+            let mut pending = Box::new(PendingCall {
+                subject: String::new(),
+                entry: String::new(),
+                locked,
+                offer: Vec::new(),
+            });
+            pending
+                .offer
+                .try_reserve_exact(offer.len())
+                .map_err(|_| Full)?;
+            pending.offer.extend_from_slice(offer.as_bytes());
+            pending.subject.push_str(subject);
+            pending.entry.push_str(entry);
             return Ok(Session {
-                state: State::CallGrant(Some(Box::new(PendingCall {
-                    subject,
-                    entry,
-                    locked,
-                    offer: held,
-                }))),
+                state: State::CallGrant(Some(pending)),
             });
         }
-        self.start_call(h, &subject, entry, locked, grant, offer.as_bytes(), out)
+        self.start_call(h, subject, (entry, locked, grant), offer.as_bytes(), out)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn start_call(
         &self,
         h: &impl HostExt,
         subject: &str,
-        entry: String,
-        locked: SessionConfig,
-        grant: Option<reply::ProviderGrant>,
+        chosen: (&str, SessionConfig, Option<reply::ProviderGrant>),
         offer: &[u8],
         out: &mut impl Sink,
     ) -> Result<Session, Fail> {
@@ -1712,7 +1835,7 @@ impl Streaming {
             reply::call_id(&random),
             subject,
             Self::now_ms(h),
-            (entry, locked, grant),
+            chosen,
             offer,
             out,
         )
@@ -1724,7 +1847,7 @@ impl Streaming {
         id: String,
         subject: &str,
         now_ms: u64,
-        (entry, locked, grant): (String, SessionConfig, Option<reply::ProviderGrant>),
+        (entry, locked, grant): (&str, SessionConfig, Option<reply::ProviderGrant>),
         offer: &[u8],
         out: &mut impl Sink,
     ) -> Result<Session, Fail> {
@@ -1735,32 +1858,34 @@ impl Streaming {
                 reply::CALLS_FULL_TEXT,
             ));
         }
-        // The walk's member, stated beside the accept (MEDIA-ANSWER-FIRST): kept before the session takes the entry.
-        let member = entry.clone();
         // The session owns the reservation before the fallible rendezvous write.
+        let mut call = Box::new(Call {
+            entry: String::new(),
+            dial: String::new(),
+            messages: DuplexMessages::default(),
+            unit: Unit::open(Door::Sdp, locked.clone()),
+            locked,
+            grant,
+            id,
+            calls: std::sync::Arc::clone(calls),
+            origin: None,
+            status: 0,
+            provider_call: None,
+            remote: Vec::new(),
+            client: Leg::default(),
+            far: Leg::default(),
+            answered: false,
+            forwarded: false,
+            ended: false,
+            told: Told::default(),
+            clock: SessionClock::default(),
+            ceiling_at: None,
+            checkpoint_at: None,
+        });
+        // The call keeps its entry in its own record (once per call).
+        call.entry.push_str(entry);
         let session = Session {
-            state: State::Call(Box::new(Call {
-                entry,
-                messages: DuplexMessages::default(),
-                unit: Unit::open(Door::Sdp, locked.clone()),
-                locked,
-                grant,
-                id,
-                calls: std::sync::Arc::clone(calls),
-                origin: None,
-                status: 0,
-                provider_call: None,
-                remote: Vec::new(),
-                client: Leg::default(),
-                far: Leg::default(),
-                answered: false,
-                forwarded: false,
-                ended: false,
-                told: Told::default(),
-                clock: SessionClock::default(),
-                ceiling_at: None,
-                checkpoint_at: None,
-            })),
+            state: State::Call(call),
         };
         out.rendezvous(CLIENT_EXCHANGE, p::RV_ACCEPT, offer)?;
         // MEDIA-ANSWER-FIRST (INTERFACE-MOVE row 25): the walk the call forwards after its answer is
@@ -1768,7 +1893,7 @@ impl Streaming {
         // an issued ticket's member) with the request; a ticketed call with no W_MEMBER here is refused.
         // The one want is W_MEMBER = the entry; the deferred FORWARD (`forward_call`, `Call::member`)
         // restates exactly this walk, nothing more.
-        out.fact_text(p::W_MEMBER, &member)?;
+        out.fact_text(p::W_MEMBER, entry)?;
         Ok(session)
     }
 
@@ -1784,7 +1909,7 @@ impl Streaming {
             let call =
                 sideband_call_id(req.path()).ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
             let subject = subject_of(req.identity());
-            let provider = lock(&self.calls).attach(call, &subject, Self::now_ms(h));
+            let provider = lock(&self.calls).attach(call, subject, Self::now_ms(h));
             Some(provider.ok_or_else(|| {
                 Fail::refused_because(
                     refused::R_NOT_FOUND,
@@ -1804,13 +1929,13 @@ impl Streaming {
             Some(attachment) => {
                 let entry = attachment
                     .member
-                    .clone()
+                    .as_deref()
                     .ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
                 (attachment.locked.clone(), entry)
             }
             None => {
                 let entry = self.selection.requested(door, model.as_deref())?;
-                (self.selected_lock(door, entry)?, crate::cold::owned(entry))
+                (self.selected_lock(door, entry)?, entry)
             }
         };
         locked.output_transcription = req.flags() & p::RQ_OUTPUT != 0;
@@ -1818,31 +1943,37 @@ impl Streaming {
         // is the answer to the far end's acceptance (the attempt rule): a request answer never carries
         // both a FORWARD and a to-client record (IF §8.6, FAULT BadRecords naming FORWARD).
         out.forward(p::FWD_STREAM)?;
-        out.fact_text(p::W_MEMBER, &entry)?;
+        out.fact_text(p::W_MEMBER, entry)?;
         out.fact(p::W_STREAM, 1)?;
+        let mut live = Box::new(Live {
+            output: locked
+                .output_transcription
+                .then(|| Box::new(SocketOutput::new(door))),
+            configure_at: None,
+            ceiling_at: None,
+            entry: String::new(),
+            dial: String::new(),
+            messages: DuplexMessages::default(),
+            drops: crate::ir::seam::Drops::default(),
+            door,
+            far: door,
+            locked,
+            unit: None,
+            attach: None,
+            accepted: false,
+            committed: false,
+            refused_attempt: false,
+            ended: false,
+            told: Told::default(),
+            clock: SessionClock::default(),
+            checkpoint_at: None,
+        });
+        // The session keeps its entry in its own record (once per session); the attachment the
+        // entry was read from moves in after it.
+        live.entry.push_str(entry);
+        live.attach = attach;
         Ok(Session {
-            state: State::Live(Box::new(Live {
-                output: locked
-                    .output_transcription
-                    .then(|| Box::new(SocketOutput::new(door))),
-                configure_at: None,
-                ceiling_at: None,
-                entry,
-                messages: DuplexMessages::default(),
-                drops: crate::ir::seam::Drops::default(),
-                door,
-                far: door,
-                locked,
-                unit: None,
-                attach,
-                accepted: false,
-                committed: false,
-                refused_attempt: false,
-                ended: false,
-                told: Told::default(),
-                clock: SessionClock::default(),
-                checkpoint_at: None,
-            })),
+            state: State::Live(live),
         })
     }
 
@@ -2063,12 +2194,13 @@ impl Streaming {
                     },
                 )?;
                 out.method("POST")?;
-                let path = provider_path(
+                provider_path_into(
                     &origin.base_path,
                     origin.path.as_deref(),
                     crate::door::CALLS_PATH,
+                    &mut call.dial,
                 );
-                out.path(&path)?;
+                out.path(&call.dial)?;
                 if let Some(grant) = &call.grant {
                     let bearer =
                         crate::cold::words(format_args!("Bearer {}", grant.provider_secret));
@@ -2366,26 +2498,17 @@ impl Streaming {
                     return Ok(());
                 };
                 let ended = {
-                    // A gated caller frame is screened whole: the message is already reassembled.
-                    let gated;
-                    let screened: &[u8] = match &mut live.output {
-                        Some(output) => match output.caller_message(&frame, true) {
-                            Some(Some(whole)) => {
-                                gated = whole;
-                                &gated
-                            }
-                            Some(None) => return Ok(()),
-                            None => {
-                                return Self::end_live(
-                                    h,
-                                    live,
-                                    Some(("policy_blocked", Duration::ZERO)),
-                                    out,
-                                )
-                            }
-                        },
-                        None => &frame,
-                    };
+                    // A gated caller frame is screened whole: the message is already reassembled,
+                    // and one past a delivery's bound is refused.
+                    if live.output.is_some() && frame.len() > crate::dialect::output::LIMIT {
+                        return Self::end_live(
+                            h,
+                            live,
+                            Some(("policy_blocked", Duration::ZERO)),
+                            out,
+                        );
+                    }
+                    let screened: &[u8] = &frame;
                     let wire = live.locked.model.as_deref().unwrap_or(&live.entry);
                     // Only the initial message configures a Live session: a later `setup` is
                     // dropped and never reaches the far end (a75afe1), so its selector is moot.
@@ -2592,7 +2715,9 @@ impl Streaming {
             }
             p::FROM_UPSTREAM
                 if flags & (p::P_END | p::P_ERROR) != 0
-                    && live.output.as_deref().is_some_and(SocketOutput::incomplete) =>
+                    && live.output.as_deref().is_some_and(|output| {
+                        output.incomplete() || live.messages.provider.pending()
+                    }) =>
             {
                 Self::end_live(h, live, Some(("policy_blocked", Duration::ZERO)), out)?;
             }
@@ -2632,33 +2757,47 @@ impl Streaming {
     ) -> Result<bool, Fail> {
         let unit = live.unit.as_mut().ok_or_else(internal)?;
         let output = live.output.as_mut().ok_or_else(internal)?;
-        let Some(message) = output.message(bytes, flags & p::P_FIN != 0) else {
-            return Ok(false);
-        };
-        let Some(frame) = message else {
+        // The far end's message, reassembled as an ungated session's is.
+        let Some(frame) = live.messages.provider.receive(0, flags, bytes)? else {
             return Ok(true);
         };
+        if frame.len() > crate::dialect::output::LIMIT {
+            return Ok(false);
+        }
         if let Unit::Translated(bridge) = unit {
             // The bridge meters the far end's frame on arrival; the gate screens what it
             // renders for the caller, in the caller's dialect, before any of it is sent.
-            let mut rendered = Vec::new();
-            let mut writer = PieceWriter::new(out, to_far, |_: &mut _, frame: &[u8]| {
-                rendered.push(frame.to_vec());
-                Ok(())
-            });
-            bridge.far_end_piece_into(&frame, &mut writer);
-            writer.result?;
-            for frame in &rendered {
-                let Some(delivery) = output.gate.read(frame) else {
-                    return Ok(false);
-                };
-                for frame in &delivery.frames {
-                    to_client(out, frame)?;
-                }
-                if !delivery.frames.is_empty() {
-                    state_output(&delivery, out)?;
-                }
+            // Each rendered frame is screened as the bridge writes it: none is kept. The
+            // answer states all their facts once, after their frames.
+            let SocketOutput { gate, answer, .. } = &mut **output;
+            let mut refused = false;
+            {
+                let mut writer = PieceWriter::new(out, to_far, |o: &mut _, frame: &[u8]| {
+                    if refused {
+                        return Ok(());
+                    }
+                    let Some(delivery) = gate.read(frame) else {
+                        refused = true;
+                        return Ok(());
+                    };
+                    if answer.note(delivery).is_none() {
+                        refused = true;
+                        return Ok(());
+                    }
+                    for piece in delivery.each(frame) {
+                        to_client(o, piece)?;
+                    }
+                    Ok(())
+                });
+                bridge.far_end_piece_into(&frame, &mut writer);
+                writer.result?;
             }
+            live.messages.provider.recycle(frame);
+            if refused {
+                // The facts so far ride with the last words, in the same answer.
+                return Ok(false);
+            }
+            state_answer(answer, out, false)?;
             return Ok(true);
         }
         // A unit whose metering or delivery ends the session (a counter or playback ledger past
@@ -2673,8 +2812,8 @@ impl Streaming {
                 sent = true;
                 to_client(o, frame)
             });
-            for frame in &delivery.frames {
-                ended |= unit.deliver_output(frame, &mut writer);
+            for piece in delivery.each(&frame) {
+                ended |= unit.deliver_output(piece, &mut writer);
             }
             writer.result?;
         }
@@ -2692,8 +2831,9 @@ impl Streaming {
             }
         }
         if sent {
-            state_output(&delivery, out)?;
+            state_output(delivery, out)?;
         }
+        live.messages.provider.recycle(frame);
         if ended {
             live.ended = true;
         }
@@ -2717,27 +2857,57 @@ impl Streaming {
         reason: Option<(&str, Duration)>,
         out: &mut impl Sink,
     ) -> Result<(), Fail> {
-        let gated = live.output.take().is_some();
+        let mut gated = live.output.take();
         live.ended = true;
+        let door = live.door;
         if let Some(unit) = live.unit.as_mut() {
             if let Some((code, window)) = reason {
-                let mut writer = PieceWriter::new(out, to_far, |o, frame| {
-                    // Core screens last words independently of the refused window.
-                    if gated {
-                        let Some(last) = Gate::new(live.door).read(frame) else {
-                            return Ok(());
-                        };
-                        o.output(last.facts.bytes())?;
+                match gated.as_deref_mut() {
+                    Some(SocketOutput {
+                        answer, last_words, ..
+                    }) => {
+                        // Core screens last words independently of the refused window: each is
+                        // read by a gate of its own. They are held until the answer's facts (theirs
+                        // among them) are stated as its one OUTPUT, then sent.
+                        {
+                            let mut writer =
+                                PieceWriter::new(out, to_far, |_: &mut _, frame: &[u8]| {
+                                    let mut gate = Gate::new(door);
+                                    let Some(last) = gate.read(frame) else {
+                                        return Ok(());
+                                    };
+                                    if answer.note_facts(&last.facts).is_some() {
+                                        last_words.hold(frame);
+                                    }
+                                    Ok(())
+                                });
+                            unit.close_with_reason_into(code, window, &mut writer);
+                            writer.result?;
+                        }
+                        state_answer(answer, out, !last_words.is_empty())?;
+                        for frame in last_words.each() {
+                            to_client(out, frame)?;
+                            rendered_cut(h);
+                        }
+                        last_words.clear();
                     }
-                    to_client(o, frame)?;
-                    rendered_cut(h);
-                    Ok(())
-                });
-                unit.close_with_reason_into(code, window, &mut writer);
-                writer.result?;
+                    None => {
+                        let mut writer = PieceWriter::new(out, to_far, |o, frame| {
+                            to_client(o, frame)?;
+                            rendered_cut(h);
+                            Ok(())
+                        });
+                        unit.close_with_reason_into(code, window, &mut writer);
+                        writer.result?;
+                    }
+                }
             } else {
                 each!(unit, |u| u.end_session());
             }
+        }
+        if let Some(output) = gated.as_deref_mut() {
+            // Facts gathered before an end with no last words still ride in this answer.
+            state_answer(&mut output.answer, out, false)?;
         }
         Self::live_usage(live, out)?;
         live.unit = None;
@@ -2920,10 +3090,10 @@ impl Plane for Streaming {
                 let far = crate::dialect::far_door(live.door, target.protocol());
                 live.far = far;
                 let mut lock = live.locked.clone();
-                lock.voice = self
-                    .selection
-                    .voice(far)
-                    .map(|voice| crate::cold::owned(voice).into());
+                match self.selection.voice(far) {
+                    Some(voice) => keep_voice(&mut lock.voice, voice),
+                    None => lock.voice = None,
+                }
                 if far != live.door {
                     crate::dialect::project_lock(&mut lock, live.door, far)?;
                 }
@@ -2950,7 +3120,7 @@ impl Plane for Streaming {
                 live.accepted = false;
                 live.refused_attempt = false;
                 let model = live.locked.model.as_deref();
-                let path = dial_target(
+                dial_target_into(
                     target.base_path(),
                     static_path(target),
                     far,
@@ -2958,13 +3128,14 @@ impl Plane for Streaming {
                     live.attach
                         .as_ref()
                         .map(|attachment| attachment.call_id.as_str()),
+                    &mut live.dial,
                 );
                 out.up_carrier(p::CARRIER_DEFAULT, p::OUTBOUND_DEFAULT)?;
                 // The far end is a socket: the exchange names the protocol word, and core dials it
                 // on the transport that declares that word (T_PROTOCOL, right after its opener).
                 out.t_protocol(WEBSOCKET_PROTOCOL)?;
                 out.method("GET")?;
-                out.path(&path)?;
+                out.path(&live.dial)?;
                 Ok(())
             }
             State::Call(call) => {
@@ -2986,10 +3157,15 @@ impl Plane for Streaming {
                 call.remote.clear();
                 call.status = 0;
                 call.provider_call = None;
-                call.origin = Some(reply::MintTarget::from_attempt(target));
+                call.origin
+                    .get_or_insert_with(reply::MintTarget::default)
+                    .record(target);
                 // Exchange 0 is the RTC leg busbar dials, mirroring the browser's accepted leg.
                 out.up_carrier(p::CARRIER_DATAGRAM, p::OUTBOUND_DEFAULT)?;
-                out.pair("mirror", CLIENT_EXCHANGE.to_string().as_bytes())?;
+                out.pair(
+                    "mirror",
+                    crate::cold::words(format_args!("{CLIENT_EXCHANGE}")).as_bytes(),
+                )?;
                 Ok(())
             }
             State::Mint(m) => {
@@ -3006,17 +3182,20 @@ impl Plane for Streaming {
                 if m.stage != MintStage::Upstream {
                     return Err(internal());
                 }
-                m.target = Some(reply::MintTarget::from_attempt(target));
+                m.target
+                    .get_or_insert_with(reply::MintTarget::default)
+                    .record(target);
                 m.status = 0;
                 m.remote.clear();
                 out.up_carrier(p::CARRIER_DEFAULT, p::OUTBOUND_DEFAULT)?;
                 out.method("POST")?;
-                let path = provider_path(
+                provider_path_into(
                     target.base_path(),
                     static_path(target),
                     Door::Mint.pattern(),
+                    &mut m.dial,
                 );
-                out.path(&path)?;
+                out.path(&m.dial)?;
                 out.pair("content-type", reply::JSON_CONTENT_TYPE.as_bytes())?;
                 out.up_body(&reply::mint_request(&m.locked, m.ttl_s))?;
                 out.up_end()?;
@@ -3079,7 +3258,7 @@ impl Plane for Streaming {
                     locked,
                     offer,
                 } = *pending;
-                *s = self.start_call(h, &subject, entry, locked, None, &offer, out)?;
+                *s = self.start_call(h, &subject, (entry.as_str(), locked, None), &offer, out)?;
                 Ok(())
             }
             State::Mint(m) => Self::piece_mint(m, from, flags, bytes, h.now_s(), out),

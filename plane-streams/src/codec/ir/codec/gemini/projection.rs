@@ -4,7 +4,7 @@
 //! Meter the selected fields of a valid server message that exceeds the whole-frame reader.
 
 use super::{
-    emit_boundary, emit_usage_and_tools, unread_usage, usage_from_metadata, Lite, Metered,
+    emit_boundary, emit_usage_and_tools, unread_usage, usage_from_metadata, Lite, MeterOut,
     Unreadable, FUNCTION_CALLS, INVALID_KIND, SERVER_FIELDS, TURN_COMPLETE,
 };
 use crate::codec::ir::codec::peek::MAX_LITE_NODES;
@@ -83,7 +83,7 @@ fn tool_count(calls: &[u8]) -> Result<usize, Unreadable<'static, 'static>> {
     Ok(count)
 }
 
-pub(super) fn meter(frame: &[u8], out: &mut Vec<Metered>) {
+pub(super) fn meter(frame: &[u8], out: &mut dyn MeterOut) {
     if !crate::spans::valid_document(frame) {
         tracing::warn!(
             delivered = frame.len(),

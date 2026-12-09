@@ -2,6 +2,10 @@
 
 //! The per-attempt output gate. Only a requested gate owns an item hold.
 //! The host screens one JSON text sequence alongside all client frames in a delivery.
+//!
+//! The gate owns its delivery: a read fills it and lends it until the next read, which takes its
+//! frame buffers back (a bounded number of ordinary-sized ones) for the frames it builds or holds
+//! next. A read that refuses its input ends the gate: every later read refuses too.
 use super::{live_output, realtime_output};
 use crate::codec::ir::codec::peek::Lite;
 use crate::door::Door;
@@ -10,68 +14,160 @@ use serde::Serialize;
 
 pub(crate) const CONTENT_TYPE: &str = "streams.output+json-seq";
 // The ABI maximum for one OUTPUT. Held wire and projected facts must each fit a delivery.
-pub(super) const LIMIT: usize = 4 * 1024 * 1024;
+pub(crate) const LIMIT: usize = 4 * 1024 * 1024;
+/// The most cleared frame buffers a gate keeps for reuse.
+const SPARE_FRAMES: usize = 64;
+/// The largest frame buffer a gate keeps for reuse; a larger one is freed after its delivery.
+const RETAINED_FRAME_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
-pub(crate) enum Gate {
+enum Dialect {
     Realtime(realtime_output::Items),
     Live(live_output::Turn),
 }
 
+#[derive(Debug)]
+pub(crate) struct Gate {
+    dialect: Dialect,
+    /// The delivery the last read filled, lent until the next read reclaims it.
+    retired: Delivery,
+    /// A read refused its input: the gate refuses every later read.
+    ended: bool,
+}
+
 impl Gate {
     pub(crate) fn new(door: Door) -> Self {
-        if door == Door::Gemini {
-            Self::Live(Default::default())
+        let dialect = if door == Door::Gemini {
+            Dialect::Live(Default::default())
         } else {
-            Self::Realtime(Default::default())
+            Dialect::Realtime(Default::default())
+        };
+        Self {
+            dialect,
+            retired: Delivery::default(),
+            ended: false,
         }
     }
 
     pub(crate) fn caller(&mut self, bytes: &[u8]) {
-        if let Self::Live(turn) = self {
-            turn.setup(bytes);
+        if let Dialect::Live(turn) = &mut self.dialect {
+            turn.setup(bytes, &mut self.retired);
         }
     }
 
-    pub(crate) fn read(&mut self, bytes: &[u8]) -> Option<Delivery> {
-        if bytes.len() > LIMIT {
+    /// Read the frame `bytes`: what it delivers, lent until the next read, or `None` when the
+    /// frame is refused (and with it every later frame).
+    pub(crate) fn read(&mut self, bytes: &[u8]) -> Option<&Delivery> {
+        self.retired.reclaim();
+        if self.ended || bytes.len() > LIMIT {
+            self.ended = true;
             return None;
         }
-        match self {
-            Self::Realtime(items) => items.read(bytes),
-            Self::Live(turn) => turn.read(bytes),
+        let read = match &mut self.dialect {
+            Dialect::Realtime(items) => items.read(bytes, &mut self.retired),
+            Dialect::Live(turn) => turn.read(bytes, &mut self.retired),
+        };
+        if read.is_none() {
+            self.ended = true;
+            self.retired.reclaim();
+            return None;
         }
+        Some(&self.retired)
     }
 
     pub(crate) fn incomplete(&self) -> bool {
-        match self {
-            Self::Realtime(items) => items.incomplete(),
-            Self::Live(turn) => turn.incomplete(),
+        match &self.dialect {
+            Dialect::Realtime(items) => items.incomplete(),
+            Dialect::Live(turn) => turn.incomplete(),
         }
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(crate) struct Delivery {
+    /// Frames held back earlier that this read delivers, in order.
     pub(crate) frames: Vec<Vec<u8>>,
+    /// The frame just read follows `frames` as it arrived, uncopied.
+    pub(crate) current: bool,
     pub(crate) facts: Document,
     pub(crate) unread: bool,
     pub(crate) checkpoint: bool,
+    /// Cleared frame buffers, kept for the next frames the gate builds or holds.
+    spare: Vec<Vec<u8>>,
+}
+
+impl Delivery {
+    /// The frames to deliver for the read of `input`: the held ones, then `input` itself when it
+    /// is delivered as it arrived.
+    pub(crate) fn each<'a>(&'a self, input: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        self.frames
+            .iter()
+            .map(Vec::as_slice)
+            .chain(self.current.then_some(input))
+    }
+
+    /// Whether any frame is delivered.
+    pub(crate) fn delivers(&self) -> bool {
+        self.current || !self.frames.is_empty()
+    }
+
+    /// An empty frame buffer: a reclaimed one where the gate kept one.
+    pub(super) fn buffer(&mut self) -> Vec<u8> {
+        self.spare.pop().unwrap_or_default()
+    }
+
+    /// Keep `frame`'s buffer for reuse, when it is an ordinary size and the spares have room.
+    pub(super) fn recycle(&mut self, mut frame: Vec<u8>) {
+        if self.spare.len() < SPARE_FRAMES && frame.capacity() <= RETAINED_FRAME_BYTES {
+            frame.clear();
+            self.spare.push(frame);
+        }
+    }
+
+    /// Take the last read's frames back as spares and clear what it stated.
+    fn reclaim(&mut self) {
+        let mut frames = std::mem::take(&mut self.frames);
+        for frame in frames.drain(..) {
+            self.recycle(frame);
+        }
+        self.frames = frames;
+        self.facts.clear();
+        self.current = false;
+        self.unread = false;
+        self.checkpoint = false;
+    }
 }
 
 #[derive(Default, Debug)]
-pub(crate) struct Document(Vec<u8>);
+pub(crate) struct Document {
+    bytes: Vec<u8>,
+    /// The text of an item's parts together, reused for each item.
+    combined: String,
+}
 
 impl Document {
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.bytes.clear();
+    }
+
+    /// `other`'s records after this document's, when the whole still fits one OUTPUT.
+    pub(crate) fn append(&mut self, other: &Document) -> Option<()> {
+        if other.bytes.len() > LIMIT.saturating_sub(self.bytes.len()) {
+            return None;
+        }
+        self.bytes.extend_from_slice(&other.bytes);
+        Some(())
     }
 
     pub(super) fn record(&mut self, fact: &impl Serialize) -> Option<()> {
-        self.0.push(0x1e);
-        serde_json::to_writer(&mut self.0, fact).ok()?;
-        self.0.push(b'\n');
-        (self.0.len() <= LIMIT).then_some(())
+        self.bytes.push(0x1e);
+        serde_json::to_writer(&mut self.bytes, fact).ok()?;
+        self.bytes.push(b'\n');
+        (self.bytes.len() <= LIMIT).then_some(())
     }
 
     pub(super) fn text(&mut self, kind: &str, text: &str) -> Option<()> {
@@ -118,7 +214,15 @@ impl Document {
     }
 
     pub(super) fn item(&mut self, item: &Item<'_>) -> Option<()> {
-        let mut combined = String::new();
+        // The combined text is the document's own scratch, lent out and put back on every path.
+        let mut combined = std::mem::take(&mut self.combined);
+        combined.clear();
+        let stated = self.item_with(item, &mut combined);
+        self.combined = combined;
+        stated
+    }
+
+    fn item_with(&mut self, item: &Item<'_>, combined: &mut String) -> Option<()> {
         if item.parts.is_empty() {
             return self.text("item", "");
         }
@@ -139,7 +243,7 @@ impl Document {
             }
         }
         if !combined.is_empty() {
-            self.text("item_text", &combined)?;
+            self.text("item_text", combined)?;
         }
         Some(())
     }
@@ -204,58 +308,100 @@ pub(super) fn control_text(node: &Lite<'_>, facts: &mut Document) -> Option<()> 
     Some(())
 }
 
+/// The screened facts of one answer: every delivery the answer sends adds its facts here, and
+/// the answer states them once, as its one OUTPUT (and OUTPUT_UNREAD), after its client records.
+#[derive(Default, Debug)]
+pub(crate) struct Answer {
+    facts: Document,
+    unread: bool,
+}
+
+impl Answer {
+    /// Add what `delivery` states, when it delivers a frame. `None` (nothing added) when the
+    /// answer's facts would no longer fit one OUTPUT.
+    pub(crate) fn note(&mut self, delivery: &Delivery) -> Option<()> {
+        if delivery.delivers() {
+            self.facts.append(&delivery.facts)?;
+            self.unread |= delivery.unread;
+        }
+        Some(())
+    }
+
+    /// Add `facts` (a last word's), screened apart from the rest. `None` as for [`Self::note`].
+    pub(crate) fn note_facts(&mut self, facts: &Document) -> Option<()> {
+        self.facts.append(facts)
+    }
+
+    pub(crate) fn facts(&self) -> &[u8] {
+        self.facts.bytes()
+    }
+
+    pub(crate) fn unread(&self) -> bool {
+        self.unread
+    }
+
+    /// Ready for the next answer.
+    pub(crate) fn clear(&mut self) {
+        self.facts.clear();
+        self.unread = false;
+    }
+}
+
+/// The last words of a closing session, held until their facts are stated: one buffer of the
+/// frames, back to back, and where each ends.
+#[derive(Default, Debug)]
+pub(crate) struct LastWords {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl LastWords {
+    pub(crate) fn hold(&mut self, frame: &[u8]) {
+        self.bytes.extend_from_slice(frame);
+        self.ends.push(self.bytes.len());
+    }
+
+    /// The held frames, in the order they were held.
+    pub(crate) fn each(&self) -> impl Iterator<Item = &[u8]> {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let frame = self.bytes.get(start..end).unwrap_or_default();
+            start = end;
+            frame
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct SocketOutput {
     pub(crate) gate: Gate,
-    fragment: Option<Vec<u8>>,
-    caller_fragment: Option<Vec<u8>>,
+    /// The facts the answer being written states once.
+    pub(crate) answer: Answer,
+    /// A closing session's last words, held while their facts are stated.
+    pub(crate) last_words: LastWords,
 }
+
 impl SocketOutput {
     pub(crate) fn new(door: Door) -> Self {
         Self {
             gate: Gate::new(door),
-            fragment: None,
-            caller_fragment: None,
+            answer: Answer::default(),
+            last_words: LastWords::default(),
         }
     }
 
+    /// Whether the gate holds an item still incomplete (unfinished messages are the session's
+    /// message assembly's to report).
     pub(crate) fn incomplete(&self) -> bool {
-        self.fragment.is_some() || self.gate.incomplete()
-    }
-
-    pub(crate) fn message<'a>(
-        &mut self,
-        bytes: &'a [u8],
-        last: bool,
-    ) -> Option<Option<std::borrow::Cow<'a, [u8]>>> {
-        Self::assemble(&mut self.fragment, bytes, last)
-    }
-
-    pub(crate) fn caller_message<'a>(
-        &mut self,
-        bytes: &'a [u8],
-        last: bool,
-    ) -> Option<Option<std::borrow::Cow<'a, [u8]>>> {
-        Self::assemble(&mut self.caller_fragment, bytes, last)
-    }
-
-    fn assemble<'a>(
-        fragment: &mut Option<Vec<u8>>,
-        bytes: &'a [u8],
-        last: bool,
-    ) -> Option<Option<std::borrow::Cow<'a, [u8]>>> {
-        if fragment.is_none() && last {
-            return (bytes.len() <= LIMIT).then_some(Some(std::borrow::Cow::Borrowed(bytes)));
-        }
-        let held = fragment.get_or_insert_with(Vec::new);
-        if bytes.len() > LIMIT.saturating_sub(held.len()) {
-            return None;
-        }
-        held.extend_from_slice(bytes);
-        Some(if last {
-            fragment.take().map(std::borrow::Cow::Owned)
-        } else {
-            None
-        })
+        self.gate.incomplete()
     }
 }

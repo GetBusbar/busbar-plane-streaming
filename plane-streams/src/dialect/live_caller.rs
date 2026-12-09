@@ -85,19 +85,20 @@ impl std::fmt::Debug for LiveDuplex {
 }
 impl LiveDuplex {
     pub fn new(mut lock: SessionConfig, limits: Limits) -> Self {
-        let mut lost = Vec::new();
         // The caller's audio is the Live API's own PCM16; the member hears and speaks 24 kHz PCM16.
-        for (path, format) in [
+        // The two paths it rewrites, recorded in a fixed pair and pushed into the duplex's own `lost`.
+        let mut rewritten: [Option<&'static str>; 2] = [None; 2];
+        for (slot, (path, format)) in rewritten.iter_mut().zip([
             ("audio.input.format", &mut lock.input_audio_format),
             ("audio.output.format", &mut lock.output_audio_format),
-        ] {
+        ]) {
             if matches!(*format, Some(f) if f != AudioFormat::Pcm16) {
-                lost.push(path);
+                *slot = Some(path);
             }
             *format = Some(AudioFormat::Pcm16);
         }
         let manual = matches!(lock.turn_detection, Some(None));
-        Self {
+        let mut this = Self {
             phase: Phase::Opened,
             rule: dial::rule(&lock),
             lock,
@@ -113,7 +114,7 @@ impl LiveDuplex {
             turn: TurnCounters::default(),
             settled: CumulativeUnits::default(),
             owed: false,
-            lost,
+            lost: Vec::new(),
             manual,
             active: false,
             suppress: false,
@@ -123,7 +124,9 @@ impl LiveDuplex {
             heard: false,
             go_away: false,
             setup_sent: false,
-        }
+        };
+        this.lost.extend(rewritten.into_iter().flatten());
+        this
     }
     fn loss(&mut self, path: &'static str, direction: Direction, to: &mut dyn Carry) {
         if let Some(d) = self

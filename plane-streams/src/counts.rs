@@ -29,6 +29,13 @@ thread_local! {
     pub(crate) static GOVERNED_OBJECT_SCANS: Cell<usize> = const { Cell::new(0) };
     /// Copies of a caller frame's bytes made while its governed objects are spliced.
     pub(crate) static SPLICE_COPIES: Cell<usize> = const { Cell::new(0) };
+    /// Copies of a frame the realtime output gate made (a held frame waits for its item; a frame
+    /// delivered as it arrived needs none).
+    pub(crate) static GATE_FRAME_COPIES: Cell<usize> = const { Cell::new(0) };
+    /// Arenas the realtime output gate built to read a frame.
+    pub(crate) static GATE_ARENAS: Cell<usize> = const { Cell::new(0) };
+    /// Heap allocations made to keep a bridged frame for screening (one per frame, or a buffer grown).
+    pub(crate) static RENDER_ALLOCS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Count one occurrence on `counter`.

@@ -19,6 +19,52 @@ fn records(build: impl FnOnce(&mut Reply) -> Result<(), Full>) -> Reply {
     r
 }
 
+/// One answer states its screened facts once (the frozen ABI: at most one OUTPUT per answer). A
+/// bridged far frame the bridge renders as two caller frames (a cancelled response's interruption,
+/// then its turn's end) sends both, and one OUTPUT after them.
+#[test]
+fn a_bridged_piece_rendered_as_two_frames_states_one_output() {
+    let cfg = StreamsCfg::default();
+    let mut live = accepted_live(Door::Gemini);
+    live.far = Door::Realtime;
+    live.unit = Some(Unit::for_provider(
+        Door::Gemini,
+        Door::Realtime,
+        live.locked.clone(),
+        cfg.bridge,
+    ));
+    live.output = Some(Box::new(SocketOutput::new(Door::Gemini)));
+    let Some(Unit::Translated(bridge)) = live.unit.as_mut() else {
+        unreachable!("the Live door on a Realtime member is bridged")
+    };
+    let mut plan = crate::session_unit::Plan::default();
+    assert!(!bridge.caller_piece_into(br#"{"setup":{"model":"models/realtime"}}"#, &mut plan));
+    let mut out = Reply::new();
+    for far in [
+        &br#"{"type":"session.updated","event_id":"e_up","session":{"type":"realtime"}}"#[..],
+        br#"{"type":"response.created","event_id":"e_cr","response":{"id":"r1","object":"realtime.response","status":"in_progress","output":[]}}"#,
+    ] {
+        let _ = Streaming::screen_piece(&mut live, p::P_TEXT | p::P_FIN, far, &mut out);
+    }
+    let mut out = Reply::new();
+    let cancelled = br#"{"type":"response.done","event_id":"e_done","response":{"id":"r1","object":"realtime.response","status":"cancelled","output":[],"usage":{"total_tokens":30,"input_tokens":20,"output_tokens":10,"input_token_details":{"text_tokens":5,"audio_tokens":15},"output_token_details":{"text_tokens":4,"audio_tokens":6}}}}"#;
+    let screened = Streaming::screen_piece(&mut live, p::P_TEXT | p::P_FIN, cancelled, &mut out);
+    assert!(
+        matches!(screened, Ok(true)),
+        "the cancelled response is screened"
+    );
+    let tags: Vec<_> = Records::new(out.as_bytes())
+        .map(|record| record.expect("the answer's records read").tag)
+        .collect();
+    let frames = tags.iter().filter(|&&tag| tag == t::MSG).count();
+    let outputs = tags.iter().filter(|&&tag| tag == t::OUTPUT).count();
+    assert!(
+        frames >= 2,
+        "the interruption and the turn's end are both sent: {tags:?}"
+    );
+    assert_eq!(outputs, 1, "the answer states its facts once: {tags:?}");
+}
+
 #[test]
 fn control_response_pieces_share_one_bound() {
     let mut body = Vec::new();
@@ -48,7 +94,7 @@ fn unfinished_data_channels_are_independent_and_released_at_fin() {
         parts.receive(2, complete, b"1").unwrap().as_deref(),
         Some(b"a1".as_slice())
     );
-    assert!(parts.streams.is_empty());
+    assert!(!parts.pending());
 }
 
 #[test]
@@ -120,7 +166,7 @@ fn a_failed_rendezvous_write_releases_the_call_reservation() {
         "rtc_test".into(),
         "alice",
         0,
-        ("realtime".to_owned(), StreamsCfg::default().session, None),
+        ("realtime", StreamsCfg::default().session, None),
         b"",
         &mut out,
     );
@@ -142,7 +188,7 @@ fn the_accept_answer_states_its_walk_member_right_after_the_rendezvous() {
         "rtc_walk".into(),
         "alice",
         0,
-        ("voice-eu".to_owned(), StreamsCfg::default().session, None),
+        ("voice-eu", StreamsCfg::default().session, None),
         b"v=0",
         &mut accepted,
     )
@@ -187,7 +233,7 @@ fn a_rejected_duplicate_keeps_the_existing_call_reservation() {
         "rtc_test".into(),
         "alice",
         0,
-        ("realtime".to_owned(), StreamsCfg::default().session, None),
+        ("realtime", StreamsCfg::default().session, None),
         b"",
         &mut accepted,
     )
@@ -198,7 +244,7 @@ fn a_rejected_duplicate_keeps_the_existing_call_reservation() {
         "rtc_test".into(),
         "alice",
         1,
-        ("realtime".to_owned(), StreamsCfg::default().session, None),
+        ("realtime", StreamsCfg::default().session, None),
         b"",
         &mut duplicate,
     );
@@ -758,6 +804,7 @@ fn accepted_live(door: Door) -> Live {
         configure_at: None,
         ceiling_at: None,
         entry: "realtime".to_owned(),
+        dial: String::new(),
         drops: crate::ir::seam::Drops::default(),
         far: door,
         messages: DuplexMessages::default(),
@@ -1375,4 +1422,82 @@ fn no_checkpoint_wake_after_end_or_for_a_sideband() {
     let mut out = Reply::new();
     assert!(arm(&sideband, &mut out).is_ok());
     assert!(wakes(&out).is_empty(), "a sideband's time is its call's");
+}
+
+/// A bridged far end's frame is kept for screening in the gate's own buffer: once the buffer is
+/// open, a piece's rendered frames cost no allocation.
+#[test]
+fn a_bridged_frames_screening_copy_costs_no_allocation() {
+    use crate::counts::{get, RENDER_ALLOCS};
+    let cfg = StreamsCfg::default();
+    let mut live = accepted_live(Door::Gemini);
+    live.far = Door::Realtime;
+    live.unit = Some(Unit::for_provider(
+        Door::Gemini,
+        Door::Realtime,
+        live.locked.clone(),
+        cfg.bridge,
+    ));
+    live.output = Some(Box::new(SocketOutput::new(Door::Gemini)));
+    let Some(Unit::Translated(bridge)) = live.unit.as_mut() else {
+        unreachable!("the Live door on a Realtime member is bridged")
+    };
+    let mut plan = crate::session_unit::Plan::default();
+    assert!(!bridge.caller_piece_into(br#"{"setup":{"model":"models/realtime"}}"#, &mut plan));
+    let before = get(&RENDER_ALLOCS);
+    let mut out = Reply::new();
+    for far in [
+        &br#"{"type":"session.updated","event_id":"e_up","session":{"type":"realtime"}}"#[..],
+        br#"{"type":"response.created","event_id":"e_cr","response":{"id":"r1","object":"realtime.response","status":"in_progress","output":[]}}"#,
+        br#"{"type":"response.done","event_id":"e_done","response":{"id":"r1","object":"realtime.response","status":"completed","output":[],"usage":{"total_tokens":30,"input_tokens":20,"output_tokens":10,"input_token_details":{"text_tokens":5,"audio_tokens":15},"output_token_details":{"text_tokens":4,"audio_tokens":6}}}}"#,
+    ] {
+        let _ = Streaming::screen_piece(&mut live, p::P_TEXT | p::P_FIN, far, &mut out);
+    }
+    let allocs = get(&RENDER_ALLOCS) - before;
+    println!("bridged gated session: 3 far frames, {allocs} screening allocations");
+    assert_eq!(allocs, 0, "screening a rendered frame allocates nothing");
+}
+
+/// [`provider_path_into`] into a buffer of the test's own.
+fn provider_path(base: &str, fixed: Option<&str>, default: &str) -> String {
+    let mut path = String::new();
+    provider_path_into(base, fixed, default, &mut path);
+    path
+}
+
+/// [`dial_target_into`] into a buffer of the test's own.
+fn dial_target(
+    base: &str,
+    fixed: Option<&str>,
+    door: Door,
+    model: Option<&str>,
+    attach: Option<&str>,
+) -> String {
+    let mut path = String::new();
+    dial_target_into(base, fixed, door, model, attach, &mut path);
+    path
+}
+
+/// Gemini Live has no tool_choice: a locked `streams.session.tool_choice` is refused with its name
+/// when the Gemini door admits the session and when any door dials a Gemini Live member, never
+/// silently dropped; OpenAI Realtime keeps it.
+#[test]
+fn gemini_live_refuses_a_locked_tool_choice_and_openai_keeps_it() {
+    let lock = SessionConfig {
+        tool_choice: Some(serde_json::json!("required")),
+        ..Default::default()
+    };
+    let why = lock
+        .validate_gemini()
+        .expect_err("Gemini Live has no tool_choice");
+    assert!(why.contains("tool_choice"), "{why}");
+    assert!(lock.validate_openai().is_ok());
+    let mut projected = lock.clone();
+    assert!(
+        crate::dialect::project_lock(&mut projected, Door::Realtime, Door::Gemini).is_err(),
+        "a locked tool_choice never reaches a Gemini Live member"
+    );
+    let mut openai = lock;
+    assert!(crate::dialect::project_lock(&mut openai, Door::Realtime, Door::Realtime).is_ok());
+    assert_eq!(openai.tool_choice, Some(serde_json::json!("required")));
 }
