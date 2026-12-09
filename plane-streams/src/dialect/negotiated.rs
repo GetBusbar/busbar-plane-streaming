@@ -29,25 +29,54 @@ pub(super) struct Negotiated {
     pub limit: Option<u32>,
     pub vad: Option<Option<IrVad>>,
     pub lost: Vec<&'static str>,
+    /// Whether the lock wrote `tools` at all (an empty list included).
+    pub tools_written: bool,
 }
 impl Negotiated {
     pub fn new(lock: SessionConfig) -> Self {
-        let mut functions = Vec::new();
-        let mut lost = crate::codec::ir::config::gemini_dropped_vad(&lock);
-        for tool in &lock.tools {
+        let lost = crate::codec::ir::config::gemini_dropped_vad(&lock);
+        let vad = lock.turn_detection.clone();
+        // Whether the lock wrote `tools` (even empty): read once here, never scanned per patch.
+        let tools_written = lock.written.contains(&"tools");
+        let mut this = Self {
+            input: lock.input_audio_format.unwrap_or(AudioFormat::Pcm16),
+            output: lock.output_audio_format.unwrap_or(AudioFormat::Pcm16),
+            instructions: lock.instructions.clone(),
+            voice: None,
+            modality: lock.modalities.first().cloned(),
+            limit: match lock.max_output_tokens {
+                Some(MaxOutputTokens::Limit(n)) => Some(n),
+                _ => None,
+            },
+            functions: Vec::new(),
+            vad,
+            lost,
+            tools_written,
+            lock,
+        };
+        this.declare();
+        this
+    }
+
+    /// The locked voice and tools, built straight into this setup's own fields (once per setup).
+    fn declare(&mut self) {
+        if let Some(voice) = &self.lock.voice {
+            self.voice = Some(String::from(voice.as_str()));
+        }
+        for tool in &self.lock.tools {
             if tool
                 .get("type")
                 .and_then(|v| v.as_str())
                 .is_some_and(|s| s != "function")
             {
-                lost.push("tools");
+                self.lost.push("tools");
                 continue;
             }
             let Some(name) = tool.get("name").and_then(|v| v.as_str()) else {
-                lost.push("tools");
+                self.lost.push("tools");
                 continue;
             };
-            functions.push(Function {
+            self.functions.push(Function {
                 name: name.into(),
                 description: tool
                     .get("description")
@@ -58,27 +87,8 @@ impl Negotiated {
                     .and_then(|v| serde_json::value::to_raw_value(v).ok()),
             });
         }
-        let vad = lock.turn_detection.clone();
-        if matches!(vad, Some(Some(IrVad::SemanticVad { .. }))) {
-            lost.push("semantic_vad")
-        }
-        Self {
-            input: lock.input_audio_format.unwrap_or(AudioFormat::Pcm16),
-            output: lock.output_audio_format.unwrap_or(AudioFormat::Pcm16),
-            instructions: lock.instructions.clone(),
-            voice: lock
-                .voice
-                .as_ref()
-                .map(|voice| crate::cold::owned(voice.as_str())),
-            modality: lock.modalities.first().cloned(),
-            limit: match lock.max_output_tokens {
-                Some(MaxOutputTokens::Limit(n)) => Some(n),
-                _ => None,
-            },
-            functions,
-            vad,
-            lost,
-            lock,
+        if matches!(self.vad, Some(Some(IrVad::SemanticVad { .. }))) {
+            self.lost.push("semantic_vad")
         }
     }
     pub fn patch(&mut self, p: &SessionPatch<'_>, before: bool) {
@@ -133,7 +143,7 @@ impl Negotiated {
         if !matches!(p.tools, Field::Absent) {
             if !before {
                 self.lost.push("tools")
-            } else if self.lock.tools.is_empty() && !self.lock.written.contains(&"tools") {
+            } else if self.lock.tools.is_empty() && !self.tools_written {
                 self.functions.clear();
                 if let Field::Value(tools) = p.tools {
                     for tool in tools {
@@ -274,6 +284,15 @@ impl Negotiated {
             #[serde(flatten)]
             f: &'a Function,
         }
+        struct Tools<'a>(&'a [Function]);
+        impl Serialize for Tools<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq(self.0.iter().map(|f| Tool {
+                    kind: "function",
+                    f,
+                }))
+            }
+        }
         Session {
             kind: "realtime",
             id: "sess_bb1",
@@ -283,14 +302,7 @@ impl Negotiated {
             output_modalities: self.modality.as_deref().map(|s| [s]),
             max_output_tokens: self.limit,
             audio: object!("input"=>Input{format:ga_format(self.input),turn_detection:vad},"output"=>Output{format:ga_format(self.output),voice:self.voice.as_deref()}),
-            tools: self
-                .functions
-                .iter()
-                .map(|f| Tool {
-                    kind: "function",
-                    f,
-                })
-                .collect::<Vec<_>>(),
+            tools: Tools(&self.functions),
         }
     }
 }

@@ -47,6 +47,25 @@ pub enum Metered {
     ToolOpens(u64),
 }
 
+/// Where a meter reads a frame's facts into, in frame order: a session's reused list, or the frame
+/// arena's own list for a reader that holds only the frame's arena.
+pub trait MeterOut {
+    /// Record one fact after the ones already recorded.
+    fn push(&mut self, fact: Metered);
+}
+
+impl MeterOut for Vec<Metered> {
+    fn push(&mut self, fact: Metered) {
+        Vec::push(self, fact);
+    }
+}
+
+impl MeterOut for bumpalo::collections::Vec<'_, Metered> {
+    fn push(&mut self, fact: Metered) {
+        bumpalo::collections::Vec::push(self, fact);
+    }
+}
+
 /// The most characters of an unreadable value a log line repeats.
 const SPELLED_CHARS: usize = 64;
 
@@ -147,14 +166,14 @@ pub trait DuplexReader {
     /// What a far-end frame whose head the caller already read as `head` (`None`: it is not a
     /// JSON object) reports. Push usage before its turn boundary so the pump
     /// settles the report on the correct turn. A frame can report no facts.
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>);
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut dyn MeterOut);
 
     /// Meter a frame using session-owned parser storage when the dialect needs it.
     fn meter_head_in(
         &self,
         head: Option<&Head<'_>>,
         frame: &[u8],
-        out: &mut Vec<Metered>,
+        out: &mut dyn MeterOut,
         _arena: &bumpalo::Bump,
     ) {
         self.meter_head(head, frame, out);
@@ -179,7 +198,7 @@ pub(crate) trait MeterDown {
 #[cfg(test)]
 impl<R: DuplexReader + ?Sized> MeterDown for R {
     fn meter_down(&self, frame: &[u8]) -> Vec<Metered> {
-        let mut out = Vec::new();
+        let mut out = Vec::<Metered>::new();
         let arena = bumpalo::Bump::new();
         self.meter_head(Self::provider_head(frame, &arena).as_ref(), frame, &mut out);
         out
@@ -263,7 +282,7 @@ impl DuplexReader for OpenAiRealtimeCodec {
     }
 
     /// A `response.done` (its usage) and a `response.output_item.added` that adds a function call are the billable events.
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut dyn MeterOut) {
         let metered = head.is_none_or(|h| {
             matches!(
                 h.ty,

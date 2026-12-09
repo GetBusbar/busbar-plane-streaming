@@ -386,15 +386,7 @@ pub(crate) fn check_selection(
 
 pub(crate) fn refusal(door: Option<Door>, status: u32, code: u32, text: &str) -> Vec<u8> {
     if door == Some(Door::Gemini) && matches!(status, 400 | 403) {
-        let reason = if status == 400 {
-            "INVALID_ARGUMENT"
-        } else {
-            "PERMISSION_DENIED"
-        };
-        return crate::cold::json(
-            &serde_json::json!({"error":{"code":status,"message":text,"status":reason}}),
-        )
-        .unwrap_or_default();
+        return crate::reply::status_error_render(status, text);
     }
     crate::reply::refusal_render(status, code, text)
 }

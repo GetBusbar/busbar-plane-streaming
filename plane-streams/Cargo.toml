@@ -59,3 +59,7 @@ jsonschema = { workspace = true }
 ring = { workspace = true }
 # The unreadable-usage test captures the one warn line through a fmt subscriber.
 tracing-subscriber = { workspace = true }
+# The unit tests drive the image over the SDK host side (plane_tests: the ledger describe test reads
+# `__rt::host` / `__rt::image`): this crate's own test-only `golden` feature, so a test build of
+# this crate alone has it too (the sdk itself is a normal edge only).
+busbar-plane-streams = { path = ".", features = ["golden"] }

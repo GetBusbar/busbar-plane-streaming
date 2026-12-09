@@ -9,7 +9,7 @@ pub(crate) mod usage;
 use usage::{Split, UsageMetadata};
 
 use super::peek::{base64_len_any_alphabet, Head, Lite};
-use super::{unread_usage, usage_object, DuplexReader, Metered, Unreadable};
+use super::{unread_usage, usage_object, DuplexReader, MeterOut, Metered, Unreadable};
 use crate::codec::ir::media::AudioFormat;
 use crate::codec::ir::usage::IrDuplexUsage;
 
@@ -166,7 +166,7 @@ fn emit_usage_and_tools(
     usage: Result<Option<IrDuplexUsage>, Unreadable<'_, '_>>,
     tools: Result<usize, Unreadable<'_, '_>>,
     len: usize,
-    out: &mut Vec<Metered>,
+    out: &mut dyn MeterOut,
 ) {
     match tools {
         Ok(0) => {}
@@ -200,7 +200,7 @@ const TURN_COMPLETE: [&str; 2] = ["turnComplete", "turn_complete"];
 const FUNCTION_CALLS: [&str; 2] = ["functionCalls", "function_calls"];
 const USAGE_METADATA: [&str; 2] = [wire::USAGE_METADATA, "usage_metadata"];
 
-fn emit_boundary(boundary: Option<bool>, len: usize, out: &mut Vec<Metered>) {
+fn emit_boundary(boundary: Option<bool>, len: usize, out: &mut dyn MeterOut) {
     match boundary {
         Some(true) => out.push(Metered::TurnEnd),
         Some(false) => {}
@@ -209,7 +209,7 @@ fn emit_boundary(boundary: Option<bool>, len: usize, out: &mut Vec<Metered>) {
 }
 
 /// What a Gemini server message `top` says that a session meters, pushed onto `out`.
-fn read_server(top: &Lite<'_>, len: usize, out: &mut Vec<Metered>) {
+fn read_server(top: &Lite<'_>, len: usize, out: &mut dyn MeterOut) {
     let Ok(kind) = oneof(top, &SERVER_FIELDS[1..]) else {
         out.push(unread_usage(len, INVALID_KIND));
         return;
@@ -265,7 +265,7 @@ impl DuplexReader for GeminiLiveCodec {
 
     /// Each call a `toolCall` opens, each usage report, and the end of a turn a `serverContent`
     /// states (a frame that is a `setupComplete` opens no calls).
-    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut Vec<Metered>) {
+    fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut dyn MeterOut) {
         self.meter_head_in(head, frame, out, &bumpalo::Bump::new());
     }
 
@@ -273,7 +273,7 @@ impl DuplexReader for GeminiLiveCodec {
         &self,
         head: Option<&Head<'_>>,
         frame: &[u8],
-        out: &mut Vec<Metered>,
+        out: &mut dyn MeterOut,
         arena: &bumpalo::Bump,
     ) {
         let metered = head.is_none_or(|h| h.named);

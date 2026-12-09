@@ -535,7 +535,7 @@ impl<'f> Reader<'f> {
         original_events: &'f [T],
         batch: impl FnOnce(&'f [T]) -> T,
     ) -> Option<Frame<'f, T>> {
-        self.bound.sort_by_key(|bound| bound.start);
+        self.bound.sort_unstable_by_key(|bound| bound.start);
         if self
             .bound
             .windows(2)
@@ -859,9 +859,10 @@ const USAGE_MEMBERS: [&str; 2] = ["usageMetadata", "usage_metadata"];
 /// nothing of is refused as before (the duplex marks it when it names a usage member, s5).
 fn projected<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>> {
     use crate::codec::ir::codec::{gemini::GeminiLiveCodec, peek::Head, DuplexReader, Metered};
-    let mut metered = Vec::new();
+    // The facts land in the frame's own arena, read with that same arena.
+    let mut metered = ArenaVec::<Metered>::new_in(arena);
     let head = GeminiLiveCodec::provider_head(bytes, arena);
-    GeminiLiveCodec.meter_head(head.as_ref(), bytes, &mut metered);
+    GeminiLiveCodec.meter_head_in(head.as_ref(), bytes, &mut metered, arena);
     let mut events = ArenaVec::new_in(arena);
     for fact in metered {
         match fact {
@@ -1031,7 +1032,7 @@ impl<'f> Reader<'f> {
         });
         let reported_prompt = native
             .prompt_count
-            .or(has_prompt_details.then_some(native.prompt.total));
+            .or_else(|| has_prompt_details.then_some(native.prompt.total));
         let prompt_limit = match (reported_prompt, residual_prompt) {
             (Some(prompt), Some(residual)) => prompt.min(residual),
             (Some(limit), None) | (None, Some(limit)) => limit,

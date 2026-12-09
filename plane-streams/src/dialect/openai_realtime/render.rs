@@ -163,10 +163,14 @@ impl Caller {
     /// bridge relays audio and keeps none).
     pub fn retrieve(&mut self, id: &str, to: &mut dyn Carry) -> Option<bool> {
         let open = self.response.as_ref().map_or(&[][..], |r| &r.output[..]);
-        let item = open
-            .iter()
-            .chain(self.kept.iter())
-            .find(|item| item.id == id)?;
+        let mut held = None;
+        for item in open.iter().chain(self.kept.iter()) {
+            if item.id == id {
+                held = Some(item);
+                break;
+            }
+        }
+        let item = held?;
         let audio = matches!(&item.body, Body::Message { content, .. }
             if content.iter().any(|c| matches!(c, Content::OutputAudio { .. })));
         self.events

@@ -466,7 +466,7 @@ fn valid_secret(secret: &str) -> bool {
 
 /// The exact provider leg to which a minted secret belongs. A later walk cannot disclose it to
 /// another provider, even if both providers serve the same public model name.
-#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(crate) struct MintTarget {
     pub provider: String,
     pub upstream: String,
@@ -635,4 +635,33 @@ pub fn call_id_of(location: &str) -> Option<String> {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
         .map(crate::cold::owned)
+}
+
+/// A 400 or 403 refusal body in the `{"error":{"code","message","status"}}` shape: `code` the HTTP
+/// status and `status` its canonical status word (once per refusal).
+#[must_use]
+pub fn status_error_render(code: u32, text: &str) -> Vec<u8> {
+    let status = if code == 400 {
+        "INVALID_ARGUMENT"
+    } else {
+        "PERMISSION_DENIED"
+    };
+    #[derive(serde::Serialize)]
+    struct Detail<'a> {
+        code: u32,
+        message: &'a str,
+        status: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct Body<'a> {
+        error: Detail<'a>,
+    }
+    serde_json::to_vec(&Body {
+        error: Detail {
+            code,
+            message: text,
+            status,
+        },
+    })
+    .unwrap_or_default()
 }
