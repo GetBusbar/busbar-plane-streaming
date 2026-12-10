@@ -202,6 +202,7 @@ impl Negotiated {
         if let Field::Value(n) = p.max_output_tokens {
             if before {
                 if let Ok(MaxOutputTokens::Limit(n)) = serde_json::from_slice(n.0) {
+                    let n = n.max(1);
                     self.limit = Some(self.limit.map_or(n, |cap| cap.min(n)));
                 }
             } else {

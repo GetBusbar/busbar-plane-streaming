@@ -2,7 +2,7 @@
 
 use super::openai_realtime::read::{output_item, text_or_call};
 use super::output::{control_text, fields, unique, Delivery, LIMIT};
-use crate::codec::ir::codec::peek::Lite;
+use crate::codec::ir::codec::peek::{reset_frame_arena, Lite};
 use crate::ir::event::{Down, Field, Item, Part, ToolCall, ToolResult};
 use bumpalo::Bump;
 use std::collections::BTreeMap;
@@ -379,7 +379,7 @@ impl Items {
 
     pub(crate) fn read(&mut self, bytes: &[u8], out: &mut Delivery) -> Option<()> {
         let mut arena = std::mem::take(&mut self.arena);
-        arena.reset();
+        reset_frame_arena(&mut arena);
         let read = self.read_in(bytes, &arena, out);
         self.arena = arena;
         read
@@ -785,6 +785,7 @@ impl Items {
             | "input_audio_buffer.speech_stopped"
             | "input_audio_buffer.committed"
             | "input_audio_buffer.cleared"
+            | "input_audio_buffer.timeout_triggered"
             | "conversation.item.truncated"
             | "conversation.item.deleted"
             | "response.output_audio.done"
@@ -800,6 +801,9 @@ impl Items {
                     "input_audio_buffer.speech_stopped" => &["item_id", "audio_end_ms"],
                     "input_audio_buffer.committed" => &["item_id", "previous_item_id"],
                     "input_audio_buffer.cleared" => &[],
+                    "input_audio_buffer.timeout_triggered" => {
+                        &["item_id", "audio_start_ms", "audio_end_ms"]
+                    }
                     "conversation.item.truncated" => &["item_id", "audio_end_ms", "content_index"],
                     "conversation.item.deleted" => &["item_id"],
                     "response.output_audio.done" | "response.audio.done" => {
@@ -826,3 +830,7 @@ impl Items {
         Some(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/realtime_output_gate.rs"]
+mod gate_tests;

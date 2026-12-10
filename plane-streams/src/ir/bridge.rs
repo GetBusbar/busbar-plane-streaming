@@ -92,6 +92,17 @@ impl Queue {
     }
 }
 
+/// Conversion scratch above this is released before the next frame.
+pub(crate) const MAX_RETAINED_CONVERTER_BYTES: usize = 64 * 1024;
+
+/// Free `buf` when its capacity exceeds [`MAX_RETAINED_CONVERTER_BYTES`], so one large frame does not
+/// pin its peak for the session.
+pub(crate) fn release_peak(buf: &mut Vec<u8>) {
+    if buf.capacity() > MAX_RETAINED_CONVERTER_BYTES {
+        *buf = Vec::new();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Converter {
     format: AudioFormat,
@@ -138,6 +149,12 @@ impl Converter {
         }
     }
     pub fn convert<'a>(&'a mut self, data: &'a str, up: bool) -> Option<(&'a str, usize)> {
+        for buf in [&mut self.compact, &mut self.decoded, &mut self.pcm] {
+            release_peak(buf);
+        }
+        if self.encoded.capacity() > MAX_RETAINED_CONVERTER_BYTES {
+            self.encoded = String::new();
+        }
         self.decoded.clear();
         // Carrier readers admit standard base64 with optional padding and spaces.
         // Keep the same spelling rules at the conversion boundary.
@@ -204,3 +221,7 @@ impl Converter {
         Some((&self.encoded, n))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/converter_retention.rs"]
+mod retention_tests;

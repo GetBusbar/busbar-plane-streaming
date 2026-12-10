@@ -272,6 +272,16 @@ pub(crate) fn project_lock(
             )
         })?;
     }
+    // A Live caller is admitted under the Live rules only: an OpenAI Realtime member still judges
+    // the lock as its own door does, before any dial.
+    if far == Door::Realtime {
+        lock.validate_openai().map_err(|why| {
+            busbar_plugin_sdk::fail::Fail::refused_because(
+                busbar_plugin_sdk::fail::refused::R_CONFIG,
+                why,
+            )
+        })?;
+    }
     if !lock.written.contains(&"turn_detection") {
         lock.turn_detection = None
     }
@@ -385,7 +395,17 @@ pub(crate) fn check_selection(
 }
 
 pub(crate) fn refusal(door: Option<Door>, status: u32, code: u32, text: &str) -> Vec<u8> {
-    if door == Some(Door::Gemini) && matches!(status, 400 | 403) {
+    if door == Some(Door::Gemini) && matches!(status, 400 | 401 | 403 | 404 | 429) {
+        use busbar_plugin_sdk::fail::refused;
+        // A bad, missing or expired credential reads the same whatever core said, as on every door.
+        let text = if matches!(
+            code,
+            refused::R_AUTH_REQUIRED | refused::R_BAD_CREDENTIAL | refused::R_EXPIRED
+        ) {
+            crate::reply::AUTH_FAILURE_MESSAGE
+        } else {
+            text
+        };
         return crate::reply::status_error_render(status, text);
     }
     crate::reply::refusal_render(status, code, text)

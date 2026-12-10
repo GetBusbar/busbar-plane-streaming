@@ -22,9 +22,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-streaming-7111",
+    "code": "BUSBAR-busbar-plane-streams-7111",
     "number": 7111,
-    "plugin": "busbar-plane-streaming",
+    "plugin": "busbar-plane-streams",
     "slug": "bridge-unavailable",
     "title": "The far end of a translated session refused or closed it before it was ready",
     "summary": "A caller was bridged to a member of another dialect (an OpenAI Realtime caller to a Gemini Live member, or a Gemini Live caller to an OpenAI Realtime member), and the member answered the plane's setup with an error, an unreadable frame, or a close before it was ready. An OpenAI Realtime caller receives an error with code bridge_unavailable; a Gemini Live caller receives goAway with timeLeft 0s. The session ends.",
@@ -33,9 +33,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-streaming-7112",
+    "code": "BUSBAR-busbar-plane-streams-7112",
     "number": 7112,
-    "plugin": "busbar-plane-streaming",
+    "plugin": "busbar-plane-streams",
     "slug": "backend-session-limit",
     "title": "The far end of a translated session reached its own session limit",
     "summary": "The member of a bridged session announced its own session limit (a Gemini Live goAway, or an OpenAI Realtime session_expired error) and closed. An OpenAI Realtime caller receives an error with code session_expired, a Gemini Live caller a goAway with timeLeft 0s, before the close.",
@@ -44,9 +44,9 @@
     "retired": false
   },
   {
-    "code": "BUSBAR-busbar-plane-streaming-7117",
+    "code": "BUSBAR-busbar-plane-streams-7117",
     "number": 7117,
-    "plugin": "busbar-plane-streaming",
+    "plugin": "busbar-plane-streams",
     "slug": "bridge-queue-overflow",
     "title": "A translated session exceeded one of its bridge bounds",
     "summary": "A bridged session held more caller input before readiness, queued more text items during a response, or kept more open tool calls than streams.bridge allows, or a telephony carrier sent more audio than the bridge can hold while the provider completes setup. The session ends (an OpenAI Realtime caller first receives an error with code bridge_queue_overflow, a Gemini Live caller a goAway); queued audio incurs no input seconds.",
