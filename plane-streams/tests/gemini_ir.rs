@@ -774,3 +774,48 @@ fn ignored_legacy_media_remains_on_the_wire_only() {
     );
     roundtrip_bytes(&bytes, true);
 }
+
+#[test]
+fn gemini_part_parsing_preserves_last_occurrence_aliases_and_order_with_many_fields() {
+    let arena = Bump::new();
+    let mut part = String::from(
+        r#"{"text":"old","inline_data":{"mimeType":"audio/pcm;rate=24000","data":"AAAA"},"thought":true"#,
+    );
+    for i in 0..100 {
+        part.push_str(&format!(r#","extra_{i}":{i}"#));
+    }
+    part.push_str(
+        r#","inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AQID"},"text":"final"}"#,
+    );
+    let source =
+        format!(r#"{{"serverContent":{{"modelTurn":{{"role":"model","parts":[{part}]}}}}}}"#);
+    let frame = gemini_live::read::down(source.as_bytes(), &arena).expect("parsed");
+    let Down::Batch([Down::ItemAdded(item)]) = frame.event.kind else {
+        panic!("expected ItemAdded");
+    };
+    let text_parts: Vec<&str> = item
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            event::Part::Text { text, .. } => Some(*text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text_parts, ["final"]);
+    let audio_parts: Vec<&str> = item
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            event::Part::Audio {
+                chunk:
+                    event::Chunk {
+                        payload: event::Payload::Base64(b64),
+                        ..
+                    },
+                ..
+            } => Some(*b64),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(audio_parts, ["AQID"]);
+}
