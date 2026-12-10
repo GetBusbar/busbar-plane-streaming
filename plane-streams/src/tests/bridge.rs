@@ -775,3 +775,132 @@ fn a_gemini_setup_output_limit_of_zero_is_spliced_as_one() {
     let value: Value = serde_json::from_slice(&merged).unwrap();
     assert_eq!(value["setup"]["generationConfig"]["maxOutputTokens"], 1);
 }
+
+/// Translated responses cap accumulated text bytes, transcript bytes, content parts, and retained
+/// history bytes, closing with `bridge_queue_overflow` before exceeding active-response budgets.
+#[test]
+fn translated_response_accumulation_and_retained_history_are_bounded() {
+    // 1. Accumulated text across frames beyond `text_bytes` overflows cleanly.
+    let mut u = Duplex::new(
+        SessionConfig {
+            model: Some("test".into()),
+            ..Default::default()
+        },
+        Limits {
+            text_bytes: 32,
+            ..Default::default()
+        },
+    );
+    ready(&mut u);
+    let chunk = json!({"serverContent":{"modelTurn":{"parts":[{"text":"0123456789abcdef"}],"role":"model"}}});
+    assert!(!send(&mut u, false, chunk.clone()).end);
+    assert!(!send(&mut u, false, chunk.clone()).end);
+    let p = send(&mut u, false, chunk);
+    assert!(p.end, "text accumulation past text_bytes must close bridge");
+    assert!(frames(&p, true)
+        .iter()
+        .any(|e| e["error"]["code"] == "bridge_queue_overflow"));
+
+    // 2. Accumulated output transcript across frames beyond `text_bytes` overflows cleanly.
+    let mut u = Duplex::new(
+        SessionConfig {
+            model: Some("test".into()),
+            ..Default::default()
+        },
+        Limits {
+            text_bytes: 32,
+            ..Default::default()
+        },
+    );
+    ready(&mut u);
+    let audio = json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAA="}}],"role":"model"}}});
+    assert!(!send(&mut u, false, audio).end);
+    let tr = json!({"serverContent":{"outputTranscription":{"text":"0123456789abcdef"}}});
+    assert!(!send(&mut u, false, tr.clone()).end);
+    assert!(!send(&mut u, false, tr.clone()).end);
+    let p = send(&mut u, false, tr);
+    assert!(
+        p.end,
+        "transcript accumulation past text_bytes must close bridge"
+    );
+    assert!(frames(&p, true)
+        .iter()
+        .any(|e| e["error"]["code"] == "bridge_queue_overflow"));
+
+    // 3. Content parts alternating across frames beyond `text_items` overflows cleanly.
+    let mut u = Duplex::new(
+        SessionConfig {
+            model: Some("test".into()),
+            ..Default::default()
+        },
+        Limits {
+            text_items: 2,
+            ..Default::default()
+        },
+    );
+    ready(&mut u);
+    let text_part = json!({"serverContent":{"modelTurn":{"parts":[{"text":"a"}],"role":"model"}}});
+    let audio_part = json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAA="}}],"role":"model"}}});
+    assert!(!send(&mut u, false, text_part.clone()).end);
+    assert!(!send(&mut u, false, audio_part).end);
+    let p = send(&mut u, false, text_part);
+    assert!(p.end, "content parts past text_items must close bridge");
+    assert!(frames(&p, true)
+        .iter()
+        .any(|e| e["error"]["code"] == "bridge_queue_overflow"));
+
+    // 4. Retained history is bounded by bytes (not item count alone) and evicts oldest items.
+    let mut u = Duplex::new(
+        SessionConfig {
+            model: Some("test".into()),
+            ..Default::default()
+        },
+        Limits {
+            text_bytes: 32,
+            held_bytes: 40,
+            item_ids: 100,
+            ..Default::default()
+        },
+    );
+    ready(&mut u);
+    let mut ids = Vec::new();
+    for tag in ['a', 'b', 'c'] {
+        let body = std::iter::repeat_n(tag, 20).collect::<String>();
+        let p = send(
+            &mut u,
+            false,
+            json!({"serverContent":{"modelTurn":{"parts":[{"text":body}],"role":"model"},"turnComplete":true}}),
+        );
+        assert!(!p.end);
+        let done = frames(&p, true)
+            .into_iter()
+            .find(|e| e["type"] == "response.done")
+            .expect("response.done");
+        ids.push(
+            done["response"]["output"][0]["id"]
+                .as_str()
+                .expect("item id")
+                .to_string(),
+        );
+    }
+    let evicted = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.retrieve","item_id":ids[0]}),
+    );
+    assert_eq!(
+        frames(&evicted, true)[0]["type"],
+        "error",
+        "oldest item must be evicted when retained history exceeds byte cap"
+    );
+    let kept = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.retrieve","item_id":ids[2]}),
+    );
+    assert_eq!(
+        frames(&kept, true)[0]["type"],
+        "conversation.item.retrieved",
+        "newest item within byte cap must remain retrievable"
+    );
+}

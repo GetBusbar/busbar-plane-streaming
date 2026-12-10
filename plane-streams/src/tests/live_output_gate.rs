@@ -24,6 +24,27 @@ fn the_gate_reads_an_interaction_status() {
     assert!(!reads(br#"{"serverContent":{"interactionStatus":7}}"#));
 }
 
+/// The output gate only admits documented `InteractionStatus` enum values and rejects arbitrary
+/// strings that would otherwise bypass text screening.
+#[test]
+fn the_gate_rejects_unknown_interaction_status_values() {
+    for valid in [
+        br#"{"serverContent":{"interactionStatus":"INTERACTION_STATUS_UNSPECIFIED"}}"#.as_slice(),
+        br#"{"serverContent":{"interactionStatus":"IN_PROGRESS"}}"#.as_slice(),
+        br#"{"serverContent":{"interactionStatus":"REQUIRES_ACTION"}}"#.as_slice(),
+        br#"{"serverContent":{"interactionStatus":"IDLE"}}"#.as_slice(),
+    ] {
+        assert!(reads(valid), "documented enum value must be accepted");
+    }
+    for invalid in [
+        br#"{"serverContent":{"interactionStatus":"ARBITRARY_SECRET"}}"#.as_slice(),
+        br#"{"serverContent":{"interactionStatus":""}}"#.as_slice(),
+        br#"{"serverContent":{"interactionStatus":"idle"}}"#.as_slice(),
+    ] {
+        assert!(!reads(invalid), "out-of-enum string must be rejected");
+    }
+}
+
 /// One frame of very many members does not pin its arena for the rest of the session.
 #[test]
 fn the_gate_does_not_keep_a_large_frames_arena() {

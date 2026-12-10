@@ -755,3 +755,159 @@ fn opened_calls_past_their_bound_end_the_session() {
     assert!(p.end);
     assert_eq!(frames(&p, true), [json!({"goAway":{"timeLeft":"0s"}})]);
 }
+
+/// Valid ProtoJSON URL-safe base64 audio (`-` and `_`) normalizes to standard base64 on 16 kHz
+/// conversion, 24 kHz passthrough, and history turns with decoded-byte accounting intact; invalid
+/// audio payloads route through the bridge's loss handling.
+#[test]
+fn url_safe_gemini_audio_forwards_normalized_and_invalid_audio_records_loss() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+
+    // [0xfb, 0xff] encodes as `+/8=` in standard base64 and `-_8=` in URL-safe base64.
+    // 1 second of 16 kHz PCM16 = 32,000 bytes -> widens to 48,000 bytes at 24 kHz and admits 1s.
+    let pcm_16k: Vec<u8> = [0xfb_u8, 0xff_u8].repeat(16_000);
+    let url_16k = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&pcm_16k);
+    assert!(url_16k.contains('-') && url_16k.contains('_'));
+    let p = send(
+        &mut u,
+        true,
+        json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":url_16k}}}),
+    );
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 1, "16 kHz URL-safe audio must be forwarded");
+    assert_eq!(far[0]["type"], "input_audio_buffer.append");
+    let out_b64 = far[0]["audio"].as_str().expect("standard base64 audio");
+    assert!(!out_b64.contains(['-', '_']));
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(out_b64)
+        .expect("valid standard base64");
+    assert_eq!(decoded.len(), 48_000, "1 second at 24 kHz PCM16");
+    assert_eq!(u.units().totals[4], 1, "16 kHz decoded audio accounted");
+
+    // 1 second of 24 kHz URL-safe passthrough normalizes to standard base64 and admits +1s.
+    let pcm_24k: Vec<u8> = [0xfb_u8, 0xff_u8].repeat(24_000);
+    let url_24k = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&pcm_24k);
+    let std_24k = base64::engine::general_purpose::STANDARD.encode(&pcm_24k);
+    assert!(url_24k.contains('-') && url_24k.contains('_'));
+    let p = send(
+        &mut u,
+        true,
+        json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=24000","data":url_24k}}}),
+    );
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 1, "24 kHz URL-safe audio must be forwarded");
+    assert_eq!(far[0]["type"], "input_audio_buffer.append");
+    assert_eq!(far[0]["audio"], std_24k);
+    assert_eq!(u.units().totals[4], 2, "24 kHz decoded audio accounted");
+
+    // History audio (16 kHz) also accepts URL-safe base64.
+    let hist_16k =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xfb_u8, 0xff_u8].repeat(160));
+    let p = send(
+        &mut u,
+        true,
+        json!({"clientContent":{"turns":[{"role":"user","parts":[{"inlineData":{"mimeType":"audio/pcm;rate=16000","data":hist_16k}}]}]}}),
+    );
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 1, "history 16 kHz URL-safe audio must forward");
+    assert_eq!(far[0]["type"], "conversation.item.create");
+    let hist_b64 = far[0]["item"]["content"][0]["audio"]
+        .as_str()
+        .expect("standard base64 history audio");
+    assert!(!hist_b64.contains(['-', '_']));
+    assert!(base64::engine::general_purpose::STANDARD
+        .decode(hist_b64)
+        .is_ok());
+
+    // Invalid base64 routes through existing loss handling instead of disappearing silently.
+    let p = send(
+        &mut u,
+        true,
+        json!({"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":"***not-base64***"}}}),
+    );
+    assert!(frames(&p, false).is_empty());
+    assert!(
+        audits(&p) >= 1 && says(&p, "realtimeInput.audio.data"),
+        "invalid audio must record bridge loss"
+    );
+}
+
+/// Translated Gemini `usageMetadata` includes `unitemized` in `totalTokenCount` and emits nonzero
+/// `IMAGE` and `VIDEO` prompt detail rows.
+#[test]
+fn translated_gemini_usage_preserves_unitemized_total_and_image_video_modalities() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_usage"));
+    let p = send(
+        &mut u,
+        false,
+        json!({
+            "type": "response.done",
+            "event_id": "e_usage",
+            "response": {
+                "id": "resp_usage",
+                "object": "realtime.response",
+                "status": "completed",
+                "output": [],
+                "usage": {
+                    "total_tokens": 15,
+                    "input_tokens": 10,
+                    "output_tokens": 2,
+                    "input_token_details": {
+                        "text_tokens": 4,
+                        "audio_tokens": 3,
+                        "image_tokens": 3
+                    },
+                    "output_token_details": {
+                        "text_tokens": 2,
+                        "audio_tokens": 0
+                    }
+                }
+            }
+        }),
+    );
+    let out = frames(&p, true);
+    let meta = &out[0]["usageMetadata"];
+    assert_eq!(meta["promptTokenCount"], 10);
+    assert_eq!(meta["responseTokenCount"], 2);
+    assert_eq!(meta["totalTokenCount"], 15);
+    assert_eq!(
+        meta["promptTokensDetails"],
+        json!([
+            {"modality": "TEXT", "tokenCount": 4},
+            {"modality": "AUDIO", "tokenCount": 3},
+            {"modality": "IMAGE", "tokenCount": 3}
+        ])
+    );
+
+    // Direct serializer check including nonzero VIDEO modality and unitemized tokens.
+    let mut buf = Vec::new();
+    let mut plan = Plan::default();
+    let full = IrDuplexUsage {
+        text_in: 1,
+        audio_in: 2,
+        image_in: 3,
+        video_in: 4,
+        text_out: 5,
+        audio_out: 6,
+        unitemized: 7,
+        ..IrDuplexUsage::default()
+    };
+    serve::turn_end(true, Some(&full), &mut buf, &mut plan);
+    let emitted = frames(&plan, true);
+    let meta = &emitted[0]["usageMetadata"];
+    assert_eq!(meta["promptTokenCount"], 10);
+    assert_eq!(meta["responseTokenCount"], 11);
+    assert_eq!(meta["totalTokenCount"], 28);
+    assert_eq!(
+        meta["promptTokensDetails"],
+        json!([
+            {"modality": "TEXT", "tokenCount": 1},
+            {"modality": "AUDIO", "tokenCount": 2},
+            {"modality": "IMAGE", "tokenCount": 3},
+            {"modality": "VIDEO", "tokenCount": 4}
+        ])
+    );
+}
