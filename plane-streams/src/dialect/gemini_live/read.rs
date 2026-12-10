@@ -732,6 +732,7 @@ pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Do
                 events.push(Down::Ready(patch));
             }
             "serverContent" => {
+                let content = node;
                 for (key, node) in node.fields([
                     "modelTurn",
                     "inputTranscription",
@@ -784,7 +785,12 @@ pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Do
                             if node.string() == Some("IDLE")
                                 || node.get("status").and_then(Node::string) == Some("IDLE")
                             {
-                                events.push(Down::TurnComplete);
+                                if !matches!(
+                                    content.get("turnComplete").map(|n| n.value),
+                                    Some(Lite::Bool(true))
+                                ) {
+                                    events.push(Down::TurnComplete);
+                                }
                             } else {
                                 events.push(Down::Native("serverContent.interactionStatus"));
                             }
@@ -1077,3 +1083,7 @@ pub(crate) fn function<'f>(node: Node<'f>, arena: &'f Bump) -> Option<ToolCall<'
 pub(crate) fn transcription<'f>(node: Node<'f>, arena: &'f Bump, input: bool) -> Option<Down<'f>> {
     Reader::new(arena).transcript(node, 0, input)
 }
+
+#[cfg(test)]
+#[path = "../../tests/gemini_idle_turn.rs"]
+mod idle_tests;

@@ -63,7 +63,7 @@ mod log_bridge;
 // Once-per-failure, -refusal or -open allocations: the sanctioned cold module, unmarked.
 mod cold;
 pub mod door;
-// The IR layer dialect writers share (its request-path marker sits on each module inside).
+// The IR layer dialect writers share (its request-path marker sits on `pcm`, inside).
 pub mod ir;
 // The tests' base64 codec: the plane counts a payload's length, it never decodes or encodes one.
 #[cfg(test)]

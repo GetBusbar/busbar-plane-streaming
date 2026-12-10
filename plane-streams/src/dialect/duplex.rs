@@ -12,7 +12,7 @@ use crate::{
         usage::IrDuplexUsage,
     },
     ir::{
-        bridge::{Converter, Limits, Phase, Queue},
+        bridge::{release_peak, Converter, Limits, Phase, Queue},
         event::{self, Down, Event, Field, Part, Payload, Up},
         seam::{Direction, Drops, Seam},
     },
@@ -284,6 +284,7 @@ impl Duplex {
         if self.closed() {
             return true;
         }
+        release_peak(&mut self.buf);
         let arena = bumpalo::Bump::new();
         let Some(e) = caller_reader(bytes, &arena, self.input_format()) else {
             return false;
@@ -537,6 +538,7 @@ impl Duplex {
         if self.closed() {
             return;
         }
+        release_peak(&mut self.buf);
         let arena = bumpalo::Bump::new();
         let Some(frame) = far_reader(bytes, &arena) else {
             // A frame the reader cannot read states nothing (owner rule UNREADABLE USAGE: no byte

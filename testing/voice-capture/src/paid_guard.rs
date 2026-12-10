@@ -46,8 +46,11 @@ pub fn refuse_if_captured(record: &Path, digest: &str, force: bool) -> Result<()
     if force {
         return Ok(());
     }
-    let Ok(text) = fs::read_to_string(record) else {
-        return Ok(());
+    // Only a record that does not exist means "not captured": one that cannot be read refuses.
+    let text = match fs::read_to_string(record) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", record.display())),
     };
     let held: Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", record.display()))?;
