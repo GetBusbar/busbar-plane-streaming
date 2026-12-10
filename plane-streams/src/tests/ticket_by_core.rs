@@ -549,3 +549,78 @@ fn ticket_serialization_enforces_the_record_limit_on_encoded_bytes() {
         reply::RECORD_TOO_LARGE_TEXT
     );
 }
+
+/// The ticket never outlives the provider secret it fronts: its lifetime is the lesser of the
+/// requested one and what the provider secret has left, and a provider secret already spent is a
+/// mint failure that asks core for nothing.
+#[test]
+fn the_issued_ticket_lifetime_is_clamped_to_the_provider_secrets_remaining_life() {
+    let cfg = section();
+    let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
+    let minted = provider_mint(&locked);
+    assert_eq!(minted.expires_at, 1_800_000_000);
+
+    let mut out = Reply::new();
+    assert!(ask_issue(
+        &mut out,
+        &locked,
+        cfg.session.model.as_deref(),
+        &minted,
+        &mint_target(),
+        1_800_000_000 - 120,
+        reply::TTL_SECS
+    )
+    .is_ok());
+    let records = recs(&out);
+    assert_eq!(records[0].tag, t::I_ISSUE_FOR_RESOURCE);
+    let (head, _) = records[0].pod_tail::<p::IssueRec>().expect("the head");
+    assert_eq!(
+        head.ttl_s, 120,
+        "the provider secret's 120 s, not the requested TTL"
+    );
+
+    for now_s in [1_800_000_000, 1_800_000_100] {
+        let mut out = Reply::new();
+        assert!(ask_issue(
+            &mut out,
+            &locked,
+            cfg.session.model.as_deref(),
+            &minted,
+            &mint_target(),
+            now_s,
+            reply::TTL_SECS
+        )
+        .is_ok());
+        let tags: Vec<u16> = recs(&out).iter().map(|rec| rec.tag).collect();
+        assert!(!tags.contains(&t::I_ISSUE_FOR_RESOURCE), "{now_s}");
+        assert_eq!(tags.first(), Some(&t::RESPOND), "{now_s}");
+    }
+}
+
+/// The expiry the mint answer advertises is the earlier of core's and the provider secret's.
+#[test]
+fn the_advertised_expiry_is_the_earlier_of_cores_and_the_providers() {
+    let mut r = Reply::new();
+    assert!(r
+        .put_pod_tail(
+            t::I_ISSUED,
+            &p::IssuedRec {
+                check: CHECK,
+                status: 0,
+                expires_at_s: 1_800_000_500,
+            },
+            b"bbt1.cred_abc",
+        )
+        .is_ok());
+    let mut provider = provider_mint(&SessionConfig::default());
+    provider.expires_at = 1_800_000_000 - 100;
+    let mut out = Reply::new();
+    assert!(answer_issued(&mut out, &provider, r.as_bytes(), 1_799_999_000).is_ok());
+    let body = recs(&out)
+        .iter()
+        .find(|rec| rec.tag == t::BODY)
+        .map(|rec| rec.body.to_vec())
+        .expect("a body");
+    let minted: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(minted["expires_at"], 1_800_000_000 - 100);
+}

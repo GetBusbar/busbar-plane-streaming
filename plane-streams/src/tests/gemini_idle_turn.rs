@@ -22,3 +22,10 @@ fn an_idle_status_beside_turn_complete_is_one_turn_end() {
     let frame = br#"{"serverContent":{"interactionStatus":"IDLE","turnComplete":true}}"#;
     assert_eq!(turn_ends(frame), 1);
 }
+
+/// An idle status alone still ends the turn.
+#[test]
+fn an_idle_status_alone_is_one_turn_end() {
+    let frame = br#"{"serverContent":{"interactionStatus":"IDLE"}}"#;
+    assert_eq!(turn_ends(frame), 1);
+}

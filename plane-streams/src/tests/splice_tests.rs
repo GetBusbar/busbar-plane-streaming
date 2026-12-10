@@ -386,7 +386,7 @@ fn a_frame_repeating_the_governed_member_is_refused_never_amplified() {
     for frame in [
         &br#"{"session":{},"session":{}}"#[..],
         br#"{"session":1,"session":{"voice":"verse"}}"#,
-        br#"{"session":{},"session":{}}"#,
+        br#"{"session":1,"session":{},"session":{}}"#,
     ] {
         assert!(splice(frame, &locked).is_none(), "{}", text(frame));
     }
