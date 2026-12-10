@@ -5,7 +5,7 @@
 use super::{dial, live_reader, member_reader, serve};
 use crate::{
     codec::ir::{
-        codec::peek::base64_len,
+        codec::peek::{base64_len_any_alphabet, reset_frame_arena},
         config::{IrVad, SessionConfig},
         media::AudioFormat,
         usage::IrDuplexUsage,
@@ -47,6 +47,7 @@ pub(crate) struct LiveDuplex {
     said: BTreeSet<String>,
     buf: Vec<u8>,
     scratch: Vec<u8>,
+    arena: bumpalo::Bump,
     up: Converter,
     turn: TurnCounters,
     settled: CumulativeUnits,
@@ -110,6 +111,7 @@ impl LiveDuplex {
             said: BTreeSet::new(),
             buf: Vec::new(),
             scratch: Vec::new(),
+            arena: bumpalo::Bump::new(),
             up: Converter::widen(),
             turn: TurnCounters::default(),
             settled: CumulativeUnits::default(),
@@ -238,8 +240,15 @@ impl LiveDuplex {
         }
         release_peak(&mut self.buf);
         release_peak(&mut self.scratch);
-        let arena = bumpalo::Bump::new();
-        let Some(frame) = live_reader(bytes, &arena) else {
+        let mut arena = std::mem::take(&mut self.arena);
+        reset_frame_arena(&mut arena);
+        let closed = self.caller_piece_in(bytes, &arena, to);
+        reset_frame_arena(&mut arena);
+        self.arena = arena;
+        closed
+    }
+    fn caller_piece_in(&mut self, bytes: &[u8], arena: &bumpalo::Bump, to: &mut dyn Carry) -> bool {
+        let Some(frame) = live_reader(bytes, arena) else {
             return false;
         };
         let Up::Batch(events) = &frame.event.kind else {
@@ -294,7 +303,7 @@ impl LiveDuplex {
         let Payload::Base64(s) = c.payload else {
             return 0;
         };
-        base64_len(s).map_or(0, |n| {
+        base64_len_any_alphabet(s).map_or(0, |n| {
             (n as u64).saturating_mul(24_000) / u64::from(c.format.rate.max(1))
         })
     }
@@ -358,18 +367,20 @@ impl LiveDuplex {
             return;
         };
         match c.format.rate {
-            16_000 => {
-                if let Some((data, n)) = self.up.convert(s, true) {
+            16_000 => match self.up.convert_protojson(s, true) {
+                Some((data, n)) => {
                     dial::append(data, &mut self.buf, to);
                     self.turn.admit_audio(AudioFormat::Pcm16At16k, n);
                 }
-            }
-            24_000 => {
-                if let Some(n) = base64_len(s) {
-                    dial::append(s, &mut self.buf, to);
+                None => self.loss("realtimeInput.audio.data", Direction::Request, to),
+            },
+            24_000 => match self.up.normalize_standard(s) {
+                Some((data, n)) => {
+                    dial::append(data, &mut self.buf, to);
                     self.turn.admit_audio(AudioFormat::Pcm16, n);
                 }
-            }
+                None => self.loss("realtimeInput.audio.data", Direction::Request, to),
+            },
             _ => self.loss("realtimeInput.audio.rate", Direction::Request, to),
         }
     }
@@ -426,9 +437,12 @@ impl LiveDuplex {
                     ..
                 } if !model && format.rate == 16_000 => {
                     let mut widen = Converter::widen();
-                    if let Some((data, n)) = widen.convert(s, true) {
-                        dial::item(&dial::Item::UserAudio(data), &mut self.buf, to);
-                        self.turn.admit_audio(AudioFormat::Pcm16At16k, n);
+                    match widen.convert_protojson(s, true) {
+                        Some((data, n)) => {
+                            dial::item(&dial::Item::UserAudio(data), &mut self.buf, to);
+                            self.turn.admit_audio(AudioFormat::Pcm16At16k, n);
+                        }
+                        None => self.loss("clientContent.turns.parts", Direction::Request, to),
                     }
                 }
                 Part::ToolCall(call) if model => match call.name {
@@ -501,8 +515,14 @@ impl LiveDuplex {
         }
         release_peak(&mut self.buf);
         release_peak(&mut self.scratch);
-        let arena = bumpalo::Bump::new();
-        let Some(e) = member_reader(bytes, &arena, MEMBER_AUDIO) else {
+        let mut arena = std::mem::take(&mut self.arena);
+        reset_frame_arena(&mut arena);
+        self.far_end_piece_in(bytes, &arena, to);
+        reset_frame_arena(&mut arena);
+        self.arena = arena;
+    }
+    fn far_end_piece_in(&mut self, bytes: &[u8], arena: &bumpalo::Bump, to: &mut dyn Carry) {
+        let Some(e) = member_reader(bytes, arena, MEMBER_AUDIO) else {
             // The one event the reader leaves unmodelled that the bridge settles on.
             if let Some((usage, unread, cancelled)) = dial::response_done(bytes) {
                 if let Some(reason) = unread {

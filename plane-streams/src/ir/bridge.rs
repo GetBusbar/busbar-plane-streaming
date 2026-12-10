@@ -149,36 +149,88 @@ impl Converter {
         }
     }
     pub fn convert<'a>(&'a mut self, data: &'a str, up: bool) -> Option<(&'a str, usize)> {
+        self.convert_inner(data, up, false)
+    }
+    /// Like [`Self::convert`], accepting both standard (`+`, `/`) and URL-safe (`-`, `_`) ProtoJSON
+    /// base64 alphabets and normalizing passthrough output to standard padded base64.
+    pub fn convert_protojson<'a>(
+        &'a mut self,
+        data: &'a str,
+        up: bool,
+    ) -> Option<(&'a str, usize)> {
+        self.convert_inner(data, up, true)
+    }
+    /// Validate and normalize ProtoJSON base64 (standard or URL-safe, optional padding/whitespace)
+    /// to standard padded base64, returning the normalized slice and its decoded byte count.
+    pub fn normalize_standard<'a>(&'a mut self, data: &'a str) -> Option<(&'a str, usize)> {
+        self.release_peaks();
+        let (n, needs_rewrite) = self.decode_into(data, true)?;
+        if !needs_rewrite {
+            return Some((data, n));
+        }
+        self.encoded.clear();
+        STANDARD.encode_string(&self.decoded, &mut self.encoded);
+        Some((&self.encoded, n))
+    }
+    fn release_peaks(&mut self) {
         for buf in [&mut self.compact, &mut self.decoded, &mut self.pcm] {
             release_peak(buf);
         }
         if self.encoded.capacity() > MAX_RETAINED_CONVERTER_BYTES {
             self.encoded = String::new();
         }
+    }
+    fn decode_into(&mut self, data: &str, allow_url_safe: bool) -> Option<(usize, bool)> {
         self.decoded.clear();
-        // Carrier readers admit standard base64 with optional padding and spaces.
-        // Keep the same spelling rules at the conversion boundary.
+        // Carrier readers admit base64 with optional padding and spaces; ProtoJSON additionally
+        // admits the URL-safe alphabet (`-`, `_`).
         const DECODER: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
             &base64::alphabet::STANDARD,
             base64::engine::GeneralPurposeConfig::new()
                 .with_decode_allow_trailing_bits(true)
                 .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
         );
-        let encoded = if data.bytes().any(|b| b.is_ascii_whitespace()) {
+        let has_special = data
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || (allow_url_safe && matches!(b, b'-' | b'_')));
+        let encoded = if has_special {
             self.compact.clear();
-            self.compact
-                .extend(data.bytes().filter(|b| !b.is_ascii_whitespace()));
+            for b in data.bytes() {
+                if b.is_ascii_whitespace() {
+                    continue;
+                }
+                self.compact.push(match b {
+                    b'-' if allow_url_safe => b'+',
+                    b'_' if allow_url_safe => b'/',
+                    other => other,
+                });
+            }
             self.compact.as_slice()
         } else {
             data.as_bytes()
         };
         DECODER.decode_vec(encoded, &mut self.decoded).ok()?;
-        let n = self.decoded.len();
+        let needs_rewrite = has_special || !data.len().is_multiple_of(4);
+        Some((self.decoded.len(), needs_rewrite))
+    }
+    fn convert_inner<'a>(
+        &'a mut self,
+        data: &'a str,
+        up: bool,
+        allow_url_safe: bool,
+    ) -> Option<(&'a str, usize)> {
+        self.release_peaks();
+        let (n, needs_rewrite) = self.decode_into(data, allow_url_safe)?;
         let linear = matches!(self.format, AudioFormat::Pcm16 | AudioFormat::Pcm16At16k);
         if (!up || linear) && !n.is_multiple_of(2) {
             return None;
         }
         let Some(filter) = self.filter.as_mut() else {
+            if allow_url_safe && needs_rewrite {
+                self.encoded.clear();
+                STANDARD.encode_string(&self.decoded, &mut self.encoded);
+                return Some((&self.encoded, n));
+            }
             return Some((data, n));
         };
         self.pcm.clear();

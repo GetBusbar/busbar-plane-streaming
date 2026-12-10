@@ -310,20 +310,24 @@ impl<'f> Reader<'f> {
         })
     }
     fn item(&mut self, node: Node<'f>, index: usize) -> Option<Item<'f>> {
+        const PART_FIELDS: [&str; 4] = ["text", "inlineData", "functionCall", "functionResponse"];
         let mut parts = ArenaVec::new_in(self.arena);
         if let Some(array) = node.get("parts") {
             for (_, part) in array.children() {
+                let mut last = [None::<usize>; 4];
                 for (key, value) in part.children() {
-                    let canonical = ["text", "inlineData", "functionCall", "functionResponse"]
-                        .into_iter()
-                        .find(|name| field_matches(key, name));
-                    if canonical.is_some_and(|name| {
-                        part.get(name).is_some_and(|n| n.offset != value.offset)
-                    }) {
+                    if let Some(slot) = PART_FIELDS.iter().position(|name| field_matches(key, name))
+                    {
+                        last[slot] = Some(value.offset);
+                    }
+                }
+                for (key, value) in part.children() {
+                    let slot = PART_FIELDS.iter().position(|name| field_matches(key, name));
+                    if slot.is_some_and(|i| last[i] != Some(value.offset)) {
                         continue;
                     }
                     let at = parts.len();
-                    let fact = match canonical.unwrap_or(key) {
+                    let fact = match slot.map_or(*key, |i| PART_FIELDS[i]) {
                         "text" => Part::Text {
                             text: self.text(*value, index, Fact::PartText(at))?,
                             kind: "text",
