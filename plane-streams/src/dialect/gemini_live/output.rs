@@ -425,7 +425,17 @@ impl Turn {
                                     self.hold(wrap, false, out)?;
                                 }
                             }
-                            "interactionStatus" if matches!(field.value, Lite::Str(_)) => {
+                            "interactionStatus"
+                                if matches!(
+                                    field.string(),
+                                    Some(
+                                        "INTERACTION_STATUS_UNSPECIFIED"
+                                            | "IN_PROGRESS"
+                                            | "REQUIRES_ACTION"
+                                            | "IDLE"
+                                    )
+                                ) =>
+                            {
                                 out.facts.text("control", key)?;
                                 let wrap = Wrap::Member("serverContent", key, field.raw);
                                 if self.held.is_empty() {

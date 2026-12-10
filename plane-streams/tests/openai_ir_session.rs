@@ -344,3 +344,28 @@ fn unrepresentable_session_format_leaves_the_output_buffer_intact() {
     assert!(openai::write::up(&event, &mut out).is_none());
     assert_eq!(out.as_ref(), b"prefix");
 }
+
+#[test]
+fn native_tool_member_uniqueness_handles_many_keys_and_rejects_duplicates() {
+    let arena = Bump::new();
+    let mut tool = String::from(r#"{"type":"mcp""#);
+    for i in 0..200 {
+        tool.push_str(&format!(r#","k{i}":{i}"#));
+    }
+    let valid = format!(
+        r#"{{"type":"session.update","session":{{"type":"realtime","tools":[{tool}}}]}}}}"#
+    );
+    let event = openai::read::up(valid.as_bytes(), &arena, pcm()).expect("unique native tool");
+    let Up::Configure(patch) = event.kind else {
+        panic!("Configure");
+    };
+    assert!(matches!(
+        patch.tools,
+        Field::Value([event::ToolDeclaration::Native(_)])
+    ));
+
+    let dup = format!(
+        r#"{{"type":"session.update","session":{{"type":"realtime","tools":[{tool},"k42":999}}]}}}}"#
+    );
+    assert!(openai::read::up(dup.as_bytes(), &arena, pcm()).is_none());
+}

@@ -4,7 +4,7 @@ use super::{
     negotiated::Negotiated,
     wire::{encode, object, Fields, Member, Present},
 };
-use crate::session_unit::Carry;
+use crate::{ir::bridge::Limits, session_unit::Carry};
 use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
@@ -89,6 +89,24 @@ struct Item {
     #[serde(flatten)]
     body: Body,
 }
+impl Item {
+    fn payload_bytes(&self) -> usize {
+        match &self.body {
+            Body::Message { content, .. } => content
+                .iter()
+                .map(|part| match part {
+                    Content::OutputAudio { transcript } => transcript.len(),
+                    Content::OutputText { text } => text.len(),
+                })
+                .sum(),
+            Body::FunctionCall {
+                call_id,
+                name,
+                arguments,
+            } => call_id.len() + name.len() + arguments.len(),
+        }
+    }
+}
 #[derive(Debug)]
 struct Response {
     id: String,
@@ -96,6 +114,14 @@ struct Response {
     previous: Option<String>,
     metadata: Option<Box<RawValue>>,
     open: bool,
+    bytes: usize,
+    parts: usize,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Transcript {
+    Sent,
+    Dropped,
+    Overflow,
 }
 #[derive(Debug, Default)]
 pub(super) struct Caller {
@@ -105,15 +131,22 @@ pub(super) struct Caller {
     user: Option<String>,
     response: Option<Response>,
     /// The closed responses' items, newest last, kept as rendered (no audio) to answer
-    /// `conversation.item.retrieve`; bounded like `history`.
+    /// `conversation.item.retrieve`; bounded by both `history_limit` and `max_kept_bytes`.
     kept: VecDeque<Item>,
+    kept_bytes: usize,
     pub metadata: Option<Box<RawValue>>,
     history_limit: usize,
+    max_response_bytes: usize,
+    max_response_parts: usize,
+    max_kept_bytes: usize,
 }
 impl Caller {
-    pub fn new(history_limit: usize) -> Self {
+    pub fn new(limits: Limits) -> Self {
         Self {
-            history_limit,
+            history_limit: limits.item_ids,
+            max_response_bytes: limits.text_bytes,
+            max_response_parts: limits.text_items,
+            max_kept_bytes: limits.held_bytes.min(limits.text_bytes.saturating_mul(4)),
             ..Self::default()
         }
     }
@@ -179,13 +212,23 @@ impl Caller {
         Some(audio)
     }
     fn keep(&mut self, items: Vec<Item>) {
+        if self.history_limit == 0 || self.max_kept_bytes == 0 {
+            return;
+        }
         for item in items {
-            if self.history_limit == 0 {
-                return;
+            let size = item.payload_bytes();
+            if size > self.max_kept_bytes {
+                continue;
             }
-            if self.kept.len() == self.history_limit {
-                self.kept.pop_front();
+            while self.kept.len() == self.history_limit
+                || self.kept_bytes.saturating_add(size) > self.max_kept_bytes
+            {
+                let Some(old) = self.kept.pop_front() else {
+                    break;
+                };
+                self.kept_bytes = self.kept_bytes.saturating_sub(old.payload_bytes());
             }
+            self.kept_bytes += size;
             self.kept.push_back(item);
         }
     }
@@ -282,6 +325,8 @@ impl Caller {
             metadata,
             previous: None,
             open: false,
+            bytes: 0,
+            parts: 0,
         });
     }
     fn add(&mut self, body: Body, to: &mut dyn Carry) {
@@ -310,9 +355,29 @@ impl Caller {
         r.output.push(item);
         r.open = true;
     }
-    pub fn delta(&mut self, audio: bool, data: &str, to: &mut dyn Carry) {
+    pub fn delta(&mut self, audio: bool, data: &str, to: &mut dyn Carry) -> bool {
+        let (cur_bytes, cur_parts, need_item, need_part) = match &self.response {
+            None => (0, 0, true, true),
+            Some(r) if !r.open => (r.bytes, r.parts, true, true),
+            Some(r) => {
+                let need_part = match r.output.last().map(|item| &item.body) {
+                    Some(Body::Message { content, .. }) => match content.last() {
+                        None => true,
+                        Some(p) => audio != matches!(p, Content::OutputAudio { .. }),
+                    },
+                    _ => return true,
+                };
+                (r.bytes, r.parts, false, need_part)
+            }
+        };
+        let added_parts = usize::from(need_part);
+        let added_bytes = if audio { 0 } else { data.len() };
+        if cur_parts.saturating_add(added_parts) > self.max_response_parts
+            || cur_bytes.saturating_add(added_bytes) > self.max_response_bytes
+        {
+            return false;
+        }
         self.begin(to);
-        let need_item = self.response.as_ref().is_none_or(|r| !r.open);
         if need_item {
             self.add(
                 Body::Message {
@@ -326,13 +391,9 @@ impl Caller {
         let oi = r.output.len() - 1;
         let item = &mut r.output[oi];
         let Body::Message { content, .. } = &mut item.body else {
-            return;
+            return true;
         };
-        let new_part = match content.last() {
-            None => true,
-            Some(p) => audio != matches!(p, Content::OutputAudio { .. }),
-        };
-        if new_part {
+        if need_part {
             if let Some((ci, part)) = content.iter().enumerate().next_back() {
                 Self::close_part(&mut self.events, &r.id, &item.id, oi, ci, part, to)
             }
@@ -347,34 +408,41 @@ impl Caller {
             };
             self.events.send("response.content_part.added",object!("response_id"=>&r.id,"item_id"=>&item.id,"output_index"=>oi,"content_index"=>content.len(),"part"=>Part(&part)),to);
             content.push(part);
+            r.parts += 1;
         }
         let ci = content.len() - 1;
         let kind = if let Content::OutputText { text } = &mut content[ci] {
             text.push_str(data);
+            r.bytes += data.len();
             "response.output_text.delta"
         } else {
             "response.output_audio.delta"
         };
         self.events.send(kind,object!("response_id"=>&r.id,"item_id"=>&item.id,"output_index"=>oi,"content_index"=>ci,"delta"=>data),to);
+        true
     }
-    pub fn transcript(&mut self, data: &str, to: &mut dyn Carry) -> bool {
+    pub fn transcript(&mut self, data: &str, to: &mut dyn Carry) -> Transcript {
         let Some(r) = &mut self.response else {
-            return false;
+            return Transcript::Dropped;
         };
         let Some((oi, item)) = r.output.iter_mut().enumerate().next_back() else {
-            return false;
+            return Transcript::Dropped;
         };
         let Body::Message { content, .. } = &mut item.body else {
-            return false;
+            return Transcript::Dropped;
         };
         let Some((ci, Content::OutputAudio { transcript })) =
             content.iter_mut().enumerate().next_back()
         else {
-            return false;
+            return Transcript::Dropped;
         };
+        if r.bytes.saturating_add(data.len()) > self.max_response_bytes {
+            return Transcript::Overflow;
+        }
+        r.bytes += data.len();
         transcript.push_str(data);
         self.events.send("response.output_audio_transcript.delta",object!("response_id"=>&r.id,"item_id"=>&item.id,"output_index"=>oi,"content_index"=>ci,"delta"=>data),to);
-        true
+        Transcript::Sent
     }
     fn close_part(
         events: &mut Emitter,
@@ -425,7 +493,15 @@ impl Caller {
             to,
         );
     }
-    pub fn tool(&mut self, call: &str, name: &str, args: &str, to: &mut dyn Carry) {
+    pub fn tool(&mut self, call: &str, name: &str, args: &str, to: &mut dyn Carry) -> bool {
+        let added = call
+            .len()
+            .saturating_add(name.len())
+            .saturating_add(args.len());
+        let cur_bytes = self.response.as_ref().map_or(0, |r| r.bytes);
+        if cur_bytes.saturating_add(added) > self.max_response_bytes {
+            return false;
+        }
         self.close_item(false, to);
         self.add(
             Body::FunctionCall {
@@ -443,7 +519,9 @@ impl Caller {
         if let Body::FunctionCall { arguments, .. } = &mut item.body {
             arguments.push_str(args);
         }
+        r.bytes += added;
         self.close_item(false, to);
+        true
     }
     pub fn finish(&mut self, reason: Option<&str>, to: &mut dyn Carry) {
         self.close_item(reason.is_some(), to);
