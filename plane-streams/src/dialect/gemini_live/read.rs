@@ -732,6 +732,7 @@ pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Do
                 events.push(Down::Ready(patch));
             }
             "serverContent" => {
+                let content = node;
                 for (key, node) in node.fields([
                     "modelTurn",
                     "inputTranscription",
@@ -784,7 +785,12 @@ pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Do
                             if node.string() == Some("IDLE")
                                 || node.get("status").and_then(Node::string) == Some("IDLE")
                             {
-                                events.push(Down::TurnComplete);
+                                if !matches!(
+                                    content.get("turnComplete").map(|n| n.value),
+                                    Some(Lite::Bool(true))
+                                ) {
+                                    events.push(Down::TurnComplete);
+                                }
                             } else {
                                 events.push(Down::Native("serverContent.interactionStatus"));
                             }

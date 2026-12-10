@@ -18,6 +18,7 @@ import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import util from 'node:util';
 import WebSocket from 'ws';
 import { RealtimeAgent, RealtimeSession, OpenAIRealtimeWebSocket, tool } from '@openai/agents-realtime';
@@ -474,7 +475,7 @@ async function main() {
         log(`busbar serves on 127.0.0.1:${node.data}; key minted`);
         if (DRY) return log('CAPTURE_DRY=1: stopping before the session');
         const notes = [];
-        const sdk = JSON.parse(fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), 'node_modules/@openai/agents-realtime/package.json'), 'utf8')).version;
+        const sdk = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'node_modules/@openai/agents-realtime/package.json'), 'utf8')).version;
         const meta = (note) => notes.push(note);
         meta(`LIVE CAPTURE ${new Date().toISOString().slice(0, 10)}: OpenAI Agents SDK for JS @openai/agents-realtime ${sdk} (RealtimeSession, WebSocket transport) -> busbar ${ENGINE.slice(0, 12)} (${PIN}) realtime door -> OpenAI gpt-realtime. Plugins: ${provenance.join(', ')}. Recorded at the SDK socket; credentials scrubbed. Re-capture: testing/voice-capture/capture-agents-sdk.sh`);
         const rows = await converse(node.data, node.token, meta);

@@ -11,7 +11,7 @@ use crate::{
         usage::IrDuplexUsage,
     },
     ir::{
-        bridge::{Converter, Limits, Phase, Queue},
+        bridge::{release_peak, Converter, Limits, Phase, Queue},
         event::{self, Down, Part, Payload, RawMember, Up},
         seam::{Direction, Drops, Seam},
     },
@@ -236,6 +236,8 @@ impl LiveDuplex {
         if self.closed() {
             return true;
         }
+        release_peak(&mut self.buf);
+        release_peak(&mut self.scratch);
         let arena = bumpalo::Bump::new();
         let Some(frame) = live_reader(bytes, &arena) else {
             return false;
@@ -497,6 +499,8 @@ impl LiveDuplex {
         if self.closed() {
             return;
         }
+        release_peak(&mut self.buf);
+        release_peak(&mut self.scratch);
         let arena = bumpalo::Bump::new();
         let Some(e) = member_reader(bytes, &arena, MEMBER_AUDIO) else {
             // The one event the reader leaves unmodelled that the bridge settles on.
@@ -557,6 +561,11 @@ impl LiveDuplex {
                     if let Part::ToolCall(call) = part {
                         self.turn.open_tool_calls(1);
                         if let (Some(id), Some(name)) = (call.call_id, call.name) {
+                            if !self.named.contains_key(id) && self.named.len() >= self.limits.calls
+                            {
+                                self.overflow(to);
+                                return;
+                            }
                             self.named.insert(id.into(), name.into());
                         }
                     }

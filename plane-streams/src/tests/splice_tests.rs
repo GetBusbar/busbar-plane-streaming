@@ -336,7 +336,7 @@ fn a_gemini_callers_output_cap_is_the_lower_of_its_own_and_the_ceiling() {
     assert_eq!(lower["maxOutputTokens"], 200, "{lower}");
     assert_eq!(lower["temperature"], 0.3, "{lower}");
     let zero = config(br#"{"setup":{"generationConfig":{"maxOutputTokens":0}}}"#);
-    assert_eq!(zero["maxOutputTokens"], 0, "{zero}");
+    assert_eq!(zero["maxOutputTokens"], 1, "{zero}");
     let snake = config(br#"{"setup":{"generation_config":{"max_output_tokens":200}}}"#);
     assert_eq!(snake["maxOutputTokens"], 200, "{snake}");
     assert!(

@@ -7,6 +7,7 @@ use super::{
 use crate::session_unit::Carry;
 use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 #[derive(Debug, Default)]
@@ -246,25 +247,25 @@ impl Caller {
         let id = id.map_or_else(|| self.id("item"), String::from);
         #[derive(serde::Deserialize, Serialize)]
         struct ItemEcho<'a> {
-            #[serde(default)]
-            id: Option<&'a str>,
-            #[serde(rename = "type")]
-            kind: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            role: Option<&'a str>,
+            #[serde(default, borrow)]
+            id: Option<Cow<'a, str>>,
+            #[serde(rename = "type", borrow)]
+            kind: Cow<'a, str>,
+            #[serde(skip_serializing_if = "Option::is_none", borrow)]
+            role: Option<Cow<'a, str>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             content: Option<&'a RawValue>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            call_id: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            name: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none", borrow)]
+            call_id: Option<Cow<'a, str>>,
+            #[serde(skip_serializing_if = "Option::is_none", borrow)]
+            name: Option<Cow<'a, str>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             arguments: Option<&'a RawValue>,
             #[serde(skip_serializing_if = "Option::is_none")]
             output: Option<&'a RawValue>,
         }
         if let Ok(mut item) = serde_json::from_str::<ItemEcho<'_>>(raw.get()) {
-            item.id = Some(&id);
+            item.id = Some(Cow::Borrowed(&id));
             self.history_item(&id, &item, to)
         }
     }

@@ -2,7 +2,7 @@
 
 use super::gemini_live::read::{function, model_item, root, transcription, Node};
 use super::output::{fields, unique, Delivery, Document, LIMIT};
-use crate::codec::ir::codec::peek::{base64_len, Lite};
+use crate::codec::ir::codec::peek::{base64_len, reset_frame_arena, Lite};
 use crate::ir::event::{Down, Part, Payload};
 use bumpalo::Bump;
 
@@ -175,7 +175,7 @@ impl Turn {
             return;
         }
         let mut arena = std::mem::take(&mut self.arena);
-        arena.reset();
+        reset_frame_arena(&mut arena);
         self.setup_in(bytes, &arena, out);
         self.arena = arena;
     }
@@ -325,7 +325,7 @@ impl Turn {
 
     pub(crate) fn read(&mut self, bytes: &[u8], out: &mut Delivery) -> Option<()> {
         let mut arena = std::mem::take(&mut self.arena);
-        arena.reset();
+        reset_frame_arena(&mut arena);
         let read = self.read_in(bytes, &arena, out);
         self.arena = arena;
         read
@@ -417,6 +417,15 @@ impl Turn {
                             | "interrupted"
                                 if matches!(field.value, Lite::Bool(_)) =>
                             {
+                                out.facts.text("control", key)?;
+                                let wrap = Wrap::Member("serverContent", key, field.raw);
+                                if self.held.is_empty() {
+                                    now.push(wrap, out);
+                                } else {
+                                    self.hold(wrap, false, out)?;
+                                }
+                            }
+                            "interactionStatus" if matches!(field.value, Lite::Str(_)) => {
                                 out.facts.text("control", key)?;
                                 let wrap = Wrap::Member("serverContent", key, field.raw);
                                 if self.held.is_empty() {

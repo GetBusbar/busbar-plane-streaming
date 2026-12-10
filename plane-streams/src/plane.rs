@@ -1347,7 +1347,8 @@ fn stream_kind(bytes: &[u8]) -> Option<(u64, u32, u32)> {
     }
 }
 
-/// The most events held for a leg whose channel has not been named yet; later ones are dropped.
+/// The most events held for a leg whose channel has not been named yet, and (with [`MESSAGE_BYTES`])
+/// the most bytes they hold in all; a later event that would pass either is dropped.
 const HELD_EVENTS: usize = 8;
 
 /// The most media lines, and the most event channels, a leg's heads may name; later ones are not
@@ -1386,8 +1387,10 @@ struct Leg {
     /// How many of `media` are named.
     media_count: usize,
     /// Events bound for this leg's channel of a line not named yet, (line, frame), oldest first, at
-    /// most [`HELD_EVENTS`].
+    /// most [`HELD_EVENTS`] and [`MESSAGE_BYTES`] bytes in all.
     held: Vec<(u32, Vec<u8>)>,
+    /// The bytes of the frames in `held`, kept up to date as frames are held and sent.
+    held_bytes: usize,
 }
 
 impl Leg {
@@ -1406,10 +1409,12 @@ impl Leg {
                 self.channel_count += 1;
             }
             let held = std::mem::take(&mut self.held);
+            self.held_bytes = 0;
             for (for_line, frame) in held {
                 if for_line == line {
                     on_exchange(out, exchange, stream, &frame)?;
                 } else {
+                    self.held_bytes = self.held_bytes.saturating_add(frame.len());
                     self.held.push((for_line, frame));
                 }
             }
@@ -1454,7 +1459,9 @@ impl Leg {
         match stream_of_line(self.channels(), line) {
             Some(stream) => on_exchange(out, exchange, stream, frame),
             None => {
-                if self.held.len() < HELD_EVENTS {
+                let held_bytes = self.held_bytes.saturating_add(frame.len());
+                if self.held.len() < HELD_EVENTS && held_bytes <= MESSAGE_BYTES {
+                    self.held_bytes = held_bytes;
                     self.held.push((line, Vec::from(frame)));
                 }
                 Ok(())
@@ -2909,6 +2916,8 @@ impl Streaming {
             // Facts gathered before an end with no last words still ride in this answer.
             state_answer(&mut output.answer, out, false)?;
         }
+        // This piece's reading was taken but a message piece is not measured: the session ends here.
+        live.clock.measure();
         Self::live_usage(live, out)?;
         live.unit = None;
         // For a core-requested close the registered response needs a real producer END. Core
@@ -3299,7 +3308,7 @@ impl Plane for Streaming {
 
     fn end(&self, cx: Ctx<'_>, s: Session, out: &mut Out<'_, '_>) -> Result<(), Fail> {
         let h = cx.services();
-        tracing::dispatcher::with_default(&self.log, || match s.state {
+        crate::log_bridge::within(&self.log, || match s.state {
             State::Mint(_) | State::CallGrant(_) => Ok(()),
             // The session's last word states the totals that moved since core was last told, its duration measured where
             // it ended ([`SessionClock::last`]).
