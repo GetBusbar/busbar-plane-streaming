@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Connect a caller reader and renderer to a far reader and renderer across the event IR.
-use super::{caller::Caller, caller_reader, far, far_reader, negotiated::Negotiated};
+use super::{
+    caller::{Caller, Transcript},
+    caller_reader, far, far_reader,
+    negotiated::Negotiated,
+};
 use crate::{
     codec::ir::{
         codec::{
-            peek::{base64_len, Head},
+            peek::{base64_len, reset_frame_arena, Head},
             OpenAiRealtimeCodec, UNREAD_DECODE,
         },
         config::SessionConfig,
@@ -35,6 +39,7 @@ pub(crate) struct Duplex {
     text: Queue,
     calls: BTreeMap<String, String>,
     buf: Vec<u8>,
+    arena: bumpalo::Bump,
     up: Converter,
     down: Converter,
     turn: TurnCounters,
@@ -75,12 +80,13 @@ impl Duplex {
             phase: Phase::Opened,
             cfg,
             limits,
-            caller: Caller::new(limits.item_ids),
+            caller: Caller::new(limits),
             drops: Drops::default(),
             held: Queue::default(),
             text: Queue::default(),
             calls: BTreeMap::new(),
             buf: Vec::new(),
+            arena: bumpalo::Bump::new(),
             up,
             down,
             turn: TurnCounters::default(),
@@ -285,8 +291,15 @@ impl Duplex {
             return true;
         }
         release_peak(&mut self.buf);
-        let arena = bumpalo::Bump::new();
-        let Some(e) = caller_reader(bytes, &arena, self.input_format()) else {
+        let mut arena = std::mem::take(&mut self.arena);
+        reset_frame_arena(&mut arena);
+        let closed = self.caller_piece_in(bytes, &arena, to);
+        reset_frame_arena(&mut arena);
+        self.arena = arena;
+        closed
+    }
+    fn caller_piece_in(&mut self, bytes: &[u8], arena: &bumpalo::Bump, to: &mut dyn Carry) -> bool {
+        let Some(e) = caller_reader(bytes, arena, self.input_format()) else {
             return false;
         };
         if self.needs_configure() {
@@ -539,8 +552,14 @@ impl Duplex {
             return;
         }
         release_peak(&mut self.buf);
-        let arena = bumpalo::Bump::new();
-        let Some(frame) = far_reader(bytes, &arena) else {
+        let mut arena = std::mem::take(&mut self.arena);
+        reset_frame_arena(&mut arena);
+        self.far_end_piece_in(bytes, &arena, to);
+        reset_frame_arena(&mut arena);
+        self.arena = arena;
+    }
+    fn far_end_piece_in(&mut self, bytes: &[u8], arena: &bumpalo::Bump, to: &mut dyn Carry) {
+        let Some(frame) = far_reader(bytes, arena) else {
             // A frame the reader cannot read states nothing (owner rule UNREADABLE USAGE: no byte
             // floor). The unit is marked unread, once, only when a usage report was lost with it:
             // the frame names a top-level usage member (a lenient head read, nothing of it read).
@@ -548,7 +567,7 @@ impl Duplex {
                 delivered = bytes.len(),
                 "unreadable provider frame: nothing is stated for it"
             );
-            if carries_usage(bytes, &arena) {
+            if carries_usage(bytes, arena) {
                 self.settled.unread(UNREAD_DECODE, GEMINI_LIVE);
             }
             if self.phase != Phase::Ready {
@@ -639,11 +658,24 @@ impl Duplex {
                     self.implicit = false;
                     for part in item.parts {
                         match part {
-                            Part::Text { text, .. } => self.caller.delta(false, text, to),
+                            Part::Text { text, .. } => {
+                                if !self.caller.delta(false, text, to) {
+                                    self.overflow(to);
+                                }
+                            }
                             Part::Audio { chunk, .. } if chunk.format.rate == 24000 => {
                                 if let Payload::Base64(s) = chunk.payload {
-                                    if let Some((audio, _)) = self.down.convert(s, false) {
-                                        self.caller.delta(true, audio, to)
+                                    match self.down.convert_protojson(s, false) {
+                                        Some((audio, _)) => {
+                                            if !self.caller.delta(true, audio, to) {
+                                                self.overflow(to);
+                                            }
+                                        }
+                                        None => self.loss(
+                                            "serverContent.modelTurn.part",
+                                            Direction::Response,
+                                            to,
+                                        ),
                                     }
                                 }
                             }
@@ -663,11 +695,13 @@ impl Duplex {
                     text: Some(s),
                     input: false,
                     ..
-                } => {
-                    if !self.caller.transcript(s, to) {
+                } => match self.caller.transcript(s, to) {
+                    Transcript::Sent => {}
+                    Transcript::Dropped => {
                         self.loss("serverContent.outputTranscription", Direction::Response, to)
                     }
-                }
+                    Transcript::Overflow => self.overflow(to),
+                },
                 Down::Native(kind) => match *kind {
                     "serverContent.groundingMetadata" => {
                         self.loss("groundingMetadata", Direction::Response, to)
@@ -707,7 +741,9 @@ impl Duplex {
             .structured_arguments
             .and_then(|r| std::str::from_utf8(r.0).ok())
             .unwrap_or("{}");
-        self.caller.tool(id, name, args, to);
+        if !self.caller.tool(id, name, args, to) {
+            self.overflow(to);
+        }
     }
     fn usage(&mut self, u: IrDuplexUsage) {
         // The open turn's report is stated as it arrives (`units`): a later one of the same turn

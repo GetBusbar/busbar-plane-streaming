@@ -954,8 +954,8 @@ impl<'f> SessionReader<'f> {
                     ToolDeclaration::Function(tool)
                 }
                 None => {
-                    for (name, _) in *fields {
-                        entry.only(name).ok()?;
+                    if !unique_members(fields, self.arena) {
+                        return None;
                     }
                     ToolDeclaration::Native(RawJson(span))
                 }

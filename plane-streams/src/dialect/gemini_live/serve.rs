@@ -62,6 +62,40 @@ fn metadata(u: &IrDuplexUsage) -> impl Serialize {
         modality: &'static str,
         token_count: u64,
     }
+    struct PromptDetails {
+        text: u64,
+        audio: u64,
+        image: u64,
+        video: u64,
+    }
+    impl Serialize for PromptDetails {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq;
+            let len = 2 + usize::from(self.image > 0) + usize::from(self.video > 0);
+            let mut seq = s.serialize_seq(Some(len))?;
+            seq.serialize_element(&Detail {
+                modality: "TEXT",
+                token_count: self.text,
+            })?;
+            seq.serialize_element(&Detail {
+                modality: "AUDIO",
+                token_count: self.audio,
+            })?;
+            if self.image > 0 {
+                seq.serialize_element(&Detail {
+                    modality: "IMAGE",
+                    token_count: self.image,
+                })?;
+            }
+            if self.video > 0 {
+                seq.serialize_element(&Detail {
+                    modality: "VIDEO",
+                    token_count: self.video,
+                })?;
+            }
+            seq.end()
+        }
+    }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Metadata {
@@ -70,7 +104,7 @@ fn metadata(u: &IrDuplexUsage) -> impl Serialize {
         total_token_count: u64,
         #[serde(skip_serializing_if = "is_zero")]
         cached_content_token_count: u64,
-        prompt_tokens_details: [Detail; 2],
+        prompt_tokens_details: PromptDetails,
         response_tokens_details: [Detail; 2],
     }
     fn is_zero(n: &u64) -> bool {
@@ -85,18 +119,14 @@ fn metadata(u: &IrDuplexUsage) -> impl Serialize {
     Metadata {
         prompt_token_count: prompt,
         response_token_count: response,
-        total_token_count: prompt.saturating_add(response),
+        total_token_count: prompt.saturating_add(response).saturating_add(u.unitemized),
         cached_content_token_count: u.cached,
-        prompt_tokens_details: [
-            Detail {
-                modality: "TEXT",
-                token_count: u.text_in,
-            },
-            Detail {
-                modality: "AUDIO",
-                token_count: u.audio_in,
-            },
-        ],
+        prompt_tokens_details: PromptDetails {
+            text: u.text_in,
+            audio: u.audio_in,
+            image: u.image_in,
+            video: u.video_in,
+        },
         response_tokens_details: [
             Detail {
                 modality: "TEXT",
