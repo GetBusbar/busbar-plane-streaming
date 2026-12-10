@@ -826,3 +826,7 @@ impl Items {
         Some(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/realtime_output_gate.rs"]
+mod gate_tests;

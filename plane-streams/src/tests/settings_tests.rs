@@ -252,3 +252,27 @@ fn the_member_schema_owns_the_plane_s_member_keys() {
         assert!(validator.is_valid(&value), "{bag}");
     }
 }
+
+/// A Live caller bridged to an OpenAI Realtime member is held to the member's own lock rules: a
+/// written turn detection the native Realtime door refuses is refused before the dial, never sent to
+/// the member to fail there after the session fee is owed.
+#[test]
+fn a_live_caller_on_a_realtime_member_is_refused_a_lock_the_member_refuses() {
+    use crate::codec::ir::config::SessionConfig;
+    use crate::door::Door;
+    let raw = r#"{"turn_detection":{"type":"server_vad","threshold":1.5}}"#;
+    let lock: SessionConfig = serde_json::from_str(raw).expect("a lock");
+    assert!(lock.validate_gemini().is_ok(), "the Live door admits it");
+    assert!(
+        lock.validate_openai().is_err(),
+        "a Realtime member refuses it"
+    );
+    let mut bridged = lock;
+    assert!(
+        crate::dialect::project_lock(&mut bridged, Door::Gemini, Door::Realtime).is_err(),
+        "the Live caller's lock is refused before its Realtime member is dialled"
+    );
+    let ok = r#"{"turn_detection":{"type":"server_vad","threshold":0.5}}"#;
+    let mut admissible: SessionConfig = serde_json::from_str(ok).expect("a lock");
+    assert!(crate::dialect::project_lock(&mut admissible, Door::Gemini, Door::Realtime).is_ok());
+}

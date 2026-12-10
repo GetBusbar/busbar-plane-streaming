@@ -724,3 +724,34 @@ fn a_bridged_live_session_cut_with_a_turn_open_and_no_report_is_marked_truncated
         "a session already marked unreadable is never marked twice"
     );
 }
+
+/// A member that opens more function calls than `calls` without ever finishing one ends the
+/// session with the bridge bound (7117), rendered as goAway, instead of growing without limit.
+#[test]
+fn opened_calls_past_their_bound_end_the_session() {
+    let mut u = LiveDuplex::new(
+        SessionConfig {
+            model: Some("gpt-realtime".into()),
+            ..Default::default()
+        },
+        Limits {
+            calls: 2,
+            ..Default::default()
+        },
+    );
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    let open = |u: &mut LiveDuplex, n: u32| {
+        send(
+            u,
+            false,
+            json!({"type":"response.output_item.added","event_id":"e2","response_id":"resp_1","output_index":n,
+                "item":{"id":format!("item_{n}"),"type":"function_call","call_id":format!("call_{n}"),"name":"f","arguments":""}}),
+        )
+    };
+    assert!(!open(&mut u, 0).end);
+    assert!(!open(&mut u, 1).end);
+    let p = open(&mut u, 2);
+    assert!(p.end);
+    assert_eq!(frames(&p, true), [json!({"goAway":{"timeLeft":"0s"}})]);
+}

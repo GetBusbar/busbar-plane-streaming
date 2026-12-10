@@ -501,3 +501,7 @@ impl Turn {
         Some(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/live_output_gate.rs"]
+mod gate_tests;

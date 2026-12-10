@@ -63,6 +63,27 @@ fn a_captured_digest_is_refused_unless_forced() {
     fs::remove_dir_all(&dir).expect("clean scratch");
 }
 
+/// Only a missing record means "not captured": a record that exists but cannot be read (here a
+/// directory in its place, unreadable even as root) refuses the paid run instead of passing it.
+#[test]
+fn an_unreadable_record_refuses_the_run() {
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("paid-guard-unreadable-{}", std::process::id()));
+    let record = dir.join("gemini-tools-2.5.json");
+    fs::create_dir_all(&record).expect("a directory where the record goes");
+    let digest = request_digest(&[b"scenario"]);
+    let refused = refuse_if_captured(&record, &digest, false);
+    fs::remove_dir_all(&dir).expect("clean scratch");
+    assert!(
+        refused.is_err(),
+        "an unreadable record is not 'not captured'"
+    );
+    assert!(
+        refuse_if_captured(&dir.join("absent.json"), &digest, false).is_ok(),
+        "a missing record is"
+    );
+}
+
 #[test]
 fn the_budget_ends_the_run_at_the_first_frame_past_a_cap() {
     let mut responses = Budget::from_env(env_of(&[("CAPTURE_MAX_REQUESTS", "2")])).expect("caps");
