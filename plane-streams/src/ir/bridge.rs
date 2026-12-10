@@ -204,3 +204,7 @@ impl Converter {
         Some((&self.encoded, n))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/converter_retention.rs"]
+mod retention_tests;

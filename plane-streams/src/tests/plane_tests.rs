@@ -1199,6 +1199,91 @@ fn live_selection_errors_use_google_status_fields() {
     }
 }
 
+#[test]
+fn gemini_door_refusals_use_google_status_fields_for_auth_missing_and_budget() {
+    let body_of = |door: Option<Door>, status: u32, code: u32| {
+        let arg =
+            records(|r| r.put_pod_tail(t::REFUSAL, &p::RefusalRec { status, code }, b"core text"));
+        let mut out = Reply::new();
+        refusal_answer(door, &mut out, arg.as_bytes()).unwrap();
+        let body = Records::new(out.as_bytes())
+            .filter_map(Result::ok)
+            .find(|r| r.tag == t::BODY)
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(body.body).unwrap()
+    };
+    for (status, code, answered, name) in [
+        (401, refused::R_BAD_CREDENTIAL, 401, "UNAUTHENTICATED"),
+        (401, refused::R_AUTH_REQUIRED, 401, "UNAUTHENTICATED"),
+        (404, refused::R_NOT_FOUND, 404, "NOT_FOUND"),
+        (402, refused::R_BUDGET, 429, "RESOURCE_EXHAUSTED"),
+    ] {
+        let value = body_of(Some(Door::Gemini), status, code);
+        assert_eq!(value["error"]["status"], name, "{status} {code}");
+        assert_eq!(value["error"]["code"], answered, "{status} {code}");
+        if status == 401 {
+            assert_eq!(value["error"]["message"], reply::AUTH_FAILURE_MESSAGE);
+        }
+    }
+    let budget = body_of(Some(Door::Realtime), 402, refused::R_BUDGET);
+    assert_eq!(budget["error"]["type"], "insufficient_quota");
+    assert!(budget["error"].get("status").is_none());
+}
+
+/// Events held for a channel not named yet stay within one message's bytes (the documented
+/// per-direction bound), not just eight events of that size each.
+#[test]
+fn events_held_for_an_unnamed_channel_are_bounded_in_bytes() {
+    let mut leg = Leg::default();
+    let mut out = Reply::new();
+    let frame = vec![0u8; MESSAGE_BYTES / 2 + 1];
+    assert!(leg.event(&mut out, 1, 7, &frame).is_ok());
+    assert!(leg.event(&mut out, 1, 7, &frame).is_ok());
+    let held: usize = leg.held.iter().map(|(_, f)| f.len()).sum();
+    assert!(held <= MESSAGE_BYTES, "{held} bytes held");
+    assert_eq!(leg.held.len(), 1, "the second frame is dropped");
+}
+
+/// A session ended on a message piece (a gate refusal, an oversized frame) was read there but that
+/// piece is not measured: `end_live` measures it, so the whole duration is stated.
+#[test]
+fn a_session_ended_by_end_live_on_a_message_piece_states_its_whole_duration() {
+    use busbar_plugin_sdk::host::{Host, HostFns};
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    const T0: u64 = 17_000_000_000;
+    const T: u64 = 4_321;
+    let mut live = accepted_live(Door::Realtime);
+    live.clock.read(T0);
+    live.clock.accept();
+    let mut out = Reply::new();
+    assert!(Streaming::live_usage(&mut live, &mut out).is_ok());
+    // A message piece: read, not measured.
+    live.clock.read(T0 + T * 1_000_000);
+    let mut out = Reply::new();
+    assert!(Streaming::end_live(&HOST, &mut live, None, &mut out).is_ok());
+    assert_eq!(session_ms_stated(&out), [T]);
+}
+
+/// Every plane entry runs under `log_bridge::within`, never a bare `with_default`, so its own warn
+/// lines reach the host on a linked image.
+#[test]
+fn every_plane_entry_runs_under_the_log_bridge() {
+    assert!(!include_str!("../plane.rs").contains("tracing::dispatcher::with_default("));
+}
+
 /// GENERIC UNITS: a session's duration is a thing, `session_ms` (its unit in its name), declared beside the
 /// classes a session reports, and outside the turn counters (`CLASSES`, whose index ties to turn counts).
 #[test]

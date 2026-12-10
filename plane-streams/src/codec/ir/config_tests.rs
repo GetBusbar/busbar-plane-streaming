@@ -252,6 +252,22 @@ fn every_declared_diagnostic_has_its_documented_entry() {
     assert_eq!(documented.len(), reply::ERRORS.len(), "no undeclared entry");
 }
 
+/// Every documented diagnostic names this plugin, and its code is `BUSBAR-<plugin>-<number>`.
+#[test]
+fn every_documented_diagnostic_names_this_plugin_in_its_code() {
+    let docs: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../docs/diagnostics.json")).unwrap();
+    for entry in docs.as_array().unwrap() {
+        let number = entry["number"].as_u64().unwrap();
+        assert_eq!(entry["plugin"], env!("CARGO_PKG_NAME"), "{number}");
+        assert_eq!(
+            entry["code"].as_str(),
+            Some(format!("BUSBAR-{}-{number}", env!("CARGO_PKG_NAME")).as_str()),
+            "{number}"
+        );
+    }
+}
+
 #[test]
 fn seam_gemini_reports_explicit_defaults_but_never_implicit_defaults() {
     let explicit: crate::config::StreamsCfg = serde_json::from_str(

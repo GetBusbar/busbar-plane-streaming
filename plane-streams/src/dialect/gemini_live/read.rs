@@ -1077,3 +1077,7 @@ pub(crate) fn function<'f>(node: Node<'f>, arena: &'f Bump) -> Option<ToolCall<'
 pub(crate) fn transcription<'f>(node: Node<'f>, arena: &'f Bump, input: bool) -> Option<Down<'f>> {
     Reader::new(arena).transcript(node, 0, input)
 }
+
+#[cfg(test)]
+#[path = "../../tests/gemini_idle_turn.rs"]
+mod idle_tests;

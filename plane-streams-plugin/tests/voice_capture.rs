@@ -298,6 +298,11 @@ fn the_paid_capture_runs_once_under_a_cap_and_never_in_ci() {
             "the live driver does not go through the paid guard: {want}"
         );
     }
+    // A module URL's pathname stays percent-encoded: a work dir with a space would not be found.
+    assert!(
+        !driver.contains("URL(import.meta.url).pathname"),
+        "the live driver must take its directory with fileURLToPath"
+    );
     let launcher =
         fs::read_to_string(kit().join("capture-agents-sdk.sh")).expect("capture-agents-sdk.sh");
     assert!(

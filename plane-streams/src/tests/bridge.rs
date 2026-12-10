@@ -724,3 +724,54 @@ fn a_bridged_session_cut_with_a_turn_open_and_no_report_is_marked_truncated_once
         "a session already marked unreadable is never marked twice"
     );
 }
+
+/// A caller item whose string carries a JSON escape is still echoed and remembered: a later item
+/// may name it as its `previous_item_id`.
+#[test]
+fn a_caller_item_with_an_escaped_string_is_echoed_and_remembered() {
+    let mut u = bridge();
+    ready(&mut u);
+    let mut p = Plan::default();
+    let first = br#"{"type":"conversation.item.create","item":{"id":"item_esc","type":"message","role":"us\u0065r","content":[{"type":"input_text","text":"hi"}]}}"#;
+    u.caller_piece_into(first, &mut p);
+    assert_eq!(
+        kinds(&p),
+        ["conversation.item.added", "conversation.item.done"]
+    );
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","previous_item_id":"item_esc","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"again"}]}}),
+    );
+    assert_eq!(
+        kinds(&p),
+        ["conversation.item.added", "conversation.item.done"]
+    );
+}
+
+/// A caller's `max_output_tokens` of 0 is floored at the one token a response needs.
+#[test]
+fn a_negotiated_output_limit_of_zero_is_floored_at_one() {
+    use crate::ir::event::{RawJson, SessionPatch};
+    let mut n = Negotiated::new(SessionConfig::default());
+    let patch = SessionPatch {
+        max_output_tokens: Field::Value(RawJson(b"0")),
+        ..Default::default()
+    };
+    n.patch(&patch, true);
+    assert_eq!(n.limit, Some(1));
+}
+
+/// The Gemini setup spliced under a locked limit writes a caller's `maxOutputTokens` of 0 as 1.
+#[test]
+fn a_gemini_setup_output_limit_of_zero_is_spliced_as_one() {
+    use crate::codec::ir::config::{gemini_configure_rule, MaxOutputTokens};
+    let lock = SessionConfig {
+        max_output_tokens: Some(MaxOutputTokens::Limit(100)),
+        ..Default::default()
+    };
+    let caller = br#"{"setup":{"generationConfig":{"maxOutputTokens":0}}}"#;
+    let merged = crate::splice::splice(caller, &gemini_configure_rule(&lock)).unwrap();
+    let value: Value = serde_json::from_slice(&merged).unwrap();
+    assert_eq!(value["setup"]["generationConfig"]["maxOutputTokens"], 1);
+}

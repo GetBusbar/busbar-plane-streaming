@@ -340,3 +340,24 @@ fn ordinary_carrier_audio_after_large_frame_releases_peak_capacity() {
     assert_eq!(delivered["media"]["payload"], audio);
     assert!(bridge.out.capacity() <= MAX_RETAINED_FRAME_BYTES);
 }
+
+/// A call starts with a nonempty streamSid of up to 8 KiB (docs/voice.md): a longer one is refused,
+/// never copied into every frame the carrier is sent.
+#[test]
+fn a_start_naming_a_stream_sid_over_eight_kib_is_refused() {
+    use crate::codec::topology::twilio::{CallerStep, TwilioBridge};
+    let longest = "M".repeat(8 * 1024);
+    let mut bridge = TwilioBridge::default();
+    assert!(matches!(
+        bridge.caller_event(&start_of(&longest, "audio/x-mulaw", 8000)),
+        CallerStep::Nothing
+    ));
+    assert!(bridge.started(), "an 8 KiB streamSid starts the call");
+    let over = "M".repeat(8 * 1024 + 1);
+    let mut bridge = TwilioBridge::default();
+    assert!(matches!(
+        bridge.caller_event(&start_of(&over, "audio/x-mulaw", 8000)),
+        CallerStep::Refused
+    ));
+    assert!(!bridge.started(), "a longer one is refused");
+}
