@@ -978,7 +978,7 @@ pub(crate) fn gemini_configure_rule(locked: &SessionConfig) -> Rule {
             .map(|ceiling| Cap {
                 path: GENERATION_CONFIG_PATH,
                 key: MAX_OUTPUT_TOKENS_LIVE,
-                floor: 0,
+                floor: 1,
                 ceiling,
                 when_absent: true,
             })

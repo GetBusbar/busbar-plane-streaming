@@ -19,6 +19,10 @@ use bytes::BytesMut;
 /// Carrier scratch above this is released after the frame is delivered.
 const MAX_RETAINED_FRAME_BYTES: usize = 64 * 1024;
 
+/// The longest `streamSid` a call starts with (docs/voice.md: a nonempty streamSid of up to 8 KiB
+/// of UTF-8); every frame to the carrier repeats it.
+const MAX_STREAM_SID_BYTES: usize = 8 * 1024;
+
 #[derive(Debug)]
 struct AudioFilters {
     uplink: Converter,
@@ -165,7 +169,7 @@ impl TwilioBridge {
                         channels: u64::from(format.channels),
                     });
                 }
-                if stream_sid.is_empty() {
+                if stream_sid.is_empty() || stream_sid.len() > MAX_STREAM_SID_BYTES {
                     return refused(read::Error::Malformed);
                 }
                 #[cfg(test)]

@@ -202,8 +202,7 @@ where
         };
         let arena = bumpalo::Bump::new();
         Lite::read_in(frame, &arena).is_some_and(|read| {
-            matches!(read.only(rule.at), Ok(Some(member @ Lite::Obj(_))) if member.as_number().is_none())
-                && Self::configure_kind(&read)
+            matches!(read.only(rule.at), Ok(Some(Lite::Obj(_)))) && Self::configure_kind(&read)
         })
     }
 

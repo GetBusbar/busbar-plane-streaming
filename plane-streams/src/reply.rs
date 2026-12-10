@@ -637,14 +637,17 @@ pub fn call_id_of(location: &str) -> Option<String> {
         .map(crate::cold::owned)
 }
 
-/// A 400 or 403 refusal body in the `{"error":{"code","message","status"}}` shape: `code` the HTTP
-/// status and `status` its canonical status word (once per refusal).
+/// A 400, 401, 403, 404 or 429 refusal body in the `{"error":{"code","message","status"}}` shape:
+/// `code` the HTTP status and `status` its canonical status word (INVALID_ARGUMENT,
+/// UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, RESOURCE_EXHAUSTED; once per refusal).
 #[must_use]
 pub fn status_error_render(code: u32, text: &str) -> Vec<u8> {
-    let status = if code == 400 {
-        "INVALID_ARGUMENT"
-    } else {
-        "PERMISSION_DENIED"
+    let status = match code {
+        400 => "INVALID_ARGUMENT",
+        401 => "UNAUTHENTICATED",
+        404 => "NOT_FOUND",
+        429 => "RESOURCE_EXHAUSTED",
+        _ => "PERMISSION_DENIED",
     };
     #[derive(serde::Serialize)]
     struct Detail<'a> {
