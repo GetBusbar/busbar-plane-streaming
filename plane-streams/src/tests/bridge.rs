@@ -425,20 +425,43 @@ fn every_response_created_is_closed_by_exactly_one_response_done() {
 }
 
 // The configure trigger: a bare response.create configures once and is held; a caller
-// session.update before configure is merged into the setup rather than dropped.
+// session.update before configure merges caller-configurable settings into setup while cutting
+// operator-only instructions and tools even when the lock omitted them.
 #[test]
 fn the_first_update_configures_with_the_callers_settings() {
     let mut u = bridge();
     let p = send(
         &mut u,
         true,
-        json!({"type":"session.update","session":{"type":"realtime","instructions":"be brief"}}),
+        json!({
+            "type": "session.update",
+            "session": {
+                "type": "realtime",
+                "output_modalities": ["text"],
+                "audio": {"output": {"voice": "Kore"}},
+                "instructions": "be brief",
+                "tools": [{"type": "function", "name": "caller_tool", "parameters": {"type": "object"}}]
+            }
+        }),
     );
     let far = frames(&p, false);
     assert_eq!(far.len(), 1);
     assert_eq!(
-        far[0]["setup"]["systemInstruction"]["parts"][0]["text"],
-        "be brief"
+        far[0]["setup"]["generationConfig"]["responseModalities"],
+        json!(["TEXT"])
+    );
+    assert_eq!(
+        far[0]["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
+            ["voiceName"],
+        "Kore"
+    );
+    assert!(
+        far[0]["setup"].get("systemInstruction").is_none(),
+        "caller instructions are cut even when the operator lock omitted instructions"
+    );
+    assert!(
+        far[0]["setup"].get("tools").is_none(),
+        "caller tools are cut even when the operator lock omitted tools"
     );
     assert_eq!(rows(&p), 0, "a setting taken at setup is not a loss");
     assert!(!u.needs_configure());
@@ -903,4 +926,67 @@ fn translated_response_accumulation_and_retained_history_are_bounded() {
         "conversation.item.retrieved",
         "newest item within byte cap must remain retrievable"
     );
+}
+
+#[test]
+fn turn_boundary_precedence_avoids_phantom_report_debt_and_closes_reportless_counters() {
+    let truncated = Some(crate::session_unit::UsageUnread {
+        reason: crate::codec::ir::codec::UNREAD_TRUNCATED,
+        dialect: crate::provider::GEMINI_LIVE,
+    });
+
+    // 1. A reportless turnComplete followed by a closing frame carrying usageMetadata +
+    // turnComplete in the same frame settles the closing turn without creating phantom report debt.
+    let mut u = bridge();
+    ready(&mut u);
+    send(
+        &mut u,
+        false,
+        json!({"serverContent":{"turnComplete":true}}),
+    );
+    send(
+        &mut u,
+        false,
+        json!({"usageMetadata":{"responseTokenCount":5},"serverContent":{"turnComplete":true}}),
+    );
+    u.end_session();
+    assert_eq!(
+        u.units().unread,
+        None,
+        "closing turnComplete with usageMetadata must not leave phantom report debt"
+    );
+    assert_eq!(u.units().totals[3], 5);
+
+    // 2. A reportless turnComplete closes turn 1's counters immediately so turn 2's open tool call
+    // is not consumed by turn 1's delayed usageMetadata.
+    let mut u = bridge();
+    ready(&mut u);
+    send(
+        &mut u,
+        true,
+        json!({"type":"input_audio_buffer.append","audio":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}),
+    );
+    send(
+        &mut u,
+        false,
+        json!({"serverContent":{"turnComplete":true}}),
+    );
+    send(
+        &mut u,
+        false,
+        json!({"toolCall":{"functionCalls":[{"id":"c2","name":"f","args":{}}]}}),
+    );
+    send(
+        &mut u,
+        false,
+        json!({"usageMetadata":{"responseTokenCount":7}}),
+    );
+    u.end_session();
+    assert_eq!(
+        u.units().unread,
+        truncated,
+        "turn 2's open tool call still has no report after turn 1's delayed usage settles"
+    );
+    assert_eq!(u.units().totals[3], 7);
+    assert_eq!(u.units().totals[5], 1);
 }
