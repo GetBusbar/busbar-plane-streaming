@@ -1275,6 +1275,50 @@ fn an_error_of_another_kind_leaves_the_continuation_in_flight() {
     assert_eq!(far[0]["item"]["type"], "function_call_output");
 }
 
+/// The member refusing the caller's own `response.create` owes no continuation, even with a tool
+/// turn left open.
+#[test]
+fn a_refused_caller_response_owes_no_continuation() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    send(&mut u, false, call_done("resp_1", "call_a"));
+    send(&mut u, false, usage_done("resp_1", "completed"));
+    let p = send(&mut u, true, json!({"realtimeInput":{"text":"hi"}}));
+    assert_eq!(
+        frames(&p, false).last(),
+        Some(&json!({"type":"response.create"}))
+    );
+    send(
+        &mut u,
+        false,
+        json!({"type":"error","event_id":"e_err","error":{"type":"invalid_request_error",
+            "code":"conversation_already_has_active_response","message":"busy"}}),
+    );
+    send(&mut u, false, created("resp_2"));
+    let p = send(&mut u, false, usage_done("resp_2", "completed"));
+    assert!(p.to_far_end.is_empty(), "no continuation is owed");
+}
+
+/// A response that ends without its `response.created` having been read is no longer in flight, so
+/// the next answer is continued at once.
+#[test]
+fn a_response_ended_unseen_is_no_longer_in_flight() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    send(&mut u, false, call_done("resp_1", "call_a"));
+    send(&mut u, false, call_done("resp_1", "call_b"));
+    send(&mut u, false, usage_done("resp_1", "completed"));
+    let p = send(&mut u, true, answer("call_a"));
+    assert_eq!(frames(&p, false).len(), 2);
+    send(&mut u, false, usage_done("resp_2", "completed"));
+    let p = send(&mut u, true, answer("call_b"));
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 2, "{far:?}");
+    assert_eq!(far[1], json!({"type":"response.create"}));
+}
+
 /// A failed response ends its model turn, a function call it asked for included: the caller is
 /// told the turn is complete and the call is no longer answerable.
 #[test]
