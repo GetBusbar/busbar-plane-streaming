@@ -587,7 +587,8 @@ pub(crate) fn root<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Node<'f>> {
     Some(Node::index(value, bytes, &mut at, arena))
 }
 
-/// Read caller facts in member/turn/part order. Unknown fields remain borrowed.
+/// Read caller facts in member/turn/part order, completing client content after its turns whatever
+/// the members' order. Unknown fields remain borrowed.
 pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
     let root = root(bytes, arena)?;
     let mut reader = Reader::new(arena);
@@ -599,6 +600,7 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
                 events.push(Up::Configure(patch));
             }
             "clientContent" => {
+                let mut complete = None;
                 for (key, node) in node.fields(["turns", "turnComplete"])? {
                     match key {
                         "turns" => {
@@ -607,16 +609,20 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
                             }
                         }
                         "turnComplete" if matches!(node.value, Lite::Bool(true)) => {
-                            reader.bind(node, events.len(), Fact::Flag);
-                            events.push(Up::Respond(ResponseCreate {
-                                out_of_band: false,
-                                overrides: None,
-                                input: None,
-                                metadata: Field::Absent,
-                            }))
+                            complete = Some(node);
                         }
                         _ => {}
                     }
+                }
+                // The turn completes after the history it carries, in either member order.
+                if let Some(node) = complete {
+                    reader.bind(node, events.len(), Fact::Flag);
+                    events.push(Up::Respond(ResponseCreate {
+                        out_of_band: false,
+                        overrides: None,
+                        input: None,
+                        metadata: Field::Absent,
+                    }));
                 }
             }
             "realtimeInput" => {
@@ -736,7 +742,8 @@ pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Do
                 events.push(Down::Ready(patch));
             }
             "serverContent" => {
-                let content = node;
+                let mut complete = None;
+                let mut idle = false;
                 for (key, node) in node.fields([
                     "modelTurn",
                     "inputTranscription",
@@ -769,8 +776,7 @@ pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Do
                             events.push(Down::GenerationComplete);
                         }
                         "turnComplete" if matches!(node.value, Lite::Bool(true)) => {
-                            reader.bind(node, index, Fact::Flag);
-                            events.push(Down::TurnComplete);
+                            complete = Some(node);
                         }
                         "interrupted" if matches!(node.value, Lite::Bool(true)) => {
                             reader.bind(node, index, Fact::Flag);
@@ -789,18 +795,21 @@ pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Do
                             if node.string() == Some("IDLE")
                                 || node.get("status").and_then(Node::string) == Some("IDLE")
                             {
-                                if !matches!(
-                                    content.get("turnComplete").map(|n| n.value),
-                                    Some(Lite::Bool(true))
-                                ) {
-                                    events.push(Down::TurnComplete);
-                                }
+                                idle = true;
                             } else {
                                 events.push(Down::Native("serverContent.interactionStatus"));
                             }
                         }
                         _ => {}
                     }
+                }
+                // The turn ends after the content it closes, in either member order; an idle
+                // status beside `turnComplete` is the same one turn end.
+                if let Some(node) = complete {
+                    reader.bind(node, events.len(), Fact::Flag);
+                    events.push(Down::TurnComplete);
+                } else if idle {
+                    events.push(Down::TurnComplete);
                 }
             }
             "toolCall" => {

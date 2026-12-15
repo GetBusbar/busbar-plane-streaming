@@ -6,7 +6,10 @@ use crate::{
     codec::ir::{config::IrVad, usage::IrDuplexUsage},
     session_unit::Carry,
 };
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
+    Deserialize, Serialize,
+};
 use serde_json::value::RawValue;
 
 /// The member took the caller's setup.
@@ -173,35 +176,13 @@ pub(super) fn go_away(seconds: u64, buf: &mut Vec<u8>, to: &mut dyn Carry) {
 /// What the caller's `realtimeInputConfig` asks of activity detection: `Some(None)` when the
 /// caller signals activity itself, `Some(Some(vad))` for automatic detection, with `true` where
 /// it names a knob the other dialect's detection has no peer for (the start and end sensitivities,
-/// turn coverage). `None` when the setting cannot be read.
+/// turn coverage). Each member is read in either ProtoJSON spelling, by the Gemini reader's rule:
+/// the last spelling given wins, and a null beside a second spelling is ambiguous. `None` when the
+/// setting cannot be read.
 pub(super) fn activity(raw: &[u8]) -> Option<(Option<IrVad>, bool)> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Config<'a> {
-        #[serde(default)]
-        automatic_activity_detection: Option<Detection<'a>>,
-        #[serde(default, borrow)]
-        activity_handling: Option<&'a str>,
-        #[serde(default, borrow)]
-        turn_coverage: Option<&'a RawValue>,
-    }
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Detection<'a> {
-        #[serde(default)]
-        disabled: bool,
-        #[serde(default)]
-        prefix_padding_ms: Option<u32>,
-        #[serde(default)]
-        silence_duration_ms: Option<u32>,
-        #[serde(default, borrow)]
-        start_of_speech_sensitivity: Option<&'a RawValue>,
-        #[serde(default, borrow)]
-        end_of_speech_sensitivity: Option<&'a RawValue>,
-    }
     let config: Config<'_> = serde_json::from_slice(raw).ok()?;
-    let detection = config.automatic_activity_detection;
-    let mut lost = config.turn_coverage.is_some();
+    let detection = config.detection;
+    let mut lost = config.coverage.is_some();
     if detection.as_ref().is_some_and(|d| d.disabled) {
         return Some((None, lost));
     }
@@ -227,9 +208,184 @@ pub(super) fn activity(raw: &[u8]) -> Option<(Option<IrVad>, bool)> {
             prefix_padding_ms,
             silence_duration_ms,
             create_response,
-            interrupt_response: config.activity_handling != Some("NO_INTERRUPTION"),
+            interrupt_response: config.handling != Some("NO_INTERRUPTION"),
             idle_timeout_ms,
         }),
         lost,
     ))
+}
+
+/// The caller's `realtimeInputConfig`, as [`activity`] reads it.
+struct Config<'a> {
+    detection: Option<Detection<'a>>,
+    handling: Option<&'a str>,
+    coverage: Option<&'a RawValue>,
+}
+
+/// Its `automaticActivityDetection`.
+struct Detection<'a> {
+    disabled: bool,
+    prefix_padding_ms: Option<u32>,
+    silence_duration_ms: Option<u32>,
+    start_of_speech_sensitivity: Option<&'a RawValue>,
+    end_of_speech_sensitivity: Option<&'a RawValue>,
+}
+
+/// One modelled member as the spellings given so far leave it: unset, null, or a value.
+enum Slot<T> {
+    Unset,
+    Null,
+    Set(T),
+}
+
+impl<T> Slot<T> {
+    /// Read the member's next spelling: it replaces the one before, unless either is a null, which
+    /// a second spelling leaves ambiguous.
+    fn read<'de, A: MapAccess<'de>>(
+        &mut self,
+        name: &'static str,
+        map: &mut A,
+    ) -> Result<(), A::Error>
+    where
+        T: Deserialize<'de>,
+    {
+        let next = map.next_value::<Option<T>>()?;
+        if matches!(self, Slot::Null) || (next.is_none() && !matches!(self, Slot::Unset)) {
+            return Err(de::Error::duplicate_field(name));
+        }
+        *self = next.map_or(Slot::Null, Slot::Set);
+        Ok(())
+    }
+    fn value(self) -> Option<T> {
+        match self {
+            Slot::Set(value) => Some(value),
+            Slot::Unset | Slot::Null => None,
+        }
+    }
+}
+
+/// A member name matched to its slot index in either ProtoJSON spelling; `None` for a member the
+/// reading does not model.
+struct Member(fn(&str) -> Option<usize>);
+
+impl<'de> DeserializeSeed<'de> for Member {
+    type Value = Option<usize>;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Member {
+    type Value = Option<usize>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a member name")
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok((self.0)(v))
+    }
+}
+
+fn config_member(v: &str) -> Option<usize> {
+    match v {
+        "automaticActivityDetection" | "automatic_activity_detection" => Some(0),
+        "activityHandling" | "activity_handling" => Some(1),
+        "turnCoverage" | "turn_coverage" => Some(2),
+        _ => None,
+    }
+}
+
+fn detection_member(v: &str) -> Option<usize> {
+    match v {
+        "disabled" => Some(0),
+        "prefixPaddingMs" | "prefix_padding_ms" => Some(1),
+        "silenceDurationMs" | "silence_duration_ms" => Some(2),
+        "startOfSpeechSensitivity" | "start_of_speech_sensitivity" => Some(3),
+        "endOfSpeechSensitivity" | "end_of_speech_sensitivity" => Some(4),
+        _ => None,
+    }
+}
+
+const CONFIG_MEMBERS: &[&str] = &[
+    "automaticActivityDetection",
+    "activityHandling",
+    "turnCoverage",
+];
+
+impl<'de> Deserialize<'de> for Config<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl<'de> Visitor<'de> for Read {
+            type Value = Config<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("realtimeInputConfig")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut detection = Slot::<Detection<'de>>::Unset;
+                let mut handling = Slot::<&'de str>::Unset;
+                let mut coverage = Slot::<&'de RawValue>::Unset;
+                while let Some(member) = map.next_key_seed(Member(config_member))? {
+                    match member {
+                        Some(0) => detection.read(CONFIG_MEMBERS[0], &mut map)?,
+                        Some(1) => handling.read(CONFIG_MEMBERS[1], &mut map)?,
+                        Some(2) => coverage.read(CONFIG_MEMBERS[2], &mut map)?,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Config {
+                    detection: detection.value(),
+                    handling: handling.value(),
+                    coverage: coverage.value(),
+                })
+            }
+        }
+        d.deserialize_map(Read)
+    }
+}
+
+const DETECTION_MEMBERS: &[&str] = &[
+    "disabled",
+    "prefixPaddingMs",
+    "silenceDurationMs",
+    "startOfSpeechSensitivity",
+    "endOfSpeechSensitivity",
+];
+
+impl<'de> Deserialize<'de> for Detection<'de> {
+    fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl<'de> Visitor<'de> for Read {
+            type Value = Detection<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("automaticActivityDetection")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut disabled = Slot::<bool>::Unset;
+                let (mut padding, mut silence) = (Slot::<u32>::Unset, Slot::<u32>::Unset);
+                let mut start = Slot::<&'de RawValue>::Unset;
+                let mut end = Slot::<&'de RawValue>::Unset;
+                while let Some(member) = map.next_key_seed(Member(detection_member))? {
+                    match member {
+                        Some(0) => disabled.read(DETECTION_MEMBERS[0], &mut map)?,
+                        Some(1) => padding.read(DETECTION_MEMBERS[1], &mut map)?,
+                        Some(2) => silence.read(DETECTION_MEMBERS[2], &mut map)?,
+                        Some(3) => start.read(DETECTION_MEMBERS[3], &mut map)?,
+                        Some(4) => end.read(DETECTION_MEMBERS[4], &mut map)?,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Detection {
+                    disabled: disabled.value().unwrap_or(false),
+                    prefix_padding_ms: padding.value(),
+                    silence_duration_ms: silence.value(),
+                    start_of_speech_sensitivity: start.value(),
+                    end_of_speech_sensitivity: end.value(),
+                })
+            }
+        }
+        d.deserialize_map(Read)
+    }
 }

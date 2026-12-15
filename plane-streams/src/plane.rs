@@ -3107,9 +3107,13 @@ impl Plane for Streaming {
                 let far = crate::dialect::far_door(live.door, target.protocol());
                 live.far = far;
                 let mut lock = live.locked.clone();
-                match self.selection.voice(far) {
-                    Some(voice) => keep_voice(&mut lock.voice, voice),
-                    None => lock.voice = None,
+                // A sideband keeps the voice of the call it attaches to, as that call locked it,
+                // whatever the selection says since.
+                if live.attach.is_none() {
+                    match self.selection.voice(far) {
+                        Some(voice) => keep_voice(&mut lock.voice, voice),
+                        None => lock.voice = None,
+                    }
                 }
                 if far != live.door {
                     crate::dialect::project_lock(&mut lock, live.door, far)?;
