@@ -27,7 +27,43 @@ use crate::{
     splice::LockedKeys,
 };
 use serde_json::value::RawValue;
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
+
+/// The far frames of one caller item, held until every part has rendered: the Live API is sent
+/// the whole item or none of it. One reused byte buffer with each frame's end, and the audio its
+/// parts admit once the item is sent.
+#[derive(Default)]
+struct Staged {
+    bytes: Vec<u8>,
+    ends: Vec<usize>,
+    heard: Vec<usize>,
+}
+
+impl Staged {
+    fn clear(&mut self) {
+        release_peak(&mut self.bytes);
+        self.bytes.clear();
+        self.ends.clear();
+        self.heard.clear();
+    }
+    /// Send the staged frames, in order.
+    fn send(&self, to: &mut dyn Carry) {
+        let mut start = 0;
+        for &end in &self.ends {
+            to.far_end(&self.bytes[start..end]);
+            start = end;
+        }
+    }
+}
+
+impl Carry for Staged {
+    fn degraded(&mut self, _: crate::ir::seam::Dropped) {}
+    fn far_end(&mut self, frame: &[u8]) {
+        self.bytes.extend_from_slice(frame);
+        self.ends.push(self.bytes.len());
+    }
+    fn caller(&mut self, _: &[u8]) {}
+}
 
 pub(crate) struct Duplex {
     phase: Phase,
@@ -39,6 +75,7 @@ pub(crate) struct Duplex {
     text: Queue,
     calls: BTreeMap<String, String>,
     buf: Vec<u8>,
+    staged: Staged,
     arena: bumpalo::Bump,
     up: Converter,
     down: Converter,
@@ -86,6 +123,7 @@ impl Duplex {
             text: Queue::default(),
             calls: BTreeMap::new(),
             buf: Vec::new(),
+            staged: Staged::default(),
             arena: bumpalo::Bump::new(),
             up,
             down,
@@ -404,10 +442,9 @@ impl Duplex {
                     to.far_end(far::STREAM_END)
                 }
             }
-            Up::Clear => {
-                self.activity = false;
-                self.loss("input_audio_buffer.clear", Direction::Request, to)
-            }
+            // The clear is not carried: the member's manual activity stays open for the commit
+            // that ends it.
+            Up::Clear => self.loss("input_audio_buffer.clear", Direction::Request, to),
             Up::Truncate { .. } => self.loss("conversation.item.truncate", Direction::Request, to),
             // The bridge answers from the items it rendered; the Live API has no peer.
             Up::Retrieve(id) => match self.caller.retrieve(id, to) {
@@ -443,9 +480,23 @@ impl Duplex {
                     }
                     return;
                 }
+                // Every part renders before any reaches the member: an item the Live API cannot
+                // carry whole, or that answers a call the member never made (or already had
+                // answered), is dropped whole and never echoed.
+                self.staged.clear();
                 for (i, part) in item.parts.iter().enumerate() {
                     if let Part::ToolResult(r) = part {
-                        self.tool_result(r, to);
+                        if !self.calls.contains_key(r.call_id) {
+                            self.loss("function_call_output.unknown_call", Direction::Request, to);
+                            return;
+                        }
+                        far::result(
+                            r.call_id,
+                            &self.calls[r.call_id],
+                            r.output.unwrap_or_default(),
+                            &mut self.buf,
+                            &mut self.staged,
+                        );
                         continue;
                     }
                     let mut history_audio;
@@ -473,19 +524,32 @@ impl Duplex {
                         audio.map(|a| a.0),
                         i + 1 == item.parts.len() && item.role == Some("user"),
                         &mut self.buf,
-                        to,
+                        &mut self.staged,
                     ) {
                         self.loss("conversation.item.content", Direction::Request, to);
                         return;
                     }
                     if let Some((_, n)) = audio {
-                        self.admit(n)
+                        self.staged.heard.push(n)
                     }
                 }
+                for part in item.parts {
+                    if let Part::ToolResult(r) = part {
+                        self.calls.remove(r.call_id);
+                        self.implicit = true;
+                    }
+                }
+                self.staged.send(to);
+                let heard = std::mem::take(&mut self.staged.heard);
+                for &n in &heard {
+                    self.admit(n)
+                }
+                self.staged.heard = heard;
                 self.echo_item(e.origin.bytes, item.id, to);
             }
             Up::ToolResult(r) => {
                 if self.tool_result(r, to) {
+                    // The caller's own item id stays its insertion anchor, as on the item path.
                     self.echo_item(e.origin.bytes, None, to)
                 }
             }
@@ -526,13 +590,24 @@ impl Duplex {
             _ => {}
         }
     }
+    /// Echo the caller's item, under `id` or, where none was read, the id the item itself names.
     fn echo_item(&mut self, frame: &[u8], id: Option<&str>, to: &mut dyn Carry) {
         #[derive(serde::Deserialize)]
         struct Envelope<'a> {
             #[serde(borrow)]
             item: &'a RawValue,
         }
+        #[derive(serde::Deserialize)]
+        struct Named<'a> {
+            #[serde(default, borrow)]
+            id: Option<Cow<'a, str>>,
+        }
         if let Ok(e) = serde_json::from_slice::<Envelope<'_>>(frame) {
+            let named = match id {
+                Some(_) => None,
+                None => serde_json::from_str::<Named<'_>>(e.item.get()).ok(),
+            };
+            let id = id.or_else(|| named.as_ref()?.id.as_deref());
             self.caller.caller_item(id, e.item, to)
         }
     }
@@ -620,6 +695,12 @@ impl Duplex {
             }
         }
         let mut tools = false;
+        // The object's turn end closes the response and settles the turn once everything the
+        // object carries is read, in whatever member order: its content and its tool calls (and
+        // their counters) belong to the turn it ends. A cancelled or interrupted response stays
+        // silenced through the whole object that closes it; the suppression lifts after it.
+        let mut complete = false;
+        let mut resume = false;
         for e in es {
             if self.closed() {
                 break;
@@ -650,14 +731,10 @@ impl Duplex {
                     }
                 }
                 _ if self.phase != Phase::Ready => {}
-                Down::TurnComplete => {
-                    self.settle_turn_end(frame_report.take());
-                    self.suppress = false;
-                    self.caller.finish(None, to);
-                    self.flush(true, to)
-                }
+                Down::TurnComplete => complete = true,
                 Down::Interrupted => {
-                    self.suppress = false;
+                    self.suppress = true;
+                    resume = true;
                     self.caller.finish(Some("turn_detected"), to);
                     self.caller.start_speech(self.audio_ticks / 48, to);
                     self.flush(true, to)
@@ -745,12 +822,18 @@ impl Duplex {
                 _ => {}
             }
         }
-        if !self.closed() {
-            if let Some(u) = frame_report.take() {
-                self.usage(u);
-            }
+        if self.closed() {
+            return;
         }
-        if tools && !self.closed() {
+        if complete {
+            self.settle_turn_end(frame_report.take());
+        } else if let Some(u) = frame_report.take() {
+            self.usage(u);
+        }
+        if complete || resume {
+            self.suppress = false;
+        }
+        if complete || tools {
             self.caller.finish(None, to);
             self.flush(true, to)
         }
