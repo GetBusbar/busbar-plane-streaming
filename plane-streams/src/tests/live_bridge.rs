@@ -911,3 +911,456 @@ fn translated_gemini_usage_preserves_unitemized_total_and_image_video_modalities
         ])
     );
 }
+
+/// The member's function call `call`, told by its item's end in `response`.
+fn call_done(response: &str, call: &str) -> Value {
+    json!({"type":"response.output_item.done","event_id":"e3","response_id":response,"output_index":0,
+        "item":{"id":format!("item_{call}"),"type":"function_call","call_id":call,"name":"f","arguments":"{}"}})
+}
+/// The caller's answer to `call`.
+fn answer(call: &str) -> Value {
+    json!({"toolResponse":{"functionResponses":[{"id":call,"name":"f","response":{"r":1}}]}})
+}
+
+/// A clientContent whose `turnComplete` is named before its turns asks for the response after
+/// the history it carries.
+#[test]
+fn a_turn_complete_named_before_its_turns_responds_after_them() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    let p = raw(
+        &mut u,
+        true,
+        br#"{"clientContent":{"turnComplete":true,"turns":[{"role":"user","parts":[{"text":"hi"}]}]}}"#,
+    );
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 2, "{far:?}");
+    assert_eq!(far[0]["type"], "conversation.item.create");
+    assert_eq!(far[1], json!({"type":"response.create"}));
+}
+
+/// The caller's activity settings are read in snake_case as in camelCase: detection disabled
+/// leaves the caller signalling activity, and the detector's knobs reach the member.
+#[test]
+fn snake_case_activity_settings_are_read() {
+    let mut u = plain();
+    let p = send(
+        &mut u,
+        true,
+        json!({"setup":{"model":"models/gpt-realtime",
+            "realtimeInputConfig":{"automatic_activity_detection":{"disabled":true}}}}),
+    );
+    let far = frames(&p, false);
+    assert_eq!(
+        far[0]["session"]["audio"]["input"]["turn_detection"],
+        Value::Null
+    );
+    assert!(far[0]["session"]["audio"]["input"]
+        .as_object()
+        .unwrap()
+        .contains_key("turn_detection"));
+    send(&mut u, false, updated());
+    let p = send(&mut u, true, json!({"realtimeInput":{"activityEnd":{}}}));
+    assert_eq!(
+        frames(&p, false),
+        [
+            json!({"type":"input_audio_buffer.commit"}),
+            json!({"type":"response.create"})
+        ]
+    );
+
+    let mut u = plain();
+    let p = send(
+        &mut u,
+        true,
+        json!({"setup":{"model":"models/gpt-realtime",
+            "realtimeInputConfig":{"activity_handling":"NO_INTERRUPTION",
+                "automatic_activity_detection":{"silence_duration_ms":700}}}}),
+    );
+    let far = frames(&p, false);
+    let vad = &far[0]["session"]["audio"]["input"]["turn_detection"];
+    assert_eq!(vad["interrupt_response"], false);
+    assert_eq!(vad["silence_duration_ms"], 700);
+}
+
+/// A caller that asks for output transcription in snake_case is sent it.
+#[test]
+fn snake_case_output_transcription_is_sent() {
+    let mut u = plain();
+    ready(
+        &mut u,
+        json!({"model":"models/gpt-realtime","output_audio_transcription":{}}),
+    );
+    send(&mut u, false, created("resp_3"));
+    let said = send(
+        &mut u,
+        false,
+        json!({"type":"response.output_audio_transcript.delta","event_id":"e","response_id":"resp_3",
+            "item_id":"i","output_index":0,"content_index":0,"delta":"hi"}),
+    );
+    assert_eq!(
+        frames(&said, true),
+        [json!({"serverContent":{"outputTranscription":{"text":"hi"}}})]
+    );
+}
+
+/// A tool response answered while the member's response is in progress is continued once that
+/// response ends, never over it.
+#[test]
+fn a_tool_response_during_a_response_is_continued_after_it_ends() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    send(&mut u, false, call_done("resp_1", "call_1"));
+    let p = send(&mut u, true, answer("call_1"));
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 1, "{far:?}");
+    assert_eq!(far[0]["item"]["type"], "function_call_output");
+    let p = send(&mut u, false, usage_done("resp_1", "completed"));
+    assert_eq!(frames(&p, false), [json!({"type":"response.create"})]);
+}
+
+/// An interrupted tool turn ends: the caller is told its turn is complete, the continuation its
+/// answered calls were owed is not asked for, and its unanswered calls are no longer answerable,
+/// whether the interruption cancels a response in progress or follows the turn's end.
+#[test]
+fn an_interrupted_tool_turn_ends_and_its_calls_are_no_longer_answerable() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    send(&mut u, false, call_done("resp_1", "call_1"));
+    send(&mut u, false, call_done("resp_1", "call_2"));
+    let p = send(&mut u, true, answer("call_1"));
+    assert_eq!(frames(&p, false).len(), 1, "continued after the response");
+    let p = send(&mut u, true, json!({"realtimeInput":{"activityStart":{}}}));
+    assert_eq!(frames(&p, false), [json!({"type":"response.cancel"})]);
+    let p = send(&mut u, false, usage_done("resp_1", "cancelled"));
+    assert!(
+        p.to_far_end.is_empty(),
+        "no continuation of an interrupted turn"
+    );
+    let end = frames(&p, true);
+    assert_eq!(end.len(), 1, "{end:?}");
+    assert_eq!(end[0]["serverContent"]["turnComplete"], true);
+    let p = send(&mut u, true, answer("call_2"));
+    assert!(
+        p.to_far_end.is_empty(),
+        "the interrupted turn's call is closed"
+    );
+
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_2"));
+    send(&mut u, false, call_done("resp_2", "call_3"));
+    send(&mut u, false, usage_done("resp_2", "completed"));
+    let p = send(
+        &mut u,
+        false,
+        json!({"type":"input_audio_buffer.speech_started","event_id":"e","audio_start_ms":9,"item_id":"i"}),
+    );
+    assert_eq!(
+        frames(&p, true),
+        [
+            json!({"serverContent":{"interrupted":true}}),
+            json!({"serverContent":{"turnComplete":true}})
+        ]
+    );
+    let p = send(&mut u, true, answer("call_3"));
+    assert!(
+        p.to_far_end.is_empty(),
+        "the interrupted turn's call is closed"
+    );
+}
+
+/// The bound on open calls counts calls told and awaiting their result with those opened and not
+/// yet told; the calls one response tells are bounded too, however fast the caller answers them.
+#[test]
+fn open_and_told_calls_are_bounded() {
+    let mut u = LiveDuplex::new(
+        SessionConfig {
+            model: Some("gpt-realtime".into()),
+            ..Default::default()
+        },
+        Limits {
+            calls: 2,
+            ..Default::default()
+        },
+    );
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    let open = |u: &mut LiveDuplex, n: u32| {
+        send(
+            u,
+            false,
+            json!({"type":"response.output_item.added","event_id":"e2","response_id":"resp_1","output_index":n,
+                "item":{"id":format!("item_call_{n}"),"type":"function_call","call_id":format!("call_{n}"),"name":"f","arguments":""}}),
+        )
+    };
+    assert!(!open(&mut u, 0).end);
+    assert!(!send(&mut u, false, call_done("resp_1", "call_0")).end);
+    assert!(!open(&mut u, 1).end);
+    let p = open(&mut u, 2);
+    assert!(p.end, "a told call awaiting its result is open");
+    assert_eq!(frames(&p, true), [json!({"goAway":{"timeLeft":"0s"}})]);
+
+    let mut u = LiveDuplex::new(
+        SessionConfig {
+            model: Some("gpt-realtime".into()),
+            ..Default::default()
+        },
+        Limits {
+            item_ids: 2,
+            ..Default::default()
+        },
+    );
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    for call in ["call_a", "call_b"] {
+        assert!(!send(&mut u, false, call_done("resp_1", call)).end);
+        assert!(!send(&mut u, true, answer(call)).end);
+    }
+    let p = send(&mut u, false, call_done("resp_1", "call_c"));
+    assert!(p.end, "the calls one response tells are bounded");
+    assert_eq!(frames(&p, true), [json!({"goAway":{"timeLeft":"0s"}})]);
+}
+
+/// A continuation already asked for and not yet started is not asked for again: a second answer
+/// waits for it to end. A continuation the member refused is asked for with the next answer.
+#[test]
+fn a_continuation_in_flight_is_not_asked_for_twice() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    send(&mut u, false, call_done("resp_1", "call_a"));
+    send(&mut u, false, call_done("resp_1", "call_b"));
+    send(&mut u, false, usage_done("resp_1", "completed"));
+    let p = send(&mut u, true, answer("call_a"));
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 2, "{far:?}");
+    assert_eq!(far[1], json!({"type":"response.create"}));
+    let p = send(&mut u, true, answer("call_b"));
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 1, "one continuation in flight: {far:?}");
+    assert_eq!(far[0]["item"]["type"], "function_call_output");
+    send(&mut u, false, created("resp_2"));
+    let p = send(&mut u, false, usage_done("resp_2", "completed"));
+    assert_eq!(frames(&p, false), [json!({"type":"response.create"})]);
+
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    send(&mut u, false, call_done("resp_1", "call_a"));
+    send(&mut u, false, call_done("resp_1", "call_b"));
+    send(&mut u, false, usage_done("resp_1", "completed"));
+    send(&mut u, true, answer("call_a"));
+    let p = send(
+        &mut u,
+        false,
+        json!({"type":"error","event_id":"e_err","error":{"type":"invalid_request_error",
+            "code":"conversation_already_has_active_response","message":"busy"}}),
+    );
+    assert!(p.to_far_end.is_empty() && p.to_caller.is_empty());
+    let p = send(&mut u, true, answer("call_b"));
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 2, "{far:?}");
+    assert_eq!(far[1], json!({"type":"response.create"}));
+    send(&mut u, false, created("resp_2"));
+    let p = send(&mut u, false, usage_done("resp_2", "completed"));
+    assert!(
+        p.to_far_end.is_empty(),
+        "the refused continuation was asked for once"
+    );
+}
+
+/// A Live caller that signals its own activity, ready.
+fn manual() -> LiveDuplex {
+    let mut u = plain();
+    send(
+        &mut u,
+        true,
+        json!({"setup":{"model":"models/gpt-realtime",
+            "realtimeInputConfig":{"automaticActivityDetection":{"disabled":true}}}}),
+    );
+    send(&mut u, false, updated());
+    u
+}
+fn speech() -> Value {
+    json!({"type":"input_audio_buffer.speech_started","event_id":"e","audio_start_ms":9,"item_id":"i"})
+}
+fn audio_delta(response: &str) -> Value {
+    json!({"type":"response.output_audio.delta","event_id":"e","response_id":response,"item_id":"i",
+        "output_index":0,"content_index":0,"delta":"AAAA"})
+}
+fn added_call(response: &str, call: &str) -> Value {
+    json!({"type":"response.output_item.added","event_id":"e2","response_id":response,"output_index":0,
+        "item":{"id":format!("item_{call}"),"type":"function_call","call_id":call,"name":"f","arguments":""}})
+}
+
+/// The caller's own `activityStart` interrupts a model turn a function call left open, as the
+/// member's detection of it does: `interrupted`, then `turnComplete`, and the turn's call is no
+/// longer answerable.
+#[test]
+fn the_callers_activity_start_interrupts_a_tool_turn_left_open() {
+    let mut u = manual();
+    send(&mut u, false, created("resp_1"));
+    send(&mut u, false, call_done("resp_1", "call_1"));
+    let end = send(&mut u, false, usage_done("resp_1", "completed"));
+    assert!(frames(&end, true)[0].get("serverContent").is_none());
+    let p = send(&mut u, true, json!({"realtimeInput":{"activityStart":{}}}));
+    assert!(p.to_far_end.is_empty(), "no response is in progress");
+    assert_eq!(
+        frames(&p, true),
+        [
+            json!({"serverContent":{"interrupted":true}}),
+            json!({"serverContent":{"turnComplete":true}})
+        ]
+    );
+    let p = send(&mut u, true, answer("call_1"));
+    assert!(
+        p.to_far_end.is_empty(),
+        "the interrupted turn's call is closed"
+    );
+}
+
+/// A response asked for before the caller spoke, and started after, belongs to the interrupted
+/// turn: it is cancelled as it starts, nothing it says is heard, and its end tells the caller
+/// nothing. The next response is heard.
+#[test]
+fn a_response_asked_for_before_the_caller_spoke_is_never_heard() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    let p = send(&mut u, true, json!({"realtimeInput":{"text":"hi"}}));
+    assert_eq!(
+        frames(&p, false).last(),
+        Some(&json!({"type":"response.create"}))
+    );
+    let p = send(&mut u, false, speech());
+    assert_eq!(
+        frames(&p, true),
+        [json!({"serverContent":{"interrupted":true}})]
+    );
+    let p = send(&mut u, false, created("resp_1"));
+    assert_eq!(frames(&p, false), [json!({"type":"response.cancel"})]);
+    let p = send(&mut u, false, audio_delta("resp_1"));
+    assert!(p.to_caller.is_empty(), "the stale response is not heard");
+    let p = send(&mut u, false, usage_done("resp_1", "cancelled"));
+    assert!(p.to_caller.is_empty(), "its turn ended at the interruption");
+    send(&mut u, false, created("resp_2"));
+    let p = send(&mut u, false, audio_delta("resp_2"));
+    assert_eq!(frames(&p, true).len(), 1, "the next response is heard");
+}
+
+/// An error that is no refusal of the response asked for (an item's, the audio's) leaves the
+/// continuation in flight: a second answer still waits for it.
+#[test]
+fn an_error_of_another_kind_leaves_the_continuation_in_flight() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    send(&mut u, false, call_done("resp_1", "call_a"));
+    send(&mut u, false, call_done("resp_1", "call_b"));
+    send(&mut u, false, usage_done("resp_1", "completed"));
+    let p = send(&mut u, true, answer("call_a"));
+    assert_eq!(frames(&p, false).len(), 2);
+    let p = send(
+        &mut u,
+        false,
+        json!({"type":"error","event_id":"e_err","error":{"type":"invalid_request_error",
+            "code":"invalid_value","message":"bad item"}}),
+    );
+    assert!(p.to_far_end.is_empty());
+    let p = send(&mut u, true, answer("call_b"));
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 1, "one continuation in flight: {far:?}");
+    assert_eq!(far[0]["item"]["type"], "function_call_output");
+}
+
+/// A failed response ends its model turn, a function call it asked for included: the caller is
+/// told the turn is complete and the call is no longer answerable.
+#[test]
+fn a_failed_response_ends_its_tool_turn() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    send(&mut u, false, call_done("resp_1", "call_1"));
+    let end = frames(&send(&mut u, false, usage_done("resp_1", "failed")), true);
+    assert_eq!(end.len(), 1, "{end:?}");
+    assert_eq!(end[0]["serverContent"]["turnComplete"], true);
+    let p = send(&mut u, true, answer("call_1"));
+    assert!(p.to_far_end.is_empty(), "the failed turn's call is closed");
+}
+
+/// A cancelled response too wide for the bounded reader is still read as cancelled: the caller
+/// that heard it is told of the interruption, then of the turn's end.
+#[test]
+fn an_oversized_cancelled_response_still_interrupts() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    assert_eq!(
+        frames(&send(&mut u, false, audio_delta("resp_1")), true).len(),
+        1
+    );
+    let mut done = usage_done("resp_1", "cancelled");
+    done["response"]["output"] = json!(vec![0; crate::codec::ir::codec::peek::MAX_LITE_NODES]);
+    let said = frames(&send(&mut u, false, done), true);
+    assert_eq!(
+        said.first(),
+        Some(&json!({"serverContent":{"interrupted":true}})),
+        "{said:?}"
+    );
+    assert_eq!(said.last().unwrap()["serverContent"]["turnComplete"], true);
+}
+
+/// A replayed `output_item.added` for a call already told to the caller is not opened again: it
+/// is not metered twice and holds no open-call slot.
+#[test]
+fn a_replayed_open_of_a_told_call_is_ignored() {
+    let mut u = LiveDuplex::new(
+        SessionConfig {
+            model: Some("gpt-realtime".into()),
+            ..Default::default()
+        },
+        Limits {
+            calls: 1,
+            ..Default::default()
+        },
+    );
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    send(&mut u, false, added_call("resp_1", "call_1"));
+    send(&mut u, false, call_done("resp_1", "call_1"));
+    send(&mut u, true, answer("call_1"));
+    assert!(!send(&mut u, false, added_call("resp_1", "call_1")).end);
+    // CLASSES[5] is the tool calls.
+    assert_eq!(u.units().totals[5], 1, "the replay is not metered again");
+    let p = send(&mut u, false, added_call("resp_1", "call_2"));
+    assert!(!p.end, "the replay holds no open-call slot");
+}
+
+/// An activity setting the caller gives in both ProtoJSON spellings takes the last one given, as
+/// the Gemini reader does, at either level, without discarding the other settings.
+#[test]
+fn an_activity_setting_in_both_spellings_takes_the_last() {
+    let mut u = plain();
+    let p = raw(
+        &mut u,
+        true,
+        br#"{"setup":{"model":"models/gpt-realtime","realtimeInputConfig":{"automaticActivityDetection":{"silenceDurationMs":300},"automatic_activity_detection":{"disabled":true}}}}"#,
+    );
+    assert_eq!(
+        frames(&p, false)[0]["session"]["audio"]["input"]["turn_detection"],
+        Value::Null
+    );
+
+    let mut u = plain();
+    let p = raw(
+        &mut u,
+        true,
+        br#"{"setup":{"model":"models/gpt-realtime","realtimeInputConfig":{"activityHandling":"NO_INTERRUPTION","automaticActivityDetection":{"silenceDurationMs":300,"silence_duration_ms":700}}}}"#,
+    );
+    let far = frames(&p, false);
+    let vad = &far[0]["session"]["audio"]["input"]["turn_detection"];
+    assert_eq!(vad["silence_duration_ms"], 700);
+    assert_eq!(vad["interrupt_response"], false);
+}
