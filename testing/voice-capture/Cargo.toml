@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[workspace]
+
+[package]
+name = "voice-capture"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+license = "Apache-2.0"
+publish = false
+description = "Manual, credential-gated live voice capture driver (excluded from the shipped plugin workspace)."
+
+[[bin]]
+name = "voice-capture"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+tungstenite = { version = "0.29", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+
+[lints.rust]
+unsafe_code = "forbid"

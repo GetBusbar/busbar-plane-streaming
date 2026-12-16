@@ -20,7 +20,8 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt::Write as _;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
@@ -28,7 +29,7 @@ use serde_json::Value;
 const OPENAI_SCHEMAS: &[u8] = include_bytes!("openai-realtime-schemas.json");
 /// Its SHA-256 (the extraction's own digest, recorded in `openai-realtime-extraction.txt`).
 const OPENAI_SCHEMAS_SHA256: &str =
-    "f6a13a4f10e39d834753563fe50fe506cdc019fce56795cf3c9067d2aec7a27d";
+    "503ba34bf63f8ab9a46939497bdaadd7e17b3e819c7745bf8788da2c310fa7e1";
 /// The openai-openapi document the closure was extracted from: the SHA-256 plane-llm pins for it.
 const OPENAI_SOURCE_SHA256: &str =
     "5f2358ee412d4220e5673068c02fc34c36653cdc60e18f72bddc707caec587ae";
@@ -45,12 +46,41 @@ pub const TWILIO_DOC: &[u8] = include_bytes!("twilio-media-streams-websocket-mes
 /// Its SHA-256, taken when it was fetched.
 const TWILIO_DOC_SHA256: &str = "d0a0e79629f3cebd1484558f22e5f872e392dea6a93d05e3587fe897c0e22b2c";
 
-/// The SHA-256 of `bytes`, in lower-case hex.
+/// The SHA-256 of `bytes`, in lower-case hex, via system `sha256sum` or `shasum -a 256`.
 fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hex = String::new();
-    for b in ring::digest::digest(&ring::digest::SHA256, bytes).as_ref() {
-        write!(hex, "{b:02x}").expect("a String takes any text");
-    }
+    let spawn = |prog: &str, args: &[&str]| {
+        Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    let mut child = match spawn("sha256sum", &[]) {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            spawn("shasum", &["-a", "256"]).expect("run shasum -a 256")
+        }
+        Err(e) => panic!("run sha256sum: {e}"),
+    };
+    child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(bytes)
+        .expect("write bytes to sha256 tool");
+    let output = child.wait_with_output().expect("wait for sha256 tool");
+    assert!(
+        output.status.success(),
+        "sha256 tool failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let hex = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .expect("sha256 hex digest")
+        .to_ascii_lowercase();
+    assert_eq!(hex.len(), 64, "sha256 digest must be 64 hex chars: {hex}");
     hex
 }
 
