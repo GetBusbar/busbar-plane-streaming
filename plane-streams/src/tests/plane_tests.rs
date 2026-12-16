@@ -1231,17 +1231,24 @@ fn gemini_door_refusals_use_google_status_fields_for_auth_missing_and_budget() {
 }
 
 /// Events held for a channel not named yet stay within one message's bytes (the documented
-/// per-direction bound), not just eight events of that size each.
+/// per-direction bound) and [`HELD_EVENTS`] frames, failing with [`Full`] once the queue fills.
 #[test]
 fn events_held_for_an_unnamed_channel_are_bounded_in_bytes() {
     let mut leg = Leg::default();
     let mut out = Reply::new();
     let frame = vec![0u8; MESSAGE_BYTES / 2 + 1];
     assert!(leg.event(&mut out, 1, 7, &frame).is_ok());
-    assert!(leg.event(&mut out, 1, 7, &frame).is_ok());
+    assert!(matches!(leg.event(&mut out, 1, 7, &frame), Err(Full)));
     let held: usize = leg.held.iter().map(|(_, f)| f.len()).sum();
     assert!(held <= MESSAGE_BYTES, "{held} bytes held");
-    assert_eq!(leg.held.len(), 1, "the second frame is dropped");
+    assert_eq!(leg.held.len(), 1, "the second frame is rejected");
+
+    let mut count_leg = Leg::default();
+    for _ in 0..HELD_EVENTS {
+        assert!(count_leg.event(&mut out, 1, 7, b"{}").is_ok());
+    }
+    assert!(matches!(count_leg.event(&mut out, 1, 7, b"{}"), Err(Full)));
+    assert_eq!(count_leg.held.len(), HELD_EVENTS);
 }
 
 /// A session ended on a message piece (a gate refusal, an oversized frame) was read there but that
