@@ -2116,28 +2116,29 @@ impl Streaming {
                 forward_call(out, call.member())?;
             }
             p::FROM_CORE if flags & p::P_TIMER != 0 && call.told.accepted => {
-                // The wake is the ceiling's unless it is a due checkpoint short of the ceiling
-                // (core fires only the wake the call asked for, the earlier of the two).
+                // Only close for the wall-clock ceiling once `ceiling_at` has actually elapsed;
+                // an early or stale wake re-arms the earliest remaining deadline instead of
+                // prematurely terminating the live call.
                 let now = h.mono_ns();
                 let ceiling_due = call.ceiling_at.is_some_and(|at| at <= now);
                 let checkpoint_due = call.checkpoint_at.is_some_and(|at| at <= now);
-                if let Some(secs) = self
-                    .cfg
-                    .session_max_secs
-                    .filter(|_| ceiling_due || !checkpoint_due)
-                {
-                    Self::finish_call(
-                        h,
-                        call,
-                        Some((
-                            crate::session_pump::SESSION_CEILING_REASON,
-                            Duration::from_secs(u64::from(secs.get())),
-                        )),
-                        out,
-                    )?;
-                } else {
+                if ceiling_due {
+                    if let Some(secs) = self.cfg.session_max_secs {
+                        Self::finish_call(
+                            h,
+                            call,
+                            Some((
+                                crate::session_pump::SESSION_CEILING_REASON,
+                                Duration::from_secs(u64::from(secs.get())),
+                            )),
+                            out,
+                        )?;
+                    }
+                } else if checkpoint_due {
                     // A checkpoint: the call's duration grew, measured on this timer.
                     Self::call_checkpoint(call, now, out)?;
+                } else {
+                    call.arm(out)?;
                 }
             }
             // No vendor dialect defines a monetary warning event. Core already owns the
@@ -2668,18 +2669,15 @@ impl Streaming {
                 }
             }
             p::FROM_CORE if flags & p::P_TIMER != 0 => {
-                // The wake is the ceiling's unless it is a due configure or checkpoint wake short
-                // of the ceiling: core fires only the wake the session asked for, the earliest of
-                // the three (`arm`), so a wake none of them is due at is the ceiling's (as a
-                // placed call's, `piece_call`).
+                // Only close for the wall-clock ceiling once `ceiling_at` has actually elapsed;
+                // an early or stale wake (e.g. a configure wake cleared by `session.update`, or
+                // sub-millisecond jitter before a checkpoint) re-arms the earliest remaining
+                // deadline instead of prematurely killing the live session.
                 let now = h.mono_ns();
                 let ceiling_due = live.ceiling_at.is_some_and(|at| at <= now);
-                let other_due = live
-                    .configure_at
-                    .into_iter()
-                    .chain(live.checkpoint_at)
-                    .any(|at| at <= now);
-                if live.ceiling_at.is_some() && (ceiling_due || !other_due) {
+                let configure_due = live.configure_at.is_some_and(|at| at <= now);
+                let checkpoint_due = live.checkpoint_at.is_some_and(|at| at <= now);
+                if ceiling_due {
                     if let Some(seconds) =
                         self.cfg.session_max_secs.filter(|_| live.output.is_some())
                     {
@@ -2707,8 +2705,8 @@ impl Streaming {
                     Self::live_usage(live, out)?;
                     live.ended = true;
                     finish(out)?;
-                } else {
-                    if live.configure_at.is_some_and(|at| at <= now) {
+                } else if configure_due || checkpoint_due {
+                    if configure_due {
                         live.configure_at = None;
                         if let Some(Unit::Translated(b)) = live.unit.as_mut() {
                             let mut writer = PieceWriter::new(out, to_far, to_client);
@@ -2716,8 +2714,14 @@ impl Streaming {
                             writer.result?;
                         }
                     }
-                    // A checkpoint: the session's duration grew without any frame.
-                    Self::checkpoint(live, now, out)?;
+                    if checkpoint_due {
+                        // A checkpoint: the session's duration grew without any frame.
+                        Self::checkpoint(live, now, out)?;
+                    } else {
+                        arm(live, out)?;
+                    }
+                } else {
+                    arm(live, out)?;
                 }
             }
             p::FROM_UPSTREAM
@@ -2928,7 +2932,11 @@ impl Streaming {
             && matches!(
                 reason,
                 Some((
-                    "server_draining" | "credential_revoked" | "budget_exhausted",
+                    "server_draining"
+                        | "credential_revoked"
+                        | "budget_exhausted"
+                        | "policy_blocked"
+                        | crate::session_pump::SESSION_CEILING_REASON,
                     _
                 ))
             )

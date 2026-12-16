@@ -8,11 +8,11 @@
 //!   committed record holding that digest refuses the run unless `CAPTURE_FORCE=1`;
 //! - [`Budget`]: a per-run cap on responses, tokens and estimated USD; the first frame past a cap ends the run.
 
-use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
+use std::process::{Command, Stdio};
 
-use ring::digest::{Context, SHA256};
 use serde_json::{json, Value};
 
 /// Refuses when any CI marker is set in the environment `get` reads.
@@ -29,15 +29,40 @@ pub fn refuse_in_ci(get: impl Fn(&str) -> Option<String>) -> Result<(), String> 
 
 /// sha256 over every part in order, each length-prefixed so no two inputs share a digest; lowercase hex.
 pub fn request_digest(parts: &[&[u8]]) -> String {
-    let mut ctx = Context::new(&SHA256);
-    for part in parts {
-        ctx.update(format!("{}:", part.len()).as_bytes());
-        ctx.update(part);
+    let spawn = |prog: &str, args: &[&str]| {
+        Command::new(prog)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    let mut child = match spawn("sha256sum", &[]) {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            spawn("shasum", &["-a", "256"]).expect("run shasum -a 256")
+        }
+        Err(e) => panic!("run sha256sum: {e}"),
+    };
+    {
+        let mut stdin = child.stdin.take().expect("stdin pipe");
+        for part in parts {
+            write!(stdin, "{}:", part.len()).expect("write part length");
+            stdin.write_all(part).expect("write part bytes");
+        }
     }
-    let mut hex = String::with_capacity(64);
-    for b in ctx.finish().as_ref() {
-        let _ = write!(hex, "{b:02x}");
-    }
+    let output = child.wait_with_output().expect("wait for sha256 tool");
+    assert!(
+        output.status.success(),
+        "sha256 tool failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let hex = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .expect("sha256 hex digest")
+        .to_ascii_lowercase();
+    assert_eq!(hex.len(), 64, "sha256 digest must be 64 hex chars: {hex}");
     hex
 }
 
