@@ -168,6 +168,19 @@ impl Duplex {
             .turn_closed(self.report.take().as_ref(), self.turn.close());
         self.owed = false;
     }
+    fn settle_turn_end(&mut self, closing: Option<IrDuplexUsage>) {
+        // A report on the closing frame supersedes any earlier report for this turn, never
+        // below what that earlier report already stated (row 16 never-lower).
+        let final_report = match (self.report.take(), closing) {
+            (Some(held), Some(closing)) => Some(held.at_least(closing)),
+            (held, closing) => closing.or(held),
+        };
+        self.owed = final_report.is_none();
+        let counters = self.turn.close();
+        if final_report.is_some() || !counters.is_empty() {
+            self.settled.turn_closed(final_report.as_ref(), counters);
+        }
+    }
     /// The session ends: its open turn settles once. CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED),
     /// the session door's own rule ([`mark_cut`]): where the member's report never came (the open
     /// turn counted caller audio or a tool call and has none, or a completed turn's report is still
@@ -583,13 +596,27 @@ impl Duplex {
         let Down::Batch(es) = frame.event.kind else {
             return;
         };
-        // A report carried beside turnComplete belongs to that turn, in either JSON member order.
+        // A report carried beside turnComplete belongs to that turn, in either JSON member order,
+        // taking precedence over any earlier owed report (matching native SessionPump).
+        let mut frame_report: Option<IrDuplexUsage> = None;
+        let mut has_turn_complete = false;
         for e in es {
             match e {
-                Down::Usage(u) => self.usage(*u),
+                Down::Usage(u) => {
+                    frame_report = Some(match frame_report {
+                        Some(held) => held.at_least(*u),
+                        None => *u,
+                    });
+                }
                 // An unreadable report states nothing; its turn end is still read below.
                 Down::UsageUnread => self.settled.unread(UNREAD_DECODE, GEMINI_LIVE),
+                Down::TurnComplete => has_turn_complete = true,
                 _ => {}
+            }
+        }
+        if !has_turn_complete {
+            if let Some(u) = frame_report.take() {
+                self.usage(u);
             }
         }
         let mut tools = false;
@@ -603,12 +630,17 @@ impl Duplex {
                     self.caller.session(false, &self.cfg, to);
                     self.flush(false, to)
                 }
-                Down::Error { message, .. } => self.fail(
-                    crate::reply::BRIDGE_UNAVAILABLE,
-                    "bridge_unavailable",
-                    message,
-                    to,
-                ),
+                Down::Error { message, .. } => {
+                    if let Some(u) = frame_report.take() {
+                        self.usage(u);
+                    }
+                    self.fail(
+                        crate::reply::BRIDGE_UNAVAILABLE,
+                        "bridge_unavailable",
+                        message,
+                        to,
+                    )
+                }
                 Down::GoAway { .. } => {
                     self.go_away = true;
                 }
@@ -619,11 +651,7 @@ impl Duplex {
                 }
                 _ if self.phase != Phase::Ready => {}
                 Down::TurnComplete => {
-                    if self.report.is_some() {
-                        self.settle()
-                    } else {
-                        self.owed = true
-                    }
+                    self.settle_turn_end(frame_report.take());
                     self.suppress = false;
                     self.caller.finish(None, to);
                     self.flush(true, to)
@@ -717,6 +745,11 @@ impl Duplex {
                 _ => {}
             }
         }
+        if !self.closed() {
+            if let Some(u) = frame_report.take() {
+                self.usage(u);
+            }
+        }
         if tools && !self.closed() {
             self.caller.finish(None, to);
             self.flush(true, to)
@@ -746,14 +779,16 @@ impl Duplex {
         }
     }
     fn usage(&mut self, u: IrDuplexUsage) {
-        // The open turn's report is stated as it arrives (`units`): a later one of the same turn
-        // never lowers it (row 16 never-lower).
-        self.report = Some(match self.report.take() {
-            Some(held) => held.at_least(u),
-            None => u,
-        });
-        if self.owed {
-            self.settle()
+        if std::mem::take(&mut self.owed) {
+            // The preceding boundary already settled its counters. This turn stays open.
+            self.settled.turn_closed(Some(&u), TurnCounters::default());
+        } else {
+            // The open turn's report is stated as it arrives (`units`): a later one of the same
+            // turn never lowers it (row 16 never-lower).
+            self.report = Some(match self.report.take() {
+                Some(held) => held.at_least(u),
+                None => u,
+            });
         }
     }
 }
