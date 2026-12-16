@@ -7,9 +7,17 @@ use crate::ir::event::{Down, Field, Item, Part, ToolCall, ToolResult};
 use bumpalo::Bump;
 use std::collections::BTreeMap;
 
+const COMPLETED_AUDIO_LIMIT: usize = 64 * 1024;
+
 #[derive(Debug, Default)]
 pub(crate) struct Items {
     pending: BTreeMap<String, Held>,
+    /// Final audio part transcripts keyed by `response_id -> item_id` for items completed via
+    /// `response.output_item.done` whose snapshot may be re-sent in `response.done` with an
+    /// omitted/null audio transcript. Bounded separately from `self.bytes` so delivered items
+    /// never starve the pending-frame budget.
+    completed: BTreeMap<Option<String>, BTreeMap<String, CompletedAudio>>,
+    completed_bytes: usize,
     input: BTreeMap<(String, u64), InputTranscript>,
     bytes: usize,
     /// Pending items bound to no response yet.
@@ -20,6 +28,12 @@ pub(crate) struct Items {
     arena: Bump,
     /// The arena a held frame is read again in.
     scratch: Bump,
+}
+
+#[derive(Debug, Default)]
+struct CompletedAudio {
+    text: String,
+    ranges: Vec<Option<(usize, usize)>>,
 }
 
 #[derive(Debug, Default)]
@@ -59,6 +73,44 @@ impl Partial {
         }
         self.final_text = Some(String::from(text));
         Some(())
+    }
+
+    /// Reconcile a completion whose transcript was omitted or null against the
+    /// transcript already observed for this part, returning the observed transcript.
+    ///
+    /// If audio was emitted on this part and no non-empty transcript has been
+    /// observed, refuse (fail closed) so unscreenable audio is never accepted.
+    fn complete_omitted(&self) -> Option<&str> {
+        if self.incompatible {
+            return None;
+        }
+        let observed = if let Some(final_text) = self.final_text.as_deref() {
+            if !self.agrees(final_text) {
+                return None;
+            }
+            final_text
+        } else if self.delta.starts_with(self.longest.as_str()) {
+            self.delta.as_str()
+        } else if self.longest.starts_with(self.delta.as_str()) {
+            self.longest.as_str()
+        } else {
+            return None;
+        };
+        if self.audio && observed.trim().is_empty() {
+            return None;
+        }
+        Some(observed)
+    }
+
+    /// Reconcile a terminal item snapshot (`response.output_item.done` / `response.done`) whose
+    /// audio `transcript` was omitted or null. Requires a previously observed, non-empty
+    /// transcript so a standalone completed item with no observed transcript still fails closed.
+    fn reconcile_omitted_item(&self) -> Option<&str> {
+        let observed = self.complete_omitted()?;
+        if observed.trim().is_empty() {
+            return None;
+        }
+        Some(observed)
     }
 
     /// A snapshot of the text so far.
@@ -111,50 +163,128 @@ fn string<'a>(node: &'a Lite<'_>, name: &str) -> Option<&'a str> {
     }
 }
 
-fn known_item<'f>(node: &'f Lite<'f>, arena: &'f Bump, done: bool) -> Option<Item<'f>> {
+fn known_item<'f>(
+    node: &'f Lite<'f>,
+    arena: &'f Bump,
+    done: bool,
+) -> Option<(Item<'f>, &'f [bool])> {
     if ["id", "role", "object", "status", "call_id", "name"]
         .iter()
         .any(|key| node.get(key).is_some_and(|v| !matches!(v, Lite::Str(_))))
     {
         return None;
     }
-    let item = output_item(node, arena, done)?;
     match string(node, "type")? {
         "message" => {
             fields(node, &["id", "object", "type", "role", "status", "content"])?;
-            let Lite::Arr(parts) = node.get("content")? else {
+            let Lite::Arr(content) = node.get("content")? else {
                 return None;
             };
-            for part in *parts {
-                part_text(part)?;
+            let mut parts = bumpalo::collections::Vec::new_in(arena);
+            let mut omitted = bumpalo::collections::Vec::with_capacity_in(content.len(), arena);
+            for part in *content {
+                let kind = string(part, "type")?;
+                let text = part_text(part)?;
+                omitted.push(text.is_none());
+                parts.push(Part::Text {
+                    text: text.unwrap_or(""),
+                    kind,
+                });
             }
+            Some((
+                Item {
+                    id: string(node, "id"),
+                    role: string(node, "role"),
+                    parts: parts.into_bump_slice(),
+                    previous_id: Field::Absent,
+                },
+                omitted.into_bump_slice(),
+            ))
         }
-        "function_call" => fields(
-            node,
-            &[
-                "id",
-                "object",
-                "type",
-                "status",
-                "call_id",
-                "name",
-                "arguments",
-            ],
-        )?,
-        _ => return None,
+        "function_call" => {
+            fields(
+                node,
+                &[
+                    "id",
+                    "object",
+                    "type",
+                    "status",
+                    "call_id",
+                    "name",
+                    "arguments",
+                ],
+            )?;
+            Some((output_item(node, arena, done)?, &[]))
+        }
+        _ => None,
     }
-    Some(item)
 }
 
-fn part_text<'a>(part: &'a Lite<'_>) -> Option<&'a str> {
-    let key = match string(part, "type")? {
-        "text" | "output_text" => "text",
-        "refusal" => "refusal",
-        "audio" | "output_audio" => "transcript",
-        _ => return None,
-    };
-    fields(part, &["type", key])?;
-    string(part, key)
+/// Replace omitted audio-part transcripts in `item` with their reconciled observed text.
+fn fill_omitted<'f>(
+    item: &mut Item<'f>,
+    omitted: &[bool],
+    resolved: &[Option<&'f str>],
+    arena: &'f Bump,
+) -> Option<()> {
+    if !omitted.iter().any(|&o| o) {
+        return Some(());
+    }
+    let mut parts = bumpalo::collections::Vec::with_capacity_in(item.parts.len(), arena);
+    for (index, part) in item.parts.iter().enumerate() {
+        let Part::Text { text, kind } = part else {
+            return None;
+        };
+        if omitted.get(index).copied().unwrap_or(false) {
+            let reconciled = resolved.get(index).copied().flatten()?;
+            parts.push(Part::Text {
+                text: reconciled,
+                kind,
+            });
+        } else {
+            parts.push(Part::Text { text, kind });
+        }
+    }
+    item.parts = parts.into_bump_slice();
+    Some(())
+}
+
+fn completed_entry_cost(resp: Option<&str>, item_id: &str, entry: &CompletedAudio) -> usize {
+    resp.map_or(0, str::len)
+        + item_id.len()
+        + std::mem::size_of_val(entry.ranges.as_slice())
+        + entry.text.len()
+}
+
+/// Extract a content part's text/transcript.
+///
+/// Returns `None` for malformed or disallowed parts (including non-null inline
+/// audio payloads), `Some(None)` for audio parts whose `transcript` is omitted
+/// or `null`, and `Some(Some(s))` when an explicit string (including `""`) is
+/// present.
+fn part_text<'a>(part: &'a Lite<'_>) -> Option<Option<&'a str>> {
+    match string(part, "type")? {
+        "text" | "output_text" => {
+            fields(part, &["type", "text"])?;
+            Some(Some(string(part, "text")?))
+        }
+        "refusal" => {
+            fields(part, &["type", "refusal"])?;
+            Some(Some(string(part, "refusal")?))
+        }
+        "audio" | "output_audio" => {
+            fields(part, &["type", "transcript", "audio"])?;
+            if !matches!(part.get("audio"), None | Some(Lite::Null)) {
+                return None;
+            }
+            match part.get("transcript") {
+                None | Some(Lite::Null) => Some(None),
+                Some(Lite::Str(s)) => Some(Some(s.as_ref())),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 // A conversation echo is a completed caller-authored item. Realtime need not
@@ -259,7 +389,15 @@ impl Held {
         Some(())
     }
 
-    fn snapshot(&mut self, item: &Item<'_>, done: bool) -> Option<()> {
+    fn snapshot<'f>(
+        &mut self,
+        item: &Item<'_>,
+        omitted: &[bool],
+        done: bool,
+        arena: &'f Bump,
+    ) -> Option<&'f [Option<&'f str>]> {
+        let mut resolved: bumpalo::collections::Vec<'f, Option<&'f str>> =
+            bumpalo::collections::Vec::new_in(arena);
         match item.parts {
             [Part::ToolCall(call)] => {
                 if !self.parts.is_empty() {
@@ -281,20 +419,28 @@ impl Held {
                 {
                     return None;
                 }
+                resolved.resize(parts.len(), None);
                 for (index, part) in parts.iter().enumerate() {
                     let Part::Text { text, kind } = part else {
                         return None;
                     };
+                    let is_omitted = omitted.get(index).copied().unwrap_or(false);
                     let state = self.parts.entry(u64::try_from(index).ok()?).or_default();
                     if done {
-                        if !state.agrees(text)
+                        if is_omitted {
+                            if !matches!(*kind, "audio" | "output_audio") {
+                                return None;
+                            }
+                            let observed = state.reconcile_omitted_item()?;
+                            resolved[index] = Some(arena.alloc_str(observed));
+                        } else if !state.agrees(text)
                             || (state.audio
                                 && (text.trim().is_empty()
                                     || !matches!(*kind, "audio" | "output_audio")))
                         {
                             return None;
                         }
-                    } else {
+                    } else if !is_omitted {
                         state.snapshot(text);
                     }
                 }
@@ -309,7 +455,7 @@ impl Held {
                 }
             }
         }
-        Some(())
+        Some(resolved.into_bump_slice())
     }
 }
 
@@ -518,15 +664,64 @@ impl Items {
                     return Some(());
                 }
                 let done = kind.ends_with(".done") || kind.ends_with(".retrieved");
-                let item = known_item(node, arena, done)?;
+                let (mut item, omitted) = known_item(node, arena, done)?;
                 // The frame that completes its item is delivered as it arrived, not held.
                 let held = self.hold_frame(id, response_id, bytes, (!done).then_some(&mut *out))?;
-                held.snapshot(&item, done)?;
+                let resolved = held.snapshot(&item, omitted, done, arena)?;
                 if done {
+                    fill_omitted(&mut item, omitted, resolved, arena)?;
                     out.facts.item(&item)?;
                     out.checkpoint = true;
                     let mut held = self.release(id)?;
                     self.bytes -= held.bytes;
+                    let mut has_audio = false;
+                    let mut text_bytes = 0usize;
+                    for p in item.parts {
+                        if let Part::Text { text, kind } = p {
+                            if matches!(*kind, "audio" | "output_audio") {
+                                has_audio = true;
+                                text_bytes += text.len();
+                            }
+                        }
+                    }
+                    if has_audio {
+                        let resp_key = held.response.clone();
+                        let item_key = String::from(id);
+                        if let Some(bucket) = self.completed.get_mut(&resp_key) {
+                            if let Some(old) = bucket.remove(&item_key) {
+                                let old_cost =
+                                    completed_entry_cost(resp_key.as_deref(), &item_key, &old);
+                                self.completed_bytes =
+                                    self.completed_bytes.saturating_sub(old_cost);
+                            }
+                        }
+                        let cost = resp_key.as_deref().map_or(0, str::len)
+                            + item_key.len()
+                            + item.parts.len() * std::mem::size_of::<Option<(usize, usize)>>()
+                            + text_bytes;
+                        if self.completed_bytes.saturating_add(cost) <= COMPLETED_AUDIO_LIMIT {
+                            self.completed_bytes += cost;
+                            let entry = self
+                                .completed
+                                .entry(resp_key)
+                                .or_default()
+                                .entry(item_key)
+                                .or_default();
+                            entry.text.clear();
+                            entry.ranges.clear();
+                            for p in item.parts {
+                                if let Part::Text { text, kind } = p {
+                                    if matches!(*kind, "audio" | "output_audio") {
+                                        let start = entry.text.len();
+                                        entry.text.push_str(text);
+                                        entry.ranges.push(Some((start, entry.text.len())));
+                                        continue;
+                                    }
+                                }
+                                entry.ranges.push(None);
+                            }
+                        }
+                    }
                     out.frames.append(&mut held.frames);
                     out.current = true;
                 }
@@ -607,9 +802,14 @@ impl Items {
                     .entry(index()?)
                     .or_default();
                 if kind.ends_with(".done") {
-                    state.complete(part)?;
-                } else {
-                    state.snapshot(part);
+                    match part {
+                        Some(text) => state.complete(text)?,
+                        None => {
+                            state.complete_omitted()?;
+                        }
+                    }
+                } else if let Some(text) = part {
+                    state.snapshot(text);
                 }
                 return Some(());
             }
@@ -748,14 +948,66 @@ impl Items {
                         return None;
                     }
                     for node in *items {
-                        let item = known_item(node, arena, true)?;
-                        out.facts.item(&item)?;
+                        let (mut item, omitted) = known_item(node, arena, true)?;
+                        let has_omitted = omitted.iter().any(|&o| o);
                         if let Some(mut held) = item.id.and_then(|id| self.release(id)) {
                             held.bind_response(closing)?;
-                            held.snapshot(&item, true)?;
+                            let resolved = held.snapshot(&item, omitted, true, arena)?;
+                            fill_omitted(&mut item, omitted, resolved, arena)?;
                             self.bytes -= held.bytes;
                             out.frames.append(&mut held.frames);
+                        } else if has_omitted {
+                            let id = item.id?;
+                            let resp_key = closing.map(String::from);
+                            let prev = self.completed.get_mut(&resp_key)?.remove(id)?;
+                            if self
+                                .completed
+                                .get(&resp_key)
+                                .is_some_and(BTreeMap::is_empty)
+                            {
+                                self.completed.remove(&resp_key);
+                            }
+                            let old_cost = completed_entry_cost(resp_key.as_deref(), id, &prev);
+                            self.completed_bytes = self.completed_bytes.saturating_sub(old_cost);
+                            if prev.ranges.len() != item.parts.len() {
+                                return None;
+                            }
+                            let mut resolved: bumpalo::collections::Vec<'_, Option<&str>> =
+                                bumpalo::collections::Vec::with_capacity_in(
+                                    prev.ranges.len(),
+                                    arena,
+                                );
+                            for (index, range) in prev.ranges.iter().enumerate() {
+                                if omitted.get(index).copied().unwrap_or(false) {
+                                    let (start, end) = (*range)?;
+                                    let text = prev.text.get(start..end)?;
+                                    if text.trim().is_empty() {
+                                        return None;
+                                    }
+                                    resolved.push(Some(arena.alloc_str(text)));
+                                } else {
+                                    resolved.push(None);
+                                }
+                            }
+                            fill_omitted(&mut item, omitted, resolved.into_bump_slice(), arena)?;
+                        } else if let Some(id) = item.id {
+                            let resp_key = closing.map(String::from);
+                            if let Some(prev) =
+                                self.completed.get_mut(&resp_key).and_then(|b| b.remove(id))
+                            {
+                                if self
+                                    .completed
+                                    .get(&resp_key)
+                                    .is_some_and(BTreeMap::is_empty)
+                                {
+                                    self.completed.remove(&resp_key);
+                                }
+                                let old_cost = completed_entry_cost(resp_key.as_deref(), id, &prev);
+                                self.completed_bytes =
+                                    self.completed_bytes.saturating_sub(old_cost);
+                            }
                         }
+                        out.facts.item(&item)?;
                         out.checkpoint = true;
                     }
                 }
@@ -767,6 +1019,16 @@ impl Items {
                 };
                 if kind == "response.done" && open {
                     return None;
+                }
+                if kind == "response.done" {
+                    let target_resp = closing.map(String::from);
+                    if let Some(bucket) = self.completed.remove(&target_resp) {
+                        let mut drained = 0usize;
+                        for (item_id, entry) in &bucket {
+                            drained += completed_entry_cost(target_resp.as_deref(), item_id, entry);
+                        }
+                        self.completed_bytes = self.completed_bytes.saturating_sub(drained);
+                    }
                 }
                 out.facts.text("control", kind)?;
                 if let Lite::Obj(members) = response {

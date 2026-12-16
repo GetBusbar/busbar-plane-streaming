@@ -55,8 +55,6 @@ base64 = { workspace = true }
 proc-macro2 = { workspace = true }
 # The schema test validates the embedded settings schema against representative bags.
 jsonschema = { workspace = true }
-# The SHA-256 of the pinned vendor documents (tests/vendor_spec): ring, already in the lock.
-ring = { workspace = true }
 # The unreadable-usage test captures the one warn line through a fmt subscriber.
 tracing-subscriber = { workspace = true }
 # The unit tests drive the image over the SDK host side (plane_tests: the ledger describe test reads

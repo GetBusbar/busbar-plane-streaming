@@ -25,15 +25,6 @@ busbar-plugin-sdk = { workspace = true }
 [dev-dependencies]
 # The wire golden recorder (tests/golden) drives this image through its real entries over the host side.
 busbar-plane-streams = { path = "../plane-streams", features = ["golden"] }
-# The vendor-document suite (tests/vendor_spec.rs): the pinned documents' SHA-256 (ring, already in the lock),
-# the fixtures as JSON, and the OpenAI event schemas as JSON Schema.
-ring = { workspace = true }
+# The vendor-document suite (tests/vendor_spec.rs): the fixtures as JSON and the OpenAI event schemas as JSON Schema.
 serde_json = { workspace = true }
 jsonschema = { workspace = true }
-tungstenite = { workspace = true, features = ["handshake", "rustls-tls-webpki-roots"] }
-rustls = { workspace = true, features = ["ring"] }
-
-# Manual, credential-gated tool; built with the workspace examples by CI.
-[[example]]
-name = "voice-capture"
-path = "../testing/voice-capture/src/main.rs"

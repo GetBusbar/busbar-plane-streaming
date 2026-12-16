@@ -27,6 +27,7 @@ members = [
     "plane-streams",
     "plane-streams-plugin",
 ]
+exclude = ["testing/voice-capture"]
 
 [workspace.package]
 edition = "2021"
@@ -76,23 +77,14 @@ bytes = "1"
 foldhash = "0.2"
 jsonschema = { version = "0.49", default-features = false }
 proc-macro2 = { version = "1", features = ["span-locations"] }
-ring = "0.17"
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
-tungstenite = { version = "0.29", default-features = false }
 url = "2"
 
 [patch.crates-io]
 # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 407f4613352ef2960984e4876fde31ce5a633e15 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
-# Adopted funded TLS output/ticket storage and actual wire provenance.
-rustls = { git = "https://github.com/MattJackson/rustls", rev = "2530617844d44178c1cdf68b7e856146d7cd9eef" }
-# Dependency patches are effective only at the consuming workspace root.
-# Native HTTP allocation projection and serializer provenance (adopted transport cohort).
-http = { git = "https://github.com/MattJackson/http", rev = "7e71322105371bae475f8e68d86324e73f4a11c9" }
-tungstenite = { git = "https://github.com/MattJackson/tungstenite-rs", rev = "357a1896b7bb87f4c446262d0cb48272de8c0c46" }
 # JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
 # (serde buffering, YAML) and an authenticated Value hand-off, offered upstream (cloudwego/sonic-rs).
 sonic-rs = { git = "https://github.com/MattJackson/sonic-rs", rev = "1241c129cef83686109f820825206f56ff470f67" }
