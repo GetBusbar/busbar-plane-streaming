@@ -6,25 +6,28 @@ Source SHA-256    5f2358ee412d4220e5673068c02fc34c36653cdc60e18f72bddc707caec587
                   (the digest plane-llm pins for it in testing/llm-conformance/spec-digests.tsv)
 Fetched           19 Nov 2026
 Extract           openai-realtime-schemas.json (same directory)
-Extract SHA-256   f6a13a4f10e39d834753563fe50fe506cdc019fce56795cf3c9067d2aec7a27d
-Content           components.schemas: every schema whose name starts with "Realtime" (the client and server
-                  event unions RealtimeClientEvent and RealtimeServerEvent, every event, the session
-                  schemas, beta and GA) and every schema they reach through $ref. Nothing is changed in any
-                  schema; keys are sorted, JSON pretty printed. 192 schemas.
+Extract SHA-256   503ba34bf63f8ab9a46939497bdaadd7e17b3e819c7745bf8788da2c310fa7e1
+Content           components.schemas: the GA client and server event unions RealtimeClientEvent and
+                  RealtimeServerEvent and every schema they reach through $ref (109 schemas), plus
+                  the 9 non-union event-type enums covered by plane-streams/tests/ir_event_coverage.rs.
+                  Non-semantic documentation/codegen annotations (description, title, example, examples,
+                  x-*) are stripped on schema objects (never inside property maps); all validation
+                  keywords are unchanged, keys sorted, JSON pretty printed. 118 schemas.
 
 The extraction (Ruby; run as: ruby extract-openai-realtime.rb openapi.yaml out.json):
 
-# Extraction of the Realtime schema closure from openai-openapi openapi.yaml at 91cc0564f0e7ea0c53890061f1847162cf93cea7.
+# Extraction of the GA Realtime schema closure from openai-openapi openapi.yaml at 91cc0564f0e7ea0c53890061f1847162cf93cea7.
 # usage: ruby extract-openai-realtime.rb openapi.yaml out.json
-# roots: every components.schemas entry whose name starts with "Realtime" (the client and server event unions,
-# each event, and the session schemas, GA and Beta); output: those plus every schema they reach through $ref,
-# keys sorted, nothing else changed.
+# roots: RealtimeClientEvent and RealtimeServerEvent (and every schema reached through $ref -> 109 schemas),
+# plus the 9 non-union event-type enum stubs covered by plane-streams/tests/ir_event_coverage.rs.
+# Non-semantic documentation/codegen annotations (description, title, example, examples, x-*) are stripped on
+# schema objects (never inside property maps); all validation keywords are unchanged, keys sorted.
 require 'yaml'
 require 'json'
 doc = YAML.load_file(ARGV[0])
 all = doc.fetch('components').fetch('schemas')
 seen = {}
-queue = all.keys.select { |k| k.start_with?('Realtime') }
+queue = %w[RealtimeClientEvent RealtimeServerEvent]
 until queue.empty?
   n = queue.pop
   next if seen[n]
@@ -46,6 +49,36 @@ until queue.empty?
   end
   walk.call(all.fetch(n))
 end
-out = { 'components' => { 'schemas' => seen.keys.sort.map { |k| [k, all[k]] }.to_h } }
+STRIP = %w[description title example examples].freeze
+clean = lambda do |v, in_props = false|
+  case v
+  when Hash
+    v.keys.sort.each_with_object({}) do |k, h|
+      next if !in_props && (STRIP.include?(k) || k.start_with?('x-'))
+      h[k] = clean.call(v[k], k == 'properties')
+    end
+  when Array
+    v.map { |x| clean.call(x, false) }
+  else
+    v
+  end
+end
+EXTRA_ENUMS = %w[
+  RealtimeBetaServerEventTranscriptionSessionCreated
+  RealtimeClientEventTranscriptionSessionUpdate
+  RealtimeServerEventTranscriptionSessionUpdated
+  RealtimeTranslationClientEventInputAudioBufferAppend
+  RealtimeTranslationClientEventSessionClose
+  RealtimeTranslationServerEventSessionClosed
+  RealtimeTranslationServerEventSessionInputTranscriptDelta
+  RealtimeTranslationServerEventSessionOutputAudioDelta
+  RealtimeTranslationServerEventSessionOutputTranscriptDelta
+].freeze
+schemas = seen.keys.map { |k| [k, clean.call(all.fetch(k))] }.to_h
+EXTRA_ENUMS.each do |name|
+  enum = all.fetch(name).fetch('properties').fetch('type').fetch('enum')
+  schemas[name] = { 'properties' => { 'type' => { 'enum' => enum } } }
+end
+out = { 'components' => { 'schemas' => schemas.keys.sort.map { |k| [k, schemas[k]] }.to_h } }
 File.write(ARGV[1], JSON.pretty_generate(out) + "\n")
-puts "#{seen.size} schemas"
+puts "#{schemas.size} schemas"

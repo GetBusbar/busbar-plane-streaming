@@ -36,3 +36,122 @@ fn the_gate_does_not_keep_a_large_frames_arena() {
         .is_some());
     assert!(items.arena.allocated_bytes_including_metadata() <= MAX_RETAINED_ARENA_BYTES);
 }
+
+/// Standard OpenAI Realtime audio parts may carry `"transcript": null`, absent `"transcript"`, or
+/// `"audio": null` on `response.content_part.added` and omit `"transcript"` on
+/// `response.content_part.done` after earlier transcript events supplied the text. The output gate
+/// reconciles omitted transcripts against observed text while still refusing contradictory explicit
+/// `""`, unscreenable audio without a transcript, and non-null inline `"audio"` payloads.
+#[test]
+fn the_gate_reconciles_omitted_audio_transcript_and_refuses_unscreenable_audio() {
+    // Normal turn: null transcript on content_part.added, omitted transcript on content_part.done
+    // reconciled against prior output_audio_transcript.done.
+    let mut items = Items::default();
+    let mut out = Delivery::default();
+    for frame in [
+        br#"{"type":"response.created","event_id":"e1","response":{"id":"r1","object":"realtime.response","status":"in_progress","output":[]}}"#.as_slice(),
+        br#"{"type":"response.output_item.added","event_id":"e2","response_id":"r1","output_index":0,"item":{"id":"i1","object":"realtime.item","type":"message","status":"in_progress","role":"assistant","content":[]}}"#.as_slice(),
+        br#"{"type":"response.content_part.added","event_id":"e3","response_id":"r1","item_id":"i1","output_index":0,"content_index":0,"part":{"type":"audio","transcript":null,"audio":null}}"#.as_slice(),
+        br#"{"type":"response.output_audio.delta","event_id":"e4","response_id":"r1","item_id":"i1","output_index":0,"content_index":0,"delta":"AAAA"}"#.as_slice(),
+        br#"{"type":"response.output_audio_transcript.delta","event_id":"e5","response_id":"r1","item_id":"i1","output_index":0,"content_index":0,"delta":"hello"}"#.as_slice(),
+        br#"{"type":"response.output_audio_transcript.done","event_id":"e6","response_id":"r1","item_id":"i1","output_index":0,"content_index":0,"transcript":"hello"}"#.as_slice(),
+        br#"{"type":"response.content_part.done","event_id":"e7","response_id":"r1","item_id":"i1","output_index":0,"content_index":0,"part":{"type":"audio"}}"#.as_slice(),
+        br#"{"type":"response.output_item.done","event_id":"e8","response_id":"r1","output_index":0,"item":{"id":"i1","object":"realtime.item","type":"message","status":"completed","role":"assistant","content":[{"type":"audio","transcript":"hello"}]}}"#.as_slice(),
+        br#"{"type":"response.done","event_id":"e9","response":{"id":"r1","object":"realtime.response","status":"completed","output":[{"id":"i1","object":"realtime.item","type":"message","status":"completed","role":"assistant","content":[{"type":"audio","transcript":"hello"}]}]}}"#.as_slice(),
+    ] {
+        assert!(
+            items.read(frame, &mut out).is_some(),
+            "valid audio part event rejected: {}",
+            String::from_utf8_lossy(frame)
+        );
+    }
+
+    // Omitted transcript on content_part.added and null transcript on content_part.done reconciled
+    // against prior transcript delta (without a separate transcript.done event).
+    let mut delta_only = Items::default();
+    for frame in [
+        br#"{"type":"response.created","event_id":"d1","response":{"id":"r2","object":"realtime.response","status":"in_progress","output":[]}}"#.as_slice(),
+        br#"{"type":"response.output_item.added","event_id":"d2","response_id":"r2","output_index":0,"item":{"id":"i2","object":"realtime.item","type":"message","status":"in_progress","role":"assistant","content":[]}}"#.as_slice(),
+        br#"{"type":"response.content_part.added","event_id":"d3","response_id":"r2","item_id":"i2","output_index":0,"content_index":0,"part":{"type":"output_audio"}}"#.as_slice(),
+        br#"{"type":"response.output_audio.delta","event_id":"d4","response_id":"r2","item_id":"i2","output_index":0,"content_index":0,"delta":"AAAA"}"#.as_slice(),
+        br#"{"type":"response.output_audio_transcript.delta","event_id":"d5","response_id":"r2","item_id":"i2","output_index":0,"content_index":0,"delta":"hello"}"#.as_slice(),
+        br#"{"type":"response.content_part.done","event_id":"d6","response_id":"r2","item_id":"i2","output_index":0,"content_index":0,"part":{"type":"output_audio","transcript":null}}"#.as_slice(),
+        br#"{"type":"response.output_item.done","event_id":"d7","response_id":"r2","output_index":0,"item":{"id":"i2","object":"realtime.item","type":"message","status":"completed","role":"assistant","content":[{"type":"output_audio","transcript":"hello"}]}}"#.as_slice(),
+        br#"{"type":"response.done","event_id":"d8","response":{"id":"r2","object":"realtime.response","status":"completed","output":[{"id":"i2","object":"realtime.item","type":"message","status":"completed","role":"assistant","content":[{"type":"output_audio","transcript":"hello"}]}]}}"#.as_slice(),
+    ] {
+        assert!(
+            delta_only.read(frame, &mut Delivery::default()).is_some(),
+            "delta-reconciled audio event rejected: {}",
+            String::from_utf8_lossy(frame)
+        );
+    }
+
+    // Explicit empty string `""` on content_part.done still contradicts earlier nonempty transcript.
+    let mut explicit_empty = Items::default();
+    for frame in [
+        br#"{"type":"response.output_audio.delta","event_id":"x1","response_id":"r3","item_id":"i3","output_index":0,"content_index":0,"delta":"AAAA"}"#.as_slice(),
+        br#"{"type":"response.output_audio_transcript.delta","event_id":"x2","response_id":"r3","item_id":"i3","output_index":0,"content_index":0,"delta":"hello"}"#.as_slice(),
+        br#"{"type":"response.output_audio_transcript.done","event_id":"x3","response_id":"r3","item_id":"i3","output_index":0,"content_index":0,"transcript":"hello"}"#.as_slice(),
+    ] {
+        assert!(explicit_empty.read(frame, &mut Delivery::default()).is_some());
+    }
+    assert!(
+        explicit_empty
+            .read(
+                br#"{"type":"response.content_part.done","event_id":"x4","response_id":"r3","item_id":"i3","output_index":0,"content_index":0,"part":{"type":"audio","transcript":""}}"#,
+                &mut Delivery::default(),
+            )
+            .is_none(),
+        "explicit empty transcript must remain rejected when nonempty text was already observed"
+    );
+
+    // Unscreenable audio: audio deltas emitted with no transcript observed must be refused when
+    // content_part.done omits the transcript.
+    let mut unscreenable = Items::default();
+    assert!(unscreenable
+        .read(
+            br#"{"type":"response.output_audio.delta","event_id":"u1","response_id":"r4","item_id":"i4","output_index":0,"content_index":0,"delta":"AAAA"}"#,
+            &mut Delivery::default(),
+        )
+        .is_some());
+    assert!(
+        unscreenable
+            .read(
+                br#"{"type":"response.content_part.done","event_id":"u2","response_id":"r4","item_id":"i4","output_index":0,"content_index":0,"part":{"type":"audio"}}"#,
+                &mut Delivery::default(),
+            )
+            .is_none(),
+        "audio without any observed transcript must fail closed on content_part.done"
+    );
+
+    // Terminal item snapshots (output_item.done and response.done) with omitted or null audio
+    // transcripts reconcile against already-observed transcript text rather than rejecting.
+    let mut terminal_omitted = Items::default();
+    for frame in [
+        br#"{"type":"response.created","event_id":"t1","response":{"id":"rt","object":"realtime.response","status":"in_progress","output":[]}}"#.as_slice(),
+        br#"{"type":"response.output_item.added","event_id":"t2","response_id":"rt","output_index":0,"item":{"id":"it1","object":"realtime.item","type":"message","status":"in_progress","role":"assistant","content":[{"type":"output_audio","transcript":null}]}}"#.as_slice(),
+        br#"{"type":"response.output_audio.delta","event_id":"t3","response_id":"rt","item_id":"it1","output_index":0,"content_index":0,"delta":"AAAA"}"#.as_slice(),
+        br#"{"type":"response.output_audio_transcript.delta","event_id":"t4","response_id":"rt","item_id":"it1","output_index":0,"content_index":0,"delta":"hello"}"#.as_slice(),
+        br#"{"type":"response.output_audio_transcript.done","event_id":"t5","response_id":"rt","item_id":"it1","output_index":0,"content_index":0,"transcript":"hello"}"#.as_slice(),
+        br#"{"type":"response.content_part.done","event_id":"t6","response_id":"rt","item_id":"it1","output_index":0,"content_index":0,"part":{"type":"output_audio"}}"#.as_slice(),
+        br#"{"type":"response.output_item.done","event_id":"t7","response_id":"rt","output_index":0,"item":{"id":"it1","object":"realtime.item","type":"message","status":"completed","role":"assistant","content":[{"type":"output_audio"}]}}"#.as_slice(),
+        br#"{"type":"response.done","event_id":"t8","response":{"id":"rt","object":"realtime.response","status":"completed","output":[{"id":"it1","object":"realtime.item","type":"message","status":"completed","role":"assistant","content":[{"type":"output_audio","transcript":null}]}]}}"#.as_slice(),
+    ] {
+        assert!(
+            terminal_omitted.read(frame, &mut Delivery::default()).is_some(),
+            "terminal omitted audio transcript rejected: {}",
+            String::from_utf8_lossy(frame)
+        );
+    }
+
+    // Completed output_item.done with null or absent transcript on audio and NO prior observed
+    // transcript remains refused.
+    assert!(!reads(
+        br#"{"type":"response.output_item.done","event_id":"u3","response_id":"r5","output_index":0,"item":{"id":"i5","object":"realtime.item","type":"message","status":"completed","role":"assistant","content":[{"type":"output_audio","transcript":null,"audio":null}]}}"#
+    ));
+
+    // Non-null inline audio bytes in a content part remain refused (fail closed).
+    assert!(!reads(
+        br#"{"type":"response.content_part.added","event_id":"e10","response_id":"r6","item_id":"i6","output_index":0,"content_index":0,"part":{"type":"audio","transcript":null,"audio":"AAAA"}}"#
+    ));
+}
