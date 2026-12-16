@@ -8,8 +8,7 @@
 {"wait_for":"serverContent.modelTurn","timeout_ms":20000},
 {"wait_ms":1500},
 {"send":{"realtimeInput":{"text":"Stop. Just say the word done."}}},
-{"wait_for":"serverContent.interrupted","timeout_ms":8000},
-{"wait_for":"serverContent.turnComplete","timeout_ms":20000},
+{"observe":["serverContent.interrupted","serverContent.turnComplete"],"window_ms":20000},
 {"send":{"realtimeInput":{"text":"Now say goodbye in one short sentence."}}},
 {"observe":["serverContent.turnComplete","usageMetadata"],"window_ms":20000}
 ]}

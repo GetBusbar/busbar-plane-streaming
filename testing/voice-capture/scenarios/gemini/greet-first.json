@@ -3,6 +3,5 @@
 "steps":[
 {"wait_for":"setupComplete","timeout_ms":10000},
 {"send":{"clientContent":{"turnComplete":true}}},
-{"wait_for":"serverContent.modelTurn","timeout_ms":15000},
-{"wait_for":"serverContent.turnComplete","timeout_ms":30000}
+{"observe":["serverContent.modelTurn","serverContent.turnComplete"],"window_ms":30000}
 ]}

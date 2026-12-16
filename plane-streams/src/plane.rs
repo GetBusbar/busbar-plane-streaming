@@ -1348,7 +1348,7 @@ fn stream_kind(bytes: &[u8]) -> Option<(u64, u32, u32)> {
 }
 
 /// The most events held for a leg whose channel has not been named yet, and (with [`MESSAGE_BYTES`])
-/// the most bytes they hold in all; a later event that would pass either is dropped.
+/// the most bytes they hold in all; a later event that would pass either fails with [`Full`].
 const HELD_EVENTS: usize = 8;
 
 /// The most media lines, and the most event channels, a leg's heads may name; later ones are not
@@ -1463,8 +1463,10 @@ impl Leg {
                 if self.held.len() < HELD_EVENTS && held_bytes <= MESSAGE_BYTES {
                     self.held_bytes = held_bytes;
                     self.held.push((line, Vec::from(frame)));
+                    Ok(())
+                } else {
+                    Err(Full)
                 }
-                Ok(())
             }
         }
     }
