@@ -5,7 +5,7 @@ use crate::codec::ir::{
     config::{IrVad, MaxOutputTokens, SessionConfig},
     media::AudioFormat,
 };
-use crate::ir::event::{Field, SessionPatch, ToolDeclaration};
+use crate::ir::event::{Field, SessionPatch};
 use serde::Serialize;
 use serde_json::value::RawValue;
 
@@ -29,15 +29,11 @@ pub(super) struct Negotiated {
     pub limit: Option<u32>,
     pub vad: Option<Option<IrVad>>,
     pub lost: Vec<&'static str>,
-    /// Whether the lock wrote `tools` at all (an empty list included).
-    pub tools_written: bool,
 }
 impl Negotiated {
     pub fn new(lock: SessionConfig) -> Self {
         let lost = crate::codec::ir::config::gemini_dropped_vad(&lock);
         let vad = lock.turn_detection.clone();
-        // Whether the lock wrote `tools` (even empty): read once here, never scanned per patch.
-        let tools_written = lock.written.contains(&"tools");
         let mut this = Self {
             input: lock.input_audio_format.unwrap_or(AudioFormat::Pcm16),
             output: lock.output_audio_format.unwrap_or(AudioFormat::Pcm16),
@@ -51,7 +47,6 @@ impl Negotiated {
             functions: Vec::new(),
             vad,
             lost,
-            tools_written,
             lock,
         };
         this.declare();
@@ -110,22 +105,17 @@ impl Negotiated {
                 }
             }
         }
-        for (name, field, locked, target) in [
-            ("voice", p.voice, self.lock.voice.is_some(), &mut self.voice),
-            (
-                "instructions",
-                p.instructions,
-                self.lock.instructions.is_some(),
-                &mut self.instructions,
-            ),
-        ] {
-            match field {
-                Field::Absent => {}
-                _ if !before => self.lost.push(name),
-                _ if locked => {}
-                Field::Null => *target = None,
-                Field::Value(s) => *target = Some(s.into()),
-            }
+        match p.voice {
+            Field::Absent => {}
+            _ if !before => self.lost.push("voice"),
+            _ if self.lock.voice.is_some() => {}
+            Field::Null => self.voice = None,
+            Field::Value(s) => self.voice = Some(s.into()),
+        }
+        // Instructions and tools are operator-only on every door (matching REALTIME_CUT /
+        // LIVE_CUT): the caller never authors them, even when the operator lock omitted them.
+        if !matches!(p.instructions, Field::Absent) && !before {
+            self.lost.push("instructions");
         }
         if let Field::Value(mods) = p.modalities {
             if before && self.lock.modalities.is_empty() {
@@ -140,25 +130,8 @@ impl Negotiated {
         if !matches!(p.tool_choice, Field::Absent) {
             self.lost.push("tool_choice")
         }
-        if !matches!(p.tools, Field::Absent) {
-            if !before {
-                self.lost.push("tools")
-            } else if self.lock.tools.is_empty() && !self.tools_written {
-                self.functions.clear();
-                if let Field::Value(tools) = p.tools {
-                    for tool in tools {
-                        let ToolDeclaration::Function(f) = tool else {
-                            self.lost.push("tools");
-                            continue;
-                        };
-                        self.functions.push(Function {
-                            name: f.name.into(),
-                            description: f.description.map(String::from),
-                            parameters: f.parameters.and_then(|r| serde_json::from_slice(r.0).ok()),
-                        });
-                    }
-                }
-            }
+        if !matches!(p.tools, Field::Absent) && !before {
+            self.lost.push("tools")
         }
         if !matches!(p.turn_detection, Field::Absent) {
             if !before {
