@@ -204,21 +204,17 @@ pub(super) fn item(item: &Item<'_>, buf: &mut Vec<u8>, to: &mut dyn Carry) {
 }
 
 /// A `response.done`: its usage as the meter reads it (`None` where it cannot be read: owner rule
-/// UNREADABLE USAGE, nothing is stated for it, never zeros), the unread reason then, and whether the
-/// response was cancelled. `None` for any other frame.
+/// UNREADABLE USAGE, nothing is stated for it, never zeros), the unread reason then, and how the
+/// response ended. `None` for any other frame.
 pub(super) fn response_done(
     frame: &[u8],
-) -> Option<(Option<IrDuplexUsage>, Option<&'static str>, bool)> {
+) -> Option<(Option<IrDuplexUsage>, Option<&'static str>, Ended)> {
     let arena = bumpalo::Bump::new();
-    let head = Head::read_naming_in(frame, OpenAiRealtimeCodec::METERED_MEMBERS, &arena)?;
+    let head = OpenAiRealtimeCodec::provider_head(frame, &arena)?;
     if head.ty != Some("response.done") {
         return None;
     }
-    let cancelled = Lite::read_in(frame, &arena).is_some_and(|value| {
-        value
-            .get("response")
-            .is_some_and(|r| r.str_at("status") == "cancelled")
-    });
+    let ended = ended(frame, &arena);
     let mut metered = bumpalo::collections::Vec::<Metered>::new_in(&arena);
     OpenAiRealtimeCodec.meter_head(Some(&head), frame, &mut metered);
     let usage = metered.iter().find_map(|m| match m {
@@ -229,7 +225,44 @@ pub(super) fn response_done(
         Metered::Unread(reason) => Some(*reason),
         _ => None,
     });
-    Some((usage, unread, cancelled))
+    Some((usage, unread, ended))
+}
+
+/// How a response ended, by its `response.done`'s status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ended {
+    /// It ended on its own: `completed`, or `incomplete` (cut short by a limit), or a status that
+    /// cannot be read.
+    Completed,
+    /// It was cancelled.
+    Cancelled,
+    /// It failed.
+    Failed,
+}
+
+/// The response's status: read whole where the bounded reader takes the frame, and otherwise the
+/// one member alone, by the span scanner.
+fn ended(frame: &[u8], arena: &bumpalo::Bump) -> Ended {
+    fn of(status: &str) -> Ended {
+        match status {
+            "cancelled" => Ended::Cancelled,
+            "failed" => Ended::Failed,
+            _ => Ended::Completed,
+        }
+    }
+    if let Some(value) = Lite::read_in(frame, arena) {
+        return value
+            .get("response")
+            .map_or(Ended::Completed, |r| of(r.str_at("status")));
+    }
+    crate::spans::last_member(frame, "response")
+        .flatten()
+        .filter(|response| response.first() == Some(&b'{'))
+        .and_then(|response| crate::spans::last_member(response, "status").flatten())
+        // No longer spelling can decode to a status the bridge tells apart.
+        .filter(|status| status.len() <= "cancelled".len() * 6 + 2)
+        .and_then(crate::spans::text_of)
+        .map_or(Ended::Completed, |status| of(&status))
 }
 
 /// Whether `frame` is a `session.updated` the event reader could not take whole (a session it

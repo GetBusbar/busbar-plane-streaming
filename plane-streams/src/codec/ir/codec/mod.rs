@@ -210,6 +210,25 @@ impl<R: DuplexReader + ?Sized> MeterDown for R {
 pub struct OpenAiRealtimeCodec;
 
 fn projected_openai_head(frame: &[u8], arena: &bumpalo::Bump) -> Option<Head<'static>> {
+    let ty = projected_openai_kind(frame)?;
+    if ty == openai_wire::RATE_LIMITS_UPDATED {
+        // Drop protected organization data even when its contents exceed normal limits.
+        let (_, close) = crate::spans::scan(frame, 0, |_| {})?;
+        if crate::spans::past_ws(frame, close + 1) != frame.len() {
+            return None;
+        }
+    } else if !valid_provider_document(frame, arena) {
+        return None;
+    }
+    Some(Head {
+        ty: Some(ty),
+        named: false,
+    })
+}
+
+/// The recognized event kind a frame's last top-level `type` names, read by the bounded span
+/// scanner alone: the frame's contents are not validated.
+fn projected_openai_kind(frame: &[u8]) -> Option<&'static str> {
     // Only these provider event kinds can change state or emit carrier output.
     // Bound escape decoding by the longest recognized spelling.
     const KINDS: &[&str] = &[
@@ -232,23 +251,7 @@ fn projected_openai_head(frame: &[u8], arena: &bumpalo::Bump) -> Option<Head<'st
         return None;
     }
     let decoded = crate::spans::text_of(raw)?;
-    let ty = KINDS
-        .iter()
-        .copied()
-        .find(|kind| *kind == decoded.as_ref())?;
-    if ty == openai_wire::RATE_LIMITS_UPDATED {
-        // Drop protected organization data even when its contents exceed normal limits.
-        let (_, close) = crate::spans::scan(frame, 0, |_| {})?;
-        if crate::spans::past_ws(frame, close + 1) != frame.len() {
-            return None;
-        }
-    } else if !valid_provider_document(frame, arena) {
-        return None;
-    }
-    Some(Head {
-        ty: Some(ty),
-        named: false,
-    })
+    KINDS.iter().copied().find(|kind| *kind == decoded.as_ref())
 }
 
 fn valid_provider_document(frame: &[u8], arena: &bumpalo::Bump) -> bool {
@@ -271,6 +274,29 @@ fn projected_usage(frame: &[u8], arena: &bumpalo::Bump) -> Option<IrDuplexUsage>
             extract_usage(&Lite::read_in(raw, &arena)?).ok()
         }
     }
+}
+
+/// Whether a `response.output_item.added` past the bounded reader opens a function call: its item's
+/// type alone, read by the selected-field projection. `None` when the frame cannot be read or its
+/// item names no type string: whether it opened a call is unknown.
+fn projected_tool_open(frame: &[u8], arena: &bumpalo::Bump) -> Option<bool> {
+    if !valid_provider_document(frame, arena) {
+        return None;
+    }
+    let item = crate::spans::last_member(frame, "item")??;
+    if item.first() != Some(&b'{') {
+        return None;
+    }
+    let kind = crate::spans::last_member(item, "type")??;
+    if kind.first() != Some(&b'"') {
+        return None;
+    }
+    // No spelling longer than this can decode to the discriminator: another item type.
+    if kind.len() > openai_wire::ITEM_FN_CALL.len() * 6 + 2 {
+        return Some(false);
+    }
+    let kind = crate::spans::text_of(kind)?;
+    Some(kind == openai_wire::ITEM_FN_CALL)
 }
 
 impl DuplexReader for OpenAiRealtimeCodec {
@@ -305,6 +331,21 @@ impl DuplexReader for OpenAiRealtimeCodec {
                         ));
                         out.push(Metered::TurnEnd);
                     }
+                }
+            } else if head.map_or_else(
+                || projected_openai_kind(frame) == Some(openai_wire::OUTPUT_ITEM_ADDED),
+                |h| h.ty == Some(openai_wire::OUTPUT_ITEM_ADDED),
+            ) {
+                // A tool item past the bounded reader still bills its call; an added item whose
+                // frame or type cannot be read is marked unread, even where only the event's own
+                // type could be recovered.
+                match projected_tool_open(frame, &arena) {
+                    Some(true) => out.push(Metered::ToolOpens(1)),
+                    Some(false) => {}
+                    None => out.push(unread_usage(
+                        frame.len(),
+                        "the added item exceeds the bounded JSON reader or cannot be read",
+                    )),
                 }
             }
             return;
