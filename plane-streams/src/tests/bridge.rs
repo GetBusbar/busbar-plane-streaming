@@ -990,3 +990,216 @@ fn turn_boundary_precedence_avoids_phantom_report_debt_and_closes_reportless_cou
     assert_eq!(u.units().totals[3], 7);
     assert_eq!(u.units().totals[5], 1);
 }
+
+fn send_raw(unit: &mut Duplex, frame: &[u8]) -> Plan {
+    let mut p = Plan::default();
+    unit.far_end_piece_into(frame, &mut p);
+    p.end = unit.closed();
+    p
+}
+
+/// A dropped `input_audio_buffer.clear` leaves the member's manual activity open: the next append
+/// starts no second activity, and the commit still ends the one that is open.
+#[test]
+fn a_dropped_clear_keeps_the_manual_activity_for_the_commit() {
+    let mut u = Duplex::new(
+        SessionConfig {
+            model: Some("test".into()),
+            turn_detection: Some(None),
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    ready(&mut u);
+    let start = json!({"realtimeInput":{"activityStart":{}}});
+    let append = json!({"type":"input_audio_buffer.append","audio":"AAAAAAAA"});
+    let p = send(&mut u, true, append.clone());
+    assert_eq!(frames(&p, false)[0], start);
+    let p = send(&mut u, true, json!({"type":"input_audio_buffer.clear"}));
+    assert!(p.to_far_end.is_empty());
+    let p = send(&mut u, true, append);
+    assert!(!frames(&p, false).contains(&start), "one activity is open");
+    let p = send(&mut u, true, json!({"type":"input_audio_buffer.commit"}));
+    assert!(
+        frames(&p, false).contains(&json!({"realtimeInput":{"activityEnd":{}}})),
+        "the commit ends the open activity"
+    );
+}
+
+/// A turn end the member names before the turn's final content closes the response after that
+/// content: the content is never read as a fresh response.
+#[test]
+fn a_turn_end_named_before_its_final_content_closes_the_response_after_it() {
+    let mut u = bridge();
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        false,
+        json!({"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"a"}]}}}),
+    );
+    assert!(kinds(&p).iter().any(|k| k == "response.created"));
+    let p = send_raw(
+        &mut u,
+        br#"{"serverContent":{"turnComplete":true,"modelTurn":{"parts":[{"text":"b"}]}}}"#,
+    );
+    let k = kinds(&p);
+    assert!(!k.iter().any(|k| k == "response.created"), "{k:?}");
+    assert_eq!(k.iter().filter(|k| *k == "response.done").count(), 1);
+    assert_eq!(k.last().map(String::as_str), Some("response.done"), "{k:?}");
+}
+
+/// A response the caller cancelled stays silenced through everything the object that closes it
+/// carries, whatever the order of its members; the next turn is heard.
+#[test]
+fn a_cancelled_responses_closing_object_stays_silenced_in_either_member_order() {
+    let model = json!({"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"hi"}]}}});
+    for closing in [
+        br#"{"serverContent":{"turnComplete":true},"toolCall":{"functionCalls":[{"id":"late","name":"f","args":{}}]}}"#.as_slice(),
+        br#"{"serverContent":{"turnComplete":true,"modelTurn":{"parts":[{"text":"late"}]}}}"#.as_slice(),
+    ] {
+        let mut u = bridge();
+        ready(&mut u);
+        send(&mut u, false, model.clone());
+        let p = send(&mut u, true, json!({"type":"response.cancel"}));
+        assert_eq!(
+            frames(&p, true).last().unwrap()["response"]["status"],
+            "cancelled"
+        );
+        let p = send_raw(&mut u, closing);
+        assert!(p.to_caller.is_empty(), "{:?}", kinds(&p));
+        let p = send(&mut u, false, model.clone());
+        assert!(kinds(&p).iter().any(|k| k == "response.created"));
+    }
+}
+
+/// An item with a part the Live API cannot carry is dropped whole: none of its earlier parts
+/// reaches the member and it is not echoed.
+#[test]
+fn an_item_with_an_unsupported_later_part_reaches_the_member_not_at_all() {
+    let mut u = bridge();
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":"https://example.com/a.png"}]}}),
+    );
+    assert!(p.to_far_end.is_empty(), "{:?}", frames(&p, false));
+    assert!(kinds(&p).is_empty(), "{:?}", kinds(&p));
+    assert_eq!(rows(&p), 1);
+}
+
+/// A tool result the caller names keeps its id in the echo, and the caller may anchor its next
+/// item on it.
+#[test]
+fn a_tool_result_echo_keeps_the_callers_item_id() {
+    let mut u = bridge();
+    ready(&mut u);
+    send(
+        &mut u,
+        false,
+        json!({"toolCall":{"functionCalls":[{"id":"c1","name":"weather","args":{}}]}}),
+    );
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","item":{"type":"function_call_output","id":"result_1","call_id":"c1","output":"{}"}}),
+    );
+    assert_eq!(p.to_far_end.len(), 1);
+    let added = frames(&p, true)
+        .into_iter()
+        .find(|e| e["type"] == "conversation.item.added")
+        .expect("the result is echoed");
+    assert_eq!(added["item"]["id"], "result_1");
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","previous_item_id":"result_1","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]}}),
+    );
+    assert_eq!(
+        kinds(&p),
+        ["conversation.item.added", "conversation.item.done"]
+    );
+}
+
+/// A result for a call the member never made is dropped even when the caller positions it: it is
+/// neither sent nor echoed, so it never becomes the conversation's last item.
+#[test]
+fn a_positioned_result_for_an_unknown_call_is_dropped_and_never_echoed() {
+    let mut u = bridge();
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","previous_item_id":null,"item":{"type":"function_call_output","call_id":"never_asked","output":"{}"}}),
+    );
+    assert!(p.to_far_end.is_empty());
+    assert!(kinds(&p).is_empty(), "{:?}", kinds(&p));
+    assert_eq!(rows(&p), 1);
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","previous_item_id":null,"item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}),
+    );
+    assert_eq!(
+        kinds(&p),
+        ["conversation.item.added", "conversation.item.done"]
+    );
+}
+
+/// A tool call the object that ends its turn also carries belongs to that turn, whatever the
+/// members' order: it is told in the response the turn end closes (never in a second response
+/// opened after it), and it settles with the turn's report, so a session cut after it is not
+/// marked truncated.
+#[test]
+fn a_tool_call_in_the_object_that_ends_its_turn_settles_with_that_turn() {
+    let mut u = bridge();
+    ready(&mut u);
+    send(
+        &mut u,
+        false,
+        json!({"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"hi"}]}}}),
+    );
+    let p = send_raw(
+        &mut u,
+        br#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":10,"responseTokenCount":20,"totalTokenCount":30},"toolCall":{"functionCalls":[{"id":"c","name":"f","args":{}}]}}"#,
+    );
+    let k = kinds(&p);
+    assert!(!k.iter().any(|k| k == "response.created"), "{k:?}");
+    assert_eq!(k.iter().filter(|k| *k == "response.done").count(), 1);
+    assert_eq!(k.last().map(String::as_str), Some("response.done"), "{k:?}");
+    u.end_session();
+    assert_eq!(u.units().unread, None, "the turn's report covers its call");
+    // CLASSES[5] is the tool calls.
+    assert_eq!(u.units().totals[5], 1);
+}
+
+/// Model content an object carries after its `interrupted` belongs to the interrupted response:
+/// it is never heard and opens no response, whether or not the caller cancelled that response
+/// first. The next turn is heard.
+#[test]
+fn model_content_after_an_interruption_in_one_object_is_never_heard() {
+    let model = json!({"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"hi"}]}}});
+    for cancel in [false, true] {
+        let mut u = bridge();
+        ready(&mut u);
+        send(&mut u, false, model.clone());
+        if cancel {
+            send(&mut u, true, json!({"type":"response.cancel"}));
+        }
+        let p = send_raw(
+            &mut u,
+            br#"{"serverContent":{"interrupted":true,"modelTurn":{"parts":[{"text":"late"}]}}}"#,
+        );
+        let k = kinds(&p);
+        assert!(
+            !k.iter().any(|k| k == "response.created"),
+            "{cancel}: {k:?}"
+        );
+        assert!(!k.iter().any(|k| k.ends_with(".delta")), "{cancel}: {k:?}");
+        let p = send(&mut u, false, model.clone());
+        assert!(
+            kinds(&p).iter().any(|k| k == "response.created"),
+            "{cancel}: the next turn is heard"
+        );
+    }
+}

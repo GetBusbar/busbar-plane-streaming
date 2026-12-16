@@ -73,6 +73,9 @@ mod vendor_spec;
 /// bridge's bounded reader refuses included.
 mod gemini_usage_equal;
 
+/// A Realtime member's function call too large for the bounded reader still opens its call.
+mod openai_tool_open;
+
 /// The website's promises of the plane (C41 the session lock, C55 the meter), each proven.
 mod promised;
 
