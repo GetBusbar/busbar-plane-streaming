@@ -616,6 +616,19 @@ impl Responses {
                 if !item.is_empty() && !self.items.contains_key(&item) {
                     self.fault(n, format!("{k} for item {item}, not open"));
                 }
+                if k != "response.function_call_arguments.delta"
+                    && k != "response.function_call_arguments.done"
+                {
+                    match e["content_index"].as_u64() {
+                        Some(index) if self.parts.contains(&(item.clone(), index)) => {}
+                        Some(index) => {
+                            self.fault(n, format!("{k} for part {index} of item {item}, not open"));
+                        }
+                        None => {
+                            self.fault(n, format!("{k} missing content_index for item {item}"));
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -1485,5 +1498,96 @@ fn the_openai_replay_inventory_is_the_bridges_own_output() {
         "testing/voice-capture/replays/openai is not the bridges' output (rerun with \
          BUSBAR_BLESS_REPLAYS=1 after a deliberate change and commit it):\n{}",
         faults.join("\n")
+    );
+}
+
+#[test]
+fn response_invariant_checker_rejects_deltas_for_unopened_or_closed_content_parts() {
+    use serde_json::json;
+
+    let open_seq = [
+        json!({"type": "response.created", "response": {"id": "r1"}}),
+        json!({"type": "response.output_item.added", "response_id": "r1", "item": {"id": "i1"}}),
+        json!({"type": "response.content_part.added", "response_id": "r1", "item_id": "i1", "content_index": 0}),
+    ];
+
+    // Valid content delta, done, and function_call_arguments without content_index pass cleanly.
+    let mut ok = Responses::default();
+    let valid = [
+        open_seq[0].clone(),
+        open_seq[1].clone(),
+        open_seq[2].clone(),
+        json!({"type": "response.output_audio.delta", "response_id": "r1", "item_id": "i1", "content_index": 0, "delta": "AAAA"}),
+        json!({"type": "response.output_audio.done", "response_id": "r1", "item_id": "i1", "content_index": 0}),
+        json!({"type": "response.content_part.done", "response_id": "r1", "item_id": "i1", "content_index": 0}),
+        json!({"type": "response.output_item.done", "response_id": "r1", "item": {"id": "i1"}}),
+        json!({"type": "response.output_item.added", "response_id": "r1", "item": {"id": "fc1"}}),
+        json!({"type": "response.function_call_arguments.delta", "response_id": "r1", "item_id": "fc1", "delta": "{}"}),
+        json!({"type": "response.function_call_arguments.done", "response_id": "r1", "item_id": "fc1", "arguments": "{}"}),
+        json!({"type": "response.output_item.done", "response_id": "r1", "item": {"id": "fc1"}}),
+        json!({"type": "response.done", "response": {"id": "r1"}}),
+    ];
+    for (n, ev) in valid.iter().enumerate() {
+        ok.see(n, ev);
+    }
+    ok.finish();
+    assert!(ok.faults.is_empty(), "{:?}", ok.faults);
+
+    // Unopened content_index 1 while only 0 is open must fault.
+    let mut wrong_index = Responses::default();
+    for (n, ev) in open_seq.iter().enumerate() {
+        wrong_index.see(n, ev);
+    }
+    wrong_index.see(
+        3,
+        &json!({"type": "response.output_audio.delta", "response_id": "r1", "item_id": "i1", "content_index": 1, "delta": "AAAA"}),
+    );
+    assert!(
+        wrong_index
+            .faults
+            .iter()
+            .any(|f| f.contains("part 1 of item i1, not open")),
+        "{:?}",
+        wrong_index.faults
+    );
+
+    // Delta emitted after content_part.done while the item remains open must fault.
+    let mut after_close = Responses::default();
+    for (n, ev) in open_seq.iter().enumerate() {
+        after_close.see(n, ev);
+    }
+    after_close.see(
+        3,
+        &json!({"type": "response.content_part.done", "response_id": "r1", "item_id": "i1", "content_index": 0}),
+    );
+    after_close.see(
+        4,
+        &json!({"type": "response.output_text.delta", "response_id": "r1", "item_id": "i1", "content_index": 0, "delta": "late"}),
+    );
+    assert!(
+        after_close
+            .faults
+            .iter()
+            .any(|f| f.contains("part 0 of item i1, not open")),
+        "{:?}",
+        after_close.faults
+    );
+
+    // Content delta missing content_index altogether must fault.
+    let mut missing_index = Responses::default();
+    for (n, ev) in open_seq.iter().enumerate() {
+        missing_index.see(n, ev);
+    }
+    missing_index.see(
+        3,
+        &json!({"type": "response.output_text.delta", "response_id": "r1", "item_id": "i1", "delta": "hi"}),
+    );
+    assert!(
+        missing_index
+            .faults
+            .iter()
+            .any(|f| f.contains("missing content_index")),
+        "{:?}",
+        missing_index.faults
     );
 }
