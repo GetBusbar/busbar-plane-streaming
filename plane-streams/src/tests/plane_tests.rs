@@ -1586,3 +1586,202 @@ fn gemini_live_refuses_a_locked_tool_choice_and_openai_keeps_it() {
     assert!(crate::dialect::project_lock(&mut openai, Door::Realtime, Door::Realtime).is_ok());
     assert_eq!(openai.tool_choice, Some(serde_json::json!("required")));
 }
+
+/// An early or stale `P_TIMER` wake on a live session with `session_max_secs` configured must
+/// re-arm the earliest remaining deadline rather than prematurely killing the session with
+/// `session_expired`; once `ceiling_at` has elapsed, the ceiling closes the session.
+#[test]
+fn early_or_stale_timer_wake_does_not_kill_live_session_before_ceiling() {
+    use busbar_plugin_sdk::host::{Ctx as HostCtx, Host, HostFns};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn test_mono(_: HostCtx<'_>) -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: Some(test_mono),
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+
+    const T0: u64 = 10_000_000_000;
+    let read = settings::read(br#"{"session_max_secs":60}"#).expect("valid settings");
+    let plane = Streaming {
+        log: tracing::Dispatch::none(),
+        cfg: read.cfg,
+        selection: read.selection,
+        calls: std::sync::Arc::default(),
+    };
+    let mut live = accepted_live(Door::Realtime);
+    live.clock.read(T0);
+    live.clock.accept();
+    live.ceiling_at = Some(deadline(T0, 60));
+    schedule_checkpoint(&mut live, T0);
+    let checkpoint = live.checkpoint_at.expect("checkpoint scheduled");
+
+    // 1ns before the checkpoint (or a stale 5s configure wake after configure_at was cleared):
+    // neither ceiling nor checkpoint is due. Session stays alive and re-arms the checkpoint.
+    NOW.store(checkpoint - 1, Ordering::Relaxed);
+    let mut out = Reply::new();
+    assert!(plane
+        .piece_live(&HOST, &mut live, p::FROM_CORE, p::P_TIMER, &[], &mut out)
+        .is_ok());
+    assert!(
+        !live.ended,
+        "early timer wake must not end the live session"
+    );
+    assert_eq!(wakes(&out), [checkpoint]);
+
+    // Once the ceiling has actually elapsed, the session closes cleanly.
+    NOW.store(deadline(T0, 60), Ordering::Relaxed);
+    let mut out = Reply::new();
+    assert!(plane
+        .piece_live(&HOST, &mut live, p::FROM_CORE, p::P_TIMER, &[], &mut out)
+        .is_ok());
+    assert!(live.ended, "due ceiling must end the live session");
+    let tags: Vec<_> = Records::new(out.as_bytes())
+        .map(|rec| rec.expect("record").tag)
+        .collect();
+    assert!(
+        tags.contains(&t::END) && tags.contains(&t::FINISH),
+        "{tags:?}"
+    );
+}
+
+/// An early `P_TIMER` wake on an accepted SDP call with `session_max_secs` configured must
+/// re-arm the earliest remaining deadline rather than terminating the call with `session_expired`.
+#[test]
+fn early_timer_wake_does_not_kill_sdp_call_before_ceiling() {
+    use busbar_plugin_sdk::host::{Ctx as HostCtx, Host, HostFns};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn test_mono(_: HostCtx<'_>) -> u64 {
+        NOW.load(Ordering::Relaxed)
+    }
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: Some(test_mono),
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+
+    const T0: u64 = 20_000_000_000;
+    let read = settings::read(br#"{"session_max_secs":60}"#).expect("valid settings");
+    let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
+    let mut accepted = Reply::new();
+    let session = Streaming::accept_call(
+        &calls,
+        "rtc_early_timer".into(),
+        "alice",
+        0,
+        ("voice", read.cfg.session.clone(), None),
+        b"v=0",
+        &mut accepted,
+    )
+    .expect("call accepted");
+    let State::Call(mut call) = session.state else {
+        unreachable!("accept_call returns a Call session");
+    };
+    call.answered = true;
+    call.forwarded = true;
+    call.told.accepted = true;
+    call.clock.read(T0);
+    call.clock.accept();
+    call.ceiling_at = Some(deadline(T0, 60));
+    call.checkpoint_at = Some(deadline(T0, CHECKPOINT_SECS));
+    let checkpoint = call.checkpoint_at.expect("checkpoint");
+
+    let plane = Streaming {
+        log: tracing::Dispatch::none(),
+        cfg: read.cfg,
+        selection: read.selection,
+        calls,
+    };
+
+    NOW.store(checkpoint - 1, Ordering::Relaxed);
+    let mut out = Reply::new();
+    assert!(plane
+        .piece_call(
+            &HOST,
+            &mut call,
+            (p::FROM_CORE, 0),
+            p::P_TIMER,
+            &[],
+            &mut out
+        )
+        .is_ok());
+    assert!(!call.ended, "early timer wake must not end the call");
+    assert_eq!(wakes(&out), [checkpoint]);
+
+    NOW.store(deadline(T0, 60), Ordering::Relaxed);
+    let mut out = Reply::new();
+    assert!(plane
+        .piece_call(
+            &HOST,
+            &mut call,
+            (p::FROM_CORE, 0),
+            p::P_TIMER,
+            &[],
+            &mut out
+        )
+        .is_ok());
+    assert!(call.ended, "due ceiling must end the call");
+}
+
+/// `end_live` emits a real producer `END` before `FINISH` on committed sessions closed for
+/// `policy_blocked` and `session_expired` so core delivers the closing error frame, while
+/// `session_deadline` remains a supervisor close without `END`.
+#[test]
+fn end_live_emits_end_for_policy_blocked_and_session_expired_but_not_deadline() {
+    use busbar_plugin_sdk::host::{Host, HostFns};
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+
+    for (reason, want_end) in [
+        ("policy_blocked", true),
+        (crate::session_pump::SESSION_CEILING_REASON, true),
+        ("session_deadline", false),
+    ] {
+        let mut live = accepted_live(Door::Realtime);
+        let mut out = Reply::new();
+        assert!(
+            Streaming::end_live(&HOST, &mut live, Some((reason, Duration::ZERO)), &mut out).is_ok()
+        );
+        let tags: Vec<_> = Records::new(out.as_bytes())
+            .map(|rec| rec.expect("record").tag)
+            .collect();
+        assert_eq!(tags.contains(&t::END), want_end, "{reason}: {tags:?}");
+        assert_eq!(tags.last(), Some(&t::FINISH), "{reason}: {tags:?}");
+    }
+}
