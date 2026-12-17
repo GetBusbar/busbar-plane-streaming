@@ -363,3 +363,38 @@ fn gemini_caps_fit_a_signed_wire_integer() {
         assert_eq!(cfg.validate_gemini().is_ok(), valid);
     }
 }
+
+/// `streams.session.tools` is one list every door shares: its functions, written in either
+/// provider's shape, reach each provider in that provider's own shape; any other tool is carried
+/// verbatim.
+#[test]
+fn locked_function_tools_reach_each_provider_in_its_own_shape() {
+    let parameters = serde_json::json!({"type":"object","properties":{"city":{"type":"string"}}});
+    let realtime = serde_json::json!({"type":"function","name":"lookup","description":"d","parameters":parameters});
+    let live = serde_json::json!({"functionDeclarations":[{"name":"lookup","description":"d","parameters":parameters}]});
+    let search = serde_json::json!({"googleSearch":{}});
+    for tools in [vec![realtime.clone()], vec![live.clone()]] {
+        let cfg = SessionConfig {
+            tools,
+            ..SessionConfig::default()
+        };
+        assert_eq!(
+            cfg.ga_session()["tools"],
+            serde_json::json!([realtime]),
+            "OpenAI Realtime is told a function tool"
+        );
+        assert_eq!(
+            setup_from_session_config(&cfg)["setup"]["tools"],
+            serde_json::json!([live]),
+            "Gemini Live is told a function declaration"
+        );
+    }
+    let cfg = SessionConfig {
+        tools: vec![search.clone(), realtime],
+        ..SessionConfig::default()
+    };
+    assert_eq!(
+        setup_from_session_config(&cfg)["setup"]["tools"],
+        serde_json::json!([live, search])
+    );
+}

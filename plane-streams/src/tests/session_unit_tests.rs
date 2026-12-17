@@ -1630,6 +1630,30 @@ fn a_session_cut_with_a_turn_open_and_no_report_is_marked_truncated_once() {
     assert_eq!(s.units().unread, None, "no turn was open");
 }
 
+/// A closed turn whose report never came is marked truncated when the next turn closes with a
+/// report of its own, exactly as when the session ends first: that report is the next turn's, so
+/// the earlier one is lost either way.
+#[test]
+fn a_reportless_turn_is_marked_truncated_when_the_next_turn_closes_with_its_own_report() {
+    let truncated = Some(crate::session_unit::UsageUnread {
+        reason: crate::codec::ir::codec::UNREAD_TRUNCATED,
+        dialect: crate::provider::GEMINI_LIVE,
+    });
+    let mut s = SessionUnit::open(
+        crate::codec::ir::codec::gemini::GeminiLiveCodec,
+        SessionConfig::default(),
+        false,
+    );
+    let _ = s.from_far_end(br#"{"serverContent":{"turnComplete":true}}"#);
+    assert_eq!(s.units().unread, None, "the report may still follow");
+    let _ = s.from_far_end(
+        br#"{"serverContent":{"turnComplete":true},"usageMetadata":{"responseTokenCount":5}}"#,
+    );
+    assert_eq!(s.units().unread, truncated);
+    let _ = s.end();
+    assert_eq!(s.units().unread, truncated, "one mark");
+}
+
 /// Row 16 NEVER-LOWER: an open turn's report is stated as it arrives (60e9ffb), so a later report of
 /// the same turn that counts less never lowers what was stated: the turn holds, per class, the most
 /// its reports counted, and settles that. Each total the session states only grows.

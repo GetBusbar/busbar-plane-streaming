@@ -416,6 +416,35 @@ fn reports_that_cannot_stand_as_stated_are_unread_never_zeroed() {
     assert_eq!((u.audio_in, u.text_in), (10, 0), "{u:?}");
 }
 
+/// Breakdown rows that sum past `u64::MAX` state no total: never a wrapped one that would pass the
+/// rows-above-their-count checks, so the report is unread, whichever split overflowed.
+#[test]
+fn rows_summing_past_the_widest_count_are_unread_never_wrapped() {
+    let mut cache = Split::default();
+    cache.record("AUDIO", 90);
+    cache.record("MODALITY_UNSPECIFIED", u64::MAX - 89);
+    let report = UsageMetadata {
+        prompt_count: Some(100),
+        cached_count: Some(10),
+        cache,
+        ..UsageMetadata::default()
+    };
+    assert!(report.classes().is_none(), "{report:?}");
+    for overflowing in [
+        |m: &mut UsageMetadata| m.prompt.record("TEXT", u64::MAX),
+        |m: &mut UsageMetadata| m.tool.record("TEXT", u64::MAX),
+        |m: &mut UsageMetadata| m.response.record("AUDIO", u64::MAX),
+    ] {
+        let mut report = UsageMetadata::default();
+        report.prompt.record("TEXT", 1);
+        report.tool.record("TEXT", 1);
+        report.response.record("TEXT", 1);
+        assert!(report.classes().is_some(), "{report:?}");
+        overflowing(&mut report);
+        assert!(report.classes().is_none(), "{report:?}");
+    }
+}
+
 /// Top-level `usageMetadata` can accompany a message type, including setup completion.
 #[test]
 fn usage_metadata_alongside_a_message_type_is_metered() {
@@ -991,10 +1020,18 @@ fn usage_and_tool_counts_survive_each_others_errors() {
     let good_tools = json!({"functionCalls":[{},{}]});
     let bad_tools = json!({"functionCalls":"unavailable"});
     let bad_usage = json!({"responseTokenCount":false});
-    assert!(
-        matches!(down(&json!({"usageMetadata":usage,"toolCall":bad_tools})).as_slice(),
-        [Metered::Usage(u)] if u.audio_out == 4 && u.text_out == 5)
-    );
+    // Unreadable tool calls beside a readable report: the calls go unbilled, so the session is
+    // marked unread, and the report still keeps its own classes.
+    for unreadable in [
+        json!({"functionCalls":"unavailable"}),
+        json!({"functionCalls":[{"id":"a","name":"f","args":{}},7]}),
+    ] {
+        assert!(
+            matches!(down(&json!({"usageMetadata":usage,"toolCall":unreadable})).as_slice(),
+            [Metered::Unread(UNREAD_DECODE), Metered::Usage(u)] if u.audio_out == 4 && u.text_out == 5),
+            "{unreadable}"
+        );
+    }
     assert!(matches!(
         down(&json!({"usageMetadata":bad_usage,"toolCall":good_tools})).as_slice(),
         [Metered::ToolOpens(2), Metered::Unread(UNREAD_DECODE)]
@@ -1127,6 +1164,8 @@ fn gemini_requires_each_wire_count_to_fit_signed_int32_before_summing() {
     }
 }
 
+/// A malformed tool list never adds a tool-call fee: the calls go unbilled, so the session is marked
+/// unread, and the readable report beside it still keeps its own classes.
 #[test]
 fn malformed_tool_entries_never_add_a_tool_call_fee() {
     for filler in [String::new(), large_parts()] {
@@ -1135,7 +1174,13 @@ fn malformed_tool_entries_never_add_a_tool_call_fee() {
                 r#"{{"unused":[{filler}],"toolCall":{{"functionCalls":[{{}},{invalid}]}},"usageMetadata":{{"responseTokenCount":9}}}}"#
             );
             let units = GeminiLiveCodec.meter_down(frame.as_bytes());
-            assert!(matches!(units.as_slice(), [Metered::Usage(u)] if u.text_out==9));
+            assert!(
+                matches!(
+                    units.as_slice(),
+                    [Metered::Unread(UNREAD_DECODE), Metered::Usage(u)] if u.text_out == 9
+                ),
+                "{invalid}: {units:?}"
+            );
         }
     }
 }

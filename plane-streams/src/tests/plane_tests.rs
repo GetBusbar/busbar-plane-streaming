@@ -634,6 +634,59 @@ fn usage_states_each_total_that_moved() {
     );
 }
 
+/// Owner rule UNREADABLE USAGE on the wire: a session's unread mark is one LEDGER_UNREAD record, its
+/// reason LU_UNREADABLE for a report that could not be read and LU_TRUNCATED for one a cut lost,
+/// stated once: a later answer, with or without other totals moving, states no second record.
+#[test]
+fn an_unread_mark_is_one_ledger_unread_record_with_its_reason() {
+    use busbar_plugin_sdk::records::tag::LEDGER_UNREAD;
+    fn reasons(r: &Reply) -> Vec<Vec<u8>> {
+        Records::new(r.as_bytes())
+            .filter_map(Result::ok)
+            .filter(|rec| rec.tag == LEDGER_UNREAD)
+            .map(|rec| rec.body.to_vec())
+            .collect()
+    }
+    for (reason, wire) in [
+        (
+            crate::codec::ir::codec::UNREAD_DECODE,
+            crate::ledger::LU_UNREADABLE,
+        ),
+        (
+            crate::codec::ir::codec::UNREAD_TRUNCATED,
+            crate::ledger::LU_TRUNCATED,
+        ),
+    ] {
+        let mut told = Told::default();
+        let mut units = CumulativeUnits::default();
+        units.unread = Some(crate::session_unit::UsageUnread {
+            reason,
+            dialect: crate::provider::GEMINI_LIVE,
+        });
+        let marked = Told {
+            units,
+            ..Told::default()
+        };
+        let mut out = Reply::new();
+        assert!(usage(&mut out, &mut told, marked).is_ok());
+        assert_eq!(reasons(&out), [vec![wire]], "{reason}");
+        let mut out = Reply::new();
+        assert!(usage(&mut out, &mut told, marked).is_ok());
+        assert!(
+            reasons(&out).is_empty(),
+            "{reason}: the same mark is not restated"
+        );
+        units.totals[0] = 3;
+        let mut out = Reply::new();
+        assert!(usage(&mut out, &mut told, Told { units, ..marked }).is_ok());
+        assert!(reasons(&out).is_empty(), "{reason}: once per session");
+        assert_eq!(
+            ledger_rows(&out),
+            [(CLASSES[0].to_owned(), 3 * crate::ledger::MICROS)]
+        );
+    }
+}
+
 /// A total that reads lower is a correction: it is stated as the lower total (core bills the latest row),
 /// never skipped and never a negative.
 #[test]
