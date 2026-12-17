@@ -593,6 +593,8 @@ a bare `response.create`, or `streams.bridge.configure_secs` (5 s). Caller input
 `setupComplete` is held in order (bounded by `streams.bridge`) and flushed at readiness, when the
 caller receives a `session.updated` stating the session the member actually took. Caller audio is
 resampled from 24 kHz PCM16 to the Live API's 16 kHz; model audio (24 kHz) passes through.
+A `conversation.item.create` is Live context only (`clientContent` with `turnComplete: false`): as on
+OpenAI Realtime, it asks for no response until the caller's `response.create`.
 The session counts once on `busbar_translations_total{from="openai_realtime",to="gemini_live"}`.
 OpenAI Realtime rejects a whole `session.update` it cannot apply; the bridge applies one field by
 field and drops only what the member cannot carry.
@@ -603,6 +605,7 @@ caller expects an answer the member cannot give, it also receives an `invalid_re
 echoing its `event_id`.
 
 - `voice`, `instructions`, `output_modalities`, `tools`, `turn_detection` and `max_output_tokens` in a `session.update` after the Live `setup`: the Live API fixes them at `setup`, so they are dropped.
+- `voice` in a `session.update` before the Live `setup`: Realtime voice names are not Live prebuilt voices, so it is dropped; the member speaks the operator's `session.voice` for `gemini_live`.
 - `tool_choice`: the Live API has no tool-choice policy, so it is dropped.
 - `tools` other than functions: dropped; function tools become Live function declarations.
 - `semantic_vad`, and the VAD `threshold`, `create_response`, `eagerness` and `idle_timeout_ms` settings: the Live API's automatic activity detection has no peer, so they are dropped.
@@ -615,9 +618,10 @@ echoing its `event_id`.
 - `previous_item_id` naming an item other than the last one: Live history is append-only; the item is dropped with an `invalid_request_error`.
 - `conversation.item.role` other than `user` or `assistant`: dropped.
 - `conversation.item.content` the Live API cannot carry: the item is dropped.
+- `conversation.item.id` longer than 8 KiB: the item is carried, but echoed and anchored under an id the bridge mints in its place.
 - `response.create.out_of_band` (a `response.create` with `conversation: "none"` or its own `input`): no Live peer; dropped with an `invalid_request_error`.
 - `response.create.overrides`: per-response settings have no Live peer and are dropped; the response is still asked for.
-- `response.create.greet_first`: a bare `response.create` is approximated as Live `clientContent{turnComplete:true}`; `response.created` is sent only when the model's first output arrives.
+- `response.create.greet_first`: a `response.create` (bare, or after caller items) is approximated as Live `clientContent{turnComplete:true}`; `response.created` is sent only when the model's first output arrives.
 - `response.cancel`: approximated as a local cancel. The caller receives `response.done` with status `cancelled`, model output is discarded until the member's turn ends, and nothing is sent upstream (the member may keep generating and still bill).
 - `response.cancel.idle` (no active response, or another response's id): dropped with an `invalid_request_error`.
 - `function_call_output.unknown_call` (a call id the member never asked for, or already answered): dropped.

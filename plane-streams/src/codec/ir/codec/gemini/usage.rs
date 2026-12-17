@@ -19,6 +19,8 @@ pub(crate) struct Split {
     /// Per modality: whether the breakdown states a row for it (a stated 0 is a row).
     stated: [bool; 4],
     pub(crate) total: u64,
+    /// The rows sum past the widest count: no total stands, so the report is unread.
+    overflowed: bool,
 }
 
 const AUDIO: usize = 0;
@@ -28,7 +30,11 @@ const TEXT: usize = 3;
 
 impl Split {
     pub(crate) fn record(&mut self, modality: &str, n: u64) {
-        self.total += n;
+        let Some(total) = self.total.checked_add(n) else {
+            self.overflowed = true;
+            return;
+        };
+        self.total = total;
         let class = if modality.eq_ignore_ascii_case("AUDIO") {
             AUDIO
         } else if modality.eq_ignore_ascii_case("IMAGE") {
@@ -40,6 +46,7 @@ impl Split {
         } else {
             TEXT
         };
+        // Never past `total`, the sum of every row, which did not overflow.
         self.rows[class] += n;
         self.stated[class] = true;
     }
@@ -77,6 +84,13 @@ impl UsageMetadata {
     ///   exceed Google's own count, and text is never zeroed to make room;
     /// - a stated total below the itemized counts: never a saturating 0.
     pub(crate) fn classes(&self) -> Option<IrDuplexUsage> {
+        // Rows that sum past the widest count state no total at all (never a wrapped one).
+        if [self.prompt, self.cache, self.tool, self.response]
+            .iter()
+            .any(|split| split.overflowed)
+        {
+            return None;
+        }
         // The prompt count Google reported, or its breakdown's when the scalar is absent. The cached
         // slice is attribution inside the prompt, never a prompt count of its own.
         let prompt_stated = self.prompt_count.is_some() || self.prompt.total != 0;

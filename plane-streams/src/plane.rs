@@ -41,7 +41,7 @@ use busbar_plugin_sdk::typed::plane::{
 };
 use busbar_plugin_sdk::typed::{Ctx, Describe, Endpoints, Fail, Full, Plugin};
 
-use crate::calls::{Attachment, Calls};
+use crate::calls::{Attachment, Calls, ANONYMOUS_SUBJECT};
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 use crate::codec::ir::codec::OpenAiRealtimeCodec;
 use crate::codec::ir::config::{MaxOutputTokens, SessionConfig};
@@ -706,10 +706,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn config_refusal(text: String) -> Fail {
     Fail::refused_because(refused::R_CONFIG, text)
 }
-
-/// The principal core admits a caller of an open chain as when it presents no credential: one
-/// subject every such caller shares (core matches it by this text, fail-closed).
-const ANONYMOUS_SUBJECT: &str = "anonymous";
 
 /// Whether `identity` is no verified caller: the anonymous principal, or no subject at all.
 fn is_anonymous(identity: &[u8]) -> bool {

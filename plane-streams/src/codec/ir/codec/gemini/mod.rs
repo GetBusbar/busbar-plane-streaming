@@ -159,9 +159,10 @@ fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unread
     .ok_or(UNSTATABLE)
 }
 
-/// Usage metadata is independent of the message kind. A malformed tool list with no report, or a
-/// report that cannot be read, states nothing and marks the session unread once (owner rule
-/// UNREADABLE USAGE: never estimated). A readable report always keeps its own classes.
+/// Usage metadata is independent of the message kind. A malformed tool list, or a report that
+/// cannot be read, marks the session unread once (owner rule UNREADABLE USAGE: never estimated); a
+/// readable report always keeps its own classes. A well-formed tool list past the bounded reader
+/// beside a report is only logged: that report bills equal on both doors.
 fn emit_usage_and_tools(
     usage: Result<Option<IrDuplexUsage>, Unreadable<'_, '_>>,
     tools: Result<usize, Unreadable<'_, '_>>,
@@ -171,11 +172,15 @@ fn emit_usage_and_tools(
     match tools {
         Ok(0) => {}
         Ok(count) => out.push(Metered::ToolOpens(count as u64)),
-        Err(error) if matches!(usage, Ok(None)) => {
-            out.push(unread_usage(len, error));
-            return;
+        Err(error @ Unreadable::Said(TOOL_BOUND)) if !matches!(usage, Ok(None)) => {
+            tracing::warn!(delivered = len, "{error}: Gemini tool calls are unreadable");
         }
-        Err(error) => tracing::warn!(delivered = len, "{error}: Gemini tool calls are unreadable"),
+        Err(error) => {
+            out.push(unread_usage(len, error));
+            if !matches!(usage, Ok(Some(_))) {
+                return;
+            }
+        }
     }
     match usage {
         Ok(Some(report)) => out.push(Metered::Usage(report)),
@@ -189,6 +194,9 @@ fn emit_usage_and_tools(
 const UNSTATABLE: Unreadable<'static, 'static> = Unreadable::Said(
     "Gemini usageMetadata states a cached slice with no prompt count, or modality rows above their count",
 );
+
+/// A well-formed `functionCalls` list longer than the bounded reader counts.
+const TOOL_BOUND: &str = "Gemini functionCalls exceeds the bounded tool count";
 
 const INVALID_TOOL_ENTRY: Unreadable<'static, 'static> =
     Unreadable::Said("Gemini functionCalls contains a non-object entry");
