@@ -566,3 +566,61 @@ fn the_wire_is_the_recorded_golden() {
         "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
     );
 }
+
+/// The LEDGER_UNREAD reasons the loaded image wrote across every crossing of the script `label`.
+fn unread_reasons(wire: &str, label: &str) -> Vec<u8> {
+    let prefix = format!("{label}.");
+    let mut reasons = Vec::new();
+    for line in wire.lines().filter(|line| line.starts_with(&prefix)) {
+        let hex = line.rsplit(' ').next().unwrap_or_default();
+        let bytes: Vec<u8> = (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex"))
+            .collect();
+        reasons.extend(
+            busbar_plugin_sdk::records::Records::new(&bytes)
+                .filter_map(Result::ok)
+                .filter(|rec| rec.tag == rtag::LEDGER_UNREAD)
+                .map(|rec| rec.body.first().copied().unwrap_or_default()),
+        );
+    }
+    reasons
+}
+
+/// Owner rule UNREADABLE USAGE through the loaded image: a session whose far-end report cannot be
+/// read states one LEDGER_UNREAD of reason LU_UNREADABLE, and one cut before its report came states
+/// one of reason LU_TRUNCATED, each once for the session.
+#[test]
+fn an_unread_session_states_one_ledger_unread_with_its_reason() {
+    use busbar_plugin_sdk::records::ledger::{LU_TRUNCATED, LU_UNREADABLE};
+    let scripts = vec![
+        socket(
+            "unreadable",
+            req(4, "GET", "/v1/realtime/gemini/rtc_a", b""),
+            member(GEM, "gemini-live"),
+            GEMINI_SETUP,
+            br#"{"usageMetadata":"n/a"}"#,
+        ),
+        socket(
+            "truncated",
+            req(4, "GET", "/v1/realtime/gemini/rtc_a", b""),
+            member(GEM, "gemini-live"),
+            GEMINI_SETUP,
+            br#"{"serverContent":{"turnComplete":true}}"#,
+        ),
+        socket(
+            "read",
+            req(4, "GET", "/v1/realtime/gemini/rtc_a", b""),
+            member(GEM, "gemini-live"),
+            GEMINI_SETUP,
+            GEMINI_USAGE,
+        ),
+    ];
+    let wire = golden::plane(&busbar_plane_streams::PLUGIN, SETTINGS, &scripts, &[]);
+    assert_eq!(
+        unread_reasons(&wire, "unreadable"),
+        [LU_UNREADABLE],
+        "{wire}"
+    );
+    assert_eq!(unread_reasons(&wire, "truncated"), [LU_TRUNCATED], "{wire}");
+    assert!(unread_reasons(&wire, "read").is_empty(), "{wire}");
+}
