@@ -33,11 +33,16 @@ fn restore_ticket_member(grant: &mut reply::ProviderGrant, identity: &[u8]) -> R
     Ok(())
 }
 
+/// Decode every record of `bytes`, failing on malformed framing.
+fn decode_recs(bytes: &[u8]) -> Vec<Rec<'_>> {
+    Records::new(bytes)
+        .map(|rec| rec.expect("valid record"))
+        .collect()
+}
+
 /// The records of `answer`, in order.
 fn recs(answer: &Reply) -> Vec<Rec<'_>> {
-    Records::new(answer.as_bytes())
-        .filter_map(Result::ok)
-        .collect()
+    decode_recs(answer.as_bytes())
 }
 
 /// A native mint with provider-assigned session metadata, read through the production codec.
@@ -155,7 +160,7 @@ fn the_mint_asks_core_to_issue_a_single_use_credential_for_the_sessions_member()
     assert_eq!(head.check, CHECK);
     assert_eq!(head.flags, p::ISSUE_ONCE, "a ticket opens one call");
     assert_eq!(head.ttl_s, reply::TTL_SECS);
-    let nested: Vec<Rec<'_>> = Records::new(tail).filter_map(Result::ok).collect();
+    let nested: Vec<Rec<'_>> = decode_recs(tail);
     let tags: Vec<u16> = nested.iter().map(|rec| rec.tag).collect();
     assert_eq!(tags, [t::IR_RESOURCE, t::IR_RECORD]);
     assert_eq!(
@@ -623,4 +628,10 @@ fn the_advertised_expiry_is_the_earlier_of_cores_and_the_providers() {
         .expect("a body");
     let minted: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
     assert_eq!(minted["expires_at"], 1_800_000_000 - 100);
+}
+
+#[test]
+#[should_panic(expected = "valid record")]
+fn ticket_record_decoder_rejects_malformed_records() {
+    let _ = decode_recs(&[0xff]);
 }

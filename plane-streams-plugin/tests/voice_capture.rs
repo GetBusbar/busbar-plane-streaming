@@ -165,12 +165,36 @@ fn barge_in_captures_require_the_observations_they_measure() {
 
     let gemini = read("gemini");
     let steps = scenario::steps(&gemini, "gemini").unwrap();
+    assert!(
+        steps.iter().any(|step| matches!(
+            step,
+            scenario::Step::Observe { required, window }
+                if *window > 0
+                    && required.contains(&"serverContent.interrupted")
+                    && required.contains(&"serverContent.turnComplete")
+        )),
+        "barge-in must observe serverContent.interrupted and serverContent.turnComplete together"
+    );
     let Some(scenario::Step::Observe { required, window }) = steps.last() else {
         panic!("the final Gemini turn needs a usage observation window")
     };
     assert!(*window > 0);
     assert!(required.contains(&"serverContent.turnComplete"));
     assert!(required.contains(&"usageMetadata"));
+
+    let greet_path = kit().join("scenarios/gemini/greet-first.json");
+    let greet: Value = serde_json::from_slice(&fs::read(greet_path).unwrap()).unwrap();
+    let greet_steps = scenario::steps(&greet, "gemini").unwrap();
+    assert!(
+        greet_steps.iter().any(|step| matches!(
+            step,
+            scenario::Step::Observe { required, window }
+                if *window > 0
+                    && required.contains(&"serverContent.modelTurn")
+                    && required.contains(&"serverContent.turnComplete")
+        )),
+        "greet-first must observe serverContent.modelTurn and serverContent.turnComplete together"
+    );
 }
 
 #[test]
