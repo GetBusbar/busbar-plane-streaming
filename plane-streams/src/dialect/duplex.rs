@@ -213,6 +213,15 @@ impl Duplex {
             (Some(held), Some(closing)) => Some(held.at_least(closing)),
             (held, closing) => closing.or(held),
         };
+        // A closed turn whose report is still owed is never settled by a later turn's own report:
+        // its report was lost, as at a cut (the CUT RULE).
+        mark_cut(
+            &mut self.settled,
+            None,
+            self.owed,
+            TurnCounters::default(),
+            GEMINI_LIVE,
+        );
         self.owed = final_report.is_none();
         let counters = self.turn.close();
         if final_report.is_some() || !counters.is_empty() {
@@ -484,7 +493,7 @@ impl Duplex {
                 // carry whole, or that answers a call the member never made (or already had
                 // answered), is dropped whole and never echoed.
                 self.staged.clear();
-                for (i, part) in item.parts.iter().enumerate() {
+                for part in item.parts {
                     if let Part::ToolResult(r) = part {
                         if !self.calls.contains_key(r.call_id) {
                             self.loss("function_call_output.unknown_call", Direction::Request, to);
@@ -522,7 +531,6 @@ impl Duplex {
                         },
                         part,
                         audio.map(|a| a.0),
-                        i + 1 == item.parts.len() && item.role == Some("user"),
                         &mut self.buf,
                         &mut self.staged,
                     ) {
@@ -608,6 +616,15 @@ impl Duplex {
                 None => serde_json::from_str::<Named<'_>>(e.item.get()).ok(),
             };
             let id = id.or_else(|| named.as_ref()?.id.as_deref());
+            // The echoed id is retained as an insertion anchor: one longer than the bound is
+            // replaced by an id the bridge mints, never kept.
+            let id = match id {
+                Some(id) if id.len() > crate::playback::MAX_ID_BYTES => {
+                    self.loss("conversation.item.id", Direction::Request, to);
+                    None
+                }
+                id => id,
+            };
             self.caller.caller_item(id, e.item, to)
         }
     }

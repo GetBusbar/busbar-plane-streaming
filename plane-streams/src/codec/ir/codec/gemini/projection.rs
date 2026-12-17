@@ -73,9 +73,7 @@ fn tool_count(calls: &[u8]) -> Result<usize, Unreadable<'static, 'static>> {
         }
         count += 1;
         if count >= MAX_LITE_NODES {
-            return Err(Unreadable::Said(
-                "Gemini functionCalls exceeds the bounded tool count",
-            ));
+            return Err(Unreadable::Said(super::TOOL_BOUND));
         }
         Ok(())
     })

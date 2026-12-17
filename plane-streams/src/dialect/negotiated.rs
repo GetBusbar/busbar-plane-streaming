@@ -58,7 +58,8 @@ impl Negotiated {
         if let Some(voice) = &self.lock.voice {
             self.voice = Some(String::from(voice.as_str()));
         }
-        for tool in &self.lock.tools {
+        // The one locked list, its Gemini-shaped declarations read as the function tools they are.
+        for tool in &crate::codec::ir::config::realtime_tools(&self.lock.tools) {
             if tool
                 .get("type")
                 .and_then(|v| v.as_str())
@@ -105,12 +106,10 @@ impl Negotiated {
                 }
             }
         }
-        match p.voice {
-            Field::Absent => {}
-            _ if !before => self.lost.push("voice"),
-            _ if self.lock.voice.is_some() => {}
-            Field::Null => self.voice = None,
-            Field::Value(s) => self.voice = Some(s.into()),
+        if !matches!(p.voice, Field::Absent) {
+            // Realtime voice names are not Live prebuilt voices (and the Live `setup` fixes the
+            // voice): the member speaks the operator's voice for its own protocol.
+            self.lost.push("voice");
         }
         // Instructions and tools are operator-only on every door (matching REALTIME_CUT /
         // LIVE_CUT): the caller never authors them, even when the operator lock omitted them.

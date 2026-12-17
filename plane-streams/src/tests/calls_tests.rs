@@ -47,6 +47,34 @@ fn a_call_attaches_only_for_its_own_subject_once_named() {
     assert!(Arc::ptr_eq(&attached, &again));
 }
 
+/// The shared anonymous principal verifies no caller: its call is no sideband's to attach to, and
+/// anonymous callers share no per-subject budget one of them could exhaust.
+#[test]
+fn an_anonymous_call_is_owned_by_no_subject() {
+    let mut calls = Calls::default();
+    assert!(calls.record("rtc_anon", ANONYMOUS_SUBJECT, 0));
+    assert!(
+        !calls.named("rtc_anon", attachment("rtc_provider"), 0),
+        "an unowned call publishes no attachment"
+    );
+    assert!(
+        calls.attach("rtc_anon", ANONYMOUS_SUBJECT, 1).is_none(),
+        "another anonymous caller attaches to nothing"
+    );
+    assert!(calls.attach("rtc_anon", "", 1).is_none());
+    for n in 0..MAX_CALLS_PER_SUBJECT {
+        assert!(
+            calls.record(&format!("rtc_{n}"), ANONYMOUS_SUBJECT, 0),
+            "{n}"
+        );
+    }
+    assert!(
+        calls.record("rtc_over", ANONYMOUS_SUBJECT, 0),
+        "anonymous callers share no per-subject cap"
+    );
+    assert!(calls.per_subject.is_empty());
+}
+
 /// A subject holds at most `MAX_CALLS_PER_SUBJECT` calls; an ended call frees its place.
 #[test]
 fn a_subject_is_held_to_its_cap_and_an_ended_call_frees_a_place() {

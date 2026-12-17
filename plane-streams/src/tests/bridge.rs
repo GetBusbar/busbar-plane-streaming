@@ -88,6 +88,29 @@ fn errors_correlate_each_request_but_only_audit_each_loss_once() {
     }
 }
 
+/// An OpenAI Realtime item never asks for a response by itself: a user item is Live context with
+/// its turn left open, and the caller's `response.create` completes it once, so the member is
+/// asked for one generation, not two.
+#[test]
+fn a_user_item_asks_for_no_response_until_the_callers_response_create() {
+    let mut u = bridge();
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}),
+    );
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 1);
+    assert_eq!(far[0]["clientContent"]["turnComplete"], false);
+    let p = send(&mut u, true, json!({"type":"response.create"}));
+    assert_eq!(
+        frames(&p, false),
+        [json!({"clientContent":{"turnComplete":true}})],
+        "the caller's response.create completes the turn, once"
+    );
+}
+
 #[test]
 fn greet_first_local_cancel_and_late_provider_output() {
     let mut u = bridge();
@@ -205,7 +228,7 @@ fn caller_events_map_to_live_messages() {
     assert_eq!(
         frames(&p, false),
         [
-            json!({"clientContent":{"turns":[{"role":"user","parts":[{"text":"hi"}]}],"turnComplete":true}})
+            json!({"clientContent":{"turns":[{"role":"user","parts":[{"text":"hi"}]}],"turnComplete":false}})
         ]
     );
     assert_eq!(
@@ -450,10 +473,11 @@ fn the_first_update_configures_with_the_callers_settings() {
         far[0]["setup"]["generationConfig"]["responseModalities"],
         json!(["TEXT"])
     );
-    assert_eq!(
-        far[0]["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
-            ["voiceName"],
-        "Kore"
+    assert!(
+        far[0]["setup"]["generationConfig"]
+            .get("speechConfig")
+            .is_none(),
+        "a Realtime voice name is no Live prebuilt voice: it is never told the member"
     );
     assert!(
         far[0]["setup"].get("systemInstruction").is_none(),
@@ -463,7 +487,7 @@ fn the_first_update_configures_with_the_callers_settings() {
         far[0]["setup"].get("tools").is_none(),
         "caller tools are cut even when the operator lock omitted tools"
     );
-    assert_eq!(rows(&p), 0, "a setting taken at setup is not a loss");
+    assert_eq!(rows(&p), 1, "the caller's voice is the one loss");
     assert!(!u.needs_configure());
     let mut again = Plan::default();
     u.configure(&mut again);
@@ -772,6 +796,22 @@ fn a_caller_item_with_an_escaped_string_is_echoed_and_remembered() {
     );
 }
 
+/// The one locked tools list, its functions written in Gemini Live's own shape, still declares
+/// them on the bridge to a Live member: none is lost.
+#[test]
+fn gemini_shaped_locked_tools_are_declared_on_the_bridge() {
+    let n = Negotiated::new(SessionConfig {
+        tools: vec![
+            json!({"functionDeclarations":[{"name":"lookup","description":"d"},{"name":"book"}]}),
+        ],
+        ..Default::default()
+    });
+    let names: Vec<&str> = n.functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["lookup", "book"]);
+    assert_eq!(n.functions[0].description.as_deref(), Some("d"));
+    assert!(n.lost.is_empty(), "{:?}", n.lost);
+}
+
 /// A caller's `max_output_tokens` of 0 is floored at the one token a response needs.
 #[test]
 fn a_negotiated_output_limit_of_zero_is_floored_at_one() {
@@ -936,7 +976,8 @@ fn turn_boundary_precedence_avoids_phantom_report_debt_and_closes_reportless_cou
     });
 
     // 1. A reportless turnComplete followed by a closing frame carrying usageMetadata +
-    // turnComplete in the same frame settles the closing turn without creating phantom report debt.
+    // turnComplete in the same frame settles the closing turn without creating phantom report debt;
+    // the first turn's report, which never came, is lost and marked once, as at a cut.
     let mut u = bridge();
     ready(&mut u);
     send(
@@ -949,12 +990,17 @@ fn turn_boundary_precedence_avoids_phantom_report_debt_and_closes_reportless_cou
         false,
         json!({"usageMetadata":{"responseTokenCount":5},"serverContent":{"turnComplete":true}}),
     );
-    u.end_session();
-    assert_eq!(
-        u.units().unread,
-        None,
+    assert!(
+        !u.owed,
         "closing turnComplete with usageMetadata must not leave phantom report debt"
     );
+    assert_eq!(
+        u.units().unread,
+        truncated,
+        "the reportless turn's report is never settled by the next turn's own"
+    );
+    u.end_session();
+    assert_eq!(u.units().unread, truncated, "one mark");
     assert_eq!(u.units().totals[3], 5);
 
     // 2. A reportless turnComplete closes turn 1's counters immediately so turn 2's open tool call
@@ -1119,6 +1165,38 @@ fn a_tool_result_echo_keeps_the_callers_item_id() {
         kinds(&p),
         ["conversation.item.added", "conversation.item.done"]
     );
+}
+
+/// A caller item id is retained as the next item's anchor, so one past the id bound is never kept:
+/// the item is carried and echoed under a minted id, with one degraded row.
+#[test]
+fn an_oversized_caller_item_id_is_replaced_not_retained() {
+    let mut u = bridge();
+    ready(&mut u);
+    let long = "i".repeat(crate::playback::MAX_ID_BYTES + 1);
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","item":{"type":"message","id":long,"role":"user","content":[{"type":"input_text","text":"hi"}]}}),
+    );
+    assert_eq!(p.to_far_end.len(), 1, "the item is still carried");
+    assert_eq!(rows(&p), 1);
+    let added = frames(&p, true)
+        .into_iter()
+        .find(|e| e["type"] == "conversation.item.added")
+        .expect("the item is echoed");
+    let minted = added["item"]["id"].as_str().expect("an id").to_owned();
+    assert!(minted.len() <= crate::playback::MAX_ID_BYTES, "{minted}");
+    assert_eq!(u.caller.last(), Some(minted.as_str()));
+    // An id at the bound is still the caller's own.
+    let at = "j".repeat(crate::playback::MAX_ID_BYTES);
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","item":{"type":"message","id":at,"role":"user","content":[{"type":"input_text","text":"hi"}]}}),
+    );
+    assert_eq!(rows(&p), 0);
+    assert_eq!(u.caller.last(), Some(at.as_str()));
 }
 
 /// A result for a call the member never made is dropped even when the caller positions it: it is
