@@ -257,6 +257,17 @@ where
                 (Some(held), Some(closing)) => Some(held.at_least(closing)),
                 (held, closing) => closing.or(held),
             };
+            // A closed turn whose report is still owed is never settled by a later turn's own
+            // report: its report was lost, as at a cut (the CUT RULE).
+            if !self.mirrored {
+                mark_cut(
+                    sink,
+                    None,
+                    self.report_owed,
+                    TurnCounters::default(),
+                    C::DIALECT,
+                );
+            }
             self.report_owed = final_report.is_none();
             let counters = self.turn.close();
             if final_report.is_some() || !counters.is_empty() {
