@@ -113,7 +113,7 @@ The plane reads the session strictly. It refuses any key it does not model and n
 | `voice` | A map from provider protocol to voice. The legacy forms are covered in [Legacy session shapes](#legacy-session-shapes). |
 | `input_audio_format`, `output_audio_format` | For OpenAI GA, the plane translates these into nested `audio.input` and `audio.output` objects. |
 | `turn_detection` | Voice activity detection. Default: server VAD with 500 ms of silence, also applied when a written session omits `turn_detection`. An explicit `null` disables VAD. |
-| `tools` | Accepted entries pass through verbatim. Provider-executed tools of `type: mcp` are refused, because the provider would run them outside the plane, unmetered. |
+| `tools` | One list every door shares. Function tools may be written in either provider's shape (an OpenAI Realtime `{"type":"function","name",...}` or a Gemini Live `{"functionDeclarations":[...]}`); each provider is told them in its own shape. Other entries pass through verbatim. Provider-executed tools of `type: mcp` are refused, because the provider would run them outside the plane, unmetered. |
 | `tool_choice` | Supported for OpenAI Realtime. Gemini Live has no tool-choice policy field, so omit it for a Gemini model. An explicit policy is refused there rather than silently ignored. |
 | `max_output_tokens` | `0` is refused. OpenAI response limits are clamped to its supported range, 1–4096. |
 | `model` | **Legacy exception.** Accepted only when `streams.doors` is absent. |

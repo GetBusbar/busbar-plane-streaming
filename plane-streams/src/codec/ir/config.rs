@@ -196,9 +196,9 @@ pub struct SessionConfig {
         deserialize_with = "deserialize_some"
     )]
     pub turn_detection: Option<Option<IrVad>>,
-    /// The tool set, carried VERBATIM as opaque JSON (the plane locks the set but never reshapes a
-    /// definition — the tool layer normalizes call correlation, not the
-    /// argument/definition bytes).
+    /// The tool set, opaque JSON the plane locks. A function, written in either provider's shape, is
+    /// told each provider in its own (`realtime_tools`, `live_tools`); every other tool is carried
+    /// verbatim.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<serde_json::Value>,
     /// Tool-choice policy (`"auto"` / `"none"` / `"required"` / a forced-call object), opaque.
@@ -319,7 +319,7 @@ impl SessionConfig {
             s.insert("audio".into(), Value::Object(audio));
         }
         if !self.tools.is_empty() {
-            s.insert("tools".into(), Value::Array(self.tools.clone()));
+            s.insert("tools".into(), Value::Array(realtime_tools(&self.tools)));
         }
         if let Some(choice) = &self.tool_choice {
             s.insert("tool_choice".into(), choice.clone());
@@ -498,6 +498,71 @@ pub(crate) fn gemini_dropped_vad(cfg: &SessionConfig) -> Vec<&'static str> {
     dropped
 }
 
+/// The members of a function declaration both providers read alike.
+const DECLARATION_KEYS: [&str; 3] = ["name", "description", "parameters"];
+
+/// The `functionDeclarations` of a locked tool written in Gemini Live's shape (it names no `type`).
+fn live_declarations(tool: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    if tool.get("type").is_some() {
+        return None;
+    }
+    tool.get("functionDeclarations")
+        .or_else(|| tool.get("function_declarations"))?
+        .as_array()
+}
+
+/// Whether a locked tool is written as an OpenAI Realtime function tool.
+fn realtime_function(tool: &serde_json::Value) -> bool {
+    tool.get("type").and_then(serde_json::Value::as_str) == Some("function")
+}
+
+/// The members of `function` both providers read alike, as one object.
+fn declaration(function: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    DECLARATION_KEYS
+        .iter()
+        .filter_map(|&key| Some((String::from(key), function.get(key)?.clone())))
+        .collect()
+}
+
+/// The locked tools as OpenAI Realtime reads them. `streams.session.tools` is one list every door
+/// shares, its functions written in either provider's shape: each Gemini Live function declaration
+/// becomes an OpenAI function tool; every other tool is carried verbatim.
+pub(crate) fn realtime_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut out = Vec::with_capacity(tools.len());
+    for tool in tools {
+        match live_declarations(tool) {
+            Some(declared) => out.extend(declared.iter().map(|function| {
+                let mut function = declaration(function);
+                function.insert("type".into(), serde_json::Value::from("function"));
+                serde_json::Value::Object(function)
+            })),
+            None => out.push(tool.clone()),
+        }
+    }
+    out
+}
+
+/// The locked tools as Gemini Live reads them: the OpenAI function tools become one tool's
+/// `functionDeclarations`, first; every other tool is carried verbatim.
+fn live_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let declared: Vec<serde_json::Value> = tools
+        .iter()
+        .filter(|tool| realtime_function(tool))
+        .map(|function| serde_json::Value::Object(declaration(function)))
+        .collect();
+    let mut out = Vec::with_capacity(tools.len());
+    if !declared.is_empty() {
+        out.push(serde_json::json!({ "functionDeclarations": declared }));
+    }
+    out.extend(
+        tools
+            .iter()
+            .filter(|tool| !realtime_function(tool))
+            .cloned(),
+    );
+    out
+}
+
 /// The Gemini Live message member the locked setup is told in.
 const GEMINI_SETUP: &str = "setup";
 
@@ -545,7 +610,7 @@ pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> serde_json::Valu
         );
     }
     if !cfg.tools.is_empty() {
-        setup.insert("tools".into(), Value::Array(cfg.tools.clone()));
+        setup.insert("tools".into(), Value::Array(live_tools(&cfg.tools)));
     }
     if let Some(window) = cfg.context_window_tokens {
         // Gemini checks the sliding-window compression trigger before a turn. Subtract the

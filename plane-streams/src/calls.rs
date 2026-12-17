@@ -63,6 +63,20 @@ pub const MAX_BROKERED_CALLS: usize = 4096;
 /// The most live brokered calls one subject keeps at once.
 pub const MAX_CALLS_PER_SUBJECT: usize = MAX_BROKERED_CALLS / 64;
 
+/// The principal core admits a caller of an open chain as when it presents no credential: one
+/// subject every such caller shares (core matches it by this text, fail-closed). It verifies no
+/// caller, so a call it places is owned by no subject, exactly like a call placed with none.
+pub(crate) const ANONYMOUS_SUBJECT: &str = "anonymous";
+
+/// `subject` as a call owner: empty for no verified caller (none, or the shared anonymous one).
+fn owner(subject: &str) -> &str {
+    if subject == ANONYMOUS_SUBJECT {
+        ""
+    } else {
+        subject
+    }
+}
+
 /// The longest an OpenAI Realtime call lives, in milliseconds: OpenAI's published limit, "The
 /// maximum duration of a Realtime session is 60 minutes."
 pub const REALTIME_CALL_MAX_MS: u64 = 60 * 60 * 1000;
@@ -118,11 +132,12 @@ impl Calls {
 
     /// Busbar's call `call` was created for `subject` at `now_ms`. `false`, recording nothing, at a bound.
     pub fn record(&mut self, call: &str, subject: &str, now_ms: u64) -> bool {
+        let subject = owner(subject);
         if self.rows.contains_key(call) || !self.admits(now_ms, subject) {
             return false;
         }
-        // A call placed with no subject is no sideband's to attach to: it counts toward the instance's
-        // bound, but toward no subject's cap.
+        // A call placed with no verified subject (none, or the shared anonymous principal) is no
+        // sideband's to attach to: it counts toward the instance's bound, but toward no subject's cap.
         if !subject.is_empty() {
             *self
                 .per_subject
@@ -194,6 +209,7 @@ impl Calls {
             self.end(call);
             return None;
         }
+        let subject = owner(subject);
         self.rows
             .get(call)
             .filter(|row| !subject.is_empty() && row.owner == subject)

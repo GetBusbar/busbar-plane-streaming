@@ -153,31 +153,25 @@ pub(super) fn result(id: &str, name: &str, output: &str, buf: &mut Vec<u8>, to: 
     let response = raw.map_or(Output::Text { output }, Output::Object);
     to.far_end(encode(buf,object!("toolResponse"=>object!("functionResponses"=>[object!("id"=>id,"name"=>name,"response"=>response)]))));
 }
+/// One caller item part as Live context. An OpenAI Realtime item never asks for a response by itself,
+/// so the turn is left open (`turnComplete: false`) for the caller's `response.create` to complete.
 pub(super) fn item_part(
     role: &str,
     part: &Part<'_>,
     pcm: Option<&str>,
-    complete: bool,
     buf: &mut Vec<u8>,
     to: &mut dyn Carry,
 ) -> bool {
-    fn turn(
-        role: &str,
-        part: impl Serialize,
-        complete: bool,
-        buf: &mut Vec<u8>,
-        to: &mut dyn Carry,
-    ) {
-        to.far_end(encode(buf,object!("clientContent"=>object!("turns"=>[object!("role"=>role,"parts"=>[part])],"turnComplete"=>complete))));
+    fn turn(role: &str, part: impl Serialize, buf: &mut Vec<u8>, to: &mut dyn Carry) {
+        to.far_end(encode(buf,object!("clientContent"=>object!("turns"=>[object!("role"=>role,"parts"=>[part])],"turnComplete"=>false))));
     }
     match part {
-        Part::Text { text, .. } => turn(role, object!("text"=>text), complete, buf, to),
+        Part::Text { text, .. } => turn(role, object!("text"=>text), buf, to),
         Part::Audio { .. } => {
             let Some(data) = pcm else { return false };
             turn(
                 role,
                 object!("inlineData"=>object!("mimeType"=>"audio/pcm;rate=16000","data"=>data)),
-                complete,
                 buf,
                 to,
             )
@@ -210,7 +204,6 @@ pub(super) fn item_part(
             turn(
                 "model",
                 object!("functionCall"=>Call{name,args,id:call.call_id}),
-                complete,
                 buf,
                 to,
             )
