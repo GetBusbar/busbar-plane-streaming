@@ -378,6 +378,10 @@ fn reports_that_cannot_stand_as_stated_are_unread_never_zeroed() {
         // c2 (as the OpenAI reader): cached above the prompt count, a cached row above the stated
         // prompt row of its modality, cache rows above cachedContentTokenCount.
         json!({"promptTokenCount":10,"cachedContentTokenCount":12}),
+        json!({"promptTokenCount":10,"promptTokensDetails":[{"modality":"TEXT","tokenCount":10}],
+            "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":10}]}),
+        json!({"promptTokenCount":10,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":9}],
+            "cacheTokensDetails":[{"modality":"TEXT","tokenCount":2}]}),
         json!({"promptTokenCount":10,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":4}],
             "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":6}]}),
         json!({"promptTokenCount":10,"cachedContentTokenCount":3,

@@ -188,8 +188,11 @@ fn audit_twilio_owned_decode_and_item_paths_enforce_node_budget() {
     let mut bridge = TwilioBridge::default();
     assert!(matches!(bridge.caller_event(&start), CallerStep::Refused));
     assert!(!bridge.started());
+    let limit = crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES;
+    assert!(bridge.arena.allocated_bytes_including_metadata() <= limit);
     let item = serde_json::to_vec(&serde_json::json!({"type":"response.output_item.added","item":{"type":"function_call"},"padding":padding})).unwrap();
     assert!(bridge.carry_to_caller(&item).is_none());
+    assert!(bridge.arena.allocated_bytes_including_metadata() <= limit);
 }
 
 /// The envelopes the bridge writes are, byte for byte, the ones its templates wrote: the uplink
@@ -360,4 +363,28 @@ fn a_start_naming_a_stream_sid_over_eight_kib_is_refused() {
         CallerStep::Refused
     ));
     assert!(!bridge.started(), "a longer one is refused");
+}
+
+#[test]
+fn gemini_go_away_keeps_playing_url_safe_audio_until_expiry() {
+    use super::TwilioBridge;
+    use base64::Engine as _;
+    let mut bridge = TwilioBridge::new(crate::provider::GEMINI_LIVE);
+    bridge.caller_event(&start_of("MZ1", "audio/x-mulaw", 8000));
+    bridge.carry(br#"{"setupComplete":{}}"#);
+    bridge.carry(br#"{"goAway":{"timeLeft":"1.250s"}}"#);
+    assert!(!bridge.closed);
+    assert_eq!(bridge.go_away_ns.take(), Some(1_250_000_000));
+    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xfb, 0xff].repeat(480));
+    assert!(data.contains('-') && data.contains('_'));
+    let p = bridge.carry(&frame(
+        serde_json::json!({"serverContent":{"modelTurn":{"parts":[
+            {"inlineData":{"mimeType":"audio/pcm;rate=24000","data":data}}
+        ]}}}),
+    ));
+    let media: serde_json::Value = serde_json::from_slice(&p.to_caller[0]).unwrap();
+    assert_eq!(media["event"], "media");
+    assert!(p.audit.is_empty());
+    bridge.carry(br#"{"goAway":{"timeLeft":"0s"}}"#);
+    assert!(bridge.closed);
 }
