@@ -873,7 +873,7 @@ const USAGE_MEMBERS: [&str; 2] = ["usageMetadata", "usage_metadata"];
 /// too large), so the same Gemini report reads the same through either door. Its usage report is `Down::Usage`; a report the meter cannot read is
 /// `Down::UsageUnread` (owner rule UNREADABLE USAGE: nothing stated, never estimated), only when the
 /// frame names a usage member, so a refusal marks the unit only when a report was lost (s5); its turn
-/// end is `Down::TurnComplete`. Nothing else of the frame is modelled, and its one piece is the
+/// end is `Down::TurnComplete`. Tool counts survive without payloads. Its one piece is the
 /// frame's own bytes (the OpenAI caller's renderer writes only the events). A frame the meter reads
 /// nothing of is refused as before (the duplex marks it when it names a usage member, s5).
 fn projected<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>> {
@@ -893,9 +893,8 @@ fn projected<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>
                 events.push(Down::UsageUnread)
             }
             Metered::TurnEnd => events.push(Down::TurnComplete),
-            // Tool activity is the session's to count, not this reader's (as for a frame read
-            // whole); an unreadable kind or tool list that names no report loses no usage.
-            Metered::Unread(_) | Metered::ToolOpens(_) => {}
+            Metered::ToolOpens(count) => events.push(Down::ToolOpens(count)),
+            Metered::Unread(_) => {}
         }
     }
     if events.is_empty() {

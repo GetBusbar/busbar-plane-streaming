@@ -55,9 +55,7 @@ use crate::reply;
 use crate::session_unit::{Carry, CumulativeUnits, SessionUnit, CLASSES};
 use crate::settings;
 
-/// JSON Schema for the settings document, embedded in the describe answer. It still admits the
-/// former wrapper (`streams`, `providers`) and a section `media` key, which the reader refuses: the
-/// schema is describe surface, so those rows go with ABI wave 2.
+/// JSON Schema for the streaming section passed to the lifecycle reader.
 const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
 /// Why a gated voice session refuses a member reached through a protocol bridge.
@@ -339,7 +337,7 @@ fn deadline(now: u64, seconds: u32) -> u64 {
 const CHECKPOINT_SECS: u32 = 10;
 
 /// Ask core for the session's next wake: the earliest of the bridge's configure timer, the wall-clock
-/// ceiling and the next checkpoint. An ended session asks for none.
+/// ceiling, the provider's disconnect and the next checkpoint. An ended session asks for none.
 fn arm(live: &Live, out: &mut impl Sink) -> Result<(), Full> {
     if live.ended {
         return Ok(());
@@ -348,6 +346,7 @@ fn arm(live: &Live, out: &mut impl Sink) -> Result<(), Full> {
         .configure_at
         .into_iter()
         .chain(live.ceiling_at)
+        .chain(live.provider_end_at)
         .chain(live.checkpoint_at)
         .min()
     {
@@ -395,6 +394,7 @@ struct Live {
     output: Option<Box<SocketOutput>>,
     configure_at: Option<u64>,
     ceiling_at: Option<u64>,
+    provider_end_at: Option<u64>,
     entry: String,
     /// The path each attempt dials, written anew per attempt into this one buffer.
     dial: String,
@@ -1956,6 +1956,7 @@ impl Streaming {
                 .then(|| Box::new(SocketOutput::new(door))),
             configure_at: None,
             ceiling_at: None,
+            provider_end_at: None,
             entry: String::new(),
             dial: String::new(),
             messages: DuplexMessages::default(),
@@ -2675,7 +2676,14 @@ impl Streaming {
                 let ceiling_due = live.ceiling_at.is_some_and(|at| at <= now);
                 let configure_due = live.configure_at.is_some_and(|at| at <= now);
                 let checkpoint_due = live.checkpoint_at.is_some_and(|at| at <= now);
-                if ceiling_due {
+                if live.provider_end_at.is_some_and(|at| at <= now) {
+                    if let Some(unit) = live.unit.as_mut() {
+                        each!(unit, |u| u.end_session());
+                    }
+                    Self::live_usage(live, out)?;
+                    live.ended = true;
+                    finish(out)?;
+                } else if ceiling_due {
                     if let Some(seconds) =
                         self.cfg.session_max_secs.filter(|_| live.output.is_some())
                     {
@@ -2752,6 +2760,18 @@ impl Streaming {
                 }
             }
             _ => {}
+        }
+        // Both screened and direct carrier deliveries may have received a goAway.
+        if from == p::FROM_UPSTREAM && message && !live.ended {
+            if let Some(left) = live
+                .unit
+                .as_mut()
+                .and_then(|unit| each!(unit, |u| u.take_carrier_notice()))
+            {
+                let at = live.clock.read_ns.saturating_add(left);
+                live.provider_end_at = Some(live.provider_end_at.map_or(at, |old| old.min(at)));
+                arm(live, out)?;
+            }
         }
         Ok(())
     }

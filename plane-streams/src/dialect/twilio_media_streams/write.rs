@@ -161,7 +161,7 @@ pub(crate) fn down<'f>(
             None => Output::Nothing,
         },
         Down::SpeechStarted { .. } | Down::Interrupted => Output::Clear,
-        Down::ToolCall { .. } => Output::Omitted("function_call"),
+        Down::ToolCall { .. } | Down::ToolOpens(_) => Output::Omitted("function_call"),
         Down::ItemAdded(item) | Down::ItemDone(item)
             if item
                 .parts

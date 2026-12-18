@@ -378,6 +378,10 @@ where
         false
     }
 
+    pub(crate) fn take_carrier_notice(&mut self) -> Option<u64> {
+        self.carrier.as_mut()?.go_away_ns.take()
+    }
+
     pub fn set_carrier_limits(&mut self, limits: crate::ir::bridge::Limits) {
         if let Some(bridge) = &mut self.carrier {
             bridge.limits = limits;
