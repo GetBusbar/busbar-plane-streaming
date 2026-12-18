@@ -3,7 +3,7 @@
 
 //! Call state connecting a carrier's typed events to the provider codec.
 
-use crate::codec::ir::codec::WireEvent;
+use crate::codec::ir::codec::{peek::reset_frame_arena, WireEvent};
 use crate::codec::ir::media::AudioFormat;
 use crate::dialect::twilio_media_streams::{read, write, FORMAT};
 use crate::dialect::ModelAudio;
@@ -37,7 +37,10 @@ pub struct TwilioBridge {
     awaiting_setup: bool,
     held: Queue,
     held_audio: usize,
+    /// Remaining time from a provider notice, consumed by the host's monotonic timer.
+    pub(crate) go_away_ns: Option<u64>,
     pub closed: bool,
+    arena: bumpalo::Bump,
     drops: Drops,
     stream: Option<(String, write::Envelope)>,
     out: BytesMut,
@@ -50,6 +53,27 @@ pub enum CallerStep {
     Refused,
     Played(Mark),
     Nothing,
+}
+
+/// A nonnegative ProtoJSON Duration, to nanosecond precision. An unreadable notice
+/// leaves the call running until the provider closes the connection.
+fn remaining_ns(value: &str) -> Option<u64> {
+    let value = value.strip_suffix('s')?;
+    let (seconds, fraction) = match value.split_once('.') {
+        Some((s, f)) if (1..=9).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()) => {
+            (s, f.parse::<u64>().ok()? * 10_u64.pow(9 - f.len() as u32))
+        }
+        Some(_) => return None,
+        None => (value, 0),
+    };
+    if !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    seconds
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(fraction)
 }
 
 fn refused(why: read::Error<'_>) -> CallerStep {
@@ -110,7 +134,9 @@ impl TwilioBridge {
             awaiting_setup: model.pcm,
             held: Queue::default(),
             held_audio: 0,
+            go_away_ns: None,
             closed: false,
+            arena: bumpalo::Bump::new(),
             drops: Drops::default(),
             stream: None,
             out: BytesMut::new(),
@@ -143,11 +169,27 @@ impl TwilioBridge {
             .note(path)
     }
 
+    fn with_arena<T>(&mut self, read: impl FnOnce(&mut Self, &bumpalo::Bump) -> T) -> T {
+        let mut arena = std::mem::take(&mut self.arena);
+        let result = read(self, &arena);
+        reset_frame_arena(&mut arena);
+        self.arena = arena;
+        result
+    }
+
     pub fn caller_piece(&mut self, frame: &[u8], to: &mut dyn Carry) -> CallerStep {
-        let arena = bumpalo::Bump::new();
+        self.with_arena(|bridge, arena| bridge.caller_piece_in(frame, arena, to))
+    }
+
+    fn caller_piece_in(
+        &mut self,
+        frame: &[u8],
+        arena: &bumpalo::Bump,
+        to: &mut dyn Carry,
+    ) -> CallerStep {
         let read::Frame {
             stream_sid, event, ..
-        } = match read::up(frame, &arena) {
+        } = match read::up(frame, arena) {
             Ok(frame) => frame,
             Err(read::Error::Unknown(_)) => return self.omitted(to, "event"),
             Err(read::Error::FormatMismatch { .. }) if self.started() => {
@@ -283,11 +325,13 @@ impl TwilioBridge {
         to: &mut dyn Carry,
         mut truncate: impl FnMut(Cut<'_>, &mut dyn Carry),
     ) -> Result<(), PlaybackLimit> {
-        let arena = bumpalo::Bump::new();
-        let Some(event) = (self.model.read)(frame, &arena, FORMAT) else {
-            return self.wide_control(frame, &arena, playback, to, &mut truncate);
-        };
-        let result = self.render(&event.kind, playback, to, &mut truncate);
+        let result =
+            self.with_arena(
+                |bridge, arena| match (bridge.model.read)(frame, arena, FORMAT) {
+                    Some(event) => bridge.render(&event.kind, playback, to, &mut truncate),
+                    None => bridge.wide_control(frame, arena, playback, to, &mut truncate),
+                },
+            );
         // Release unusually large carrier scratch after delivery.
         if self.out.capacity() > MAX_RETAINED_FRAME_BYTES {
             self.out = BytesMut::new();
@@ -361,7 +405,17 @@ impl TwilioBridge {
                 return Ok(());
             }
             Down::Ready(_) if self.started() => self.awaiting_setup = false,
-            Down::GoAway { .. } | Down::Closed { .. } => {
+            Down::GoAway { time_left } => {
+                match remaining_ns(time_left) {
+                    Some(0) => self.closed = true,
+                    Some(ns) => {
+                        self.go_away_ns = Some(self.go_away_ns.map_or(ns, |old| old.min(ns)))
+                    }
+                    None => {}
+                }
+                return Ok(());
+            }
+            Down::Closed { .. } => {
                 self.closed = true;
                 return Ok(());
             }
@@ -505,7 +559,7 @@ impl TwilioBridge {
             self.note_response(to, "delta");
             return Ok(());
         }
-        let Some((data, _)) = conversion.downlink.convert(data, false) else {
+        let Some((data, _)) = conversion.downlink.convert_protojson(data, false) else {
             self.note_response(to, "delta");
             return Ok(());
         };

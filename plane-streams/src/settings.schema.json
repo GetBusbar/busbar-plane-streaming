@@ -1,46 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "streaming plane lifecycle settings",
-  "anyOf": [
-    {
-      "$ref": "#/$defs/section"
-    },
-    {
-      "type": "object",
-      "properties": {
-        "streams": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/section"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "models": {
-          "description": "Former wrapper member, ignored during conversion."
-        },
-        "providers": {
-          "description": "Former wrapper member, owned by core."
-        },
-        "public_url": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "additionalProperties": true,
-      "required": [
-        "streams"
-      ]
-    }
-  ],
+  "$ref": "#/$defs/section",
   "$defs": {
     "member": {
       "description": "One model of the section (a member at D_UPSTREAM_PATH `/models/*`). The connection and capacity words are core's; the plane owns the keys stated here. No value is constrained here: the plane's read judges them exactly as before.",

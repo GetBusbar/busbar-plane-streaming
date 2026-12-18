@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! OpenAI Realtime client events written for a far end bridged from a caller of another dialect,
-//! and the one server event the event reader leaves unmodelled that the bridge settles on.
+//! and provider facts recovered when the event reader cannot model a whole message.
 use super::wire::{encode, object};
 use crate::{
     codec::ir::{
-        codec::{
-            peek::{Head, Lite},
-            DuplexReader, Metered, OpenAiRealtimeCodec,
-        },
+        codec::{openai_wire, peek::Lite, DuplexReader, Metered, OpenAiRealtimeCodec},
         config::{IrVad, SessionConfig},
         usage::IrDuplexUsage,
     },
@@ -17,6 +14,7 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 
 /// Close the caller's activity: the buffered audio is one user turn.
 pub(super) const COMMIT: &[u8] = br#"{"type":"input_audio_buffer.commit"}"#;
@@ -203,29 +201,50 @@ pub(super) fn item(item: &Item<'_>, buf: &mut Vec<u8>, to: &mut dyn Carry) {
     ));
 }
 
-/// A `response.done`: its usage as the meter reads it (`None` where it cannot be read: owner rule
-/// UNREADABLE USAGE, nothing is stated for it, never zeros), the unread reason then, and how the
-/// response ended. `None` for any other frame.
-pub(super) fn response_done(
-    frame: &[u8],
-) -> Option<(Option<IrDuplexUsage>, Option<&'static str>, Ended)> {
-    let arena = bumpalo::Bump::new();
-    let head = OpenAiRealtimeCodec::provider_head(frame, &arena)?;
-    if head.ty != Some("response.done") {
-        return None;
+/// Facts recoverable when the event reader cannot model the whole message.
+pub(super) enum Projected<'a> {
+    Ready,
+    Done(Option<IrDuplexUsage>, Option<&'static str>, Ended),
+    ToolAdded {
+        id: Option<Cow<'a, str>>,
+        name: Option<Cow<'a, str>>,
+    },
+    Unread(&'static str),
+}
+
+pub(super) fn projected<'a>(frame: &'a [u8], arena: &bumpalo::Bump) -> Option<Projected<'a>> {
+    let head = OpenAiRealtimeCodec::provider_head(frame, arena)?;
+    match head.ty? {
+        "session.updated" => return Some(Projected::Ready),
+        openai_wire::RESPONSE_DONE | openai_wire::OUTPUT_ITEM_ADDED => {}
+        _ => return None,
     }
-    let ended = ended(frame, &arena);
-    let mut metered = bumpalo::collections::Vec::<Metered>::new_in(&arena);
-    OpenAiRealtimeCodec.meter_head(Some(&head), frame, &mut metered);
-    let usage = metered.iter().find_map(|m| match m {
-        Metered::Usage(u) => Some(*u),
-        _ => None,
-    });
-    let unread = metered.iter().find_map(|m| match m {
-        Metered::Unread(reason) => Some(*reason),
-        _ => None,
-    });
-    Some((usage, unread, ended))
+    let mut metered = bumpalo::collections::Vec::<Metered>::new_in(arena);
+    OpenAiRealtimeCodec.meter_head_in(Some(&head), frame, &mut metered, arena);
+    let mut usage = None;
+    let mut unread = None;
+    for fact in metered {
+        match fact {
+            Metered::Usage(u) => usage = Some(u),
+            Metered::Unread(reason) => unread = Some(reason),
+            Metered::TurnEnd => {}
+            Metered::ToolOpens(_) => {
+                // An added item opens exactly one call. Keep its identity for replays and
+                // for a later arguments.done even when its extensions exceeded the budget.
+                let item = crate::spans::last_member(frame, "item").flatten();
+                let text = |key| crate::spans::text_of(crate::spans::last_member(item?, key)??);
+                return Some(Projected::ToolAdded {
+                    id: text("call_id"),
+                    name: text("name"),
+                });
+            }
+        }
+    }
+    if head.ty == Some(openai_wire::RESPONSE_DONE) {
+        Some(Projected::Done(usage, unread, ended(frame, arena)))
+    } else {
+        unread.map(Projected::Unread)
+    }
 }
 
 /// How a response ended, by its `response.done`'s status.
@@ -263,12 +282,4 @@ fn ended(frame: &[u8], arena: &bumpalo::Bump) -> Ended {
         .filter(|status| status.len() <= "cancelled".len() * 6 + 2)
         .and_then(crate::spans::text_of)
         .map_or(Ended::Completed, |status| of(&status))
-}
-
-/// Whether `frame` is a `session.updated` the event reader could not take whole (a session it
-/// does not model): the member's answer to the bridge's `session.update` all the same.
-pub(super) fn session_updated(frame: &[u8]) -> bool {
-    let arena = bumpalo::Bump::new();
-    Head::read_naming_in(frame, OpenAiRealtimeCodec::METERED_MEMBERS, &arena)
-        .is_some_and(|head| head.ty == Some("session.updated"))
 }

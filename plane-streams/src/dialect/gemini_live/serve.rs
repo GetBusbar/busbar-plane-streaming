@@ -57,6 +57,20 @@ pub(super) fn tool_call(
     to.caller(encode(buf,object!("toolCall"=>object!("functionCalls"=>[object!("id"=>id,"name"=>name,"args"=>args)]))));
 }
 
+/// Tell the caller which issued calls to cancel when its activity interrupts a turn.
+pub(super) fn cancel_calls(
+    ids: &std::collections::BTreeSet<String>,
+    buf: &mut Vec<u8>,
+    to: &mut dyn Carry,
+) {
+    if !ids.is_empty() {
+        to.caller(encode(
+            buf,
+            object!("toolCallCancellation"=>object!("ids"=>ids)),
+        ));
+    }
+}
+
 /// The Live `usageMetadata` of one settled report.
 fn metadata(u: &IrDuplexUsage) -> impl Serialize {
     #[derive(Serialize)]
@@ -173,18 +187,27 @@ pub(super) fn go_away(seconds: u64, buf: &mut Vec<u8>, to: &mut dyn Carry) {
     ));
 }
 
-/// What the caller's `realtimeInputConfig` asks of activity detection: `Some(None)` when the
-/// caller signals activity itself, `Some(Some(vad))` for automatic detection, with `true` where
-/// it names a knob the other dialect's detection has no peer for (the start and end sensitivities,
-/// turn coverage). Each member is read in either ProtoJSON spelling, by the Gemini reader's rule:
+pub(super) struct Activity {
+    pub vad: Option<IrVad>,
+    pub interrupt: bool,
+    pub lost: bool,
+}
+
+/// Activity handling also applies when the caller signals activity itself (no detector).
+/// Each member is read in either ProtoJSON spelling, by the Gemini reader's rule:
 /// the last spelling given wins, and a null beside a second spelling is ambiguous. `None` when the
 /// setting cannot be read.
-pub(super) fn activity(raw: &[u8]) -> Option<(Option<IrVad>, bool)> {
+pub(super) fn activity(raw: &[u8]) -> Option<Activity> {
     let config: Config<'_> = serde_json::from_slice(raw).ok()?;
     let detection = config.detection;
+    let interrupt = config.handling != Some("NO_INTERRUPTION");
     let mut lost = config.coverage.is_some();
     if detection.as_ref().is_some_and(|d| d.disabled) {
-        return Some((None, lost));
+        return Some(Activity {
+            vad: None,
+            interrupt,
+            lost,
+        });
     }
     let Ok(IrVad::ServerVad {
         threshold,
@@ -202,17 +225,18 @@ pub(super) fn activity(raw: &[u8]) -> Option<(Option<IrVad>, bool)> {
         prefix_padding_ms = d.prefix_padding_ms.unwrap_or(prefix_padding_ms);
         silence_duration_ms = d.silence_duration_ms.unwrap_or(silence_duration_ms);
     }
-    Some((
-        Some(IrVad::ServerVad {
+    Some(Activity {
+        vad: Some(IrVad::ServerVad {
             threshold,
             prefix_padding_ms,
             silence_duration_ms,
             create_response,
-            interrupt_response: config.handling != Some("NO_INTERRUPTION"),
+            interrupt_response: interrupt,
             idle_timeout_ms,
         }),
+        interrupt,
         lost,
-    ))
+    })
 }
 
 /// The caller's `realtimeInputConfig`, as [`activity`] reads it.

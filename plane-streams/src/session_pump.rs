@@ -82,8 +82,8 @@ pub struct SessionPump<C> {
     report_owed: bool,
     /// The locked `session` config: its keys are spliced over a caller's own.
     locked_config: Option<SessionConfig>,
-    /// The format uplink audio is counted in when a frame's wire states none: the locked config's
-    /// input format, else the one the caller's session update states, else PCM16.
+    /// The locked or last provider-confirmed input format, initially PCM16 if unlocked.
+    /// Caller requests remain provisional until the provider reports its effective settings.
     audio_in: AudioFormat,
     /// Shared only by a negotiable SDP call and the sidebands following its provider events.
     pub(crate) negotiated_input: Option<Arc<CallInputFormat>>,
@@ -220,19 +220,27 @@ where
         if frame.is_empty() {
             return;
         }
-        if let (Some(input), Some("session.created" | "session.updated")) =
-            (&self.negotiated_input, head.and_then(|head| head.ty))
+        if matches!(
+            head.and_then(|h| h.ty),
+            Some("session.created" | "session.updated")
+        ) && !self.mirrored
+            && self
+                .locked_config
+                .as_ref()
+                .is_none_or(|c| c.input_audio_format.is_none())
         {
-            // Only the primary consumes provider frames here. Reject ambiguous session
-            // envelopes before using the same format decoder as the uplink.
-            let arena = bumpalo::Bump::new();
-            let valid = Lite::read_in(frame, &arena).is_some_and(|event| {
+            // The acknowledgement states the effective format even with multiple updates in
+            // flight. An error or ambiguous acknowledgement leaves the previous rate intact.
+            let valid = Lite::read_in(frame, &self.caller_arena).is_some_and(|event| {
                 event.only("type").is_ok()
                     && matches!(event.only("session"), Ok(Some(Lite::Obj(_))))
             });
             if valid {
                 if let Ok(Some(format)) = self.codec.uplink_format(frame) {
-                    input.observe(format);
+                    self.audio_in = format;
+                    if let Some(input) = &self.negotiated_input {
+                        input.observe(format);
+                    }
                 }
             }
         }
@@ -317,8 +325,6 @@ where
 
     /// Admit the frame and return the buffer index of its last splice, if any.
     fn prepare_client_frame(&mut self, frame: &[u8], arena: &Bump) -> Option<Option<usize>> {
-        let mut switch = None;
-
         // A frame the meter cannot read (not JSON, or more values than it reads) is never
         // relayed: whatever audio it carries could not be counted.
         let Some(read) = Lite::read_in(frame, arena) else {
@@ -329,6 +335,12 @@ where
         {
             self.dropped("the provider accepts this configuration only as its first client frame");
             return None;
+        }
+        if let Some(allowed) = C::ALLOWED_CLIENT_KEYS {
+            if !Lite::keys(&read).is_some_and(|mut keys| keys.all(|k| allowed.contains(&k))) {
+                self.dropped("client frame carries an ungoverned top-level member");
+                return None;
+            }
         }
         if self.mirrored {
             match read.only("type") {
@@ -359,14 +371,13 @@ where
                     self.dropped("it names an uplink audio format other than the locked one");
                     return None;
                 }
-                (None, Some(named)) if !self.mirrored => {
-                    if C::CONFIGURE_TYPE.is_some() && read.only("type").is_err() {
-                        self.dropped("a format update has an ambiguous event type");
-                        return None;
-                    }
-                    if Self::configure_kind(&read) {
-                        switch = Some(named);
-                    }
+                (None, Some(_))
+                    if !self.mirrored
+                        && C::CONFIGURE_TYPE.is_some()
+                        && read.only("type").is_err() =>
+                {
+                    self.dropped("a format update has an ambiguous event type");
+                    return None;
                 }
                 _ => {}
             }
@@ -418,7 +429,7 @@ where
                 .as_ref()
                 .map_or(self.audio_in, |input| input.current())
         } else {
-            switch.unwrap_or(self.audio_in)
+            self.audio_in
         };
         let mut format_mismatch = false;
         if self
@@ -444,9 +455,6 @@ where
         if format_mismatch {
             self.dropped("its audio uses a format other than the locked input format");
             return None;
-        }
-        if let Some(named) = switch {
-            self.audio_in = named;
         }
         self.turn = counted;
         Some(last)

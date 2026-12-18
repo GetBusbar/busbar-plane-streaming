@@ -189,6 +189,9 @@ impl Bridge {
     pub fn end_session(&mut self) {
         either!(self, |b| b.end_session())
     }
+    pub(crate) fn take_carrier_notice(&mut self) -> Option<u64> {
+        None
+    }
     pub fn close_with_reason_into(
         &mut self,
         code: &str,

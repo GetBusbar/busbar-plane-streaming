@@ -566,13 +566,22 @@ impl Duplex {
                     self.invalid("response.create.out_of_band", e.event_id, to);
                     return;
                 }
+                if self.caller.active() {
+                    self.caller.error(
+                        "conversation_already_has_active_response",
+                        "A response is already in progress.",
+                        e.event_id,
+                        to,
+                    );
+                    return;
+                }
                 if r.overrides.is_some() {
                     self.loss("response.create.overrides", Direction::Request, to)
                 }
                 if let Field::Value(raw) = r.metadata {
                     self.caller.metadata = serde_json::from_slice(raw.0).ok();
                 }
-                if !std::mem::take(&mut self.implicit) && !self.caller.active() {
+                if !std::mem::take(&mut self.implicit) {
                     to.far_end(far::GREET);
                     self.loss("response.create.greet_first", Direction::Request, to)
                 }
@@ -581,6 +590,7 @@ impl Duplex {
                 if !self.caller.active() || id.is_some_and(|id| !self.caller.matches_response(id)) {
                     self.invalid("response.cancel.idle", e.event_id, to)
                 } else {
+                    self.down.reset();
                     self.caller.finish(Some("client_cancelled"), to);
                     self.suppress = true;
                     self.loss("response.cancel", Direction::Request, to)
@@ -750,11 +760,16 @@ impl Duplex {
                 _ if self.phase != Phase::Ready => {}
                 Down::TurnComplete => complete = true,
                 Down::Interrupted => {
+                    self.down.reset();
                     self.suppress = true;
                     resume = true;
                     self.caller.finish(Some("turn_detected"), to);
                     self.caller.start_speech(self.audio_ticks / 48, to);
                     self.flush(true, to)
+                }
+                Down::ToolOpens(count) => {
+                    self.turn.open_tool_calls(*count);
+                    self.loss("toolCall.functionCalls", Direction::Response, to);
                 }
                 Down::ToolCall { call, .. } => {
                     self.turn.open_tool_calls(1);
@@ -765,6 +780,7 @@ impl Duplex {
                 }
                 _ if self.suppress => {}
                 Down::SpeechStarted { .. } => {
+                    self.down.reset();
                     self.caller.finish(Some("turn_detected"), to);
                     self.caller.start_speech(self.audio_ticks / 48, to)
                 }

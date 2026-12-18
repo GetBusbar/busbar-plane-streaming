@@ -471,6 +471,8 @@ pub enum Down<'f> {
         /// Function identity and arguments.
         call: ToolCall<'f>,
     },
+    /// Billable opens recovered without the tool payloads by a projected read.
+    ToolOpens(u64),
     /// Cancel outstanding function calls.
     ToolCancel(&'f [&'f str]),
     /// A response ends, with status/reason kept as source-neutral words.

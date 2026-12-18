@@ -120,8 +120,13 @@ impl UsageMetadata {
                 self.cache.rows[i]
             };
         }
-        let [audio_in, image_in, video_in, _] = modal;
-        let text_in = input.checked_sub(audio_in.checked_add(image_in)?.checked_add(video_in)?)?;
+        let [audio_in, image_in, video_in, text] = modal;
+        let text_in = if self.prompt_count.is_some() {
+            let residual = modal.into_iter().try_fold(input, u64::checked_sub)?;
+            text.checked_add(residual)?
+        } else {
+            input.checked_sub(audio_in.checked_add(image_in)?.checked_add(video_in)?)?
+        };
         // The response count Google reported, or its breakdown's; its audio row is judged against
         // it alone. Google prices output "including thinking tokens", which ride beside it as text.
         let response = self.response_count.unwrap_or(self.response.total);
