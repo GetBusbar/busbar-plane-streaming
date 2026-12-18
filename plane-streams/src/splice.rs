@@ -128,6 +128,8 @@ pub trait LockedKeys {
     const GOVERNED: &'static [&'static str];
     /// A configuration member that may appear only in the first client frame.
     const INITIAL_ONLY_CONFIG: Option<&'static str> = None;
+    /// When `Some`, every top-level key of a native client frame must appear here.
+    const ALLOWED_CLIENT_KEYS: Option<&'static [&'static str]> = None;
     /// Discriminator required for a native configuration event, if the dialect has one.
     const CONFIGURE_TYPE: Option<&'static str> = None;
     /// The rule for the object that configures the session (`session.update`'s `session`, `setup`),
@@ -551,6 +553,15 @@ fn input_instructs(b: &[u8], at: usize) -> Option<bool> {
 
 impl LockedKeys for GeminiLiveCodec {
     const INITIAL_ONLY_CONFIG: Option<&'static str> = Some("setup");
+    const ALLOWED_CLIENT_KEYS: Option<&'static [&'static str]> = Some(&[
+        "setup",
+        "clientContent",
+        "client_content",
+        "realtimeInput",
+        "realtime_input",
+        "toolResponse",
+        "tool_response",
+    ]);
     const GOVERNED: &'static [&'static str] = &["setup"];
 
     /// `setup`, locked to `locked`.

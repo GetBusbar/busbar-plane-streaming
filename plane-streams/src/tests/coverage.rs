@@ -1220,7 +1220,19 @@ fn agents_sdk_transcripts_replay_with_zero_error_events() {
         let mut told = 0;
         let mut speaking = false;
         for (_, client, bytes) in &t.frames {
-            if !client || rig.ended || rig.closed() {
+            if rig.ended || rig.closed() {
+                continue;
+            }
+            if !client {
+                if speaking
+                    && serde_json::from_slice::<Value>(bytes)
+                        .ok()
+                        .and_then(|v| v["type"].as_str().map(|ty| ty == "response.done"))
+                        .unwrap_or(false)
+                {
+                    rig.far(br#"{"serverContent":{"turnComplete":true}}"#);
+                    speaking = false;
+                }
                 continue;
             }
             rig.caller(&playing_item(&rig, bytes));

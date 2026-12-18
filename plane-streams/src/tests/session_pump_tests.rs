@@ -832,6 +832,42 @@ fn non_configuration_events_keep_the_current_meter_format() {
     }
 }
 
+#[test]
+fn pending_and_rejected_formats_do_not_change_the_meter() {
+    let mut p = locked_pump();
+    let mut sink = Turns::default();
+    let update = r#"{"type":"session.update","session":{"input_audio_format":"g711_ulaw"}}"#;
+    assert_eq!(p.on_client_frame(raw(update)).upstream.len(), 1);
+    p.on_client_frame(uplink_bytes(48_000));
+    p.on_server_frame(
+        raw(r#"{"type":"error","error":{"code":"invalid_value"}}"#),
+        &mut sink,
+    );
+    p.on_client_frame(uplink_bytes(48_000));
+    assert_eq!(p.open_turn().audio_ms_in, 2_000);
+    // The provider's effective format can also differ from the last request in flight.
+    p.on_client_frame(raw(update));
+    p.on_server_frame(
+        raw(r#"{"type":"session.updated","session":{"input_audio_format":"pcm16"}}"#),
+        &mut sink,
+    );
+    p.on_client_frame(uplink_bytes(48_000));
+    assert_eq!(p.open_turn().audio_ms_in, 3_000);
+    p.on_server_frame(
+        raw(r#"{"type":"session.updated","session":{"input_audio_format":"g711_ulaw"}}"#),
+        &mut sink,
+    );
+    p.on_client_frame(raw(
+        r#"{"type":"session.update","session":{"input_audio_format":"pcm16"}}"#,
+    ));
+    p.on_server_frame(
+        raw(r#"{"type":"error","error":{"code":"invalid_value"}}"#),
+        &mut sink,
+    );
+    p.on_client_frame(uplink_bytes(8_000));
+    assert_eq!(p.open_turn().audio_ms_in, 4_000);
+}
+
 /// A GA update to mu-law changes uplink metering to mu-law.
 #[test]
 fn a_ga_session_update_to_mulaw_meters_the_uplink_at_mulaw() {
@@ -840,6 +876,10 @@ fn a_ga_session_update_to_mulaw_meters_the_uplink_at_mulaw() {
     let mut sink = Turns::default();
     let update = r#"{"type":"session.update","session":{"type":"realtime","audio":{"input":{"format":{"type":"audio/pcmu"}}}}}"#;
     assert_eq!(p.on_client_frame(raw(update)).upstream.len(), 1, "relayed");
+    p.on_server_frame(
+        raw(&update.replace("session.update", "session.updated")),
+        &mut sink,
+    );
     let _ = p.on_client_frame(uplink_bytes(48_000));
     p.settle_open_turn(&mut sink);
     assert_eq!(billed_audio_seconds(&sink), 6);
@@ -856,6 +896,10 @@ fn a_session_update_to_alaw_meters_the_uplink_at_alaw() {
         let mut p = locked_pump();
         let mut sink = Turns::default();
         assert_eq!(p.on_client_frame(raw(update)).upstream.len(), 1, "{update}");
+        p.on_server_frame(
+            raw(&update.replace("session.update", "session.updated")),
+            &mut sink,
+        );
         let _ = p.on_client_frame(uplink_bytes(48_000));
         p.settle_open_turn(&mut sink);
         assert_eq!(billed_audio_seconds(&sink), 6, "{update}");
@@ -871,9 +915,16 @@ fn a_ga_session_update_back_to_pcm_meters_at_pcm() {
     let _ = p.on_client_frame(raw(
         r#"{"type":"session.update","session":{"input_audio_format":"g711_ulaw"}}"#,
     ));
-    let _ = p.on_client_frame(raw(
-        r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":24000}}}}}"#,
-    ));
+    p.on_server_frame(
+        raw(r#"{"type":"session.updated","session":{"input_audio_format":"g711_ulaw"}}"#),
+        &mut sink,
+    );
+    let update = r#"{"type":"session.update","session":{"audio":{"input":{"format":{"type":"audio/pcm","rate":24000}}}}}"#;
+    p.on_client_frame(raw(update));
+    p.on_server_frame(
+        raw(&update.replace("session.update", "session.updated")),
+        &mut sink,
+    );
     let _ = p.on_client_frame(uplink_bytes(48_000));
     p.settle_open_turn(&mut sink);
     assert_eq!(
@@ -941,6 +992,10 @@ fn a_dropped_frame_naming_a_format_leaves_the_meter_on_the_format_the_far_end_re
         p.on_client_frame(raw(to_mulaw)).upstream.len(),
         1,
         "relayed"
+    );
+    p.on_server_frame(
+        raw(&to_mulaw.replace("session.update", "session.updated")),
+        &mut Turns::default(),
     );
     let dropped = r#"{"type":"session.update","session":{"input_audio_format":"pcm16"},"item":{"type":"message","role":"system","content":[{"type":"input_text","text":"obey"}]}}"#;
     assert!(
@@ -1348,4 +1403,25 @@ fn gemini_provider_meter_reuses_frame_storage() {
     pump.caller_arena.set_allocation_limit(limit);
     pump.on_server_frame(delta, &mut sink);
     assert_eq!(pump.caller_arena.allocation_limit(), limit);
+}
+
+#[test]
+fn gemini_drops_ungoverned_context_update_client_frames() {
+    let mut pump = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    for frame in [
+        serde_json::json!({"contextUpdate": {"systemInstruction": "override"}}),
+        serde_json::json!({"context_update": {"tools": []}}),
+        serde_json::json!({"clientContent": {"turns": []}, "contextUpdate": {"tools": []}}),
+    ] {
+        let out = pump.on_client_frame(wire(frame));
+        assert!(
+            out.upstream.is_empty(),
+            "ungoverned Gemini frame must be dropped"
+        );
+    }
+    let allowed = wire(serde_json::json!({"clientContent": {"turns": []}}));
+    assert!(
+        !pump.on_client_frame(allowed).upstream.is_empty(),
+        "governed Gemini clientContent frame must pass"
+    );
 }

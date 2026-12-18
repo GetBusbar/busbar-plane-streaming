@@ -66,8 +66,7 @@ streams:
       provider: openai
       upstream_model: gpt-realtime
   doors:
-    openai-realtime:
-      default: realtime-main
+    realtime: realtime-main
   session_max_secs: 1800                  # 1–3600 (default: unset)
   context_window_tokens: 32768
   max_output_tokens: 4096                 # nonzero; must be below context_window_tokens
