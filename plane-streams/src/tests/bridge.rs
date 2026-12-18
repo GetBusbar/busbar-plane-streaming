@@ -1281,3 +1281,109 @@ fn model_content_after_an_interruption_in_one_object_is_never_heard() {
         );
     }
 }
+
+#[test]
+fn an_active_response_rejects_create_without_leaking_metadata() {
+    let mut u = bridge();
+    ready(&mut u);
+    let model = json!({"serverContent":{"modelTurn":{"parts":[{"text":"hello"}]}}});
+    send(&mut u, false, model.clone());
+    let item = json!({"type":"conversation.item.create","item":{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":"next"}]}});
+    assert!(send(&mut u, true, item).to_far_end.is_empty());
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"response.create","event_id":"req",
+        "response":{"metadata":{"tag":"rejected"}}}),
+    );
+    let error = &frames(&p, true)[0]["error"];
+    assert_eq!(error["event_id"], "req");
+    assert_eq!(error["code"], "conversation_already_has_active_response");
+    assert!(p.to_far_end.is_empty());
+    let p = send(
+        &mut u,
+        false,
+        json!({"serverContent":{"turnComplete":true}}),
+    );
+    assert_eq!(frames(&p, false)[0]["clientContent"]["turnComplete"], false);
+    let retry = send(&mut u, true, json!({"type":"response.create"}));
+    assert_eq!(
+        frames(&retry, false)[0]["clientContent"]["turnComplete"],
+        true
+    );
+    let p = send(&mut u, false, model);
+    let created = frames(&p, true)
+        .into_iter()
+        .find(|e| e["type"] == "response.created")
+        .unwrap();
+    assert!(created["response"]["metadata"].is_null());
+}
+
+#[test]
+fn oversized_live_tool_payloads_still_bill_each_call_once() {
+    let mut u = bridge();
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        false,
+        json!({
+            "toolCall":{"functionCalls":[
+                {"id":"a","name":"f","args":{"items":vec![0; crate::codec::ir::codec::peek::MAX_LITE_NODES]}},
+                {"id":"b","name":"f","args":{}}
+            ]},
+            "usageMetadata":{"responseTokenCount":7}
+        }),
+    );
+    assert!(p.to_caller.is_empty());
+    assert_eq!(rows(&p), 1);
+    assert_eq!(u.units().totals[5], 2);
+    send(
+        &mut u,
+        false,
+        json!({"serverContent":{"turnComplete":true}}),
+    );
+    assert_eq!(u.units().totals[5], 2);
+    assert_eq!(u.units().totals[3], 7);
+}
+
+#[test]
+fn a_cancelled_playout_leaves_no_resampler_history() {
+    let audio = |sample: i16| {
+        json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":{
+            "mimeType":"audio/pcm;rate=24000",
+            "data":crate::media::base64_encode(&sample.to_le_bytes().repeat(480))
+        }}]}}})
+    };
+    for (caller, event) in [
+        (true, json!({"type":"response.cancel"})),
+        (false, json!({"serverContent":{"interrupted":true}})),
+        (false, json!({"voiceActivity":{"type":"ACTIVITY_START"}})),
+    ] {
+        let mut u = Duplex::new(
+            SessionConfig {
+                model: Some("test".into()),
+                output_audio_format: Some(AudioFormat::G711Ulaw),
+                ..Default::default()
+            },
+            Limits::default(),
+        );
+        ready(&mut u);
+        let first = send(&mut u, false, audio(30_000));
+        assert!(kinds(&first)
+            .iter()
+            .any(|k| k == "response.output_audio.delta"));
+        send(&mut u, caller, event);
+        send(
+            &mut u,
+            false,
+            json!({"serverContent":{"turnComplete":true}}),
+        );
+        let next = send(&mut u, false, audio(0));
+        let delta = frames(&next, true)
+            .into_iter()
+            .find(|e| e["type"] == "response.output_audio.delta")
+            .unwrap();
+        assert_eq!(delta["delta"], crate::media::base64_encode(&[0xff; 160]));
+    }
+}

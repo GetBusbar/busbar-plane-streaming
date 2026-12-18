@@ -856,6 +856,7 @@ fn accepted_live(door: Door) -> Live {
         output: None,
         configure_at: None,
         ceiling_at: None,
+        provider_end_at: None,
         entry: "realtime".to_owned(),
         dial: String::new(),
         drops: crate::ir::seam::Drops::default(),
@@ -1716,6 +1717,44 @@ fn early_or_stale_timer_wake_does_not_kill_live_session_before_ceiling() {
         tags.contains(&t::END) && tags.contains(&t::FINISH),
         "{tags:?}"
     );
+
+    // A carrier may have a shorter provider deadline. A stale wake must respect that
+    // deadline too, even when no further media arrives.
+    let mut live = accepted_live(Door::Twilio);
+    live.far = Door::Gemini;
+    live.unit = Some(Unit::for_provider(
+        Door::Twilio,
+        live.far,
+        live.locked.clone(),
+        plane.cfg.bridge,
+    ));
+    live.clock.read(T0);
+    live.clock.accept();
+    live.ceiling_at = Some(deadline(T0, 60));
+    schedule_checkpoint(&mut live, T0);
+    NOW.store(T0, Ordering::Relaxed);
+    let mut out = Reply::new();
+    assert!(plane
+        .piece_live(
+            &HOST,
+            &mut live,
+            p::FROM_UPSTREAM,
+            p::P_TEXT | p::P_FIN,
+            br#"{"goAway":{"timeLeft":"1.250s"}}"#,
+            &mut out
+        )
+        .is_ok());
+    let expires = T0 + 1_250_000_000;
+    assert!(!live.ended);
+    assert_eq!(wakes(&out), [expires]);
+    for now in [expires - 1, expires] {
+        NOW.store(now, Ordering::Relaxed);
+        let mut out = Reply::new();
+        assert!(plane
+            .piece_live(&HOST, &mut live, p::FROM_CORE, p::P_TIMER, &[], &mut out)
+            .is_ok());
+        assert_eq!(live.ended, now == expires);
+    }
 }
 
 /// An early `P_TIMER` wake on an accepted SDP call with `session_max_secs` configured must

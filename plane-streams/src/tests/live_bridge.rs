@@ -1034,6 +1034,13 @@ fn an_interrupted_tool_turn_ends_and_its_calls_are_no_longer_answerable() {
     assert_eq!(frames(&p, false).len(), 1, "continued after the response");
     let p = send(&mut u, true, json!({"realtimeInput":{"activityStart":{}}}));
     assert_eq!(frames(&p, false), [json!({"type":"response.cancel"})]);
+    assert_eq!(
+        frames(&p, true),
+        [
+            json!({"serverContent":{"interrupted":true}}),
+            json!({"toolCallCancellation":{"ids":["call_2"]}})
+        ]
+    );
     let p = send(&mut u, false, usage_done("resp_1", "cancelled"));
     assert!(
         p.to_far_end.is_empty(),
@@ -1062,6 +1069,7 @@ fn an_interrupted_tool_turn_ends_and_its_calls_are_no_longer_answerable() {
         frames(&p, true),
         [
             json!({"serverContent":{"interrupted":true}}),
+            json!({"toolCallCancellation":{"ids":["call_3"]}}),
             json!({"serverContent":{"turnComplete":true}})
         ]
     );
@@ -1197,8 +1205,7 @@ fn added_call(response: &str, call: &str) -> Value {
 }
 
 /// The caller's own `activityStart` interrupts a model turn a function call left open, as the
-/// member's detection of it does: `interrupted`, then `turnComplete`, and the turn's call is no
-/// longer answerable.
+/// member's detection of it does. The caller learns which call was cancelled before turnComplete.
 #[test]
 fn the_callers_activity_start_interrupts_a_tool_turn_left_open() {
     let mut u = manual();
@@ -1212,6 +1219,7 @@ fn the_callers_activity_start_interrupts_a_tool_turn_left_open() {
         frames(&p, true),
         [
             json!({"serverContent":{"interrupted":true}}),
+            json!({"toolCallCancellation":{"ids":["call_1"]}}),
             json!({"serverContent":{"turnComplete":true}})
         ]
     );
@@ -1356,8 +1364,7 @@ fn an_oversized_cancelled_response_still_interrupts() {
     assert_eq!(said.last().unwrap()["serverContent"]["turnComplete"], true);
 }
 
-/// A replayed `output_item.added` for a call already told to the caller is not opened again: it
-/// is not metered twice and holds no open-call slot.
+/// Replays before and after delivery count once and take one slot only while pending.
 #[test]
 fn a_replayed_open_of_a_told_call_is_ignored() {
     let mut u = LiveDuplex::new(
@@ -1373,6 +1380,8 @@ fn a_replayed_open_of_a_told_call_is_ignored() {
     ready(&mut u, json!({"model":"models/gpt-realtime"}));
     send(&mut u, false, created("resp_1"));
     send(&mut u, false, added_call("resp_1", "call_1"));
+    send(&mut u, false, added_call("resp_1", "call_1"));
+    assert_eq!(u.units().totals[5], 1);
     send(&mut u, false, call_done("resp_1", "call_1"));
     send(&mut u, true, answer("call_1"));
     assert!(!send(&mut u, false, added_call("resp_1", "call_1")).end);
@@ -1407,4 +1416,108 @@ fn an_activity_setting_in_both_spellings_takes_the_last() {
     let vad = &far[0]["session"]["audio"]["input"]["turn_detection"];
     assert_eq!(vad["silence_duration_ms"], 700);
     assert_eq!(vad["interrupt_response"], false);
+}
+
+#[test]
+fn projected_tool_opens_share_identity_with_typed_events() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    let mut wide = added_call("r", "c");
+    wide["item"]["extension"] = json!(vec![0; crate::codec::ir::codec::peek::MAX_LITE_NODES]);
+    let p = send(&mut u, false, wide);
+    assert!(says(&p, "response.output_item.added"));
+    assert!(p.to_caller.is_empty());
+    assert_eq!(u.units().totals[5], 1);
+    send(&mut u, false, added_call("r", "c"));
+    let p = send(&mut u, false, call_done("r", "c"));
+    assert_eq!(
+        frames(&p, true)[0]["toolCall"]["functionCalls"][0]["id"],
+        "c"
+    );
+    send(&mut u, false, usage_done("r", "completed"));
+    assert_eq!(u.units().totals[5], 1);
+}
+
+#[test]
+fn provider_cancellation_identifies_all_outstanding_calls_once() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("r"));
+    for id in ["a", "b"] {
+        send(&mut u, false, call_done("r", id));
+    }
+    let p = send(&mut u, false, usage_done("r", "cancelled"));
+    let events = frames(&p, true);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["serverContent"]["interrupted"], true);
+    assert_eq!(events[1], json!({"toolCallCancellation":{"ids":["a","b"]}}));
+    assert_eq!(events[2]["serverContent"]["turnComplete"], true);
+}
+
+#[test]
+fn no_interruption_preserves_output_and_answerable_calls() {
+    for manual in [false, true] {
+        let mut u = plain();
+        ready(
+            &mut u,
+            json!({"model":"models/gpt-realtime","realtimeInputConfig":{
+                "activityHandling":"NO_INTERRUPTION","automaticActivityDetection":{"disabled":manual}
+            }}),
+        );
+        send(&mut u, false, created("r"));
+        send(&mut u, false, call_done("r", "c"));
+        let activity = || {
+            if manual {
+                json!({"realtimeInput":{"activityStart":{}}})
+            } else {
+                speech()
+            }
+        };
+        assert_eq!(send(&mut u, manual, activity()), Plan::default());
+        assert_eq!(
+            frames(&send(&mut u, false, audio_delta("r")), true).len(),
+            1
+        );
+        send(&mut u, false, usage_done("r", "completed"));
+        assert_eq!(send(&mut u, manual, activity()), Plan::default());
+        assert_eq!(frames(&send(&mut u, true, answer("c")), false).len(), 2);
+    }
+}
+
+#[test]
+fn held_history_audio_shares_the_realtime_duration_limit() {
+    let mut u = plain();
+    u.limits.held_audio_ms = 2;
+    send(
+        &mut u,
+        true,
+        json!({"setup":{"model":"models/gpt-realtime"}}),
+    );
+    let part = json!({"inlineData":{"mimeType":"audio/pcm;rate=16000","data":pcm16k(32)}});
+    let history = json!({"clientContent":{"turns":[{"role":"user","parts":[&part,&part]}]}});
+    assert!(!send(&mut u, true, history).end);
+    let p = send(
+        &mut u,
+        true,
+        json!({"realtimeInput":{"audio":part["inlineData"]}}),
+    );
+    assert!(p.end);
+    assert_eq!(u.units().totals[4], 0);
+    assert!(p.to_far_end.is_empty());
+}
+
+#[test]
+fn an_incomplete_24khz_sample_is_neither_forwarded_nor_metered() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    let p = send(
+        &mut u,
+        true,
+        json!({"realtimeInput":{"audio":{
+            "mimeType":"audio/pcm;rate=24000","data":pcm16k(48_001)
+        }}}),
+    );
+    assert!(p.to_far_end.is_empty());
+    assert!(says(&p, "realtimeInput.audio.data"));
+    assert_eq!(u.units().totals[4], 0);
 }
