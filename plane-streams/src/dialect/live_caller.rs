@@ -56,7 +56,7 @@ pub(crate) struct LiveDuplex {
     calls: BTreeMap<String, String>,
     /// The member's function calls opened in the response in progress whose arguments have not
     /// ended: call id to name.
-    named: BTreeMap<String, String>,
+    named: BTreeMap<String, Option<String>>,
     /// The calls of the response in progress already told to the caller, bounded by `item_ids`
     /// apart from the open calls (a response may tell calls as fast as the caller answers them).
     said: BTreeSet<String>,
@@ -75,6 +75,8 @@ pub(crate) struct LiveDuplex {
     lost: Vec<&'static str>,
     /// The session's activity is signalled by the caller (`activityStart` / `activityEnd`).
     manual: bool,
+    /// Whether caller activity interrupts model output, including between tool responses.
+    barge_in: bool,
     /// A response of the member is in progress.
     active: bool,
     /// The response the bridge asked the member for that has neither started, ended nor been
@@ -148,6 +150,7 @@ impl LiveDuplex {
             owed: false,
             lost: Vec::new(),
             manual,
+            barge_in: true,
             active: false,
             requested: Request::Idle,
             continuation: false,
@@ -325,6 +328,17 @@ impl LiveDuplex {
             .iter()
             .filter_map(|e| match e {
                 Up::Audio(c) => Some(Self::ticks(c)),
+                Up::Item(item) if item.role != Some("model") => Some(
+                    item.parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            Part::Audio { chunk, .. } if chunk.format.rate == 16_000 => {
+                                Some(Self::ticks(chunk))
+                            }
+                            _ => None,
+                        })
+                        .fold(0, u64::saturating_add),
+                ),
                 _ => None,
             })
             .fold(0, u64::saturating_add);
@@ -376,21 +390,30 @@ impl LiveDuplex {
         let mut caller_vad: Option<Option<IrVad>> = None;
         if let event::Field::Value(raw) = p.turn_detection {
             match serve::activity(raw.0) {
-                Some((vad, lost)) => {
-                    if lost {
+                Some(activity) => {
+                    if activity.lost {
                         self.loss("setup.realtimeInputConfig", Direction::Request, to)
                     }
-                    caller_vad = Some(vad)
+                    self.barge_in = activity.interrupt;
+                    caller_vad = Some(activity.vad)
                 }
                 None => self.loss("setup.realtimeInputConfig", Direction::Request, to),
             }
         }
         // The operator's written detection wins over the caller's (the splice cuts the caller's).
-        self.manual = match (&self.lock.turn_detection, &caller_vad) {
-            (Some(locked), _) => locked.is_none(),
-            (None, Some(asked)) => asked.is_none(),
-            (None, None) => false,
-        };
+        let effective = self.lock.turn_detection.as_ref().or(caller_vad.as_ref());
+        self.manual = matches!(effective, Some(None));
+        if let Some(Some(
+            IrVad::ServerVad {
+                interrupt_response, ..
+            }
+            | IrVad::SemanticVad {
+                interrupt_response, ..
+            },
+        )) = effective
+        {
+            self.barge_in = *interrupt_response;
+        }
         dial::session_update(
             p,
             caller_vad.as_ref().map(Option::as_ref),
@@ -415,11 +438,11 @@ impl LiveDuplex {
                 None => self.loss("realtimeInput.audio.data", Direction::Request, to),
             },
             24_000 => match self.up.normalize_standard(s) {
-                Some((data, n)) => {
+                Some((data, n)) if n.is_multiple_of(2) => {
                     dial::append(data, &mut self.buf, to);
                     self.turn.admit_audio(AudioFormat::Pcm16, n);
                 }
-                None => self.loss("realtimeInput.audio.data", Direction::Request, to),
+                _ => self.loss("realtimeInput.audio.data", Direction::Request, to),
             },
             _ => self.loss("realtimeInput.audio.rate", Direction::Request, to),
         }
@@ -429,7 +452,7 @@ impl LiveDuplex {
         match e {
             Up::Configure(_) => self.loss("setup", Direction::Request, to),
             Up::Audio(c) => self.audio(c, to),
-            Up::ActivityStart => {
+            Up::ActivityStart if self.barge_in => {
                 if self.active {
                     if !self.suppress {
                         to.far_end(dial::CANCEL);
@@ -545,7 +568,8 @@ impl LiveDuplex {
     }
     fn interrupt(&mut self, to: &mut dyn Carry) {
         to.caller(serve::INTERRUPTED);
-        self.suppress = true;
+        serve::cancel_calls(&self.turn_calls, &mut self.buf, to);
+        self.suppress = self.active;
         self.abandon_turn();
     }
     /// The model turn was interrupted: the continuation its answered calls were owed is not asked
@@ -562,8 +586,7 @@ impl LiveDuplex {
     /// starts, and a turn left open by a function call ends here, as Live ends an interrupted turn
     /// (no response is in progress to end it at its `response.done`).
     fn interrupt_between(&mut self, to: &mut dyn Carry) {
-        to.caller(serve::INTERRUPTED);
-        self.abandon_turn();
+        self.interrupt(to);
         if self.requested != Request::Idle {
             self.stale = true;
         }
@@ -623,16 +646,25 @@ impl LiveDuplex {
     }
     fn far_end_piece_in(&mut self, bytes: &[u8], arena: &bumpalo::Bump, to: &mut dyn Carry) {
         let Some(e) = member_reader(bytes, arena, MEMBER_AUDIO) else {
-            // The one event the reader leaves unmodelled that the bridge settles on.
-            if let Some((usage, unread, ended)) = dial::response_done(bytes) {
-                if let Some(reason) = unread {
-                    // Nothing is stated for an unreadable report; the turn still ends.
+            match dial::projected(bytes, arena) {
+                Some(dial::Projected::Done(usage, unread, ended)) => {
+                    if let Some(reason) = unread {
+                        self.settled
+                            .unread(reason, crate::provider::OPENAI_REALTIME);
+                    }
+                    self.done(usage, ended, to)
+                }
+                Some(dial::Projected::Ready) => self.ready(to),
+                Some(dial::Projected::ToolAdded { id, name }) if self.phase == Phase::Ready => {
+                    self.start(to);
+                    self.open_call(id.as_deref(), name.as_deref(), to);
+                    self.loss("response.output_item.added", Direction::Response, to);
+                }
+                Some(dial::Projected::Unread(reason)) => {
                     self.settled
                         .unread(reason, crate::provider::OPENAI_REALTIME);
                 }
-                self.done(usage, ended, to)
-            } else if dial::session_updated(bytes) {
-                self.ready(to)
+                _ => {}
             }
             return;
         };
@@ -675,16 +707,14 @@ impl LiveDuplex {
                 self.requested = Request::Idle;
                 self.tooled = false;
             }
-            Down::SpeechStarted { .. } => {
+            Down::SpeechStarted { .. } if self.barge_in => {
                 // The member's detection heard the caller: Live tells its caller to stop playing
                 // the model whether or not a response is still being generated, and what a
                 // response in progress still says is not sent (the member cancels it at its
                 // cancelled response.done, which ends the turn).
                 if self.active {
                     if !self.suppress {
-                        to.caller(serve::INTERRUPTED);
-                        self.suppress = true;
-                        self.abandon_turn();
+                        self.interrupt(to);
                     }
                 } else {
                     self.interrupt_between(to);
@@ -694,20 +724,9 @@ impl LiveDuplex {
                 self.start(to);
                 for part in item.parts {
                     if let Part::ToolCall(call) = part {
-                        // A call already told to the caller is not opened again by a replay of
-                        // its item: it neither reserves an open-call slot nor is metered twice.
-                        if call.call_id.is_some_and(|id| self.said.contains(id)) {
-                            continue;
-                        }
-                        self.turn.open_tool_calls(1);
-                        if let (Some(id), Some(name)) = (call.call_id, call.name) {
-                            if !self.call_room(id) {
-                                self.overflow(to);
-                                return;
-                            }
-                            if !self.calls.contains_key(id) {
-                                self.named.insert(id.into(), name.into());
-                            }
+                        self.open_call(call.call_id, call.name, to);
+                        if self.closed() {
+                            return;
                         }
                     }
                 }
@@ -763,13 +782,36 @@ impl LiveDuplex {
             self.flush(to)
         }
     }
+    /// A replay can arrive before the arguments end or after delivery. Count the first
+    /// addition only, including when the meter recovered it from an oversized item.
+    fn open_call(&mut self, id: Option<&str>, name: Option<&str>, to: &mut dyn Carry) {
+        if let Some(id) = id {
+            if self.said.contains(id) || self.calls.contains_key(id) {
+                return;
+            }
+            if let Some(pending) = self.named.get_mut(id) {
+                if pending.is_none() {
+                    *pending = name.map(String::from);
+                }
+                return;
+            }
+        }
+        self.turn.open_tool_calls(1);
+        if let Some(id) = id {
+            if !self.call_room(id) {
+                self.overflow(to);
+                return;
+            }
+            self.named.insert(id.into(), name.map(String::from));
+        }
+    }
     /// A completed function call of the member, told to the caller once whichever of its
     /// arguments' end and its item's end comes first.
     fn call(&mut self, c: &event::ToolCall<'_>, to: &mut dyn Carry) {
         let Some(id) = c.call_id else {
             return;
         };
-        let stored = self.named.remove(id);
+        let stored = self.named.remove(id).flatten();
         let Some(name) = c.name.or(stored.as_deref()) else {
             return;
         };
@@ -812,7 +854,14 @@ impl LiveDuplex {
         // its unanswered calls open, owned by no turn.
         let interrupted = self.suppress || cancelled || how == dial::Ended::Failed;
         let ended = interrupted || !self.tooled;
-        if interrupted {
+        if cancelled
+            && !self.suppress
+            && !quiet
+            && self.phase == Phase::Ready
+            && (self.active || !self.turn_calls.is_empty())
+        {
+            self.interrupt(to);
+        } else if interrupted {
             self.abandon_turn();
         } else if ended {
             self.turn_calls.clear();
@@ -823,9 +872,6 @@ impl LiveDuplex {
             // as Live's does: the interruption, then the turn's end. A failed one ends it with no
             // interruption (Live has no failure of its own).
             if !quiet {
-                if cancelled && !self.suppress && self.active {
-                    to.caller(serve::INTERRUPTED)
-                }
                 serve::turn_end(ended, usage.as_ref(), &mut self.buf, to);
             }
             self.open = !ended;
