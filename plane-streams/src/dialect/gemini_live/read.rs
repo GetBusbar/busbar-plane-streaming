@@ -814,11 +814,17 @@ pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Do
             }
             "toolCall" => {
                 if let Some(calls) = node.get("functionCalls") {
-                    for (_, call) in calls.children() {
-                        events.push(Down::ToolCall {
-                            position: POSITION,
-                            call: reader.call(*call, events.len(), None)?,
-                        });
+                    match calls.value {
+                        Lite::Null => {}
+                        Lite::Arr(entries) if entries.iter().all(|e| matches!(e, Lite::Obj(_))) => {
+                            for (_, call) in calls.children() {
+                                events.push(Down::ToolCall {
+                                    position: POSITION,
+                                    call: reader.call(*call, events.len(), None)?,
+                                });
+                            }
+                        }
+                        _ => events.push(Down::UsageUnread),
                     }
                 }
             }
@@ -865,19 +871,16 @@ pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Do
     reader.finish(bytes, root, events.into_bump_slice(), Down::Batch)
 }
 
-/// The Gemini Live member names a usage report rides under, in either spelling.
-const USAGE_MEMBERS: [&str; 2] = ["usageMetadata", "usage_metadata"];
-
 /// A server message the whole-frame reader refuses, for any cause (its size or its shape): what the
 /// direct door's meter reads of it (the meter's own read, its selected-field projection for a frame
-/// too large), so the same Gemini report reads the same through either door. Its usage report is `Down::Usage`; a report the meter cannot read is
-/// `Down::UsageUnread` (owner rule UNREADABLE USAGE: nothing stated, never estimated), only when the
-/// frame names a usage member, so a refusal marks the unit only when a report was lost (s5); its turn
-/// end is `Down::TurnComplete`. Tool counts survive without payloads. Its one piece is the
-/// frame's own bytes (the OpenAI caller's renderer writes only the events). A frame the meter reads
-/// nothing of is refused as before (the duplex marks it when it names a usage member, s5).
+/// too large), so the same Gemini report reads the same through either door. Its usage report is
+/// `Down::Usage`; any unread metering fact is `Down::UsageUnread` (owner rule UNREADABLE USAGE:
+/// nothing stated, never estimated); its turn end is `Down::TurnComplete`. Tool counts survive
+/// without payloads. Its one piece is the frame's own bytes (the OpenAI caller's renderer writes
+/// only the events). A frame the meter reads nothing of is refused as before (the duplex marks it
+/// when it names a usage member, s5).
 fn projected<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>> {
-    use crate::codec::ir::codec::{gemini::GeminiLiveCodec, peek::Head, DuplexReader, Metered};
+    use crate::codec::ir::codec::{gemini::GeminiLiveCodec, DuplexReader, Metered};
     // The facts land in the frame's own arena, read with that same arena.
     let mut metered = ArenaVec::<Metered>::new_in(arena);
     let head = GeminiLiveCodec::provider_head(bytes, arena);
@@ -886,15 +889,9 @@ fn projected<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>
     for fact in metered {
         match fact {
             Metered::Usage(usage) => events.push(Down::Usage(usage)),
-            Metered::Unread(_)
-                if Head::read_naming_in(bytes, &USAGE_MEMBERS, arena)
-                    .is_some_and(|head| head.named) =>
-            {
-                events.push(Down::UsageUnread)
-            }
+            Metered::Unread(_) => events.push(Down::UsageUnread),
             Metered::TurnEnd => events.push(Down::TurnComplete),
             Metered::ToolOpens(count) => events.push(Down::ToolOpens(count)),
-            Metered::Unread(_) => {}
         }
     }
     if events.is_empty() {

@@ -6,18 +6,27 @@ use crate::codec::ir::codec::peek::{reset_frame_arena, Lite};
 use crate::ir::event::{Down, Field, Item, Part, ToolCall, ToolResult};
 use bumpalo::Bump;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const COMPLETED_AUDIO_LIMIT: usize = 64 * 1024;
+const COMPLETED_CALL_LIMIT: usize = 64 * 1024;
 
 #[derive(Debug, Default)]
 pub(crate) struct Items {
     pending: BTreeMap<String, Held>,
     /// Final audio part transcripts keyed by `response_id -> item_id` for items completed via
-    /// `response.output_item.done` whose snapshot may be re-sent in `response.done` with an
-    /// omitted/null audio transcript. Bounded separately from `self.bytes` so delivered items
-    /// never starve the pending-frame budget.
+    /// `conversation.item.done` / `response.output_item.done` whose snapshot may be re-sent in a
+    /// subsequent completion or `response.done` with an omitted/null audio transcript. Bounded
+    /// separately from `self.bytes` so delivered items never starve the pending-frame budget.
     completed: BTreeMap<Option<String>, BTreeMap<String, CompletedAudio>>,
     completed_bytes: usize,
+    /// Completed function call identity and arguments keyed by `item_id`, retained through
+    /// `response.done` so subsequent snapshots cannot contradict delivered calls.
+    completed_calls: BTreeMap<String, CompletedCall>,
+    /// Item IDs of completed function calls grouped by `response_id` for O(k) cleanup on
+    /// `response.done`.
+    completed_call_responses: BTreeMap<Option<Arc<str>>, Vec<String>>,
+    completed_call_bytes: usize,
     input: BTreeMap<(String, u64), InputTranscript>,
     bytes: usize,
     /// Pending items bound to no response yet.
@@ -34,6 +43,22 @@ pub(crate) struct Items {
 struct CompletedAudio {
     text: String,
     ranges: Vec<Option<(usize, usize)>>,
+}
+
+#[derive(Debug)]
+struct CompletedCall {
+    response: Option<Arc<str>>,
+    call_id: Option<String>,
+    name: String,
+    arguments: String,
+}
+
+impl CompletedCall {
+    fn matches(&self, call: &ToolCall<'_>) -> bool {
+        call.name == Some(self.name.as_str())
+            && call.arguments == Some(self.arguments.as_str())
+            && call.call_id == self.call_id.as_deref()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -254,6 +279,14 @@ fn completed_entry_cost(resp: Option<&str>, item_id: &str, entry: &CompletedAudi
         + item_id.len()
         + std::mem::size_of_val(entry.ranges.as_slice())
         + entry.text.len()
+}
+
+fn completed_call_cost(item_id: &str, entry: &CompletedCall) -> usize {
+    entry.response.as_deref().map_or(0, str::len)
+        + item_id.len()
+        + entry.call_id.as_deref().map_or(0, str::len)
+        + entry.name.len()
+        + entry.arguments.len()
 }
 
 /// Extract a content part's text/transcript.
@@ -523,6 +556,133 @@ impl Items {
         Some(entry)
     }
 
+    fn take_completed_call(&mut self, id: &str) -> Option<CompletedCall> {
+        let entry = self.completed_calls.remove(id)?;
+        let cost = completed_call_cost(id, &entry);
+        self.completed_call_bytes = self.completed_call_bytes.saturating_sub(cost);
+        Some(entry)
+    }
+
+    fn record_completed_call(
+        &mut self,
+        response: Option<&str>,
+        id: &str,
+        call_id: Option<String>,
+        name: &str,
+        arguments: &str,
+    ) -> Option<()> {
+        let superseded = self.take_completed_call(id);
+        let resp_arc = response.map(Arc::<str>::from);
+        let entry = CompletedCall {
+            response: resp_arc.as_ref().map(Arc::clone),
+            call_id,
+            name: String::from(name),
+            arguments: String::from(arguments),
+        };
+        let cost = completed_call_cost(id, &entry);
+        if self.completed_call_bytes.saturating_add(cost) > COMPLETED_CALL_LIMIT {
+            return None;
+        }
+        self.completed_call_bytes += cost;
+        self.completed_calls.insert(String::from(id), entry);
+        if superseded.as_ref().map(|prev| &prev.response) != Some(&resp_arc) {
+            self.completed_call_responses
+                .entry(resp_arc)
+                .or_default()
+                .push(String::from(id));
+        }
+        Some(())
+    }
+
+    fn has_completed_call(&self, id: &str) -> bool {
+        self.completed_calls.contains_key(id)
+    }
+
+    fn reconcile_completed_call(
+        &self,
+        response: Option<&str>,
+        id: &str,
+        call: &ToolCall<'_>,
+    ) -> Option<bool> {
+        let Some(prev) = self.completed_calls.get(id) else {
+            return Some(false);
+        };
+        if response.is_some() && prev.response.is_some() && prev.response.as_deref() != response {
+            return None;
+        }
+        if !prev.matches(call) {
+            return None;
+        }
+        Some(true)
+    }
+
+    fn drain_completed_calls(&mut self, response: Option<&str>) {
+        let key = response.map(Arc::<str>::from);
+        if let Some(ids) = self.completed_call_responses.remove(&key) {
+            for item_id in ids {
+                if self
+                    .completed_calls
+                    .get(&item_id)
+                    .is_some_and(|entry| entry.response.as_deref() == response)
+                {
+                    self.take_completed_call(&item_id);
+                }
+            }
+        }
+    }
+
+    fn reconcile_completed_audio<'f>(
+        &self,
+        response: Option<&str>,
+        id: &str,
+        item: &Item<'f>,
+        omitted: &[bool],
+        arena: &'f Bump,
+    ) -> Option<&'f [Option<&'f str>]> {
+        let resp_key = response.map(String::from);
+        let prev = self.completed.get(&resp_key)?.get(id)?;
+        if prev.ranges.len() != item.parts.len() {
+            return None;
+        }
+        let mut resolved: bumpalo::collections::Vec<'_, Option<&str>> =
+            bumpalo::collections::Vec::with_capacity_in(prev.ranges.len(), arena);
+        for (index, part) in item.parts.iter().enumerate() {
+            let Part::Text { text, kind } = part else {
+                return None;
+            };
+            if omitted.get(index).copied().unwrap_or(false) {
+                if !matches!(*kind, "audio" | "output_audio") {
+                    return None;
+                }
+                let (start, end) = (*prev.ranges.get(index)?)?;
+                let cached = prev.text.get(start..end)?;
+                if cached.trim().is_empty() {
+                    return None;
+                }
+                resolved.push(Some(arena.alloc_str(cached)));
+            } else {
+                if (*prev.ranges.get(index)?)
+                    .is_some_and(|(start, end)| prev.text.get(start..end) != Some(*text))
+                {
+                    return None;
+                }
+                resolved.push(None);
+            }
+        }
+        Some(resolved.into_bump_slice())
+    }
+
+    fn project_held_obfuscation(&mut self, frames: &[Vec<u8>], out: &mut Delivery) -> Option<()> {
+        for frame in frames {
+            self.scratch.reset();
+            let old = Lite::read_in(frame, &self.scratch)?;
+            if let Some(obfuscation) = old.get("obfuscation") {
+                control_text(obfuscation, &mut out.facts)?;
+            }
+        }
+        Some(())
+    }
+
     /// Take the pending item `id` out, released from the response counts.
     fn release(&mut self, id: &str) -> Option<Held> {
         let held = self.pending.remove(id)?;
@@ -676,6 +836,24 @@ impl Items {
                 }
                 let done = kind.ends_with(".done") || kind.ends_with(".retrieved");
                 let (mut item, omitted) = known_item(node, arena, done)?;
+                if done && !self.pending.contains_key(id) {
+                    if let [Part::ToolCall(call)] = item.parts {
+                        if self.reconcile_completed_call(response_id, id, call)? {
+                            out.facts.item(&item)?;
+                            out.checkpoint = true;
+                            out.current = true;
+                            return Some(());
+                        }
+                    } else if omitted.iter().any(|&o| o) {
+                        let resolved =
+                            self.reconcile_completed_audio(response_id, id, &item, omitted, arena)?;
+                        fill_omitted(&mut item, omitted, resolved, arena)?;
+                        out.facts.item(&item)?;
+                        out.checkpoint = true;
+                        out.current = true;
+                        return Some(());
+                    }
+                }
                 // The frame that completes its item is delivered as it arrived, not held.
                 let held = self.hold_frame(id, response_id, bytes, (!done).then_some(&mut *out))?;
                 let resolved = held.snapshot(&item, omitted, done, arena)?;
@@ -685,6 +863,18 @@ impl Items {
                     out.checkpoint = true;
                     let mut held = self.release(id)?;
                     self.bytes -= held.bytes;
+                    self.project_held_obfuscation(&held.frames, out)?;
+                    if let [Part::ToolCall(call)] = item.parts {
+                        if let (Some(name), Some(args)) = (call.name, call.arguments) {
+                            self.record_completed_call(
+                                held.response.as_deref(),
+                                id,
+                                call.call_id.map(String::from),
+                                name,
+                                args,
+                            )?;
+                        }
+                    }
                     let mut has_audio = false;
                     let mut text_bytes = 0usize;
                     for p in item.parts {
@@ -838,18 +1028,40 @@ impl Items {
                 } else {
                     "text"
                 };
-                fields(
-                    &top,
-                    &[
-                        "type",
-                        "event_id",
-                        "response_id",
-                        "output_index",
-                        "content_index",
-                        "item_id",
-                        member,
-                    ],
-                )?;
+                if delta {
+                    fields(
+                        &top,
+                        &[
+                            "type",
+                            "event_id",
+                            "response_id",
+                            "output_index",
+                            "content_index",
+                            "item_id",
+                            member,
+                            "obfuscation",
+                        ],
+                    )?;
+                    if top
+                        .get("obfuscation")
+                        .is_some_and(|v| !matches!(v, Lite::Str(_)))
+                    {
+                        return None;
+                    }
+                } else {
+                    fields(
+                        &top,
+                        &[
+                            "type",
+                            "event_id",
+                            "response_id",
+                            "output_index",
+                            "content_index",
+                            "item_id",
+                            member,
+                        ],
+                    )?;
+                }
                 let text = match text_or_call(&top, kind)?.0 {
                     Down::TextDelta { text, .. }
                     | Down::TextDone { text, .. }
@@ -874,20 +1086,46 @@ impl Items {
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
                 let delta = kind.ends_with(".delta");
                 let member = if delta { "delta" } else { "arguments" };
-                fields(
-                    &top,
-                    &[
-                        "type",
-                        "event_id",
-                        "response_id",
-                        "output_index",
-                        "item_id",
-                        "call_id",
-                        "name",
-                        member,
-                    ],
-                )?;
+                if delta {
+                    fields(
+                        &top,
+                        &[
+                            "type",
+                            "event_id",
+                            "response_id",
+                            "output_index",
+                            "item_id",
+                            "call_id",
+                            "name",
+                            member,
+                            "obfuscation",
+                        ],
+                    )?;
+                    if top
+                        .get("obfuscation")
+                        .is_some_and(|v| !matches!(v, Lite::Str(_)))
+                    {
+                        return None;
+                    }
+                } else {
+                    fields(
+                        &top,
+                        &[
+                            "type",
+                            "event_id",
+                            "response_id",
+                            "output_index",
+                            "item_id",
+                            "call_id",
+                            "name",
+                            member,
+                        ],
+                    )?;
+                }
                 let id = item_id()?;
+                if !self.pending.contains_key(id) && self.has_completed_call(id) {
+                    return None;
+                }
                 let held = self.hold(id, response_id, bytes, out)?;
                 let Down::ToolCall { call, .. } = text_or_call(&top, kind)?.0 else {
                     return None;
@@ -913,6 +1151,16 @@ impl Items {
                         out.checkpoint = true;
                         let mut held = self.release(id)?;
                         self.bytes -= held.bytes;
+                        self.project_held_obfuscation(&held.frames, out)?;
+                        if let Some(name) = held.function.as_deref() {
+                            self.record_completed_call(
+                                held.response.as_deref(),
+                                id,
+                                held.call_id,
+                                name,
+                                args,
+                            )?;
+                        }
                         out.frames.append(&mut held.frames);
                     }
                 }
@@ -960,7 +1208,12 @@ impl Items {
                             let resolved = held.snapshot(&item, omitted, true, arena)?;
                             fill_omitted(&mut item, omitted, resolved, arena)?;
                             self.bytes -= held.bytes;
+                            self.project_held_obfuscation(&held.frames, out)?;
                             out.frames.append(&mut held.frames);
+                        } else if let [Part::ToolCall(call)] = item.parts {
+                            if let Some(id) = item.id {
+                                self.reconcile_completed_call(closing, id, call)?;
+                            }
                         } else if has_omitted {
                             let id = item.id?;
                             let resp_key = closing.map(String::from);
@@ -1012,6 +1265,7 @@ impl Items {
                         }
                         self.completed_bytes = self.completed_bytes.saturating_sub(drained);
                     }
+                    self.drain_completed_calls(closing);
                 }
                 out.facts.text("control", kind)?;
                 if let Lite::Obj(members) = response {
