@@ -525,3 +525,13 @@ fn saturated_aggregates_keep_readable_text_subtotals() {
         matches!(down(&src).as_slice(), [Metered::Usage(u)] if (u.audio_in,u.text_in,u.audio_out,u.text_out)==(u64::MAX,6,u64::MAX,7))
     );
 }
+
+#[test]
+fn unreadable_added_item_types_are_reported_on_small_frames_too() {
+    for item in [json!(null), json!(1), json!({}), json!({"type": 1})] {
+        let facts = down(&json!({"type": "response.output_item.added", "item": item}));
+        assert!(matches!(facts.as_slice(), [Metered::Unread(_)]));
+    }
+    let missing = down(&json!({"type": "response.output_item.added"}));
+    assert!(matches!(missing.as_slice(), [Metered::Unread(_)]));
+}
