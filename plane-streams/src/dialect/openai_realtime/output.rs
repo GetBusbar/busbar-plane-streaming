@@ -512,6 +512,17 @@ impl Items {
         Some(held)
     }
 
+    fn take_completed(&mut self, response: &Option<String>, id: &str) -> Option<CompletedAudio> {
+        let bucket = self.completed.get_mut(response)?;
+        let entry = bucket.remove(id)?;
+        if bucket.is_empty() {
+            self.completed.remove(response);
+        }
+        let cost = completed_entry_cost(response.as_deref(), id, &entry);
+        self.completed_bytes = self.completed_bytes.saturating_sub(cost);
+        Some(entry)
+    }
+
     /// Take the pending item `id` out, released from the response counts.
     fn release(&mut self, id: &str) -> Option<Held> {
         let held = self.pending.remove(id)?;
@@ -684,17 +695,11 @@ impl Items {
                             }
                         }
                     }
+                    // A newer snapshot supersedes the old transcript even if it cannot be cached.
+                    self.take_completed(&held.response, id);
                     if has_audio {
-                        let resp_key = held.response.clone();
+                        let resp_key = held.response;
                         let item_key = String::from(id);
-                        if let Some(bucket) = self.completed.get_mut(&resp_key) {
-                            if let Some(old) = bucket.remove(&item_key) {
-                                let old_cost =
-                                    completed_entry_cost(resp_key.as_deref(), &item_key, &old);
-                                self.completed_bytes =
-                                    self.completed_bytes.saturating_sub(old_cost);
-                            }
-                        }
                         let cost = resp_key.as_deref().map_or(0, str::len)
                             + item_key.len()
                             + item.parts.len() * std::mem::size_of::<Option<(usize, usize)>>()
@@ -959,16 +964,7 @@ impl Items {
                         } else if has_omitted {
                             let id = item.id?;
                             let resp_key = closing.map(String::from);
-                            let prev = self.completed.get_mut(&resp_key)?.remove(id)?;
-                            if self
-                                .completed
-                                .get(&resp_key)
-                                .is_some_and(BTreeMap::is_empty)
-                            {
-                                self.completed.remove(&resp_key);
-                            }
-                            let old_cost = completed_entry_cost(resp_key.as_deref(), id, &prev);
-                            self.completed_bytes = self.completed_bytes.saturating_sub(old_cost);
+                            let prev = self.take_completed(&resp_key, id)?;
                             if prev.ranges.len() != item.parts.len() {
                                 return None;
                             }
@@ -992,20 +988,7 @@ impl Items {
                             fill_omitted(&mut item, omitted, resolved.into_bump_slice(), arena)?;
                         } else if let Some(id) = item.id {
                             let resp_key = closing.map(String::from);
-                            if let Some(prev) =
-                                self.completed.get_mut(&resp_key).and_then(|b| b.remove(id))
-                            {
-                                if self
-                                    .completed
-                                    .get(&resp_key)
-                                    .is_some_and(BTreeMap::is_empty)
-                                {
-                                    self.completed.remove(&resp_key);
-                                }
-                                let old_cost = completed_entry_cost(resp_key.as_deref(), id, &prev);
-                                self.completed_bytes =
-                                    self.completed_bytes.saturating_sub(old_cost);
-                            }
+                            self.take_completed(&resp_key, id);
                         }
                         out.facts.item(&item)?;
                         out.checkpoint = true;

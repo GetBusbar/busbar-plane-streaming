@@ -155,3 +155,30 @@ fn the_gate_reconciles_omitted_audio_transcript_and_refuses_unscreenable_audio()
         br#"{"type":"response.content_part.added","event_id":"e10","response_id":"r6","item_id":"i6","output_index":0,"content_index":0,"part":{"type":"audio","transcript":null,"audio":"AAAA"}}"#
     ));
 }
+
+#[test]
+fn replacing_completed_audio_releases_the_last_response_entry() {
+    let mut items = Items::default();
+    let audio = |text: &str| serde_json::json!({"type":"audio","transcript":text});
+    let done = |part: serde_json::Value| {
+        serde_json::json!({
+            "type":"response.output_item.done", "response_id":"r",
+            "item":{"id":"i","type":"message","role":"assistant","content":[part]}
+        })
+        .to_string()
+    };
+    for replacement in [
+        audio(&"x".repeat(COMPLETED_AUDIO_LIMIT)),
+        serde_json::json!({"type":"text","text":"updated"}),
+    ] {
+        items
+            .read(done(audio("hello")).as_bytes(), &mut Delivery::default())
+            .unwrap();
+        assert!(items.completed_bytes > 0);
+        items
+            .read(done(replacement).as_bytes(), &mut Delivery::default())
+            .unwrap();
+        assert_eq!(items.completed_bytes, 0);
+        assert!(items.completed.is_empty());
+    }
+}
