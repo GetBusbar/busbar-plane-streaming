@@ -1345,6 +1345,35 @@ fn every_plane_entry_runs_under_the_log_bridge() {
     assert!(!include_str!("../plane.rs").contains("tracing::dispatcher::with_default("));
 }
 
+/// `log_bridge::within` must not call `tracing::dispatcher::with_default` on every hot plane call;
+/// installing a scoped tracing dispatcher contends global atomics across all cores on every frame.
+#[test]
+fn log_bridge_within_does_not_install_scoped_tracing_dispatcher_on_hot_path() {
+    use busbar_plugin_sdk::host::{Host, HostFns};
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    let bridge = crate::log_bridge::LogBridge::dispatch(&HOST);
+    let installed = crate::log_bridge::within(&bridge, || {
+        tracing::dispatcher::get_default(|d| d.is::<crate::log_bridge::LogBridge>())
+    });
+    assert!(
+        !installed,
+        "log_bridge::within must not install LogBridge via tracing::dispatcher::with_default on the hot path"
+    );
+}
+
 /// GENERIC UNITS: a session's duration is a thing, `session_ms` (its unit in its name), declared beside the
 /// classes a session reports, and outside the turn counters (`CLASSES`, whose index ties to turn counts).
 #[test]
