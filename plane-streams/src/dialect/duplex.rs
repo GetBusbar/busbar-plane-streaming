@@ -716,10 +716,18 @@ impl Duplex {
                 _ => {}
             }
         }
-        if !has_turn_complete {
-            if let Some(u) = frame_report.take() {
-                self.usage(u);
+        if let Some(u) = frame_report.take() {
+            if has_turn_complete && self.owed {
+                mark_cut(
+                    &mut self.settled,
+                    None,
+                    true,
+                    TurnCounters::default(),
+                    GEMINI_LIVE,
+                );
+                self.owed = false;
             }
+            self.usage(u);
         }
         let mut tools = false;
         // The object's turn end closes the response and settles the turn once everything the
@@ -860,6 +868,7 @@ impl Duplex {
         }
         if complete {
             self.settle_turn_end(frame_report.take());
+            self.implicit = false;
         } else if let Some(u) = frame_report.take() {
             self.usage(u);
         }

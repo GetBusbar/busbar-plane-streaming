@@ -2,7 +2,7 @@
 
 use super::gemini_live::read::{function, model_item, root, transcription, Node};
 use super::output::{fields, unique, Delivery, Document, LIMIT};
-use crate::codec::ir::codec::peek::{base64_len, reset_frame_arena, Lite};
+use crate::codec::ir::codec::peek::{base64_len_any_alphabet, reset_frame_arena, Lite};
 use crate::ir::event::{Down, Part, Payload};
 use bumpalo::Bump;
 
@@ -279,7 +279,7 @@ impl Turn {
                     let Payload::Base64(audio) = chunk.payload else {
                         return None;
                     };
-                    base64_len(audio)?;
+                    base64_len_any_alphabet(audio)?;
                     self.audio = true;
                     out.unread = true;
                     now.push(wrap, out);
