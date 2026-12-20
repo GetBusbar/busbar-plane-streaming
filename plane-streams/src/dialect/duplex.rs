@@ -68,6 +68,7 @@ impl Carry for Staged {
 pub(crate) struct Duplex {
     phase: Phase,
     cfg: Negotiated,
+    held_input: AudioFormat,
     limits: Limits,
     caller: Caller,
     drops: Drops,
@@ -111,11 +112,13 @@ fn carries_usage(bytes: &[u8], arena: &bumpalo::Bump) -> bool {
 impl Duplex {
     pub fn new(lock: SessionConfig, limits: Limits) -> Self {
         let cfg = Negotiated::new(lock);
+        let held_input = cfg.input;
         let up = Converter::new(cfg.input, true);
         let down = Converter::new(cfg.output, false);
         Self {
             phase: Phase::Opened,
             cfg,
+            held_input,
             limits,
             caller: Caller::new(limits),
             drops: Drops::default(),
@@ -342,6 +345,7 @@ impl Duplex {
         if input != self.cfg.input {
             self.up = Converter::new(self.cfg.input, true)
         }
+        self.held_input = self.cfg.input;
         if output != self.cfg.output {
             self.down = Converter::new(self.cfg.output, false)
         }
@@ -378,8 +382,12 @@ impl Duplex {
             }
         }
         if self.phase == Phase::Configuring {
+            if let Up::Configure(p) = &e.kind {
+                self.held_input = self.cfg.next_input(self.held_input, p);
+            }
+            let held_input = self.held_input;
             let ticks = |c: &event::Chunk<'_>| match c.payload {
-                Payload::Base64(s) => base64_len(s).map_or(0, |n| self.ticks(n)),
+                Payload::Base64(s) => base64_len(s).map_or(0, |n| Self::ticks_for(held_input, n)),
                 _ => 0,
             };
             let time = match &e.kind {
@@ -411,8 +419,11 @@ impl Duplex {
         }
         self.closed()
     }
+    fn ticks_for(format: AudioFormat, n: usize) -> u64 {
+        (n as u64).saturating_mul(48) / format.bytes_per_ms()
+    }
     fn ticks(&self, n: usize) -> u64 {
-        (n as u64).saturating_mul(48) / self.cfg.input.bytes_per_ms()
+        Self::ticks_for(self.cfg.input, n)
     }
     fn admit(&mut self, n: usize) {
         self.turn.admit_audio(self.cfg.input, n);
@@ -593,7 +604,8 @@ impl Duplex {
                     self.down.reset();
                     self.caller.finish(Some("client_cancelled"), to);
                     self.suppress = true;
-                    self.loss("response.cancel", Direction::Request, to)
+                    self.loss("response.cancel", Direction::Request, to);
+                    self.flush(true, to)
                 }
             }
             Up::Native(kind) => {
@@ -743,6 +755,7 @@ impl Duplex {
             match e {
                 Down::Ready(_) if self.phase == Phase::Configuring => {
                     self.phase = Phase::Ready;
+                    self.held_input = self.cfg.input;
                     self.caller.session(false, &self.cfg, to);
                     self.flush(false, to)
                 }

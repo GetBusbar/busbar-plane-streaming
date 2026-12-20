@@ -87,6 +87,20 @@ impl Negotiated {
             self.lost.push("semantic_vad")
         }
     }
+    /// The input audio format that applying `p` on top of `current` will take effect as.
+    pub fn next_input(&self, current: AudioFormat, p: &SessionPatch<'_>) -> AudioFormat {
+        if self.lock.input_audio_format.is_none() {
+            if let Field::Value(format) = p.input_audio {
+                if let Some(f) = AudioFormat::from_wire(format.encoding)
+                    .or_else(|| (format.encoding == "pcm_s16le").then_some(AudioFormat::Pcm16))
+                {
+                    return f;
+                }
+            }
+        }
+        current
+    }
+
     pub fn patch(&mut self, p: &SessionPatch<'_>, before: bool) {
         for (field, locked, target) in [
             (p.input_audio, self.lock.input_audio_format, &mut self.input),

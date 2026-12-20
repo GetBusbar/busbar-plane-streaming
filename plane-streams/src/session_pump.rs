@@ -212,6 +212,39 @@ where
         )
     }
 
+    fn valid_oversized_session_ack(frame: &[u8], arena: &bumpalo::Bump) -> bool {
+        let valid_json = if busbar_plugin_sdk::json::exceeds_max_depth(
+            frame,
+            busbar_plugin_sdk::json::MAX_JSON_DEPTH,
+        ) {
+            crate::spans::valid_deep_document(frame, arena)
+        } else {
+            crate::spans::valid_document(frame)
+        };
+        if !valid_json {
+            return false;
+        }
+        let mut types = 0usize;
+        let mut sessions = 0usize;
+        let mut session_is_obj = false;
+        let mut invalid_key = false;
+        let scanned = crate::spans::scan(frame, 0, |member| {
+            let Some(key) = crate::spans::text_of(member.raw_key) else {
+                invalid_key = true;
+                return;
+            };
+            match key.as_ref() {
+                "type" => types += 1,
+                "session" => {
+                    sessions += 1;
+                    session_is_obj = frame.get(member.value_start) == Some(&b'{');
+                }
+                _ => {}
+            }
+        });
+        scanned.is_some() && !invalid_key && types == 1 && sessions == 1 && session_is_obj
+    }
+
     /// A frame from the far end whose head the caller already read as `head` (`None`: it is not
     /// a JSON object), what it meters settled into `sink`: the frame's one head read, shared with
     /// whatever envelope it is relayed in. The frame itself, when it is not empty, is relayed to
@@ -231,10 +264,13 @@ where
         {
             // The acknowledgement states the effective format even with multiple updates in
             // flight. An error or ambiguous acknowledgement leaves the previous rate intact.
-            let valid = Lite::read_in(frame, &self.caller_arena).is_some_and(|event| {
-                event.only("type").is_ok()
-                    && matches!(event.only("session"), Ok(Some(Lite::Obj(_))))
-            });
+            let valid = match Lite::read_in(frame, &self.caller_arena) {
+                Some(event) => {
+                    event.only("type").is_ok()
+                        && matches!(event.only("session"), Ok(Some(Lite::Obj(_))))
+                }
+                None => Self::valid_oversized_session_ack(frame, &self.caller_arena),
+            };
             if valid {
                 if let Ok(Some(format)) = self.codec.uplink_format(frame) {
                     self.audio_in = format;

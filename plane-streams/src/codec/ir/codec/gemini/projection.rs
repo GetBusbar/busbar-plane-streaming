@@ -67,17 +67,22 @@ fn tool_count(calls: &[u8]) -> Result<usize, Unreadable<'static, 'static>> {
         return Err(malformed);
     }
     let mut count = 0;
+    let mut bounded = false;
     each_element(calls, 0, |at| {
         if calls.get(at) != Some(&b'{') {
             return Err(super::INVALID_TOOL_ENTRY);
         }
-        count += 1;
-        if count >= MAX_LITE_NODES {
-            return Err(Unreadable::Said(super::TOOL_BOUND));
+        if count + 1 >= MAX_LITE_NODES {
+            bounded = true;
+        } else {
+            count += 1;
         }
         Ok(())
     })
     .map_err(|error| error.unwrap_or(malformed))?;
+    if bounded {
+        return Err(Unreadable::Said(super::TOOL_BOUND));
+    }
     Ok(count)
 }
 
