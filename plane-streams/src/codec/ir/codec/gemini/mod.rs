@@ -192,7 +192,7 @@ fn emit_usage_and_tools(
 /// A report whose counts cannot stand as Google stated them (A33A-S J1/J2, see
 /// [`UsageMetadata::classes`]): unread, never zeroed or estimated.
 const UNSTATABLE: Unreadable<'static, 'static> = Unreadable::Said(
-    "Gemini usageMetadata states a cached slice with no prompt count, or modality rows above their count",
+    "Gemini usageMetadata states inconsistent token counts (cached slice without prompt count, modality rows above their count, or total below itemized counts)",
 );
 
 /// A well-formed `functionCalls` list longer than the bounded reader counts.
