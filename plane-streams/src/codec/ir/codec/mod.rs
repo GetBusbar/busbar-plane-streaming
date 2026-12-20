@@ -351,11 +351,17 @@ impl DuplexReader for OpenAiRealtimeCodec {
             return;
         };
         match v.str_at("type") {
-            openai_wire::OUTPUT_ITEM_ADDED
-                if v.get("item").map_or("", |item| item.str_at("type"))
-                    == openai_wire::ITEM_FN_CALL =>
-            {
-                out.push(Metered::ToolOpens(1));
+            openai_wire::OUTPUT_ITEM_ADDED => {
+                match v.get("item").and_then(|item| item.get("type")) {
+                    Some(Lite::Str(kind)) if kind.as_ref() == openai_wire::ITEM_FN_CALL => {
+                        out.push(Metered::ToolOpens(1));
+                    }
+                    Some(Lite::Str(_)) => {}
+                    _ => out.push(unread_usage(
+                        frame.len(),
+                        "the added item has no type string",
+                    )),
+                }
             }
 
             openai_wire::RESPONSE_DONE => match response_usage(&v) {
