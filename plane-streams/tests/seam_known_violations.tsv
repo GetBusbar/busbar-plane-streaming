@@ -36,7 +36,7 @@ plane.rs	use crate::codec::ir::codec::OpenAiRealtimeCodec;
 plane.rs	use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 reply.rs	pub const GEMINI_EGRESS: &str = "gemini_live";
 session_unit.rs	== Some(crate::codec::ir::codec::openai_wire::RATE_LIMITS_UPDATED)
-session_unit.rs	tracing::warn!("Twilio playback accounting limit reached; ending the call");
+session_unit.rs	"Twilio playback accounting limit reached; ending the call"
 splice.rs	config::gemini_configure_rule(locked)
 splice.rs	config::gemini_locked_frame_into(locked, (&mut *out).writer())?;
 splice.rs	impl LockedKeys for GeminiLiveCodec {
