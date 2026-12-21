@@ -7,9 +7,10 @@
 //! frame buffers back (a bounded number of ordinary-sized ones) for the frames it builds or holds
 //! next. A read that refuses its input ends the gate: every later read refuses too.
 use super::{live_output, realtime_output};
-use crate::codec::ir::codec::peek::Lite;
+use crate::codec::ir::codec::peek::{reset_frame_arena, Lite};
 use crate::door::Door;
 use crate::ir::event::{Item, Part, ToolCall};
+use bumpalo::Bump;
 use serde::Serialize;
 
 pub(crate) const CONTENT_TYPE: &str = "streams.output+json-seq";
@@ -143,6 +144,8 @@ pub(crate) struct Document {
     bytes: Vec<u8>,
     /// The text of an item's parts together, reused for each item.
     combined: String,
+    /// Bounded scratch arena for parsing tool call arguments, reused across calls.
+    pub(crate) arena: Bump,
 }
 
 impl Document {
@@ -179,7 +182,16 @@ impl Document {
         self.record(&Text { kind, text })
     }
 
-    pub(super) fn call(&mut self, call: &ToolCall<'_>) -> Option<()> {
+    pub(crate) fn call(&mut self, call: &ToolCall<'_>) -> Option<()> {
+        let mut arena = std::mem::take(&mut self.arena);
+        reset_frame_arena(&mut arena);
+        let stated = self.call_in(call, &arena);
+        reset_frame_arena(&mut arena);
+        self.arena = arena;
+        stated
+    }
+
+    fn call_in(&mut self, call: &ToolCall<'_>, arena: &Bump) -> Option<()> {
         let name = call.name.filter(|s| !s.is_empty())?;
         let arguments = match (call.arguments, call.structured_arguments) {
             (Some(s), None) => s,
@@ -188,8 +200,7 @@ impl Document {
         };
         // Keep the object as JSON, including exact numeric lexemes. The hook
         // can traverse arguments by name without parsing a JSON-encoded string.
-        let arena = bumpalo::Bump::new();
-        let args = Lite::read_in(arguments.as_bytes(), &arena)?;
+        let args = Lite::read_in(arguments.as_bytes(), arena)?;
         if !matches!(args, Lite::Obj(_))
             || !arguments.trim_start().starts_with('{')
             || !unique(&args)
@@ -270,19 +281,41 @@ fn argument_strings(node: &Lite<'_>, facts: &mut Document) -> Option<()> {
     Some(())
 }
 
+const INLINE_UNIQUE_KEYS: usize = 16;
+
 // Check uniqueness before a gated reader or writer chooses a member. This also
 // protects coexisting and nested members in a same-dialect relay.
-pub(super) fn unique(node: &Lite<'_>) -> bool {
+pub(crate) fn unique(node: &Lite<'_>) -> bool {
     match node {
-        Lite::Obj(members) => {
-            let mut names = std::collections::BTreeSet::<&str>::new();
-            members
-                .iter()
-                .all(|(key, value)| names.insert(key.as_ref()) && unique(value))
-        }
+        Lite::Obj(members) => match members {
+            [] => true,
+            [(_, value)] => unique(value),
+            _ if members.len() <= INLINE_UNIQUE_KEYS => unique_inline(members),
+            _ => unique_spill(members),
+        },
         Lite::Arr(items) => items.iter().all(unique),
         _ => true,
     }
+}
+
+fn unique_inline(members: &[(std::borrow::Cow<'_, str>, Lite<'_>)]) -> bool {
+    let mut seen = [""; INLINE_UNIQUE_KEYS];
+    for (i, (key, value)) in members.iter().enumerate() {
+        let name = key.as_ref();
+        if seen[..i].contains(&name) || !unique(value) {
+            return false;
+        }
+        seen[i] = name;
+    }
+    true
+}
+
+#[inline(never)]
+fn unique_spill(members: &[(std::borrow::Cow<'_, str>, Lite<'_>)]) -> bool {
+    let mut names = std::collections::BTreeSet::<&str>::new();
+    members
+        .iter()
+        .all(|(key, value)| names.insert(key.as_ref()) && unique(value))
 }
 
 pub(super) fn fields(node: &Lite<'_>, allowed: &[&str]) -> Option<()> {

@@ -596,6 +596,8 @@ impl std::fmt::Debug for PendingCall {
 const RENDEZVOUS_HEAD: usize = 8;
 const CHECK: u32 = 1;
 const CLIENT_EXCHANGE: u32 = 1;
+const CLIENT_EXCHANGE_BYTES: &[u8] = b"1";
+const _: () = assert!(CLIENT_EXCHANGE == 1);
 const RTC_EXCHANGE: u32 = 0;
 const CALL_EXCHANGE: u32 = 1;
 
@@ -1981,7 +1983,8 @@ impl Streaming {
         if call.ended {
             return Ok(());
         }
-        call.clock.read(h.mono_ns());
+        let now = h.mono_ns();
+        call.clock.read(now);
         if flags & MEASURED_ON != 0 {
             call.clock.measure();
         }
@@ -1998,7 +2001,6 @@ impl Streaming {
                 // Only close for the wall-clock ceiling once `ceiling_at` has actually elapsed;
                 // an early or stale wake re-arms the earliest remaining deadline instead of
                 // prematurely terminating the live call.
-                let now = h.mono_ns();
                 let ceiling_due = call.ceiling_at.is_some_and(|at| at <= now);
                 let checkpoint_due = call.checkpoint_at.is_some_and(|at| at <= now);
                 if ceiling_due {
@@ -2050,7 +2052,7 @@ impl Streaming {
                 Self::answer_browser(call, out, answer)?;
                 // Deferred FORWARD cannot ride beside a to-client record; wake immediately to emit it alone.
                 if !call.forwarded {
-                    out.wake_at(h.mono_ns())?;
+                    out.wake_at(now)?;
                 }
             }
             p::FROM_CORE
@@ -2065,10 +2067,7 @@ impl Streaming {
                 let origin = call.origin.as_ref().ok_or_else(internal)?;
                 let mut form = reply::call_form(&call.locked);
                 form.extend_from_slice(bytes);
-                form.extend_from_slice(
-                    crate::cold::words(format_args!("\r\n--{}--\r\n", reply::FORM_BOUNDARY))
-                        .as_bytes(),
-                );
+                form.extend_from_slice(reply::FORM_CLOSING);
                 out.up_new(
                     CALL_EXCHANGE,
                     p::CARRIER_DEFAULT,
@@ -2099,7 +2098,14 @@ impl Streaming {
                 if flags & p::P_HEAD != 0 {
                     let (status, location) = read_head(bytes);
                     call.status = status;
-                    call.provider_call = location.and_then(reply::call_id_of);
+                    match location.and_then(reply::call_id_of) {
+                        Some(id) => {
+                            let slot = call.provider_call.get_or_insert_default();
+                            slot.clear();
+                            slot.push_str(id);
+                        }
+                        None => call.provider_call = None,
+                    }
                 }
                 if flags & p::P_BODY != 0
                     && sdp_accepted(call.status)
@@ -2112,7 +2118,7 @@ impl Streaming {
                     call.status = 0;
                 }
                 if flags & (p::P_END | p::P_ERROR) != 0 {
-                    self.call_placed(h, call, out)?;
+                    self.call_placed(call, now, out)?;
                 }
             }
             p::FROM_CLIENT if exchange == CLIENT_EXCHANGE => {
@@ -2257,12 +2263,7 @@ impl Streaming {
 
     /// The provider's answer to busbar's call is whole: handed to the dialled leg as RV_REMOTE, or
     /// the session ends.
-    fn call_placed(
-        &self,
-        h: &impl HostExt,
-        call: &mut Call,
-        out: &mut impl Sink,
-    ) -> Result<(), Fail> {
+    fn call_placed(&self, call: &mut Call, now_ns: u64, out: &mut impl Sink) -> Result<(), Fail> {
         if call.told.accepted {
             return Ok(());
         }
@@ -2274,7 +2275,7 @@ impl Streaming {
         let Some(remote) = description(&remote) else {
             return Self::fail_call(call, 0, out);
         };
-        let now_ms = Self::now_ms(h);
+        let now_ms = now_ns / 1_000_000;
         if !lock(&call.calls).activate(&call.id, now_ms) {
             return Self::fail_call(call, 0, out);
         }
@@ -2298,9 +2299,8 @@ impl Streaming {
         usage(out, &mut call.told, now)?;
         // The accepted call is woken at its ceiling, if one is set, and at each checkpoint, so a
         // quiet call's running duration reaches core's budget checks while it lasts.
-        let at = h.mono_ns();
-        call.ceiling_at = self.cfg.session_max_secs.map(|s| deadline(at, s.get()));
-        call.checkpoint_at = Some(deadline(at, CHECKPOINT_SECS));
+        call.ceiling_at = self.cfg.session_max_secs.map(|s| deadline(now_ns, s.get()));
+        call.checkpoint_at = Some(deadline(now_ns, CHECKPOINT_SECS));
         call.arm(out)?;
         Ok(())
     }
@@ -2359,7 +2359,8 @@ impl Streaming {
         if live.ended {
             return Ok(());
         }
-        live.clock.read(h.mono_ns());
+        let now = h.mono_ns();
+        live.clock.read(now);
         if flags & MEASURED_ON != 0 {
             live.clock.measure();
         }
@@ -2501,7 +2502,6 @@ impl Streaming {
                         each!(unit, |u| u.owe_lock());
                     }
                 }
-                let now = h.mono_ns();
                 live.ceiling_at = self.cfg.session_max_secs.map(|s| deadline(now, s.get()));
                 live.configure_at =
                     matches!(&live.unit,Some(Unit::Translated(b)) if b.needs_configure())
@@ -2549,7 +2549,6 @@ impl Streaming {
                 // an early or stale wake (e.g. a configure wake cleared by `session.update`, or
                 // sub-millisecond jitter before a checkpoint) re-arms the earliest remaining
                 // deadline instead of prematurely killing the live session.
-                let now = h.mono_ns();
                 let ceiling_due = live.ceiling_at.is_some_and(|at| at <= now);
                 let configure_due = live.configure_at.is_some_and(|at| at <= now);
                 let checkpoint_due = live.checkpoint_at.is_some_and(|at| at <= now);
@@ -3081,10 +3080,7 @@ impl Plane for Streaming {
                     .record(target);
                 // Exchange 0 is the RTC leg busbar dials, mirroring the browser's accepted leg.
                 out.up_carrier(p::CARRIER_DATAGRAM, p::OUTBOUND_DEFAULT)?;
-                out.pair(
-                    "mirror",
-                    crate::cold::words(format_args!("{CLIENT_EXCHANGE}")).as_bytes(),
-                )?;
+                out.pair("mirror", CLIENT_EXCHANGE_BYTES)?;
                 Ok(())
             }
             State::Mint(m) => {

@@ -137,13 +137,84 @@ pub(crate) fn last_member<'a>(object: &'a [u8], name: &str) -> Option<Option<&'a
     Some(selected)
 }
 
+const LO: u64 = 0x0101_0101_0101_0101;
+const HI: u64 = 0x8080_8080_8080_8080;
+const CTRL: u64 = 0x2020_2020_2020_2020;
+const QUOTE: u64 = 0x2222_2222_2222_2222;
+const SLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+
+/// Returns `true` if any byte in `word` is non-ASCII (`>= 0x80`), a JSON control character
+/// (`< 0x20`), a quote (`"`), or a backslash (`\`).
+#[inline]
+fn has_special_string_byte(word: u64) -> bool {
+    let high = word & HI;
+    let ctrl = word.wrapping_sub(CTRL) & HI;
+    let q = word ^ QUOTE;
+    let has_quote = q.wrapping_sub(LO) & !q & HI;
+    let s = word ^ SLASH;
+    let has_slash = s.wrapping_sub(LO) & !s & HI;
+    (high | ctrl | has_quote | has_slash) != 0
+}
+
+#[inline]
+fn trim_json_ws(mut b: &[u8]) -> &[u8] {
+    while let Some(&first) = b.first() {
+        if matches!(first, b' ' | b'\t' | b'\n' | b'\r') {
+            b = &b[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = b.last() {
+        if matches!(last, b' ' | b'\t' | b'\n' | b'\r') {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
 /// The JSON string `raw` (quotes included), unescaped: borrowed from the frame where it holds no
 /// escape; `None` when it is no JSON string.
 pub(crate) fn text_of(raw: &[u8]) -> Option<Cow<'_, str>> {
-    match serde_json::from_slice::<&str>(raw) {
-        Ok(text) => Some(Cow::Borrowed(text)),
-        Err(_) => serde_json::from_slice::<String>(raw).ok().map(Cow::Owned),
+    let trimmed = trim_json_ws(raw);
+    if trimmed.len() < 2 || trimmed[0] != b'"' || trimmed[trimmed.len() - 1] != b'"' {
+        return None;
     }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut i = 0;
+    while i < inner.len() {
+        while i + 8 <= inner.len() {
+            let word = u64::from_ne_bytes([
+                inner[i],
+                inner[i + 1],
+                inner[i + 2],
+                inner[i + 3],
+                inner[i + 4],
+                inner[i + 5],
+                inner[i + 6],
+                inner[i + 7],
+            ]);
+            if has_special_string_byte(word) {
+                break;
+            }
+            i += 8;
+        }
+        let Some(&byte) = inner.get(i) else {
+            break;
+        };
+        match byte {
+            b'\\' => {
+                return serde_json::from_slice::<String>(trimmed)
+                    .ok()
+                    .map(Cow::Owned)
+            }
+            b'"' | 0x00..=0x1f => return None,
+            _ => i += 1,
+        }
+    }
+    std::str::from_utf8(inner).ok().map(Cow::Borrowed)
 }
 
 /// Each element of the array at `b[open]`, where it starts, handed to `f` in order until `f`
@@ -173,57 +244,154 @@ pub(crate) fn each_element<E>(
     }
 }
 
-fn hex_quad(bytes: &mut impl Iterator<Item = u8>) -> Option<u16> {
-    let mut value = 0u16;
-    for _ in 0..4 {
-        let digit = char::from(bytes.next()?).to_digit(16)?;
-        value = (value << 4) | digit as u16;
+#[inline]
+fn hex_digit(byte: u8) -> Option<u16> {
+    match byte {
+        b'0'..=b'9' => Some(u16::from(byte - b'0')),
+        b'a'..=b'f' => Some(u16::from(byte - b'a' + 10)),
+        b'A'..=b'F' => Some(u16::from(byte - b'A' + 10)),
+        _ => None,
     }
-    Some(value)
 }
 
-/// The host's skipped-value reader checks raw UTF-8 and structure. Validate the
-/// contents of skipped strings without allocating a decoded copy of opaque data.
-fn valid_strings(frame: &[u8]) -> bool {
-    let mut bytes = frame.iter().copied();
-    let mut quoted = false;
-    while let Some(byte) = bytes.next() {
+#[inline]
+fn hex_quad_at(b: &[u8], at: usize) -> Option<u16> {
+    let d0 = hex_digit(*b.get(at)?)?;
+    let d1 = hex_digit(*b.get(at + 1)?)?;
+    let d2 = hex_digit(*b.get(at + 2)?)?;
+    let d3 = hex_digit(*b.get(at + 3)?)?;
+    Some((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+}
+
+#[inline]
+fn utf8_char_width(first: u8) -> Option<usize> {
+    match first {
+        0xc2..=0xdf => Some(2),
+        0xe0..=0xef => Some(3),
+        0xf0..=0xf4 => Some(4),
+        _ => None,
+    }
+}
+
+fn valid_escape_end(b: &[u8], slash: usize) -> Option<usize> {
+    match *b.get(slash + 1)? {
+        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => Some(slash + 2),
+        b'u' => match hex_quad_at(b, slash + 2)? {
+            0xd800..=0xdbff => {
+                if b.get(slash + 6) == Some(&b'\\')
+                    && b.get(slash + 7) == Some(&b'u')
+                    && matches!(hex_quad_at(b, slash + 8), Some(0xdc00..=0xdfff))
+                {
+                    Some(slash + 12)
+                } else {
+                    None
+                }
+            }
+            0xdc00..=0xdfff => None,
+            _ => Some(slash + 6),
+        },
+        _ => None,
+    }
+}
+
+/// Validates a JSON string starting at `open_quote` in a single pass, enforcing UTF-8,
+/// control-character rejection, JSON escape syntax, and UTF-16 surrogate pairs.
+fn valid_string_end(b: &[u8], open_quote: usize) -> Option<usize> {
+    if b.get(open_quote) != Some(&b'"') {
+        return None;
+    }
+    let mut i = open_quote + 1;
+    while i < b.len() {
+        while i + 8 <= b.len() {
+            let word = u64::from_ne_bytes([
+                b[i],
+                b[i + 1],
+                b[i + 2],
+                b[i + 3],
+                b[i + 4],
+                b[i + 5],
+                b[i + 6],
+                b[i + 7],
+            ]);
+            if has_special_string_byte(word) {
+                break;
+            }
+            i += 8;
+        }
+        let &byte = b.get(i)?;
         match byte {
-            b'"' => quoted = !quoted,
-            b'\\' if quoted => match bytes.next() {
-                Some(b'u') => match hex_quad(&mut bytes) {
-                    Some(0xd800..=0xdbff) => {
-                        if bytes.next() != Some(b'\\')
-                            || bytes.next() != Some(b'u')
-                            || !matches!(hex_quad(&mut bytes), Some(0xdc00..=0xdfff))
-                        {
-                            return false;
-                        }
-                    }
-                    Some(0xdc00..=0xdfff) | None => return false,
-                    Some(_) => {}
-                },
-                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => {}
-                _ => return false,
-            },
-            0..=31 if quoted => return false,
-            _ => {}
+            b'"' => return Some(i + 1),
+            b'\\' => i = valid_escape_end(b, i)?,
+            0x00..=0x1f => return None,
+            0x20..=0x7f => i += 1,
+            _ => {
+                let width = utf8_char_width(byte)?;
+                let end = i.checked_add(width)?;
+                std::str::from_utf8(b.get(i..end)?).ok()?;
+                i = end;
+            }
         }
     }
-    !quoted
+    None
 }
 
-/// Validate a skipped-value projection, including UTF-8, escaped scalars and nesting.
-pub(crate) fn valid_document(frame: &[u8]) -> bool {
-    busbar_plugin_sdk::json::parse_foreign::<serde::de::IgnoredAny>(frame).is_ok()
-        && valid_strings(frame)
+/// Validates a JSON literal (`true`, `false`, `null`) or RFC 8259 number starting at `start`.
+fn valid_scalar_end(b: &[u8], start: usize) -> Option<usize> {
+    match *b.get(start)? {
+        b't' => (b.get(start..start + 4) == Some(b"true")).then_some(start + 4),
+        b'f' => (b.get(start..start + 5) == Some(b"false")).then_some(start + 5),
+        b'n' => (b.get(start..start + 4) == Some(b"null")).then_some(start + 4),
+        b'-' | b'0'..=b'9' => {
+            let mut i = start;
+            if b.get(i) == Some(&b'-') {
+                i += 1;
+            }
+            match *b.get(i)? {
+                b'0' => i += 1,
+                b'1'..=b'9' => {
+                    i += 1;
+                    while matches!(b.get(i), Some(b'0'..=b'9')) {
+                        i += 1;
+                    }
+                }
+                _ => return None,
+            }
+            if b.get(i) == Some(&b'.') {
+                i += 1;
+                if !matches!(b.get(i), Some(b'0'..=b'9')) {
+                    return None;
+                }
+                i += 1;
+                while matches!(b.get(i), Some(b'0'..=b'9')) {
+                    i += 1;
+                }
+            }
+            if matches!(b.get(i), Some(b'e' | b'E')) {
+                i += 1;
+                if matches!(b.get(i), Some(b'+' | b'-')) {
+                    i += 1;
+                }
+                if !matches!(b.get(i), Some(b'0'..=b'9')) {
+                    return None;
+                }
+                i += 1;
+                while matches!(b.get(i), Some(b'0'..=b'9')) {
+                    i += 1;
+                }
+            }
+            Some(i)
+        }
+        _ => None,
+    }
 }
 
-/// Check opaque JSON beyond the ordinary tree-depth limit without recursion. A bit per open
-/// container records whether its closer must be a brace; the bits live in the frame's `arena`, the
-/// op's scratch, like every other tree read of the frame. The normal parser checks each scalar.
-pub(crate) fn valid_deep_document(frame: &[u8], arena: &bumpalo::Bump) -> bool {
-    if std::str::from_utf8(frame).is_err() || !valid_strings(frame) {
+const INLINE_DEPTH_BITS: usize = 128;
+const _: () = assert!(busbar_plugin_sdk::json::MAX_JSON_DEPTH <= INLINE_DEPTH_BITS);
+
+/// Single-pass non-recursive RFC 8259 validator checking structure, UTF-8, string escapes,
+/// UTF-16 surrogates, control characters, and nesting depth.
+fn valid_document_with(frame: &[u8], deep_arena: Option<&bumpalo::Bump>) -> bool {
+    if deep_arena.is_none() && u32::try_from(frame.len()).is_err() {
         return false;
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,7 +405,8 @@ pub(crate) fn valid_deep_document(frame: &[u8], arena: &bumpalo::Bump) -> bool {
     }
     let mut next = Next::Value;
     let mut depth = 0usize;
-    let mut objects = bumpalo::collections::Vec::<u8>::new_in(arena);
+    let mut inline_objects = [0u64; 2];
+    let mut spill_objects = deep_arena.map(bumpalo::collections::Vec::<u8>::new_in);
     let mut at = 0;
     loop {
         at = past_ws(frame, at);
@@ -248,7 +417,15 @@ pub(crate) fn valid_deep_document(frame: &[u8], arena: &bumpalo::Bump) -> bool {
             let Some(parent) = depth.checked_sub(1) else {
                 return false;
             };
-            let object = objects[parent / 8] & (1 << (parent % 8)) != 0;
+            let object = if parent < INLINE_DEPTH_BITS {
+                inline_objects[parent >> 6] & (1u64 << (parent & 63)) != 0
+            } else {
+                let spill_depth = parent - INLINE_DEPTH_BITS;
+                let Some(spill) = spill_objects.as_ref() else {
+                    return false;
+                };
+                spill[spill_depth >> 3] & (1u8 << (spill_depth & 7)) != 0
+            };
             if object != (byte == b'}')
                 || !(next == Next::After
                     || (object && next == Next::FirstKey)
@@ -264,42 +441,59 @@ pub(crate) fn valid_deep_document(frame: &[u8], arena: &bumpalo::Bump) -> bool {
         match next {
             Next::Value | Next::FirstValue => match byte {
                 b'{' | b'[' => {
-                    let index = depth / 8;
-                    if index == objects.len() {
-                        objects.push(0);
-                    }
-                    let mask = 1u8 << (depth % 8);
-                    if byte == b'{' {
-                        objects[index] |= mask;
-                        next = Next::FirstKey;
+                    let is_object = byte == b'{';
+                    if depth < INLINE_DEPTH_BITS {
+                        if deep_arena.is_none() && depth >= busbar_plugin_sdk::json::MAX_JSON_DEPTH
+                        {
+                            return false;
+                        }
+                        let mask = 1u64 << (depth & 63);
+                        if is_object {
+                            inline_objects[depth >> 6] |= mask;
+                        } else {
+                            inline_objects[depth >> 6] &= !mask;
+                        }
                     } else {
-                        objects[index] &= !mask;
-                        next = Next::FirstValue;
+                        let Some(spill) = spill_objects.as_mut() else {
+                            return false;
+                        };
+                        let spill_depth = depth - INLINE_DEPTH_BITS;
+                        let index = spill_depth >> 3;
+                        if index == spill.len() {
+                            spill.push(0);
+                        }
+                        let mask = 1u8 << (spill_depth & 7);
+                        if is_object {
+                            spill[index] |= mask;
+                        } else {
+                            spill[index] &= !mask;
+                        }
                     }
+                    next = if is_object {
+                        Next::FirstKey
+                    } else {
+                        Next::FirstValue
+                    };
                     depth += 1;
                     at += 1;
                 }
                 b'"' => {
-                    let Some(end) = string_end(frame, at) else {
+                    let Some(end) = valid_string_end(frame, at) else {
                         return false;
                     };
                     at = end;
                     next = Next::After;
                 }
                 _ => {
-                    let Some(end) = value_end(frame, at) else {
+                    let Some(end) = valid_scalar_end(frame, at) else {
                         return false;
                     };
-                    // Pass only a scalar to the parser so it never allocates a nesting stack.
-                    if serde_json::from_slice::<serde::de::IgnoredAny>(&frame[at..end]).is_err() {
-                        return false;
-                    }
                     at = end;
                     next = Next::After;
                 }
             },
             Next::Key | Next::FirstKey => {
-                let Some(end) = string_end(frame, at) else {
+                let Some(end) = valid_string_end(frame, at) else {
                     return false;
                 };
                 at = end;
@@ -311,14 +505,30 @@ pub(crate) fn valid_deep_document(frame: &[u8], arena: &bumpalo::Bump) -> bool {
             }
             Next::After if byte == b',' && depth > 0 => {
                 let parent = depth - 1;
-                next = if objects[parent / 8] & (1 << (parent % 8)) != 0 {
-                    Next::Key
+                let object = if parent < INLINE_DEPTH_BITS {
+                    inline_objects[parent >> 6] & (1u64 << (parent & 63)) != 0
                 } else {
-                    Next::Value
+                    let spill_depth = parent - INLINE_DEPTH_BITS;
+                    let Some(spill) = spill_objects.as_ref() else {
+                        return false;
+                    };
+                    spill[spill_depth >> 3] & (1u8 << (spill_depth & 7)) != 0
                 };
+                next = if object { Next::Key } else { Next::Value };
                 at += 1;
             }
             _ => return false,
         }
     }
+}
+
+/// Validate a skipped-value projection in one pass, including UTF-8, escaped scalars and nesting.
+pub(crate) fn valid_document(frame: &[u8]) -> bool {
+    valid_document_with(frame, None)
+}
+
+/// Check opaque JSON beyond the ordinary tree-depth limit without recursion in one pass. Container
+/// bits up to 128 levels live on the stack and deeper levels spill into the frame's `arena`.
+pub(crate) fn valid_deep_document(frame: &[u8], arena: &bumpalo::Bump) -> bool {
+    valid_document_with(frame, Some(arena))
 }

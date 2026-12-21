@@ -87,3 +87,6 @@ mod gate_frame_ownership;
 
 /// The realtime output gate copies only frames it must retain.
 mod hotpath_copies;
+
+/// Single-pass JSON validation, `text_of` fast-path, `unique()`, and `Document::call` arena reuse.
+mod spans_and_output_tests;

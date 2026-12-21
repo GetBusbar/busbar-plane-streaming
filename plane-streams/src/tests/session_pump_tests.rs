@@ -1425,3 +1425,29 @@ fn gemini_drops_ungoverned_context_update_client_frames() {
         "governed Gemini clientContent frame must pass"
     );
 }
+
+#[test]
+fn configures_reuses_bounded_caller_arena() {
+    use crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES;
+
+    let mut pump = locked_pump();
+    let update = br#"{"type":"session.update","session":{"voice":"alloy"}}"#;
+    assert!(pump.configures(update));
+    assert!(
+        pump.caller_arena.allocated_bytes() > 0,
+        "configures must reuse caller_arena rather than allocating a fresh Bump per call"
+    );
+    let limit = Some(2 * MAX_RETAINED_ARENA_BYTES);
+    pump.caller_arena.set_allocation_limit(limit);
+    assert!(pump.configures(update));
+    assert_eq!(pump.caller_arena.allocation_limit(), limit);
+    assert!(pump.caller_arena.allocated_bytes_including_metadata() <= MAX_RETAINED_ARENA_BYTES);
+    pump.caller_arena.set_allocation_limit(None);
+
+    let many = format!(
+        r#"{{"type":"session.update","session":{{"voice":"alloy"}},"pad":[{}0]}}"#,
+        "0,".repeat(5000)
+    );
+    assert!(pump.configures(many.as_bytes()));
+    assert!(pump.caller_arena.allocated_bytes_including_metadata() <= MAX_RETAINED_ARENA_BYTES);
+}

@@ -189,14 +189,16 @@ where
     /// Whether `frame` is the caller's own configuration of the session: it holds the object the
     /// lock's configure rule governs (`session.update`'s `session`, Gemini's `setup`), so, relayed,
     /// it carries the locked session spliced over it.
-    pub fn configures(&self, frame: &[u8]) -> bool {
+    pub fn configures(&mut self, frame: &[u8]) -> bool {
         let Some(rule) = &self.configure else {
             return false;
         };
-        let arena = bumpalo::Bump::new();
-        Lite::read_in(frame, &arena).is_some_and(|read| {
+        reset_frame_arena(&mut self.caller_arena);
+        let matched = Lite::read_in(frame, &self.caller_arena).is_some_and(|read| {
             matches!(read.only(rule.at), Ok(Some(Lite::Obj(_)))) && Self::configure_kind(&read)
-        })
+        });
+        reset_frame_arena(&mut self.caller_arena);
+        matched
     }
 
     fn configure_kind(event: &Lite<'_>) -> bool {

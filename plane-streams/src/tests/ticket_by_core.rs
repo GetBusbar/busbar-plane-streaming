@@ -26,7 +26,7 @@ fn restore_ticket_member(grant: &mut reply::ProviderGrant, identity: &[u8]) -> R
             .and_then(|(_, value)| std::str::from_utf8(value).ok())
             .and_then(|scope| scope.split_once(':'))
             .filter(|(kind, member)| *kind == settings::ROOT_TERM && !member.is_empty())
-            .map(|(_, member)| crate::cold::owned(member))
+            .map(|(_, member)| member.to_owned())
             .ok_or_else(|| Fail::refused_because(refused::R_EXPIRED, reply::TICKET_UNREAD_TEXT))?;
         grant.member = Some(member);
     }

@@ -163,10 +163,43 @@ fn structured_call(node: Node<'_>, facts: &mut Document, arena: &Bump) -> Option
     facts.call(&function(node, arena)?)
 }
 
-/// Whether a caller frame can name `setup`: it spells the key, or escapes something (which a
-/// key may hide in). Audio and the other caller messages are not parsed for it.
+/// Whether a caller frame has a top-level `setup` member (literal or JSON-escaped).
+/// Audio and other caller messages are skipped without full parsing or byte-window scans.
 fn may_name_setup(bytes: &[u8]) -> bool {
-    bytes.contains(&b'\\') || bytes.windows(7).any(|window| window == b"\"setup\"")
+    let mut i = crate::spans::past_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return false;
+    }
+    i = crate::spans::past_ws(bytes, i + 1);
+    if bytes.get(i) == Some(&b'}') {
+        return false;
+    }
+    loop {
+        let key_start = i;
+        let Some(key_end) = crate::spans::string_end(bytes, i) else {
+            return false;
+        };
+        let raw_key = &bytes[key_start..key_end];
+        if raw_key == b"\"setup\""
+            || (raw_key.len() <= 2 + "setup".len() * 6
+                && raw_key.contains(&b'\\')
+                && crate::spans::text_of(raw_key).as_deref() == Some("setup"))
+        {
+            return true;
+        }
+        i = crate::spans::past_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return false;
+        }
+        let Some(end) = crate::spans::value_end(bytes, i + 1) else {
+            return false;
+        };
+        i = crate::spans::past_ws(bytes, end);
+        match bytes.get(i) {
+            Some(b',') => i = crate::spans::past_ws(bytes, i + 1),
+            _ => return false,
+        }
+    }
 }
 
 impl Turn {

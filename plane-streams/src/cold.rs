@@ -22,12 +22,6 @@ pub fn words(args: fmt::Arguments<'_>) -> String {
     fmt::format(args)
 }
 
-/// An owned copy of `text`, kept by a refusal or an opened instance.
-#[cold]
-pub fn owned(text: &str) -> String {
-    text.to_owned()
-}
-
 /// The record a minted ticket is stored with: the locked session `value` as one JSON document,
 /// or the words a failed mint is told in. Once per mint.
 #[cold]
@@ -36,7 +30,7 @@ pub fn locked_record<T: serde::Serialize + ?Sized>(value: &T) -> Result<Vec<u8>,
     match serde_json::to_writer(&mut output, value) {
         Ok(()) => Ok(output.0),
         Err(error) if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) => {
-            Err(owned(crate::reply::RECORD_TOO_LARGE_TEXT))
+            Err(crate::reply::RECORD_TOO_LARGE_TEXT.to_owned())
         }
         Err(error) => Err(words(format_args!(
             "the locked session did not serialize: {error}"

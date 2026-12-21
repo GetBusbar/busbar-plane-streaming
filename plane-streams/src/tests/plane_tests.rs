@@ -1166,9 +1166,9 @@ fn a_call_id_round_trips_through_its_location() {
         location,
         "/v1/realtime/calls/rtc_5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
     );
-    assert_eq!(reply::call_id_of(&location).as_deref(), Some(id.as_str()));
+    assert_eq!(reply::call_id_of(&location), Some(id.as_str()));
     assert_eq!(
-        reply::call_id_of("https://api.example/v1/realtime/calls/rtc_x?y=1#z").as_deref(),
+        reply::call_id_of("https://api.example/v1/realtime/calls/rtc_x?y=1#z"),
         Some("rtc_x")
     );
     assert_eq!(reply::call_id_of("/v1/realtime/calls/not_a_call"), None);
@@ -1908,4 +1908,101 @@ fn end_live_emits_end_for_policy_blocked_and_session_expired_but_not_deadline() 
         assert_eq!(tags.contains(&t::END), want_end, "{reason}: {tags:?}");
         assert_eq!(tags.last(), Some(&t::FINISH), "{reason}: {tags:?}");
     }
+}
+
+/// Each synchronous `piece_call` and `piece_live` timer invocation reads the host monotonic clock
+/// once rather than taking a second clock reading inside the timer arm.
+#[test]
+fn piece_call_and_piece_live_read_monotonic_clock_once_per_timer_piece() {
+    use busbar_plugin_sdk::host::{Ctx as HostCtx, Host, HostFns};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn counting_mono(_: HostCtx<'_>) -> u64 {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        NOW.load(Ordering::Relaxed)
+    }
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: Some(counting_mono),
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+
+    const T0: u64 = 30_000_000_000;
+    let read = settings::read(br#"{"session_max_secs":60}"#).expect("valid settings");
+    let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
+    let mut accepted = Reply::new();
+    let session = Streaming::accept_call(
+        &calls,
+        "rtc_single_clock".into(),
+        "alice",
+        0,
+        ("voice", read.cfg.session.clone(), None),
+        b"v=0",
+        &mut accepted,
+    )
+    .expect("call accepted");
+    let State::Call(mut call) = session.state else {
+        unreachable!("accept_call returns a Call session");
+    };
+    call.answered = true;
+    call.forwarded = true;
+    call.told.accepted = true;
+    call.clock.read(T0);
+    call.clock.accept();
+    call.ceiling_at = Some(deadline(T0, 60));
+    call.checkpoint_at = Some(deadline(T0, CHECKPOINT_SECS));
+
+    let plane = Streaming {
+        log: tracing::Dispatch::none(),
+        cfg: read.cfg,
+        selection: read.selection,
+        calls,
+    };
+
+    NOW.store(T0 + 1_000, Ordering::Relaxed);
+    CALLS.store(0, Ordering::Relaxed);
+    let mut out = Reply::new();
+    assert!(plane
+        .piece_call(
+            &HOST,
+            &mut call,
+            (p::FROM_CORE, 0),
+            p::P_TIMER,
+            &[],
+            &mut out
+        )
+        .is_ok());
+    assert_eq!(
+        CALLS.load(Ordering::Relaxed),
+        1,
+        "piece_call timer must read mono_ns once"
+    );
+
+    let mut live = accepted_live(Door::Realtime);
+    live.clock.read(T0);
+    live.clock.accept();
+    live.ceiling_at = Some(deadline(T0, 60));
+    schedule_checkpoint(&mut live, T0);
+
+    CALLS.store(0, Ordering::Relaxed);
+    let mut out = Reply::new();
+    assert!(plane
+        .piece_live(&HOST, &mut live, p::FROM_CORE, p::P_TIMER, &[], &mut out)
+        .is_ok());
+    assert_eq!(
+        CALLS.load(Ordering::Relaxed),
+        1,
+        "piece_live timer must read mono_ns once"
+    );
 }
