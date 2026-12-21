@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plane has one grant kind, its root term (ARCH-DECISIONS 7): the walk of its socket doors,
-//! the mint's grant ask, the refused mint's audit resource and the ticket's resource all name it.
+//! Verifies the plane uses a single root grant term across doors, mints, audits, and tickets.
 
 use super::*;
 use busbar_plugin_sdk::plane::{self as p, tag as t};
@@ -111,9 +110,7 @@ fn the_root_term_is_the_one_kind_text_in_source() {
                 continue;
             }
             definitions += code.matches(term.as_str()).count();
-            // The one exception: the member-set metric label key core publishes is 1.5.5's
-            // word, kept byte-identical (D_METRIC_LABEL, settings::METRIC_WORDS); it is a
-            // label name, not a plane kind or grant.
+            // Exception: `member_set_label` is a metric label key, not a plane kind or grant.
             let label = code.starts_with(concat!("(\"member_set_", "label\", "));
             for bad in foreign {
                 assert!(label || !code.contains(bad), "{file}:{}: {bad}", at + 1);

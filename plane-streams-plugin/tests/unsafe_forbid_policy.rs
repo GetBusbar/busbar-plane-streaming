@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Unsafe lock (LR-168, LR-187): `unsafe_code` is forbidden in every package of this workspace
-//! (`[workspace.lints.rust] unsafe_code = "forbid"`, taken by each member with `[lints] workspace = true`)
-//! and in every crate root, including its doctests (`#![forbid(unsafe_code)]` and
-//! `#![doc(test(attr(forbid(unsafe_code))))]`). A crate root is a member's `src/lib.rs`, `src/main.rs`,
-//! `src/bin/*.rs`, `build.rs`, and every `path = ...` a `[lib]`, `[[bin]]` or `[[example]]` table names.
+//! Verifies `unsafe_code` is forbidden across workspace lints and every crate root/doctest.
 
 use std::path::{Path, PathBuf};
 

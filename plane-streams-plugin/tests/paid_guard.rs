@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The voice-capture driver's paid-capture guard (`testing/voice-capture/src/paid_guard.rs`, W-PAID-GUARD): a paid call
-//! never runs in CI, runs once per request digest, and ends at the first frame past its per-run cap. The driver
-//! (`testing/voice-capture/src/main.rs`) goes through it before connecting and on every server frame.
+//! Tests for the voice-capture paid-capture guard (CI refusal, digest dedup, and per-run budgets).
 
 #[path = "../../testing/voice-capture/src/paid_guard.rs"]
 mod paid_guard;

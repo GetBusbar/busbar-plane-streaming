@@ -1,22 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The voice-capture kit (`testing/voice-capture/`, card STREAMS-P3-GEMINI-CAPTURE): the scenario scripts an operator
-//! runs with real keys, and the `transcript.jsonl` schema every capture is written in. OUR OWN TEST, never called
-//! conformance.
-//!
-//! The capture itself is a manual tool and needs keys, so nothing here talks to a provider. What runs on every build:
-//!
-//! - every required scenario script exists and is well formed (one op per step, the ops the kit defines);
-//! - every `transcript.jsonl` under `testing/voice-capture/transcripts/` parses under the schema, so a capture (or an
-//!   Agents-SDK client transcript) dropped into its slot but not parseable fails the build;
-//! - the checked-in synthetic transcripts exist for both dialects, so the schema is exercised before any key is used;
-//! - no transcript line carries a credential;
-//! - the checker itself rejects each kind of malformed line.
-//!
-//! The schema is the one the voice-conformance fixtures already use: one JSON object per line, `dir` is `meta`,
-//! `client` or `server`, `t_ms` is a whole number of milliseconds that never goes back, a `meta` line carries a `note`
-//! string, and a `client` or `server` line carries the frame as the object `event`.
+//! Offline validation for voice-capture scenario scripts, transcript schema, and credential scrubbing.
 
 #[path = "../../testing/voice-capture/src/scenario.rs"]
 mod scenario;
@@ -31,8 +16,6 @@ fn kit() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../testing/voice-capture")
 }
 
-/// The scenarios the kit must ship, per dialect directory: the design's four Gemini behaviours (STREAMS-P3-DESIGN
-/// s3: tools, cancel mid-response, greet-first, 2+ turns with a barge-in) and the OpenAI GA session through busbar.
 const REQUIRED: [(&str, &[&str]); 2] = [
     ("gemini", &["tools", "cancel", "greet-first", "barge-in"]),
     ("openai", &["tools", "barge-in"]),
@@ -284,10 +267,6 @@ fn the_checker_rejects_each_kind_of_bad_scenario() {
     assert!(check_scenario("s", "gemini", no_setup).is_err());
 }
 
-/// paid-guard (W-PAID-GUARD; owner 30 Nov and 1 Dec): a paid provider call happens once, from the Mac with the Keychain
-/// key, and is replayed forever. The live driver refuses to run in CI, refuses a request digest whose transcript is
-/// already committed (unless CAPTURE_FORCE=1), and aborts past a per-run cap on requests, tokens and estimated USD; a
-/// committed live transcript carries its capture record (digest, usage, estimate under its cap).
 #[test]
 fn the_paid_capture_runs_once_under_a_cap_and_never_in_ci() {
     let guard = fs::read_to_string(kit().join("paid-guard.mjs"))

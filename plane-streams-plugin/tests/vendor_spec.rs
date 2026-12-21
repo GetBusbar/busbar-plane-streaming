@@ -1,26 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The streaming plane's golden fixtures against the VENDORS' DOCUMENTS (card CM-13). These are our own
-//! tests: no third-party suite exists for the realtime dialects, so the proof is ours, and what ties
-//! it to the vendors is that every document it rests on is kept in `vendor_spec/` under its SHA-256.
-//! A case states what a document says; a fixture that disagrees with its document is wrong, never the
-//! document.
-//!
-//! - OpenAI Realtime: the client and server event schemas, extracted unchanged from the openai-openapi
-//!   document at commit 91cc0564f0e7ea0c53890061f1847162cf93cea7 (the one plane-llm pins), with the
-//!   extraction recorded in `vendor_spec/openai-realtime-extraction.txt`. Every fixture under
-//!   `fixtures/openai` is validated against its event schema with the documented GA
-//!   conversation enum used for that field's overlapping alternatives.
-//! - Gemini Live: the Live API WebSockets reference (<https://ai.google.dev/api/live>), fetched 19 Nov
-//!   2026. Every fixture's messages are checked against the message and field names it names.
-//! - Twilio Media Streams: the WebSocket messages reference
-//!   (<https://www.twilio.com/docs/voice/media-streams/websocket-messages>), fetched 19 Nov 2026.
-//!   Every fixture carries only documented members; a frame sent to Twilio carries exactly them.
-//!
-//! The frames the plane itself writes are held to the same documents (and the same checker) by the
-//! plane's own `vendor_spec` tests in `plane-streams/src/tests/vendor_spec.rs`: the codec is not
-//! reachable from here.
+//! Validates golden wire fixtures against pinned OpenAI Realtime, Gemini Live, and Twilio specs.
 
 #[path = "vendor_spec/check.rs"]
 mod check;
@@ -30,14 +11,12 @@ use std::path::{Path, PathBuf};
 use check::{GeminiDoc, OpenAi, Side, TwilioDoc};
 use serde_json::{json, Value};
 
-/// The golden fixtures' directory.
 fn fixtures(dialect: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../testing/voice-conformance/fixtures")
         .join(dialect)
 }
 
-/// A fixture directory's files, by name.
 fn files(dialect: &str) -> Vec<(String, Vec<u8>)> {
     let mut found: Vec<(String, Vec<u8>)> = std::fs::read_dir(fixtures(dialect))
         .unwrap_or_else(|e| panic!("the {dialect} fixtures are readable: {e}"))
@@ -57,12 +36,9 @@ fn files(dialect: &str) -> Vec<(String, Vec<u8>)> {
     found
 }
 
-/// One message a fixture carries: where it is, which way it went, and what it says.
 struct Case {
     at: String,
-    /// The fixture file the message is in.
     file: String,
-    /// `client`/`server` as the transcript records it (single files: `None`).
     dir: Option<String>,
     message: Value,
 }
@@ -77,8 +53,6 @@ fn transcript_event(record: &Value) -> Result<Option<(&str, &Value)>, &'static s
     }
 }
 
-/// Every message of a dialect's fixtures: each single-message file, and each transcript record that
-/// carries an `event`.
 fn cases(dialect: &str) -> Vec<Case> {
     let mut found = Vec::new();
     for (name, bytes) in files(dialect) {
@@ -123,7 +97,6 @@ fn assert_none(failures: &[String]) {
     );
 }
 
-/// The cases, named `vendor_spec::...` so the card's filter (`-t vendor_spec`) selects them.
 mod vendor_spec {
     use super::*;
 
@@ -131,10 +104,6 @@ mod vendor_spec {
     fn the_pinned_documents_are_the_pinned_documents() {
         check::assert_pinned();
     }
-
-    // ---------------------------------------------------------------------------------------------
-    // OpenAI Realtime
-    // ---------------------------------------------------------------------------------------------
 
     #[test]
     fn transcript_events_need_a_recorded_direction() {
@@ -390,12 +359,6 @@ mod vendor_spec {
         }
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Gemini Live
-    // ---------------------------------------------------------------------------------------------
-
-    /// The data models and fields the Live API reference states, which the cases below rest on: each
-    /// named message type, and the fields of it the plane reads or writes.
     const GEMINI_NAMES: &[(&str, &[&str])] = &[
         (
             "BidiGenerateContentSetup",
@@ -579,12 +542,6 @@ mod vendor_spec {
         }
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Twilio Media Streams
-    // ---------------------------------------------------------------------------------------------
-
-    /// The values the reference states in so many words: (message, path, the value, the sentence it is
-    /// stated in). A fixture carrying the path must carry the value.
     const TWILIO_VALUES: &[(&str, &str, &str, &str)] = &[
         ("dtmf", "dtmf.track", "inbound", "Value is always `inbound`"),
         (
@@ -740,9 +697,6 @@ mod vendor_spec {
     }
 }
 
-/// The strict reading names what the document does not (STREAMS-P3-S3-COVERAGE holds every event the
-/// plane synthesizes to it): a documented event passes, and the same event with a member its schema
-/// never names is refused, with that member's pointer.
 #[test]
 fn the_strict_openai_reading_names_every_undocumented_member() {
     let openai = OpenAi::new();

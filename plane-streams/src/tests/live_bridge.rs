@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A Live caller served by a Realtime member (STREAMS-P3-DESIGN.md s2, streams-plane.md s4.3, the
-//! Gemini client and server tables, OpenAI columns): one test per row.
+//! Tests for bridging a Gemini Live caller to an OpenAI Realtime member.
 use super::*;
 use crate::session_unit::Plan;
 use base64::Engine as _;
@@ -643,12 +642,6 @@ fn speech_after_a_tool_call_turn_interrupts_and_ends_the_open_turn() {
     );
 }
 
-/// CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED), the other bridge direction (designer ruling 1A,
-/// 24 Nov 21:52, s6): a Live caller's session on a Realtime member that ends with a turn open whose
-/// report never came (the turn counted caller audio or a tool call and has no `response.done`) is
-/// marked once, truncated, for the member's dialect; the rows it did read stand. A session whose
-/// turn's report came, or that has no open turn, is not marked, and a session already marked
-/// unreadable is never marked twice.
 #[test]
 fn a_bridged_live_session_cut_with_a_turn_open_and_no_report_is_marked_truncated_once() {
     let truncated = Some(crate::session_unit::UsageUnread {

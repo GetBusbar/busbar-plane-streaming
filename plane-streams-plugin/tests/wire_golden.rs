@@ -586,9 +586,6 @@ fn unread_reasons(wire: &str, label: &str) -> Vec<u8> {
     reasons
 }
 
-/// Owner rule UNREADABLE USAGE through the loaded image: a session whose far-end report cannot be
-/// read states one LEDGER_UNREAD of reason LU_UNREADABLE, and one cut before its report came states
-/// one of reason LU_TRUNCATED, each once for the session.
 #[test]
 fn an_unread_session_states_one_ledger_unread_with_its_reason() {
     use busbar_plugin_sdk::records::ledger::{LU_TRUNCATED, LU_UNREADABLE};

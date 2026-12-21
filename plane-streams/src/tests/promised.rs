@@ -1,33 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! What the website promises of the streaming plane, proven on the session the plane opens.
-//!
-//! C41, `pages/planes/streaming.astro:144`: "Choose the voice, instructions and available tools in
-//! your session configuration. Caller updates cannot replace those settings."
-//! Existing tests that prove parts of it: `session_pump_tests::
-//! a_callers_session_update_keeps_its_fields_and_takes_the_locked_keys` and
-//! `a_callers_response_create_cannot_override_the_locked_instructions_or_tools` (OpenAI Realtime,
-//! instructions and tools only, no locked voice), `a_gemini_callers_setup_keeps_its_fields_and_takes_
-//! the_locked_instruction` (Gemini Live, instructions only), and `splice_tests::
-//! audit_response_cannot_override_locked_voice_modality_or_tool_choice` (one `response.create`
-//! splice). None locks all three on one session and searches every byte the plane states toward
-//! the far end, in both dialects: [`c41`] does.
-//!
-//! C55, `pages/planes/streaming.astro:152` (and `data/planes.ts:33`, "Metered on: Audio and text
-//! tokens in and out, audio seconds, tool calls"): "Track audio and text tokens in both
-//! directions, audio seconds and tool calls as session usage. Attaching a sideband to a browser
-//! call does not bill the provider's mirrored usage twice."
-//! Existing tests that prove parts of it: `session_unit_tests::
-//! one_full_turn_reports_the_six_classes_the_served_plane_metered` (one tool call, one second),
-//! `plane_tests::the_billable_classes_are_the_declared_ones` (every class a session reports is one
-//! the plane declares) and `plane_tests::usage_is_stated_only_when_it_moved`. No test attaches a
-//! sideband: [`c55`] does.
-//!
-//! Each session here is the one the plane opens for its door (`plane.rs`, `Unit::open`): the
-//! section's session locked by `locked_for`, over `SessionUnit::open_for(<codec>, locked, door)`
-//! (the sideband's far end mirrored), owed the lock at the far end's acceptance on the native doors
-//! (`owe_lock`), never on the sideband. Exact integers throughout.
+//! End-to-end session lock and sideband metering tests across OpenAI Realtime and Gemini Live.
 
 use bytes::Bytes;
 
@@ -311,9 +285,6 @@ mod c55 {
         );
     }
 
-    /// MONEY (`docs/voice.md`, browser sideband: "audio injected directly on the sideband still
-    /// contributes ingress seconds"): the sideband's own uplink is its own to bill, the
-    /// provider's mirror of the turn's usage still adds nothing to it.
     #[test]
     fn a_sideband_still_meters_the_audio_it_injects() {
         let mut sideband = session(Door::Sideband);

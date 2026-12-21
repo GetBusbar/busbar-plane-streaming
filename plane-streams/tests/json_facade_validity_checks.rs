@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! DEP-3: the Gemini projection validates a whole provider frame through the JSON facade, by way of
-//! the shared `spans::valid_document` check (7ed9162), which itself parses through the facade.
+//! Verifies Gemini projection validates complete frames via `spans::valid_document` and the SDK JSON facade.
 
 fn code(source: &str) -> String {
     source

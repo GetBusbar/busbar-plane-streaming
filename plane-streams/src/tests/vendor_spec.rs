@@ -1,19 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The frames the plane WRITES, against the vendors' documents (card CM-13; our own tests, no
-//! third-party suite exists for the realtime dialects). The documents are the ones
-//! `plane-streams-plugin/tests/vendor_spec.rs` pins by SHA-256 and holds the golden fixtures to,
-//! read by the same checker: what the plane renders is held to what the vendors publish, never the
-//! other way round.
-//!
-//! - OpenAI Realtime: the locked `session.update`, the uplink `input_audio_buffer.append`, the
-//!   barge-in `conversation.item.truncate` and the session-ceiling `error` event, each an instance
-//!   of its documented event schema.
-//! - Gemini Live: the locked `setup`, naming only what the Live API reference names.
-//! - Twilio Media Streams: the `media`, `mark` and `clear` frames sent to Twilio carry exactly the
-//!   documented members, and `connected`, `start` and the rest the plane reads are the documented
-//!   frames' shape.
+//! Validates frames emitted by the plane against pinned OpenAI Realtime, Gemini Live, and Twilio specs.
 
 #[path = "../../../plane-streams-plugin/tests/vendor_spec/check.rs"]
 mod check;
@@ -328,7 +316,5 @@ fn the_barge_in_mark_and_truncate_are_documented_frames() {
     }
 }
 
-/// STREAMS-P3-S3-COVERAGE: every caller x member pair replayed through the unit the plane builds for
-/// it, every frame it synthesizes held to these documents by the same checker.
 #[path = "coverage.rs"]
 mod coverage;

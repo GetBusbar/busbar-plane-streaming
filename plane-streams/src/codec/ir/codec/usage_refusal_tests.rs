@@ -1,5 +1,4 @@
-//! Present but unreadable billed counts state nothing and mark the report unread (owner rule
-//! UNREADABLE USAGE: never estimated).
+//! Unreadable billed counts state nothing and mark the report unread.
 
 use super::gemini::GeminiLiveCodec;
 use super::*;
@@ -57,8 +56,6 @@ fn openai_realtime_states_nothing_and_marks_unread_for_a_stringified_count() {
     }
 }
 
-/// A33A-R ruling: a direction OpenAI did not state is never read as 0. An absent cached count or
-/// modality row inside a stated direction states no billed count of its own and reads as none.
 #[test]
 fn openai_realtime_an_unstated_direction_is_unread_absent_rows_read_as_none() {
     let src = json!({"type": "response.done", "response": {"usage": {"output_tokens": 9}}});

@@ -358,7 +358,7 @@ fn gemini_proto_names_project_the_last_spelling_and_keep_wire_order() {
             u.audio_out,
             u.cached
         ),
-        // A33A-S: the tool-use VIDEO row is the tool-use class's, never input video.
+        // Tool-use VIDEO tokens belong to tool_use_prompt, not input video.
         (4, 3, 0, 4, 2, 1)
     );
     assert_eq!(u.tool_use_prompt, 3);
@@ -437,8 +437,6 @@ fn gemini_usage_edits_update_native_scalars_preserving_aliases_and_extensions() 
     );
 }
 
-/// A33A-S: a total stated beside no prompt count is never read as input. The residual is its own
-/// unitemized class, so no input class carries it and an input edit has no native scalar to land in.
 #[test]
 fn gemini_total_alone_is_never_input() {
     let arena = Bump::new();
@@ -460,8 +458,6 @@ fn gemini_total_alone_is_never_input() {
     assert_eq!(&output[..], b"prefix");
 }
 
-/// A33A-S: the part of a stated total above the prompt is never output. A residual-carrying report
-/// has no native scalar an input or output edit can land in, so the edit is refused whole.
 #[test]
 fn gemini_residual_is_never_output_and_refuses_edits_around_retained_cached_media() {
     let source = br#"{"usageMetadata":{"promptTokenCount":100,"total_token_count":125,"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":80,"native":true}]}}"#;
@@ -585,7 +581,6 @@ fn gemini_cache_edits_stay_within_the_native_prompt() {
     let Down::Batch([Down::Usage(original)]) = frame.event.kind else {
         panic!("expected usage")
     };
-    // A33A-S: the tool-use prompt tokens are their own class, never input.
     assert_eq!(original.text_in, 5);
     let mut edited = *original;
     edited.cached = 6;
@@ -638,8 +633,6 @@ fn gemini_cache_bounds_in_partial_native_reports() {
             5,
             7,
         ),
-        // A33A-S J1: the cached-only report with a total (no prompt count) is unread, asserted in
-        // `gemini_cached_slice_with_no_prompt_count_is_unread`.
         (
             json!({"totalTokenCount":20,"responseTokenCount":6,"toolUsePromptTokenCount":8,"promptTokensDetails":[{"tokenCount":3}],"cachedContentTokenCount":2}),
             "cachedContentTokenCount",
@@ -681,9 +674,6 @@ fn gemini_cache_bounds_in_partial_native_reports() {
     }
 }
 
-/// A33A-S J1/J2: a cached slice with no prompt count is no input of 0 (an absent count is never
-/// read as a fact), and modality rows above their scalar are never billed above Google's own count:
-/// the IR reader reads each as the meter does, one `UsageUnread` and nothing stated.
 #[test]
 fn gemini_cached_slice_with_no_prompt_count_is_unread() {
     let arena = Bump::new();

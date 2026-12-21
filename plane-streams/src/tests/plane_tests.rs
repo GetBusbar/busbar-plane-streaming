@@ -174,9 +174,6 @@ fn a_failed_rendezvous_write_releases_the_call_reservation() {
     assert!(lock(&calls).is_empty());
 }
 
-/// MEDIA-ANSWER-FIRST (INTERFACE-MOVE row 25): the accept answer is the RV_ACCEPT rendezvous followed,
-/// in the same answer, by exactly one want, W_MEMBER = the call's entry, and nothing else; the deferred
-/// FORWARD restates that same walk (W_MEMBER = the entry, no other want).
 #[test]
 fn the_accept_answer_states_its_walk_member_right_after_the_rendezvous() {
     use busbar_plugin_sdk::records::FactTextRec;
@@ -573,8 +570,6 @@ fn ledger_rows(r: &Reply) -> Vec<(String, u64)> {
         .collect()
 }
 
-/// Each LEDGER row is the session's total so far for its thing, in millionths (SDK rc.2): an answer states
-/// each total that moved since core was last told, and nothing when none did.
 #[test]
 fn usage_states_each_total_that_moved() {
     const M: u64 = crate::ledger::MICROS;
@@ -634,9 +629,6 @@ fn usage_states_each_total_that_moved() {
     );
 }
 
-/// Owner rule UNREADABLE USAGE on the wire: a session's unread mark is one LEDGER_UNREAD record, its
-/// reason LU_UNREADABLE for a report that could not be read and LU_TRUNCATED for one a cut lost,
-/// stated once: a later answer, with or without other totals moving, states no second record.
 #[test]
 fn an_unread_mark_is_one_ledger_unread_record_with_its_reason() {
     use busbar_plugin_sdk::records::tag::LEDGER_UNREAD;
@@ -778,10 +770,6 @@ fn the_final_answer_states_nothing_already_told() {
     );
 }
 
-/// THE PLANE'S LEDGER (SDK rc.2, money out of the plane ABI): describe states the twelve things a session
-/// counts as generic `D_LEDGER` items, each once by name alone (the loader marks every ledger thing price-optional),
-/// and ONE `D_LEDGER_SUM`, `tokens`; no retired plane class item
-/// (D_USAGE_CLASS 0x0183, D_UNIT_SUM 0x01C8).
 #[test]
 fn the_plane_describes_its_ledger_things_and_the_tokens_sum() {
     use busbar_plugin_sdk::host::{Host, HostFns};
@@ -884,11 +872,6 @@ fn usage_stated(r: &Reply) -> Vec<(String, u64)> {
         .collect()
 }
 
-/// MONEY, one call one session fee (DECISIONS-LOG 19 Nov 20:25, card SIDEBAND-FEE; docs/voice.md,
-/// the sideband door): a plain socket session the far end accepted states the fee unit once
-/// (session = 1). A sideband the far end accepted attaches to busbar's browser call, which already
-/// paid that call's fee: it states no second one, while the two seconds of audio its own caller
-/// injects still bill as ingress seconds (2) and the provider's mirrored usage report adds nothing.
 #[test]
 fn an_accepted_sideband_bills_no_second_session_fee_but_its_own_audio() {
     let mut plain = accepted_live(Door::Realtime);
@@ -989,8 +972,6 @@ fn the_billable_classes_are_the_declared_ones() {
         assert!(LEDGER_THINGS.contains(&class), "{class}");
     }
     assert!(LEDGER_THINGS.contains(&PER_SESSION));
-    // A33A-S: Gemini Live's tool-use prompt tokens and the part of a stated total its itemized
-    // counts do not reach are each a declared thing of their own, turn counted.
     for class in ["tool_use_prompt_tokens", "unitemized_tokens"] {
         assert!(CLASSES.contains(&class), "{class} is a turn class");
         assert!(
@@ -1007,9 +988,6 @@ fn the_billable_classes_are_the_declared_ones() {
     }
 }
 
-/// THE PLANE DECLARES ONE LEDGER SUM (D_LEDGER_SUM 0x0051, the old D_UNIT_SUM grammar): `tokens` over exactly
-/// its token classes (every class of `TOKEN_CLASSES`, each once), read back by the engine's own loader rule
-/// (`unit_sum::read`).
 #[test]
 fn the_tokens_sum_is_the_token_classes() {
     use busbar_plugin_sdk::unit_sum;
@@ -1036,7 +1014,6 @@ fn the_tokens_sum_is_the_token_classes() {
     let token_classes: Vec<&str> = LEDGER_THINGS
         .into_iter()
         .filter(|thing| {
-            // The tool-use prompt and unitemized counts are outside the sum (A33A-S, as plane-llm).
             thing.contains("tokens")
                 && !["tool_use_prompt_tokens", "unitemized_tokens"].contains(thing)
         })
@@ -1050,9 +1027,6 @@ fn the_tokens_sum_is_the_token_classes() {
     assert!(!members.contains(&PER_SESSION));
 }
 
-/// Every protocol with a default outbound binding is a declared protocol word, and the binding is
-/// byte for byte the one core wrote from the retired D_DIALECT_AUTH rows: OpenAI Realtime the
-/// bearer style, Gemini Live the api-key style carrying the key in `x-goog-api-key`.
 #[test]
 fn every_protocol_auth_row_names_a_declared_protocol_word() {
     for (word, _, _) in PROTOCOL_AUTH {
@@ -1081,9 +1055,6 @@ fn every_protocol_auth_row_names_a_declared_protocol_word() {
     }
 }
 
-/// The provider schema is the closed object IF §8.6 provider keys require and owns no key: the
-/// projection core validates for a configured realtime provider (core's keys removed, so empty) is
-/// admitted, and a key no image owns is refused, never handed to the plane.
 #[test]
 fn the_provider_schema_admits_a_configured_providers_projection_and_owns_no_key() {
     let schema: serde_json::Value =
@@ -1114,9 +1085,6 @@ fn a_core_refusal_is_rendered_in_the_vendors_terms() {
     assert_eq!(other["error"]["param"], serde_json::Value::Null);
 }
 
-/// A spent budget is answered in the dialects' own contract (docs/migration-1.6.md: OpenAI's
-/// `insufficient_quota` and Gemini's `RESOURCE_EXHAUSTED` are both 429), whatever generic status
-/// core stated for it (402 where no dialect is stated); every other refusal keeps core's status.
 #[test]
 fn a_spent_budget_is_answered_with_the_dialects_status() {
     let answer = |status: u32, code: u32| {
@@ -1466,11 +1434,6 @@ fn a_session_states_its_duration_at_checkpoints_and_at_end() {
     assert!(T >= *seen.last().expect("a checkpoint"));
 }
 
-/// XD-SESSION-MS: a session that ended at a piece (the caller's close, as the relay hands it: the piece's
-/// reading, its measurement, the session ended) was timed at that piece. Its last word (`end`) comes later,
-/// once core has let the far end go and booked the unit, and that later reading is no time the caller had:
-/// the whole duration stated is the one measured where the session ended, never more (the e2e harness
-/// bounds it by the call it observed, 63 ms billed on a 62 ms call).
 #[test]
 fn a_session_ended_at_a_piece_states_the_duration_it_ended_with() {
     const T0: u64 = 13_000_000_000;

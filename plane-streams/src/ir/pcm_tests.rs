@@ -106,16 +106,11 @@ fn g711_encoding_is_monotonic() {
     }
 }
 
-// ---- resamplers -------------------------------------------------------------------------------
-
-/// The test tone's amplitude: half of full scale, so the passband ripple cannot clip it.
+// Half full-scale so passband ripple cannot clip.
 const AMP: f64 = 16384.0;
 
-/// The least SNR (and alias or image rejection) the requirement admits for a tone of amplitude
-/// `AMP`, in dB. Noise: one PCM16 rounding on the way in and one on the way out (`1/12` LSB² each,
-/// an upper bound for the filtered input share), plus the signal times the design's ripple or
-/// stopband gain (`10^(-STOPBAND_DB/10)` in power). Kaiser's formulas are estimates (Kaiser 1974),
-/// so the noise power is allowed to be twice that (3 dB).
+// Minimum SNR / stopband rejection derived from input+output PCM16 quantization noise (2 * 1/12 LSB^2)
+// plus STOPBAND_DB ripple/stopband gain, with 3 dB margin for Kaiser's order approximation.
 fn bound_db() -> f64 {
     let signal = AMP * AMP / 2.0;
     let noise = 2.0 / 12.0 + signal * 10f64.powf(-STOPBAND_DB / 10.0);
