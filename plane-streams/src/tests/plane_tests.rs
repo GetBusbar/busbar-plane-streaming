@@ -1166,9 +1166,9 @@ fn a_call_id_round_trips_through_its_location() {
         location,
         "/v1/realtime/calls/rtc_5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
     );
-    assert_eq!(reply::call_id_of(&location).as_deref(), Some(id.as_str()));
+    assert_eq!(reply::call_id_of(&location), Some(id.as_str()));
     assert_eq!(
-        reply::call_id_of("https://api.example/v1/realtime/calls/rtc_x?y=1#z").as_deref(),
+        reply::call_id_of("https://api.example/v1/realtime/calls/rtc_x?y=1#z"),
         Some("rtc_x")
     );
     assert_eq!(reply::call_id_of("/v1/realtime/calls/not_a_call"), None);
