@@ -173,7 +173,10 @@ fn emit_usage_and_tools(
         Ok(0) => {}
         Ok(count) => out.push(Metered::ToolOpens(count as u64)),
         Err(error @ Unreadable::Said(TOOL_BOUND)) if !matches!(usage, Ok(None)) => {
-            tracing::warn!(delivered = len, "{error}: Gemini tool calls are unreadable");
+            crate::log_bridge::plane_warn!(
+                delivered = len,
+                "{error}: Gemini tool calls are unreadable"
+            );
         }
         Err(error) => {
             out.push(unread_usage(len, error));
@@ -212,7 +215,9 @@ fn emit_boundary(boundary: Option<bool>, len: usize, out: &mut dyn MeterOut) {
     match boundary {
         Some(true) => out.push(Metered::TurnEnd),
         Some(false) => {}
-        None => tracing::warn!(delivered = len, "Gemini turnComplete is unreadable"),
+        None => {
+            crate::log_bridge::plane_warn!(delivered = len, "Gemini turnComplete is unreadable")
+        }
     }
 }
 

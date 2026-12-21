@@ -289,7 +289,7 @@ impl Duplex {
         }
     }
     fn fail(&mut self, diag: u16, code: &str, msg: &str, to: &mut dyn Carry) {
-        tracing::warn!(
+        crate::log_bridge::plane_warn!(
             diag = u64::from(diag),
             reason = code,
             "translated session ended"
@@ -690,7 +690,7 @@ impl Duplex {
             // A frame the reader cannot read states nothing (owner rule UNREADABLE USAGE: no byte
             // floor). The unit is marked unread, once, only when a usage report was lost with it:
             // the frame names a top-level usage member (a lenient head read, nothing of it read).
-            tracing::debug!(
+            crate::log_bridge::plane_debug!(
                 delivered = bytes.len(),
                 "unreadable provider frame: nothing is stated for it"
             );

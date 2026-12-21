@@ -88,7 +88,7 @@ fn tool_count(calls: &[u8]) -> Result<usize, Unreadable<'static, 'static>> {
 
 pub(super) fn meter(frame: &[u8], out: &mut dyn MeterOut) {
     if !crate::spans::valid_document(frame) {
-        tracing::warn!(
+        crate::log_bridge::plane_warn!(
             delivered = frame.len(),
             "a Gemini frame is not JSON: nothing in it is metered"
         );

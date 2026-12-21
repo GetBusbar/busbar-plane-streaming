@@ -943,7 +943,7 @@ const UNREAD_WARN_KEYS: usize = 64;
 fn unread_usage(out: &mut impl Sink, mark: crate::session_unit::UsageUnread) -> Result<(), Full> {
     let (dialect, reason) = (mark.dialect, mark.reason);
     if unread_warn_fresh(dialect, reason) {
-        tracing::warn!(
+        crate::log_bridge::plane_warn!(
             dialect,
             reason,
             "a far-end usage report could not be read or never came; nothing is stated for it \
@@ -951,7 +951,7 @@ fn unread_usage(out: &mut impl Sink, mark: crate::session_unit::UsageUnread) -> 
              and reason log at debug"
         );
     } else {
-        tracing::debug!(
+        crate::log_bridge::plane_debug!(
             dialect,
             reason,
             "a far-end usage report could not be read or never came"

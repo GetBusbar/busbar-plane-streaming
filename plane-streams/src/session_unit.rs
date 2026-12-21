@@ -363,7 +363,9 @@ where
                     }
                 });
                 if result.is_err() {
-                    tracing::warn!("Twilio playback accounting limit reached; ending the call");
+                    crate::log_bridge::plane_warn!(
+                        "Twilio playback accounting limit reached; ending the call"
+                    );
                     self.end_session();
                     return true;
                 }
@@ -440,7 +442,7 @@ where
             self.ended = true;
             self.pump.settle_open_turn(&mut self.units);
             if self.units.overflowed {
-                tracing::warn!("streaming usage exceeded the host cumulative counter range; ending the session with the largest representable totals");
+                crate::log_bridge::plane_warn!("streaming usage exceeded the host cumulative counter range; ending the session with the largest representable totals");
             }
         }
     }

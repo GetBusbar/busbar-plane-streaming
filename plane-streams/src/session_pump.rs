@@ -479,7 +479,7 @@ where
             .is_err()
         {
             if !std::mem::replace(&mut self.told_unmeterable, true) {
-                tracing::warn!(
+                crate::log_bridge::plane_warn!(
                     "a caller frame carries audio the streaming plane cannot meter (a format \
                      other than the PCM rates it counts, or data that does not decode); the \
                      frame is not relayed, and nor is any like it on this session"
@@ -538,7 +538,7 @@ where
     /// the log), the frame dropped.
     fn dropped(&mut self, why: &str) {
         if !std::mem::replace(&mut self.told_dropped, true) {
-            tracing::warn!(
+            crate::log_bridge::plane_warn!(
                 "a caller frame is not relayed: {why}; no later frame this session drops is said"
             );
         }
