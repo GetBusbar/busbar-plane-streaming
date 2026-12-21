@@ -137,7 +137,7 @@ pub(crate) fn usage_object<'l, 'a>(
 /// and the session is marked unread. Logged here at debug with the reader's words; the plane warns
 /// once per (dialect, reason) when it writes the session's mark.
 pub(crate) fn unread_usage(report_len: usize, message: impl fmt::Display) -> Metered {
-    tracing::debug!(
+    crate::log_bridge::plane_debug!(
         delivered = report_len,
         "{message}: usage is unreadable; nothing is stated for this report"
     );

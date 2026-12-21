@@ -72,7 +72,7 @@ impl Scope<'_> {
         if !self.drops.seen.insert((self.seam.direction, path)) {
             return None;
         }
-        tracing::warn!(diag = u64::from(crate::reply::FIELD_DROPPED),
+        crate::log_bridge::plane_warn!(diag = u64::from(crate::reply::FIELD_DROPPED),
             direction = ?self.seam.direction, ingress = self.seam.ingress,
             egress = self.seam.egress, path = %path, "field dropped at the session seam");
         Some(Dropped {

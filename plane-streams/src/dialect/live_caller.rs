@@ -263,7 +263,7 @@ impl LiveDuplex {
         }
     }
     fn fail(&mut self, diag: u16, reason: &str, to: &mut dyn Carry) {
-        tracing::warn!(diag = u64::from(diag), reason, "translated session ended");
+        crate::log_bridge::plane_warn!(diag = u64::from(diag), reason, "translated session ended");
         serve::go_away(0, &mut self.buf, to);
         self.end_session();
     }
@@ -678,7 +678,10 @@ impl LiveDuplex {
             }
             Down::Error { code, message, .. } => {
                 if self.phase != Phase::Ready {
-                    tracing::warn!(provider = *message, "the member refused the bridged setup");
+                    crate::log_bridge::plane_warn!(
+                        provider = *message,
+                        "the member refused the bridged setup"
+                    );
                     self.fail(crate::reply::BRIDGE_UNAVAILABLE, "bridge_unavailable", to)
                 } else if *code == Some("session_expired") {
                     // The member ends the session: nothing asked for will start.

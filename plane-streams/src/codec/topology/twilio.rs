@@ -77,7 +77,7 @@ fn remaining_ns(value: &str) -> Option<u64> {
 }
 
 fn refused(why: read::Error<'_>) -> CallerStep {
-    tracing::warn!("the telephony carrier's frame ends the call: {why}");
+    crate::log_bridge::plane_warn!("the telephony carrier's frame ends the call: {why}");
     CallerStep::Refused
 }
 
@@ -291,7 +291,7 @@ impl TwilioBridge {
     }
 
     fn overflow() -> CallerStep {
-        tracing::warn!(
+        crate::log_bridge::plane_warn!(
             diag = u64::from(crate::reply::BRIDGE_OVERFLOW),
             "carrier audio exceeded the setup queue"
         );
@@ -420,7 +420,7 @@ impl TwilioBridge {
                 return Ok(());
             }
             Down::Error { .. } if self.awaiting_setup => {
-                tracing::warn!(
+                crate::log_bridge::plane_warn!(
                     diag = u64::from(crate::reply::BRIDGE_UNAVAILABLE),
                     "provider refused carrier setup"
                 );
