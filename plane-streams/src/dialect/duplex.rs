@@ -27,7 +27,36 @@ use crate::{
     splice::LockedKeys,
 };
 use serde_json::value::RawValue;
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, VecDeque},
+};
+
+/// Queued caller text/mixed-content frames held while a response is active, paired with the input
+/// audio format active when each frame arrived so later `session.update` changes cannot corrupt it.
+#[derive(Debug, Default)]
+struct TextQueue {
+    frames: VecDeque<(bytes::Bytes, AudioFormat)>,
+    bytes: usize,
+}
+
+impl TextQueue {
+    fn push(&mut self, frame: &[u8], format: AudioFormat, count: usize, bytes: usize) -> bool {
+        let size = self.bytes.saturating_add(frame.len());
+        if self.frames.len() >= count || size > bytes {
+            return false;
+        }
+        self.frames
+            .push_back((bytes::Bytes::copy_from_slice(frame), format));
+        self.bytes = size;
+        true
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = (bytes::Bytes, AudioFormat)> + '_ {
+        self.bytes = 0;
+        self.frames.drain(..)
+    }
+}
 
 /// The far frames of one caller item, held until every part has rendered: the Live API is sent
 /// the whole item or none of it. One reused byte buffer with each frame's end, and the audio its
@@ -73,7 +102,7 @@ pub(crate) struct Duplex {
     caller: Caller,
     drops: Drops,
     held: Queue,
-    text: Queue,
+    text: TextQueue,
     calls: BTreeMap<String, String>,
     buf: Vec<u8>,
     staged: Staged,
@@ -123,7 +152,7 @@ impl Duplex {
             caller: Caller::new(limits),
             drops: Drops::default(),
             held: Queue::default(),
-            text: Queue::default(),
+            text: TextQueue::default(),
             calls: BTreeMap::new(),
             buf: Vec::new(),
             staged: Staged::default(),
@@ -301,14 +330,14 @@ impl Duplex {
             to,
         )
     }
-    fn input_format(&self) -> event::AudioFormat<'static> {
+    fn input_format_for(format: AudioFormat) -> event::AudioFormat<'static> {
         event::AudioFormat {
-            encoding: if self.cfg.input == AudioFormat::Pcm16 {
+            encoding: if format == AudioFormat::Pcm16 {
                 "pcm_s16le"
             } else {
-                self.cfg.input.wire_name()
+                format.wire_name()
             },
-            rate: if self.cfg.input == AudioFormat::Pcm16 {
+            rate: if format == AudioFormat::Pcm16 {
                 24000
             } else {
                 8000
@@ -346,19 +375,33 @@ impl Duplex {
         }
     }
     pub fn caller_piece_into(&mut self, bytes: &[u8], to: &mut dyn Carry) -> bool {
+        self.caller_piece_with_input(bytes, self.cfg.input, to)
+    }
+    fn caller_piece_with_input(
+        &mut self,
+        bytes: &[u8],
+        input: AudioFormat,
+        to: &mut dyn Carry,
+    ) -> bool {
         if self.closed() {
             return true;
         }
         release_peak(&mut self.buf);
         let mut arena = std::mem::take(&mut self.arena);
         reset_frame_arena(&mut arena);
-        let closed = self.caller_piece_in(bytes, &arena, to);
+        let closed = self.caller_piece_in(bytes, input, &arena, to);
         reset_frame_arena(&mut arena);
         self.arena = arena;
         closed
     }
-    fn caller_piece_in(&mut self, bytes: &[u8], arena: &bumpalo::Bump, to: &mut dyn Carry) -> bool {
-        let Some(e) = caller_reader(bytes, arena, self.input_format()) else {
+    fn caller_piece_in(
+        &mut self,
+        bytes: &[u8],
+        input: AudioFormat,
+        arena: &bumpalo::Bump,
+        to: &mut dyn Carry,
+    ) -> bool {
+        let Some(e) = caller_reader(bytes, arena, Self::input_format_for(input)) else {
             return false;
         };
         if self.needs_configure() {
@@ -371,7 +414,7 @@ impl Duplex {
                 Up::Audio(_) | Up::Commit | Up::Item(_) | Up::ToolResult(_) => self.configure(to),
                 Up::Respond(r) if !r.out_of_band => self.configure(to),
                 _ => {
-                    self.apply(&e, to);
+                    self.apply(&e, input, to);
                     return self.closed();
                 }
             }
@@ -410,21 +453,21 @@ impl Duplex {
                 self.overflow(to)
             }
         } else {
-            self.apply(&e, to)
+            self.apply(&e, input, to)
         }
         self.closed()
     }
     fn ticks_for(format: AudioFormat, n: usize) -> u64 {
         (n as u64).saturating_mul(48) / format.bytes_per_ms()
     }
-    fn ticks(&self, n: usize) -> u64 {
-        Self::ticks_for(self.cfg.input, n)
+    fn admit_in(&mut self, format: AudioFormat, n: usize) {
+        self.turn.admit_audio(format, n);
+        self.audio_ticks = self.audio_ticks.saturating_add(Self::ticks_for(format, n))
     }
     fn admit(&mut self, n: usize) {
-        self.turn.admit_audio(self.cfg.input, n);
-        self.audio_ticks = self.audio_ticks.saturating_add(self.ticks(n))
+        self.admit_in(self.cfg.input, n)
     }
-    fn apply(&mut self, e: &Event<'_, Up<'_>>, to: &mut dyn Carry) {
+    fn apply(&mut self, e: &Event<'_, Up<'_>>, input: AudioFormat, to: &mut dyn Carry) {
         match &e.kind {
             Up::Configure(p) => {
                 self.patch(p, e.unmodeled, to);
@@ -486,10 +529,9 @@ impl Duplex {
                 {
                     if !self.text.push(
                         e.origin.bytes,
-                        0,
+                        input,
                         self.limits.text_items,
                         self.limits.text_bytes,
-                        u64::MAX,
                     ) {
                         self.overflow(to)
                     }
@@ -524,7 +566,7 @@ impl Duplex {
                         ..
                     } = part
                     {
-                        history_audio = Converter::new(self.cfg.input, true);
+                        history_audio = Converter::new(input, true);
                         history_audio.convert(s, true)
                     } else {
                         None
@@ -556,7 +598,7 @@ impl Duplex {
                 self.staged.send(to);
                 let heard = std::mem::take(&mut self.staged.heard);
                 for &n in &heard {
-                    self.admit(n)
+                    self.admit_in(input, n)
                 }
                 self.staged.heard = heard;
                 self.echo_item(e.origin.bytes, item.id, to);
@@ -662,10 +704,19 @@ impl Duplex {
         }
     }
     fn flush(&mut self, text: bool, to: &mut dyn Carry) {
-        let mut queue = std::mem::take(if text { &mut self.text } else { &mut self.held });
-        for frame in queue.drain() {
-            if self.caller_piece_into(&frame, to) {
-                break;
+        if text {
+            let mut queue = std::mem::take(&mut self.text);
+            for (frame, format) in queue.drain() {
+                if self.caller_piece_with_input(&frame, format, to) {
+                    break;
+                }
+            }
+        } else {
+            let mut queue = std::mem::take(&mut self.held);
+            for frame in queue.drain() {
+                if self.caller_piece_into(&frame, to) {
+                    break;
+                }
             }
         }
     }
@@ -704,11 +755,15 @@ impl Duplex {
             return;
         };
         // A report carried beside turnComplete belongs to that turn, in either JSON member order,
-        // taking precedence over any earlier owed report (matching native SessionPump).
+        // taking precedence over any earlier owed report (matching native SessionPump). Count all
+        // provider tool openings upfront so rendering overflow or suppression never drops charges.
         let mut frame_report: Option<IrDuplexUsage> = None;
         let mut has_turn_complete = false;
+        let mut tool_opens: u64 = 0;
+        let mut ready = self.phase == Phase::Ready;
         for e in es {
             match e {
+                Down::Ready(_) if self.phase == Phase::Configuring => ready = true,
                 Down::Usage(u) => {
                     frame_report = Some(match frame_report {
                         Some(held) => held.at_least(*u),
@@ -718,8 +773,25 @@ impl Duplex {
                 // An unreadable report states nothing; its turn end is still read below.
                 Down::UsageUnread => self.settled.unread(UNREAD_DECODE, GEMINI_LIVE),
                 Down::TurnComplete => has_turn_complete = true,
+                Down::ToolOpens(count) if ready => {
+                    tool_opens = tool_opens.saturating_add(*count);
+                }
+                Down::ToolCall { .. } if ready => {
+                    tool_opens = tool_opens.saturating_add(1);
+                }
+                Down::ItemAdded(item) if ready => {
+                    let inline = item
+                        .parts
+                        .iter()
+                        .filter(|part| matches!(part, Part::ToolCall(_)))
+                        .count() as u64;
+                    tool_opens = tool_opens.saturating_add(inline);
+                }
                 _ => {}
             }
+        }
+        if tool_opens > 0 {
+            self.turn.open_tool_calls(tool_opens);
         }
         if let Some(u) = frame_report.take() {
             if has_turn_complete && self.owed {
@@ -781,12 +853,10 @@ impl Duplex {
                     self.caller.start_speech(self.audio_ticks / 48, to);
                     self.flush(true, to)
                 }
-                Down::ToolOpens(count) => {
-                    self.turn.open_tool_calls(*count);
+                Down::ToolOpens(_) => {
                     self.loss("toolCall.functionCalls", Direction::Response, to);
                 }
                 Down::ToolCall { call, .. } => {
-                    self.turn.open_tool_calls(1);
                     if !self.suppress {
                         self.tool(call, to);
                         tools = true
@@ -832,7 +902,6 @@ impl Duplex {
                                 }
                             }
                             Part::ToolCall(call) => {
-                                self.turn.open_tool_calls(1);
                                 self.tool(call, to);
                                 tools = true
                             }

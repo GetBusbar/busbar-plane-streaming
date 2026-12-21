@@ -163,6 +163,14 @@ fn admit_lock(door: Door, cfg: &StreamsCfg, base: SessionConfig) -> Result<Sessi
     Ok(locked)
 }
 
+/// Sink that drops all emitted frames when metering a rejected provider message.
+struct Discard;
+impl crate::session_unit::Carry for Discard {
+    fn degraded(&mut self, _: crate::ir::seam::Dropped) {}
+    fn far_end(&mut self, _: &[u8]) {}
+    fn caller(&mut self, _: &[u8]) {}
+}
+
 /// The session over its door's codec.
 #[derive(Debug)]
 pub(crate) enum Unit {
@@ -2660,6 +2668,12 @@ impl Streaming {
             return Ok(true);
         };
         if frame.len() > crate::dialect::output::LIMIT {
+            if let Unit::Translated(bridge) = unit {
+                bridge.far_end_piece_into(&frame, &mut Discard);
+            } else {
+                let _ = unit.meter_output(&frame);
+            }
+            live.messages.provider.recycle(frame);
             return Ok(false);
         }
         if let Unit::Translated(bridge) = unit {
