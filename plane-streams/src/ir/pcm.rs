@@ -1,43 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Audio for bridged sessions (STREAMS-P3-DESIGN.md s2.7): G.711 µ-law and A-law to and from
-//! PCM16, and stateful polyphase FIR resamplers between 8, 16 and 24 kHz.
-//!
-//! Allocation-free. The G.711 decode tables and every filter kernel are computed at compile time
-//! (`const` evaluation), never built at boot. A [`Resampler`] owns no heap memory: its filter
-//! history is an inline array, it carries that history and its phase across chunks (a stream split
-//! anywhere resamples to the same samples), and it hands each output sample to the caller, who
-//! writes it into the unit's reused buffer.
-//!
-//! The paths a bridge needs: Twilio to Gemini (µ-law 8 kHz to PCM16 16 kHz), Gemini to Twilio
-//! (24 kHz to µ-law 8 kHz), a Gemini caller to OpenAI (16 to 24 kHz); OpenAI to a Gemini caller is
-//! 24 kHz both sides and passes through (no resampler).
+//! Allocation-free G.711 u-law/A-law codecs and compile-time polyphase FIR resamplers (8/16/24 kHz).
 
 use std::f64::consts::PI;
 
-// ---------------------------------------------------------------------------------------------
-// G.711 (ITU-T Recommendation G.711, "Pulse code modulation (PCM) of voice frequencies").
-//
-// The 16-bit scaling is the one of the ITU-T G.191 Software Tools Library and of the public-domain
-// Sun Microsystems g711.c: µ-law's 14-bit codec range shifted up two bits, A-law's 13-bit range
-// shifted up three.
-// ---------------------------------------------------------------------------------------------
-
-/// The µ-law bias, 16-bit scale: G.711's µ-law segment end points are `2^(e+6) - 33` in 14-bit
-/// units (Table 2a: 31, 95, ..., 8159), so adding 33 (x4 = 0x84 here) aligns every segment on a
-/// power of two.
+// G.711 (ITU-T Recommendation G.711) with G.191 / Sun g711.c 16-bit scaling
+// (u-law 14-bit range << 2, A-law 13-bit range << 3).
+// u-law bias 0x84 (= 33 << 2) aligns segment endpoints on powers of two; clip 32635 keeps biased values in 15 bits.
 const ULAW_BIAS: i32 = 0x84;
-
-/// The largest µ-law magnitude encoded without overload, 16-bit scale: G.711 Table 2a's last
-/// decision value 8159 (14-bit units) x4, less one, so the biased value (32635 + 0x84 = 32767)
-/// stays inside 15 bits.
 const ULAW_CLIP: i32 = 32635;
-
-/// The bits G.711 inverts on an A-law character (Table 1a note: even bits inverted).
+// ITU-T G.711 Table 1a: even bits are inverted on the line.
 const ALAW_INVERT: u8 = 0x55;
 
-/// µ-law character to PCM16, the G.711 Table 2a reconstruction values (x4).
 static ULAW_TO_PCM: [i16; 256] = {
     let mut table = [0i16; 256];
     let mut code = 0;
@@ -48,7 +23,6 @@ static ULAW_TO_PCM: [i16; 256] = {
     table
 };
 
-/// A-law character to PCM16, the G.711 Table 1a reconstruction values (x8).
 static ALAW_TO_PCM: [i16; 256] = {
     let mut table = [0i16; 256];
     let mut code = 0;
@@ -59,7 +33,6 @@ static ALAW_TO_PCM: [i16; 256] = {
     table
 };
 
-/// One µ-law character decoded (G.711 Table 2a). Builds [`ULAW_TO_PCM`] at compile time.
 const fn ulaw_decode(code: u8) -> i16 {
     let u = !code;
     let exponent = ((u >> 4) & 0x07) as i32;
@@ -72,7 +45,6 @@ const fn ulaw_decode(code: u8) -> i16 {
     }
 }
 
-/// One A-law character decoded (G.711 Table 1a). Builds [`ALAW_TO_PCM`] at compile time.
 const fn alaw_decode(code: u8) -> i16 {
     let a = code ^ ALAW_INVERT;
     let quant = ((a & 0x0F) as i32) << 4;
@@ -89,18 +61,15 @@ const fn alaw_decode(code: u8) -> i16 {
     }
 }
 
-/// A µ-law character as PCM16.
 pub(crate) fn ulaw_to_pcm(code: u8) -> i16 {
     ULAW_TO_PCM[usize::from(code)]
 }
 
-/// An A-law character as PCM16.
 pub(crate) fn alaw_to_pcm(code: u8) -> i16 {
     ALAW_TO_PCM[usize::from(code)]
 }
 
-/// A PCM16 sample as a µ-law character (G.711 Table 2a; zero is the positive zero `0xFF`). The
-/// segment is the position of the biased magnitude's top bit, so no search and no table.
+/// Encodes PCM16 to G.711 u-law (zero maps to positive zero `0xFF`).
 pub(crate) const fn pcm_to_ulaw(sample: i16) -> u8 {
     let s = sample as i32;
     let (sign, magnitude) = if s < 0 { (0x80, -s) } else { (0x00, s) };
@@ -116,8 +85,7 @@ pub(crate) const fn pcm_to_ulaw(sample: i16) -> u8 {
     (!(sign | ((exponent as i32) << 4) | mantissa)) as u8
 }
 
-/// A PCM16 sample as an A-law character (G.711 Table 1a, on its 13-bit range). The segment is the
-/// position of the magnitude's top bit (segment end points `2^(e+5)`), so no search and no table.
+/// Encodes PCM16 to G.711 A-law (13-bit range).
 pub(crate) const fn pcm_to_alaw(sample: i16) -> u8 {
     let s = (sample as i32) >> 3;
     let (mask, magnitude) = if s >= 0 { (0xD5, s) } else { (0x55, -s - 1) };
@@ -135,38 +103,16 @@ pub(crate) const fn pcm_to_alaw(sample: i16) -> u8 {
     ((((segment as i32) << 4) | quant) ^ mask) as u8
 }
 
-// ---------------------------------------------------------------------------------------------
-// Resampling.
-//
-// One rational resampler per rate pair: up by L, filter, down by M, run as L polyphase branches of
-// one linear-phase lowpass (only the branch an output sample needs is computed). The prototype is a
-// Kaiser-windowed sinc, its length and window derived from the requirement below.
-// ---------------------------------------------------------------------------------------------
-
-/// Telephony audio: Twilio Media Streams' µ-law rate.
 pub(crate) const HZ_8K: u32 = 8_000;
-/// Gemini Live's input rate.
 pub(crate) const HZ_16K: u32 = 16_000;
-/// OpenAI Realtime's PCM16 rate and Gemini Live's output rate.
 pub(crate) const HZ_24K: u32 = 24_000;
 
-/// Passband edge as a fraction of the lower of the two rates: 3400 Hz of 8000 Hz, the upper edge of
-/// the 300-3400 Hz telephone channel G.711 audio is specified over (ITU-T G.712). At 16 kHz it
-/// keeps 6800 Hz.
+// Passband edge (3400 Hz at 8 kHz, ITU-T G.712 telephone band); stopband is its Nyquist mirror.
 const PASS_FRACTION: f64 = 3400.0 / 8000.0;
-
-/// Stopband edge as a fraction of the lower rate: the lowest frequency the lower rate's Nyquist
-/// folds into the passband (`f -> Fmin - f` lands below `PASS_FRACTION * Fmin` exactly when
-/// `f > (1 - PASS_FRACTION) * Fmin`). Everything above it is rejected, so no alias or image lands
-/// in the passband. The cutoff, halfway, is `Fmin / 2`.
 const STOP_FRACTION: f64 = 1.0 - PASS_FRACTION;
-
-/// Stopband attenuation (and passband ripple, Kaiser's design ties the two), in dB: the
-/// signal-to-quantisation-noise ratio of a full-scale sine in 16-bit PCM, `6.02 * 16 + 1.76`. The
-/// filter leaves no alias or ripple above what the PCM16 carrier itself can represent.
+// Full-scale 16-bit PCM SQNR (6.02 * 16 + 1.76 dB) so aliasing/ripple stays below PCM16 noise floor.
 const STOPBAND_DB: f64 = 6.02 * 16.0 + 1.76;
 
-/// Every rate pair a [`Resampler`] runs.
 const PAIRS: [(u32, u32); 6] = [
     (HZ_8K, HZ_16K),
     (HZ_16K, HZ_8K),
@@ -186,12 +132,10 @@ const fn gcd(a: u32, b: u32) -> u32 {
     a
 }
 
-/// The upsampling factor L from `from` to `to`.
 const fn up(from: u32, to: u32) -> usize {
     (to / gcd(from, to)) as usize
 }
 
-/// The downsampling factor M from `from` to `to`.
 const fn down(from: u32, to: u32) -> usize {
     (from / gcd(from, to)) as usize
 }
@@ -204,7 +148,6 @@ const fn lower(from: u32, to: u32) -> f64 {
     }
 }
 
-/// The smallest integer not below `x` (`x >= 0`).
 const fn ceil(x: f64) -> usize {
     let t = x as usize;
     if (t as f64) < x {
@@ -214,8 +157,7 @@ const fn ceil(x: f64) -> usize {
     }
 }
 
-/// Sine for compile-time kernel design: reduced to [-π, π], then the Taylor series to x^29 (the
-/// remainder is below 1e-16 there).
+// Compile-time sin reduced to [-pi, pi], Taylor series to x^29 (< 1e-16 error).
 const fn sin(x: f64) -> f64 {
     let tau = 2.0 * PI;
     let turns = x / tau;
@@ -379,22 +321,16 @@ fn kernel_for(from: u32, to: u32) -> Option<&'static Kernel> {
     }
 }
 
-/// One direction of one session's audio, resampled. It holds the last `taps` input samples (twice,
-/// so the window is always one contiguous slice) and the position of the next output between input
-/// samples; nothing else, and nothing on the heap.
+// Inline polyphase resampler holding a doubled ring buffer so every filter window is contiguous.
 #[derive(Debug)]
 pub(crate) struct Resampler {
     kernel: &'static Kernel,
     history: [f32; 2 * MAX_TAPS],
-    /// Where the newest input sample sits (its first copy), in `0..taps`.
     newest: usize,
-    /// The next output's place past the newest input sample, in upsampled samples.
     offset: usize,
 }
 
 impl Resampler {
-    /// The resampler from `from` Hz to `to` Hz; `None` when the two are equal (the audio passes
-    /// through) or the pair is not one of 8, 16 and 24 kHz.
     pub(crate) fn new(from: u32, to: u32) -> Option<Self> {
         let kernel = kernel_for(from, to)?;
         Some(Self {
@@ -405,22 +341,17 @@ impl Resampler {
         })
     }
 
-    /// Start a new playout sequence without samples from the cleared output.
     pub(crate) fn reset(&mut self) {
         self.history.fill(0.0);
         self.newest = self.kernel.taps - 1;
         self.offset = 0;
     }
 
-    /// The most output samples `n` input samples can produce: the size a reused output buffer
-    /// needs.
     #[cfg(test)]
     pub(crate) fn max_out(&self, n: usize) -> usize {
         (n * self.kernel.up).div_ceil(self.kernel.down)
     }
 
-    /// Resample `input`, handing each output sample to `emit` in order. Filter history and phase
-    /// carry over to the next call, so the stream may be split anywhere.
     pub(crate) fn process<F: FnMut(i16)>(
         &mut self,
         input: impl IntoIterator<Item = i16>,

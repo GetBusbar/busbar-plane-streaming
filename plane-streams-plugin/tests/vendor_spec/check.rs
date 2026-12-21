@@ -1,22 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE CHECKER the streaming plane's vendor-document tests share: `tests/vendor_spec.rs` (the golden
-//! fixtures against the documents) and the plane's own `src/tests/vendor_spec.rs` (the frames the plane
-//! writes against the same documents) both include this file, so one reading of each document holds
-//! both. It reads only the pinned documents kept beside it; a case states what a document says and the
-//! plane is held to it, never the other way round.
-//!
-//! - OpenAI Realtime: the client and server event schemas, extracted unchanged from the openai-openapi
-//!   document plane-llm pins (`openai-realtime-schemas.json`, extraction in `openai-realtime-extraction.txt`).
-//!   The checker validates each event against its documented schema. For the overlapping
-//!   `response.create` conversation alternatives it uses the enum named by the field's prose.
-//! - Gemini Live: the Live API WebSockets reference (`gemini-live-websockets-api.md`). Its data models
-//!   are tables of field names; a message is valid when every member it carries is a field the
-//!   document names for that message, down through every nested type the document itself defines.
-//! - Twilio Media Streams: the WebSocket messages reference
-//!   (`twilio-media-streams-websocket-messages.md`). Each message is a table of property paths; a frame
-//!   carries only documented paths, and a frame sent to Twilio carries exactly them.
+//! Shared vendor-specification checker for OpenAI Realtime, Gemini Live, and Twilio Media Streams.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -25,28 +10,22 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-/// openai-openapi `openapi.yaml` at 91cc0564f0e7ea0c53890061f1847162cf93cea7: the Realtime schema closure.
+// Pinned openai-openapi commit 91cc0564f0e7ea0c53890061f1847162cf93cea7 Realtime schema closure.
 const OPENAI_SCHEMAS: &[u8] = include_bytes!("openai-realtime-schemas.json");
-/// Its SHA-256 (the extraction's own digest, recorded in `openai-realtime-extraction.txt`).
 const OPENAI_SCHEMAS_SHA256: &str =
     "503ba34bf63f8ab9a46939497bdaadd7e17b3e819c7745bf8788da2c310fa7e1";
-/// The openai-openapi document the closure was extracted from: the SHA-256 plane-llm pins for it.
 const OPENAI_SOURCE_SHA256: &str =
     "5f2358ee412d4220e5673068c02fc34c36653cdc60e18f72bddc707caec587ae";
-/// The extraction record kept beside the closure.
 const OPENAI_EXTRACTION: &[u8] = include_bytes!("openai-realtime-extraction.txt");
 
-/// ai.google.dev/api/live, as served on 19 Nov 2026.
+// Pinned ai.google.dev/api/live reference (fetched 19 Nov 2026).
 const GEMINI_DOC: &[u8] = include_bytes!("gemini-live-websockets-api.md");
-/// Its SHA-256, taken when it was fetched.
 const GEMINI_DOC_SHA256: &str = "9064b020b88a8aca0e435761ece7ab740bc9a12191570a8033949e62bcce7689";
 
-/// twilio.com/docs/voice/media-streams/websocket-messages, as served on 19 Nov 2026.
+// Pinned twilio.com/docs/voice/media-streams/websocket-messages reference (fetched 19 Nov 2026).
 pub const TWILIO_DOC: &[u8] = include_bytes!("twilio-media-streams-websocket-messages.md");
-/// Its SHA-256, taken when it was fetched.
 const TWILIO_DOC_SHA256: &str = "d0a0e79629f3cebd1484558f22e5f872e392dea6a93d05e3587fe897c0e22b2c";
 
-/// The SHA-256 of `bytes`, in lower-case hex, via system `sha256sum` or `shasum -a 256`.
 fn sha256_hex(bytes: &[u8]) -> String {
     let spawn = |prog: &str, args: &[&str]| {
         Command::new(prog)
@@ -124,20 +103,12 @@ pub fn assert_pinned() {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// OpenAI Realtime
-// ---------------------------------------------------------------------------------------------
-
-/// Which way a Realtime event travels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
-    /// From the client to the server (the document's `RealtimeClientEvent*`).
     Client,
-    /// From the server to the client (the document's `RealtimeServerEvent*`).
     Server,
 }
 
-/// The OpenAI Realtime event schemas, with one compiled validator per schema used.
 pub struct OpenAi {
     components: Value,
     validators: RefCell<HashMap<String, jsonschema::Validator>>,
@@ -259,12 +230,12 @@ impl OpenAi {
         Err(why.join(" | "))
     }
 
-    /// The strict reading (STREAMS-P3-S3-COVERAGE): `Ok(schema name)` when `event` is an instance of
-    /// a documented GA schema of its `type` on `side` and carries no member that schema does not
-    /// name, at any depth. The plane speaks the GA Realtime interface only (`type: "realtime"`
-    /// sessions, `audio.input`/`audio.output`, `output_audio` content), on its doors and to its
-    /// members, so the frames it synthesizes are held to the GA schemas, never to the document's
-    /// `RealtimeBeta*` ones, whose sessions name neither `type` nor `audio`.
+    /// Strict GA validation: returns `Ok(schema_name)` only when `event` matches a
+    /// documented GA schema for its `type` on `side` and carries no undocumented
+    /// members at any depth.
+    ///
+    /// Excludes `RealtimeBeta*` schemas because the plane speaks GA Realtime
+    /// (`type: "realtime"`, nested `audio.input`/`audio.output`, `output_audio`).
     pub fn check_strict(&self, side: Side, event: &Value) -> Result<String, String> {
         let event_type = event["type"]
             .as_str()
@@ -374,19 +345,12 @@ impl OpenAi {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Gemini Live
-// ---------------------------------------------------------------------------------------------
-
-/// The Live API data models: each `### Name {% id="Id" %}` section and the fields of its tables.
-/// A field maps to the id of the section defining its type when the document links one in the page
-/// itself, else to `None` (a scalar, or a type another page defines).
+/// Parsed Gemini Live API data models and their linked field types.
 pub struct GeminiDoc {
     sections: BTreeMap<String, BTreeMap<String, Option<String>>>,
 }
 
 impl GeminiDoc {
-    /// The pinned Live API reference.
     pub fn pinned() -> Self {
         Self::parse(text(GEMINI_DOC))
     }
@@ -583,21 +547,20 @@ impl GeminiDoc {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Twilio Media Streams
-// ---------------------------------------------------------------------------------------------
-
-/// The WebSocket messages reference: each `### Title` section's property paths.
+/// Parsed Twilio Media Streams WebSocket message reference.
+///
+/// Maps each `### <Message>` section title to the set of documented
+/// dotted property paths extracted from its Markdown table rows for
+/// validating frames sent to or received from Twilio.
 pub struct TwilioDoc {
     messages: BTreeMap<String, BTreeSet<String>>,
 }
 
-/// The one documented member whose children are the caller's own: the custom parameters set when the
-/// Stream is defined ("An object containing the custom parameters that were set when defining the Stream").
+// Free-form caller-defined map in Twilio's Start message; arbitrary child
+// properties under this path are permitted by the reference.
 const FREE_FORM: &str = "start.customParameters";
 
 impl TwilioDoc {
-    /// The pinned WebSocket messages reference.
     pub fn pinned() -> Self {
         Self::parse(text(TWILIO_DOC))
     }

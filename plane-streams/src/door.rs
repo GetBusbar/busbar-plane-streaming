@@ -8,22 +8,17 @@ use busbar_plugin_sdk::plane::{CALLER_HOLDER, CALLER_SIGNED, ROUTE_UPGRADE};
 
 use crate::route_record::Admission;
 
-/// `RouteRec.methods` bit of GET (the kept route encoding; the MIN-3 ABI names no method bits).
+/// `RouteRec.methods` bit for HTTP GET.
 pub const GET: u32 = 1;
-/// `RouteRec.methods` bit of POST.
+/// `RouteRec.methods` bit for HTTP POST.
 pub const POST: u32 = 1 << 2;
 
-/// The sideband door's path, before its `{call_id}` segment.
 const SIDEBAND_PREFIX: &str = "/v1/realtime/sideband/";
-
-/// The realtime socket an OpenAI Realtime session dials, under the member's base URL.
 const REALTIME_SOCKET_PATH: &str = "/v1/realtime";
-
-/// The socket a Gemini Live session dials, under the member's base URL.
 const GEMINI_SOCKET_PATH: &str =
     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
-/// The provider call path busbar places its own call on (the SDP door).
+/// Provider call placement path for the SDP door.
 pub const CALLS_PATH: &str = "/v1/realtime/calls";
 
 /// The door a request arrived at.
@@ -105,11 +100,7 @@ impl Door {
         matches!(self, Door::Mint)
     }
 
-    /// The door's caller class (`D_ROUTE_CALLER`): who the route admits, never how core verifies
-    /// them. The telephony door's caller is a signed sender: the carrier signs each request, and the
-    /// route is not served until core config binds it to the auth instances that verify it
-    /// (`streams.routes.<id>.auth_instances`). Every other door admits a credential holder, and the
-    /// SDP door also accepts the ticket core issued at the mint door.
+    /// Caller admission class (`D_ROUTE_CALLER`): Twilio uses signed senders; others use credential holders.
     #[must_use]
     pub const fn caller(self) -> u32 {
         match self {
@@ -118,16 +109,6 @@ impl Door {
         }
     }
 
-    /// The door's record (`route_record`): what the key is judged against, and whether money moves.
-    ///
-    /// The mint door checks its grant explicitly, then mints at the provider over core's walk and
-    /// asks core to seal the result: scope none and a unit, since a provider is dialled and only a
-    /// unit forwards (its limits run; a gate hook refuses before the walk). The SDP door is entered
-    /// with a key or with the ticket the mint door sold: scope none (a ticket names its own
-    /// session) and a unit. Each socket door opens a live session on
-    /// a member core's walk picks: the member's name is judged against the key under the plane's
-    /// one grant kind, its root term ([`crate::settings::ROOT_TERM`]: a key granted
-    /// `voice-eu` of it opens sessions on that member and no other), and the session is a unit.
     #[must_use]
     pub(crate) const fn admission(self) -> Admission {
         match self {
@@ -183,9 +164,6 @@ mod record_tests {
     use super::*;
     use crate::route_record::{Money, Scope};
 
-    /// Every door states a record that fits it: the mint door (it dials the provider) judges
-    /// nothing and opens a unit; the SDP door (a credential holder) judges nothing and opens a unit; every socket door is a
-    /// GET upgrade route that walks the root term with a unit.
     #[test]
     fn every_door_states_a_record_that_fits_it() {
         for door in Door::ALL {
@@ -213,8 +191,6 @@ mod record_tests {
         assert_eq!(Door::Twilio.admission().money, Money::Unit);
     }
 
-    /// Only the mint door states that its units issue a credential (D_ROUTE_ISSUES, which
-    /// `testing/conformance/cases.toml` checks the image states), and it is a data route of holders.
     #[test]
     fn the_mint_door_alone_issues_and_is_a_data_route_of_holders() {
         let issuing: Vec<Door> = Door::ALL.into_iter().filter(|d| d.issues()).collect();
@@ -228,9 +204,6 @@ mod record_tests {
         assert_eq!(Door::Mint.caller(), CALLER_HOLDER);
     }
 
-    /// The one grant kind a socket door walks is the plane's root term, the very constant
-    /// `describe` states as `D_ROOT_TERM`: a key reaches a member here only through its grant of
-    /// that kind, never through another plane's.
     #[test]
     fn every_socket_door_walks_the_root_term() {
         for door in Door::ALL {

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! GEMINI LIVE CODEC TESTS — what the meter reads off the second dialect (the usage a
-
 use super::*;
 use crate::codec::ir::codec::UNREAD_DECODE;
 use crate::splice::LockedKeys;
@@ -15,7 +13,6 @@ fn down(src: &Value) -> Vec<Metered> {
     GeminiLiveCodec.meter_down(src.to_string().as_bytes())
 }
 
-/// The audio the meter counts in a caller frame: each blob's stated format and decoded length;
 fn up(src: &Value) -> Vec<(Option<AudioFormat>, usize)> {
     let bytes = src.to_string().into_bytes();
     let top = Lite::read(&bytes).expect("the frame is JSON");
@@ -26,7 +23,6 @@ fn up(src: &Value) -> Vec<(Option<AudioFormat>, usize)> {
     counted
 }
 
-/// Whether the meter refuses a caller frame's audio as audio it cannot meter.
 fn refused(src: &Value) -> bool {
     let bytes = src.to_string().into_bytes();
     let top = Lite::read(&bytes).expect("the frame is JSON");
@@ -79,8 +75,6 @@ fn the_locked_setup_is_told_in_gemini_shape() {
     assert_eq!(s["tools"][0]["functionDeclarations"][0]["name"], "lookup");
 }
 
-/// A Gemini Live session the plane cuts at its ceiling is told the server ends it now
-/// (`goAway` with no time left), not left to read a bare socket drop.
 #[test]
 fn a_gemini_session_cut_at_its_ceiling_is_told_go_away_now() {
     let framed = GeminiLiveCodec
@@ -135,7 +129,6 @@ fn realtime_input_with_both_audio_spellings_is_refused() {
     assert_eq!(up(&src), vec![(Some(AudioFormat::Pcm16At16k), 2)]);
 }
 
-/// An uplink blob whose payload is not base64 counts nothing, never an empty frame; and a frame
 #[test]
 fn an_undecodable_or_misplaced_gemini_audio_payload_counts_nothing() {
     let blob = json!({ "mimeType": "audio/pcm;rate=16000", "data": b64(b"x") });
@@ -176,8 +169,6 @@ fn transcription_audio_and_unknown_frames_meter_nothing() {
     assert!(GeminiLiveCodec.meter_down(b"not json").is_empty());
 }
 
-/// Only a `serverContent` that states `turnComplete: true` (in either spelling) ends the turn:
-/// `generationComplete` and `interrupted` are followed by it, so neither ends the turn itself.
 #[test]
 fn only_turn_complete_ends_the_turn() {
     for src in [
@@ -223,8 +214,6 @@ fn usage_metadata_extracts_split_token_classes() {
     assert_eq!(u.cached, 5);
 }
 
-/// The counts a turn ledgers beside the token classes: the tool-use prompt tokens and the part of
-/// Google's stated total its itemized counts do not reach, each its own class (A33A-S).
 fn apart(u: &IrDuplexUsage) -> Vec<(&'static str, u64)> {
     crate::session::class_counts(Some(u), crate::session::TurnCounters::default())
         .into_iter()
@@ -232,11 +221,6 @@ fn apart(u: &IrDuplexUsage) -> Vec<(&'static str, u64)> {
         .collect()
 }
 
-/// A partial report ledgers exactly the counts Google stated (A33A-S, owner rule
-/// LEDGER-PLANE-DECIDES: never invent counts): a stated total above the itemized counts is its own
-/// class `unitemized_tokens`, never attributed to input or output; the cached slice never stands in
-/// for a prompt count Google did not state; the prompt breakdown is the input attribution verbatim,
-/// and the cache breakdown attributes the prompt only when the prompt breakdown states no modality.
 #[test]
 fn partial_reports_ledger_the_stated_counts_and_attribute_no_remainder() {
     type Apart = &'static [(&'static str, u64)];
@@ -272,8 +256,7 @@ fn partial_reports_ledger_the_stated_counts_and_attribute_no_remainder() {
             &[("unitemized_tokens", 24)],
         ),
         (
-            // c2: cached rows fill the modalities the prompt breakdown states no row for, per row
-            // (cache rows above the prompt are unread: see the unread golden).
+            // Cached rows fill modalities omitted by promptTokensDetails.
             json!({
                 "promptTokensDetails":[{"modality":"TEXT","tokenCount":9},{"modality":"AUDIO","tokenCount":4}],
                 "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":3},{"modality":"IMAGE","tokenCount":2}],
@@ -315,14 +298,8 @@ fn partial_reports_ledger_the_stated_counts_and_attribute_no_remainder() {
     }
 }
 
-/// Google's reported counts are ledgered verbatim, never the larger of two related counts
-/// (A33A-S): a prompt count below its cached slice stays the prompt count, a tool-use scalar
-/// below its breakdown stays the scalar, and a prompt modality row below the cached row of the
-/// same modality stays the prompt row.
 #[test]
 fn reported_counts_are_used_verbatim_never_the_larger_of_two() {
-    // A cached count above its prompt, or a cached row above the stated prompt row of its modality,
-    // is unread (c2, as the OpenAI reader): `reports_that_cannot_stand_as_stated_are_unread_never_zeroed`.
     let u = usage_of(json!({"promptTokenCount": 10, "cachedContentTokenCount": 10}));
     assert_eq!((u.text_in, u.cached), (10, 10), "{u:?}");
     let u = usage_of(json!({
@@ -332,8 +309,6 @@ fn reported_counts_are_used_verbatim_never_the_larger_of_two() {
     }));
     assert_eq!((u.text_in, u.audio_in), (10, 0), "{u:?}");
     assert_eq!(apart(&u), [("tool_use_prompt_tokens", 3)], "{u:?}");
-    // A cached row at or below the stated prompt row of its modality leaves the prompt row as
-    // stated; a cached row fills a modality the prompt breakdown states no row for (per row).
     let u = usage_of(json!({
         "promptTokenCount": 10,
         "promptTokensDetails": [ { "modality": "AUDIO", "tokenCount": 4 } ],
@@ -347,7 +322,7 @@ fn reported_counts_are_used_verbatim_never_the_larger_of_two() {
         (4, 2, 4, 5),
         "{u:?}"
     );
-    // The response's audio row is judged against responseTokenCount alone; thinking rides beside it.
+    // Response audio row is validated against responseTokenCount alone, excluding thoughts.
     let u = usage_of(json!({
         "responseTokenCount": 5, "thoughtsTokenCount": 4,
         "responseTokensDetails": [ { "modality": "AUDIO", "tokenCount": 5 } ]
@@ -355,11 +330,6 @@ fn reported_counts_are_used_verbatim_never_the_larger_of_two() {
     assert_eq!((u.audio_out, u.text_out), (5, 4), "{u:?}");
 }
 
-/// A33A-S J1/J2: a report whose counts cannot stand as Google stated them is unreadable (owner rule
-/// UNREADABLE USAGE: nothing stated, the session marked once), on the meter and its projection
-/// alike: a cached slice with no prompt count (an input of 0 would read an absent count as fact),
-/// and modality rows above the scalar they break down (billing them would exceed Google's own
-/// prompt or response count; text is never zeroed to make room).
 #[test]
 fn reports_that_cannot_stand_as_stated_are_unread_never_zeroed() {
     for metadata in [
@@ -372,11 +342,10 @@ fn reports_that_cannot_stand_as_stated_are_unread_never_zeroed() {
             {"modality":"IMAGE","tokenCount":6},{"modality":"VIDEO","tokenCount":5}]}),
         json!({"promptTokenCount":10,"cacheTokensDetails":[{"modality":"AUDIO","tokenCount":12}]}),
         json!({"responseTokenCount":5,"responseTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}),
-        // c1: the audio row is judged against responseTokenCount, not response plus thinking.
+        // Audio row is checked against responseTokenCount, not response + thinking.
         json!({"responseTokenCount":5,"thoughtsTokenCount":4,
             "responseTokensDetails":[{"modality":"AUDIO","tokenCount":7}]}),
-        // c2 (as the OpenAI reader): cached above the prompt count, a cached row above the stated
-        // prompt row of its modality, cache rows above cachedContentTokenCount.
+        // Cached counts exceeding prompt, stated modality row, or cachedContentTokenCount.
         json!({"promptTokenCount":10,"cachedContentTokenCount":12}),
         json!({"promptTokenCount":10,"promptTokensDetails":[{"modality":"TEXT","tokenCount":10}],
             "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":10}]}),
@@ -390,15 +359,14 @@ fn reports_that_cannot_stand_as_stated_are_unread_never_zeroed() {
             "promptTokensDetails":[{"modality":"TEXT","tokenCount":9},{"modality":"AUDIO","tokenCount":4}],
             "cacheTokensDetails":[{"modality":"AUDIO","tokenCount":6},{"modality":"IMAGE","tokenCount":5},{"modality":"VIDEO","tokenCount":3}]
         }),
-        // c4 (one rule with the OpenAI reader's `exceeds`): the FULL row sum, text and unspecified
-        // rows included, above promptTokenCount or responseTokenCount.
+        // Full breakdown sum (including text/unspecified) exceeding its scalar.
         json!({"promptTokenCount":10,"promptTokensDetails":[
             {"modality":"TEXT","tokenCount":8},{"modality":"AUDIO","tokenCount":4}]}),
         json!({"promptTokenCount":10,"promptTokensDetails":[{"tokenCount":11}]}),
         json!({"responseTokenCount":5,"responseTokensDetails":[
             {"modality":"TEXT","tokenCount":4},{"modality":"AUDIO","tokenCount":2}]}),
         json!({"responseTokenCount":5,"responseTokensDetails":[{"tokenCount":6}]}),
-        // c3 (as the OpenAI reader): a stated total below the itemized counts.
+        // Stated total below itemized counts.
         json!({"promptTokenCount":10,"responseTokenCount":5,"totalTokenCount":12}),
         json!({"promptTokenCount":10,"toolUsePromptTokenCount":3,"totalTokenCount":12}),
     ] {
@@ -420,8 +388,6 @@ fn reports_that_cannot_stand_as_stated_are_unread_never_zeroed() {
     assert_eq!((u.audio_in, u.text_in), (10, 0), "{u:?}");
 }
 
-/// Breakdown rows that sum past `u64::MAX` state no total: never a wrapped one that would pass the
-/// rows-above-their-count checks, so the report is unread, whichever split overflowed.
 #[test]
 fn rows_summing_past_the_widest_count_are_unread_never_wrapped() {
     let mut cache = Split::default();
@@ -449,7 +415,6 @@ fn rows_summing_past_the_widest_count_are_unread_never_wrapped() {
     }
 }
 
-/// Top-level `usageMetadata` can accompany a message type, including setup completion.
 #[test]
 fn usage_metadata_alongside_a_message_type_is_metered() {
     let usage = json!({
@@ -501,7 +466,6 @@ fn usage_metadata_alongside_a_message_type_is_metered() {
     }
 }
 
-/// Missing modality breakdowns fall back to the stated usage totals.
 #[test]
 fn usage_falls_back_to_stated_totals_when_the_modality_breakdown_is_absent() {
     let src = json!({
@@ -543,7 +507,6 @@ fn usage_falls_back_to_stated_totals_when_the_modality_breakdown_is_absent() {
     );
 }
 
-/// The usage a Gemini `usageMetadata` object reads as.
 fn usage_of(meta: Value) -> IrDuplexUsage {
     match down(&json!({ "usageMetadata": meta })).as_slice() {
         [Metered::Usage(u)] => *u,
@@ -551,7 +514,6 @@ fn usage_of(meta: Value) -> IrDuplexUsage {
     }
 }
 
-/// Image and video prompt tokens are billed.
 #[test]
 fn image_and_video_prompt_tokens_are_billed() {
     let u = usage_of(json!({
@@ -584,9 +546,6 @@ fn image_and_video_prompt_tokens_are_billed() {
     }
 }
 
-/// Tool-use prompt tokens are their own class `tool_use_prompt_tokens` (A33A-S, as busbar-plane-llm
-/// ledgers Gemini's `toolUsePromptTokenCount`): never added to input, never lost, and a stated total
-/// that counts them closes against them (no unitemized remainder).
 #[test]
 fn tool_use_prompt_tokens_are_their_own_class_never_input() {
     let u = usage_of(json!({
@@ -605,7 +564,6 @@ fn tool_use_prompt_tokens_are_their_own_class_never_input() {
     assert_eq!(apart(&u), [("tool_use_prompt_tokens", 30)], "{u:?}");
 }
 
-/// Thought tokens are billed as output.
 #[test]
 fn thought_tokens_are_billed_as_output() {
     let u = usage_of(json!({
@@ -622,8 +580,6 @@ fn thought_tokens_are_billed_as_output() {
     assert_eq!((u.audio_out, u.text_out), (40, 130), "{u:?}");
 }
 
-/// Google's total above the sum of its itemized counts is ledgered, as its own class
-/// `unitemized_tokens` (A33A-S): the remainder is never attributed to input or output.
 #[test]
 fn googles_total_above_its_parts_is_its_own_class_never_input_or_output() {
     let u = usage_of(json!({
@@ -687,7 +643,6 @@ fn audio_format_from_mime_probe() {
     assert_eq!(audio_format_from_mime("video/mp4"), None);
 }
 
-/// An unrecognized rate is refused rather than matched by substring.
 #[test]
 fn a_stated_but_unrecognized_rate_is_refused_not_substring_matched() {
     assert_eq!(
@@ -702,7 +657,6 @@ fn a_stated_but_unrecognized_rate_is_refused_not_substring_matched() {
     );
 }
 
-/// The Gemini session receives the operator lock that disables barge-in.
 #[test]
 fn a_lock_that_turns_barge_in_off_is_told_to_gemini() {
     let vad = |interrupt_response| SessionConfig {
@@ -978,8 +932,6 @@ fn audit_billing_parse_skips_payloads_and_bounds_nodes() {
 
 #[test]
 fn a_frame_with_invalid_utf8_inside_a_string_is_not_json_and_is_not_billed_a_floor() {
-    // DEP-3: the validity check reads every byte; a lax reader that skips a string unread would take this
-    // frame as JSON the meter merely cannot read whole, and bill the floor.
     let mut frame = br#"{"usageMetadata":""#.to_vec();
     frame.push(0xff);
     frame.extend_from_slice(br#""}"#);
@@ -1168,8 +1120,6 @@ fn gemini_requires_each_wire_count_to_fit_signed_int32_before_summing() {
     }
 }
 
-/// A malformed tool list never adds a tool-call fee: the calls go unbilled, so the session is marked
-/// unread, and the readable report beside it still keeps its own classes.
 #[test]
 fn malformed_tool_entries_never_add_a_tool_call_fee() {
     for filler in [String::new(), large_parts()] {
@@ -1189,9 +1139,6 @@ fn malformed_tool_entries_never_add_a_tool_call_fee() {
     }
 }
 
-/// Reviewer 1 money ruling (FINAL-REPIN 160363 (c)): a count sent as a JSON string is not the
-/// number Google states. It states nothing and marks the report unread, never billed, on the
-/// codec and the projection reader alike.
 #[test]
 fn quoted_gemini_counts_state_nothing_and_mark_the_report_unread() {
     for text in ["12", "1.2e1", "2147483648", "-2", "1.1", "twelve"] {

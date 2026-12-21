@@ -408,7 +408,6 @@ fn redeemed_calls_retain_the_minted_member_and_history_policy_after_a_refresh() 
     assert_eq!(rebound.max_output_tokens, Some(MaxOutputTokens::Limit(128)));
 }
 
-/// D9105: a record with no provider credential cannot be redeemed; the caller must re-mint.
 #[test]
 fn an_unreadable_issued_record_is_refused_as_expired() {
     let cfg = section();

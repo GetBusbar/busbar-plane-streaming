@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Session-owned translation losses: one coded warning and audit per direction and type.
-//! Copied in purpose from plane-llm's codec/drops.rs; no thread-local scope crosses driver calls.
 use busbar_plugin_sdk::plane as p;
 use busbar_plugin_sdk::typed::plane::Sink;
 use busbar_plugin_sdk::typed::Full;

@@ -486,8 +486,7 @@ fn playback_limits_end_once_before_relay_and_empty_chunks_take_no_slots() {
             }
         );
         assert!(s.ended());
-        // CUT RULE (s3, Reviewer 1 17:40/17:48): the open turn counted the caller's audio and its
-        // report never came, so the end states the rows read unchanged and one truncated mark.
+        // Open turn counted audio without a final report, so the limit close records one truncated mark.
         let cut = CumulativeUnits {
             unread: Some(crate::session_unit::UsageUnread {
                 reason: crate::codec::ir::codec::UNREAD_TRUNCATED,
@@ -983,9 +982,6 @@ fn the_class_indices_name_the_classes_a_turn_counts() {
     }
 }
 
-/// An unreadable usage report states nothing (owner rule UNREADABLE USAGE: never estimated) and
-/// marks the session unread with its reason and the far dialect, once: a second unreadable report
-/// leaves the one mark as it is.
 #[test]
 fn an_unreadable_usage_report_states_nothing_and_marks_the_session_unread_once() {
     let _case = session_case!();
@@ -1515,9 +1511,6 @@ fn an_open_gemini_turns_report_is_stated_as_it_arrives_and_settles_once() {
     assert_eq!(&s.units().totals[2..4], &[11, 7], "settled once, not twice");
 }
 
-/// The output text total has one source (SRC_REPORTED; INTERFACE-MOVE row 20 retired the floor
-/// source and its separate subtotal), and that one total fits the ledger: what crosses the limit is
-/// cut there and the session is marked overflowed.
 #[test]
 fn output_text_fits_the_ledger() {
     let mut units = CumulativeUnits::default();
@@ -1583,9 +1576,6 @@ fn a_wide_provider_control_still_interrupts_carrier_playback() {
     );
 }
 
-/// CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED): a session cut with a turn open whose report never
-/// came is marked once, truncated; the rows it did read stand. A session whose open turn has its
-/// report, or that has no open turn, is not marked.
 #[test]
 fn a_session_cut_with_a_turn_open_and_no_report_is_marked_truncated_once() {
     let gemini = || {
@@ -1654,9 +1644,6 @@ fn a_reportless_turn_is_marked_truncated_when_the_next_turn_closes_with_its_own_
     assert_eq!(s.units().unread, truncated, "one mark");
 }
 
-/// Row 16 NEVER-LOWER: an open turn's report is stated as it arrives (60e9ffb), so a later report of
-/// the same turn that counts less never lowers what was stated: the turn holds, per class, the most
-/// its reports counted, and settles that. Each total the session states only grows.
 #[test]
 fn a_later_lower_report_of_an_open_turn_never_lowers_its_stated_units() {
     let mut s = SessionUnit::open(

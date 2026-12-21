@@ -184,8 +184,6 @@ fn kinds(p: &Plan) -> Vec<String> {
         .collect()
 }
 
-// s4.3 drop rows: each caller event the Live API has no peer for is dropped with 7110 and exactly
-// one degraded row per session and path, nothing reaches the member, and no error is invented.
 #[test]
 fn each_unrepresentable_caller_event_is_dropped_once_without_an_error() {
     for event in [
@@ -215,7 +213,6 @@ fn each_unrepresentable_caller_event_is_dropped_once_without_an_error() {
     }
 }
 
-// s4.3 map rows: the caller's input, items, tool results and turn ends become Live messages.
 #[test]
 fn caller_events_map_to_live_messages() {
     let mut u = bridge();
@@ -274,8 +271,6 @@ fn caller_events_map_to_live_messages() {
     assert_eq!(rows(&p), 1);
 }
 
-// s4.3 synth rows: Live output becomes one well-formed OpenAI response, a barge-in cancels it and
-// opens the caller's speech, and Live-only output is a response-direction drop.
 #[test]
 fn far_events_synthesize_openai_events_and_drop_what_has_no_peer() {
     let mut u = bridge();
@@ -567,10 +562,6 @@ fn a_cut_or_the_ceiling_is_rendered_to_the_openai_caller_once() {
     }
 }
 
-/// Owner rule UNREADABLE USAGE, the bridge door: a member report that cannot be read states nothing
-/// (no byte floor), the turn it rides on still ends for the caller, and the unit is marked unread with
-/// its reason and the far dialect, once; the next readable report settles that ended turn and is billed
-/// exactly.
 #[test]
 fn an_unreadable_member_report_states_nothing_ends_its_turn_and_marks_the_unit_once() {
     let mut u = bridge();
@@ -603,12 +594,6 @@ fn an_unreadable_member_report_states_nothing_ends_its_turn_and_marks_the_unit_o
     assert_eq!(u.units().unread, mark, "the mark stays as it was");
 }
 
-/// Owner rule UNREADABLE USAGE, the bridge door: a member frame the reader refuses marks the unit
-/// unread only when a usage report was lost with it (the frame names `usageMetadata` and the direct
-/// door's meter cannot read it). A refused frame that carried no report (a `goAway` without its
-/// `timeLeft`, bytes that are no JSON object) loses no usage, states nothing and marks nothing. A
-/// refused frame whose report the meter reads bills it as the direct door does, whatever the
-/// refusal's cause (designer 1A, 24 Nov 22:15, p1: equality is the rule, not the refusal's cause).
 #[test]
 fn a_refused_member_frame_marks_the_unit_only_when_it_carried_a_usage_report() {
     let mut u = bridge();
@@ -650,9 +635,6 @@ fn a_refused_member_frame_marks_the_unit_only_when_it_carried_a_usage_report() {
     assert_eq!(u.units().totals[3], 7, "and states nothing for it");
 }
 
-/// Row 16 NEVER-LOWER, the bridge door: the member's open-turn report is stated as it arrives, and a
-/// later report of the same turn that counts less never lowers it; the turn settles the most it
-/// counted.
 #[test]
 fn a_later_lower_member_report_never_lowers_the_stated_units() {
     let mut u = bridge();
@@ -677,11 +659,6 @@ fn a_later_lower_member_report_never_lowers_the_stated_units() {
     assert_eq!(u.units().totals[3], 7, "nor does a lower closing report");
 }
 
-/// CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED), the bridge door (designer ruling 1A, 24 Nov 21:52,
-/// s6): a session that ends with a turn open whose report never came (the turn counted a tool call
-/// or caller audio and has no report, or a completed turn's report is still owed) is marked once,
-/// truncated; the rows it did read stand. A session whose open turn has its report, or that has no
-/// open turn, is not marked, and a session already marked unreadable is never marked twice.
 #[test]
 fn a_bridged_session_cut_with_a_turn_open_and_no_report_is_marked_truncated_once() {
     let truncated = Some(crate::session_unit::UsageUnread {

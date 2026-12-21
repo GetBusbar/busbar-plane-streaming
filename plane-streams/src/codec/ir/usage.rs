@@ -15,26 +15,20 @@ pub struct IrDuplexUsage {
     pub text_in: u64,
     /// Text output tokens produced this turn.
     pub text_out: u64,
-    /// Image input tokens consumed this turn (OpenAI `input_token_details.image_tokens`, Gemini's
-    /// IMAGE modality entries): a class of their own, priced on their own.
+    /// Image input tokens consumed this turn (billed as their own class).
     pub image_in: u64,
-    /// Video input tokens consumed this turn (Gemini's VIDEO modality entries): a class of their
-    /// own, priced on their own.
+    /// Video input tokens consumed this turn (billed as their own class).
     pub video_in: u64,
     /// Cached input attribution; already included in input classes and not billed separately.
     pub cached: u64,
-    /// Server-side tool-use prompt tokens (Gemini's `toolUsePromptTokenCount`): a count of its own
-    /// beside the prompt, never input; the price-optional class `tool_use_prompt_tokens` (A33A-S).
+    /// Server-side tool-use prompt tokens (`tool_use_prompt_tokens`, separate from prompt input).
     pub tool_use_prompt: u64,
-    /// The part of a provider's stated total its itemized counts do not reach: counted, never
-    /// attributed to input or output; the price-required class `unitemized_tokens` (A33A-S).
+    /// Remainder of a provider's stated total beyond itemized counts (`unitemized_tokens`).
     pub unitemized: u64,
 }
 
 impl IrDuplexUsage {
-    /// Two reports of one turn as one (INTERFACE-MOVE row 16, NEVER-LOWER): per count, the larger.
-    /// An open turn's report is stated as it arrives, so a later report of the same turn that counts
-    /// less in a class never lowers what the session already stated for it.
+    /// Element-wise maximum of two reports for the same turn so running totals never decrease.
     #[must_use]
     pub fn at_least(self, later: Self) -> Self {
         Self {
@@ -72,9 +66,7 @@ pub fn read_count_u64(v: &crate::codec::ir::codec::peek::Lite<'_>) -> Option<u64
     }
 }
 
-/// Nonnegative int32 count, widened only after checking the wire field. Only a JSON number is a
-/// count: a quoted one (`"95"`) is not the number Google states, so it reads as none and the
-/// report is unread, never billed (Reviewer 1 money ruling, FINAL-REPIN 160363 (c)).
+/// Parses a nonnegative Gemini int32 token count; quoted numbers are rejected as unreadable.
 #[must_use]
 pub fn read_gemini_count(v: &crate::codec::ir::codec::peek::Lite<'_>) -> Option<u64> {
     let n = read_count_u64(v)?;

@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plane's own members (PV-7): a session's model is one of the members in the plane's own block
-//! (`streams.models`), never a model of another plane's block; the plane claims only its own dialect
-//! words (two realtime far-end words and the telephony caller word), never the model plane's; and a
-//! door declines a member whose provider speaks the other realtime dialect before anything is dialled.
+//! Tests that models resolve strictly within `streams.models` and dialect protocol words stay disjoint.
 
 use super::*;
 use crate::provider::{GEMINI_LIVE, OPENAI_REALTIME};
@@ -26,8 +23,6 @@ fn the_session_model_resolves_in_streams_models_only() {
     assert!(read(br#"{"models":{"voice-eu":{"provider":"rt"}}}"#).is_ok());
 }
 
-/// A model that is not among the section's own `models` is not this plane's member: the bag is
-/// refused, naming `streams.models`, and nothing is carried over (streaming is new in 1.6.0).
 #[test]
 fn a_model_not_among_the_sections_members_is_refused_naming_streams_models() {
     for bag in [

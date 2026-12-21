@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! CODEC UNIT TESTS — what the meter reads off the OpenAI Realtime GA dialect: the usage a
-
 use super::*;
 use serde_json::{json, Value};
 
@@ -14,7 +12,6 @@ fn down(src: &Value) -> Vec<Metered> {
     OpenAiRealtimeCodec.meter_down(src.to_string().as_bytes())
 }
 
-/// The one usage report a frame carries.
 fn usage_of(src: &Value) -> IrDuplexUsage {
     match down(src).as_slice() {
         [Metered::Usage(u)] => *u,
@@ -22,7 +19,6 @@ fn usage_of(src: &Value) -> IrDuplexUsage {
     }
 }
 
-/// The audio the meter counts in a caller frame: each blob's stated format and decoded length.
 fn up(src: &Value) -> Vec<(Option<AudioFormat>, usize)> {
     let bytes = src.to_string().into_bytes();
     let top = peek::Lite::read(&bytes).expect("the frame is JSON");
@@ -50,7 +46,6 @@ fn uplink_audio_append_counts_its_decoded_bytes() {
     );
 }
 
-/// AUDIO THAT DOES NOT DECODE IS NOT SILENCE: an uplink payload that is not base64 counts nothing,
 #[test]
 fn an_undecodable_audio_payload_counts_nothing() {
     let frame = br#"{"type":"input_audio_buffer.append","audio":"!!!!"}"#;
@@ -122,8 +117,6 @@ fn response_done_usage_extracts_split_token_classes() {
     assert_eq!(u.text_out, 10);
 }
 
-/// The counts a turn ledgers outside the token classes: the part of OpenAI's stated total its
-/// itemized counts do not reach, as the class `unitemized_tokens` (A33A-R).
 fn unitemized(u: &IrDuplexUsage) -> Vec<(&'static str, u64)> {
     crate::session::class_counts(Some(u), crate::session::TurnCounters::default())
         .into_iter()
@@ -131,8 +124,6 @@ fn unitemized(u: &IrDuplexUsage) -> Vec<(&'static str, u64)> {
         .collect()
 }
 
-/// Whether a `response.done` states nothing and marks its report unread (owner rule UNREADABLE
-/// USAGE), its turn still ending.
 fn unread_of(src: &Value) -> bool {
     matches!(
         down(src).as_slice(),
@@ -140,11 +131,6 @@ fn unread_of(src: &Value) -> bool {
     )
 }
 
-/// A report ledgers exactly the counts OpenAI stated (A33A-R, owner rule LEDGER-PLANE-DECIDES:
-/// never invent counts): a stated `total_tokens` above the itemized counts is its own class
-/// `unitemized_tokens`, never attributed to input or output. The reported `input_tokens` and
-/// `output_tokens` are the input and output counts, as 1.5.5's OpenAI readers counted them (the
-/// scalars verbatim, the stated total never billed into either).
 #[test]
 fn aggregate_usage_ledgers_the_stated_counts_and_attributes_no_remainder() {
     for (usage, expected, rest) in [
@@ -205,8 +191,6 @@ fn aggregate_usage_ledgers_the_stated_counts_and_attributes_no_remainder() {
     assert_eq!(unitemized(&u), [("unitemized_tokens", 7)], "{u:?}");
 }
 
-/// A direction OpenAI did not state (no `input_tokens` / `output_tokens` and no breakdown row
-/// for it) is never read as 0 (A33A-R ruling): the report states nothing and is marked unread.
 #[test]
 fn an_unstated_direction_is_unread_never_zero() {
     for usage in [
@@ -223,10 +207,6 @@ fn an_unstated_direction_is_unread_never_zero() {
     }
 }
 
-/// OpenAI's reported counts are ledgered verbatim, never the larger of two related counts and
-/// never clamped (A33A-R ruling): breakdown rows above their stated count mark the report unread;
-/// a reported count above its rows stays the reported count (text is what it leaves after the
-/// stated audio and image rows).
 #[test]
 fn reported_counts_are_used_verbatim_rows_above_their_count_are_unread() {
     let u = usage_of(&json!({"type": "response.done", "response": {"usage": {
@@ -266,7 +246,6 @@ fn reported_counts_are_used_verbatim_rows_above_their_count_are_unread() {
     }
 }
 
-/// Realtime image input tokens are billed.
 #[test]
 fn image_input_tokens_are_billed() {
     let src = json!({
@@ -291,7 +270,6 @@ fn image_input_tokens_are_billed() {
     assert_eq!((u.audio_out, u.text_out), (60, 20), "{u:?}");
 }
 
-/// Image input tokens are billed even when the stated total is absent.
 #[test]
 fn image_input_tokens_are_billed_without_a_stated_total() {
     let src = json!({
@@ -336,7 +314,6 @@ fn cached_input_tokens_are_not_billed_twice() {
     );
 }
 
-/// Load the committed OpenAI Realtime `response.done` fixture (hand-written, not a capture).
 fn captured_response_done() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../testing/voice-conformance/fixtures/openai/response.done.json");
@@ -345,7 +322,6 @@ fn captured_response_done() -> Value {
     serde_json::from_str(&text).expect("the capture is JSON")
 }
 
-/// A turn that states only its TOTALS is billed those totals, not ZERO.
 #[test]
 fn usage_falls_back_to_stated_totals_when_the_modality_breakdown_is_absent() {
     let mut src = captured_response_done();
@@ -405,7 +381,6 @@ fn usage_falls_back_to_stated_totals_when_the_modality_breakdown_is_absent() {
     );
 }
 
-/// When the breakdown IS present it WINS — the stated totals are a fallback, never an override.
 #[test]
 fn a_present_breakdown_is_not_overridden_by_the_stated_totals() {
     let src = captured_response_done();
@@ -416,8 +391,6 @@ fn a_present_breakdown_is_not_overridden_by_the_stated_totals() {
     assert_eq!(u.text_out, 20, "the captured text-out slice: {u:?}");
 }
 
-/// Saturated input totals leave no text slice and never wrap.
-/// Rows that sum above the stated count are unread (A33A-R), so the rows here fill it exactly.
 #[test]
 fn a_saturated_input_total_leaves_no_text_slice_and_never_wraps() {
     let u = usage_of(&json!({"type":"response.done","response":{"usage":{

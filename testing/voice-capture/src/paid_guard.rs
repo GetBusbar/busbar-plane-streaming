@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The paid-capture guard of the Rust capture driver (W-PAID-GUARD; owner rulings 30 Nov and 1 Dec), the counterpart of
-//! the Agents SDK driver's `paid-guard.mjs`. A paid provider call happens once, from the Mac with the owner's Keychain
-//! key, and its transcript is replayed forever:
-//! - [`refuse_in_ci`]: a capture never runs in CI (CI holds no paid key; busbar-ci's `paid-guard` self-check refuses any
-//!   job that names one or a live paid endpoint);
-//! - [`request_digest`] + [`refuse_if_captured`]: the capture is content-addressed by the digest of what it sends; a
-//!   committed record holding that digest refuses the run unless `CAPTURE_FORCE=1`;
-//! - [`Budget`]: a per-run cap on responses, tokens and estimated USD; the first frame past a cap ends the run.
+//! Paid-capture guard for the voice capture driver: blocks runs in CI, deduplicates by request
+//! digest unless `CAPTURE_FORCE=1`, and enforces per-run response/token/USD ceilings.
 
 use std::fs;
 use std::io::Write as _;

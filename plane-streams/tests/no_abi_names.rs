@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! LR-185 abi-names (busbar-release LINT-RULES): the plugin's source names no SDK wire path, so an ABI swap changes no
-//! line here (the SDK's typed trait and adapter own the wire). The scan is busbar-release's `abi_names`: paths rooted
-//! at `busbar_plugin_sdk`, written out or grouped; a plugin's own names are its own. Comments and string literals are
-//! left out, and `tests` directories and `*tests.rs` files are skipped.
+//! Verifies plugin source files do not reference internal `busbar_plugin_sdk` wire paths directly.
 
 /// The SDK's crate name: every banned path starts here.
 const ROOT: &str = "busbar_plugin_sdk";

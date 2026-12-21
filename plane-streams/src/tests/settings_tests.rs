@@ -118,7 +118,6 @@ fn the_schema_and_the_reader_agree() {
             true,
         ),
         (r#"{"models":null}"#, true),
-        // GENERIC-MEMBERS: the member keys the schema owns on a model.
         (
             r#"{"models":{"m":{"provider":"p","upstream_model":"m-1","default_max_tokens":64,"reasoning":true,"prompt_caching":false}}}"#,
             true,
@@ -208,12 +207,6 @@ fn defaults_and_aliases_are_checked_at_load() {
     assert!(read(br#"{"models":{"a":{"provider":"p","protocol":"gemini_live","upstream_model":"m"},"b":{"provider":"q","protocol":"openai_realtime","upstream_model":"m"}}}"#).is_ok());
 }
 
-/// GENERIC-MEMBERS: core keeps, on a member at D_UPSTREAM_PATH `/models/*`, only the keys this plane's
-/// settings schema (D_SCHEMA) states there and refuses any other. Every entry of the section's `models`
-/// is read under `$defs/member`, which owns `upstream_model` (marked as the far-end name,
-/// `"x-busbar-role": "upstream-name"`), and `default_max_tokens`, `reasoning` and `prompt_caching`, which
-/// the plane does not read but a model could carry before. None constrains a value, so no bag the schema
-/// admitted before is refused now.
 #[test]
 fn the_member_schema_owns_the_plane_s_member_keys() {
     let schema: serde_json::Value =

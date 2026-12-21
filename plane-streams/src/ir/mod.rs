@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plane's IR layer (STREAMS-P3-DESIGN.md s2): what every dialect reads into and writes from,
-//! and its translation rules. Dialect readers and writers import it; core never does.
+//! Shared intermediate representation and translation primitives used by dialect codecs.
 
 pub(crate) mod bridge;
 pub mod event;

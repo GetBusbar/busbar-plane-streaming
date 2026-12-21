@@ -344,8 +344,6 @@ fn ordinary_carrier_audio_after_large_frame_releases_peak_capacity() {
     assert!(bridge.out.capacity() <= MAX_RETAINED_FRAME_BYTES);
 }
 
-/// A call starts with a nonempty streamSid of up to 8 KiB (docs/voice.md): a longer one is refused,
-/// never copied into every frame the carrier is sent.
 #[test]
 fn a_start_naming_a_stream_sid_over_eight_kib_is_refused() {
     use crate::codec::topology::twilio::{CallerStep, TwilioBridge};

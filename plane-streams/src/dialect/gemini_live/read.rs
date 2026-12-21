@@ -852,8 +852,7 @@ pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Do
                 _ => {}
             },
             "sessionResumptionUpdate" => events.push(Down::Native("sessionResumptionUpdate")),
-            // A report that cannot be read states nothing (owner rule UNREADABLE USAGE: never
-            // estimated) and is marked; the frame's other facts, its turn end included, still read.
+            // Unreadable usage marks the session unread while keeping other frame facts intact.
             "usageMetadata" if matches!(node.value, Lite::Null) => {}
             "usageMetadata" => {
                 let bound = reader.bound.len();
@@ -871,14 +870,8 @@ pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Do
     reader.finish(bytes, root, events.into_bump_slice(), Down::Batch)
 }
 
-/// A server message the whole-frame reader refuses, for any cause (its size or its shape): what the
-/// direct door's meter reads of it (the meter's own read, its selected-field projection for a frame
-/// too large), so the same Gemini report reads the same through either door. Its usage report is
-/// `Down::Usage`; any unread metering fact is `Down::UsageUnread` (owner rule UNREADABLE USAGE:
-/// nothing stated, never estimated); its turn end is `Down::TurnComplete`. Tool counts survive
-/// without payloads. Its one piece is the frame's own bytes (the OpenAI caller's renderer writes
-/// only the events). A frame the meter reads nothing of is refused as before (the duplex marks it
-/// when it names a usage member, s5).
+// Fallback projection for frames rejected by the whole-frame reader so direct and bridged
+// doors extract identical metering facts (usage, unread marks, turn boundaries, tool opens).
 fn projected<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>> {
     use crate::codec::ir::codec::{gemini::GeminiLiveCodec, DuplexReader, Metered};
     // The facts land in the frame's own arena, read with that same arena.
@@ -1028,7 +1021,7 @@ impl<'f> Reader<'f> {
             }
             None => (None, false),
         };
-        // A report whose counts cannot stand as stated is unread, as the meter reads it (A33A-S).
+        // Inconsistent reports fail closed as unread, matching the direct meter.
         let original = native.classes()?;
         let input = original.text_in + original.audio_in + original.image_in + original.video_in;
         let output = original.text_out + original.audio_out;

@@ -55,24 +55,21 @@ pub(crate) fn pcm_rate_parameter(mime: &str) -> Option<&str> {
     Some(rate.unwrap_or("16000"))
 }
 
-/// Audio layouts used to convert byte counts to playback time. OpenAI
-/// sessions negotiate 24 kHz PCM, µ-law or A-law. Gemini PCM input frames can
-/// state 16 kHz or 24 kHz in their MIME type.
+/// Audio layouts used to convert byte counts to playback time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioFormat {
-    /// Signed 16-bit little-endian PCM, 24 kHz, mono — the Realtime default (`pcm16`).
+    /// Signed 16-bit little-endian PCM, 24 kHz, mono (OpenAI Realtime default, `pcm16`).
     Pcm16,
-    /// G.711 µ-law, 8 kHz, mono — the telephony format (`g711_ulaw`).
+    /// G.711 u-law, 8 kHz, mono (`g711_ulaw`).
     G711Ulaw,
-    /// G.711 A-law, 8 kHz, mono — the other telephony format (`g711_alaw`, GA `audio/pcma`).
+    /// G.711 A-law, 8 kHz, mono (`g711_alaw`, GA `audio/pcma`).
     G711Alaw,
-    /// Signed 16-bit little-endian PCM, 16 kHz, mono. This frame-level format
-    /// is the default rate for a Gemini uplink PCM blob.
+    /// Signed 16-bit little-endian PCM, 16 kHz, mono (Gemini Live default uplink rate).
     Pcm16At16k,
 }
 
 impl AudioFormat {
-    /// The dialect wire token for this format (`pcm16` / `g711_ulaw` / `g711_alaw`).
+    /// Dialect wire token for this format.
     #[must_use]
     pub fn wire_name(self) -> &'static str {
         match self {
@@ -84,7 +81,7 @@ impl AudioFormat {
         }
     }
 
-    /// Parse a dialect wire token into a format, or `None` for an unrecognized one.
+    /// Parses a dialect wire token into an [`AudioFormat`].
     #[must_use]
     pub fn from_wire(s: &str) -> Option<Self> {
         match s {
@@ -96,9 +93,7 @@ impl AudioFormat {
         }
     }
 
-    /// Whether this format can be negotiated in a session config: `pcm16`, `g711_ulaw` and `g711_alaw` are
-    /// the formats a session may name; `Pcm16At16k` is a frame-level format only (the Gemini Live
-    /// uplink), never a session-config value.
+    /// Returns `true` if this format can be negotiated in session config (`Pcm16At16k` is frame-level only).
     #[must_use]
     pub const fn session_negotiable(self) -> bool {
         matches!(
@@ -107,7 +102,7 @@ impl AudioFormat {
         )
     }
 
-    /// Bytes of audio per millisecond of playback. pcm16 = 24 samples/ms × 2 bytes = 48; g711 µ-law = 8 bytes/ms; Gemini 16 kHz PCM = 32 bytes/ms.
+    /// Bytes of audio per millisecond of playback (48 for 24 kHz PCM16, 32 for 16 kHz PCM16, 8 for G.711).
     #[must_use]
     pub const fn bytes_per_ms(self) -> u64 {
         match self {

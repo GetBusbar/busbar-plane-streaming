@@ -139,9 +139,7 @@ static HOST: Host = Host::new(
 /// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
 
-/// The instance slot every crossing runs as. Core runs each entry under the SDK's entry guard
-/// (`entry::guard_fixed`, IF §10.7): the slot is the thread's entry owner for the call, so host `random` and
-/// `crypto` serve it (outside an entry they answer RNG) and their arena is reclaimed at the entry's exit.
+// Instance slot bound under `entry::guard_fixed` so host `random`/`crypto` serve each crossing.
 const SLOT: u32 = 1;
 
 /// A method's entry index (its slot), as core's guard records it.

@@ -1,36 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE BRIDGE COVERAGE SUITE (STREAMS-P3-S3-COVERAGE, STREAMS-P3-DESIGN.md s4 slice 3): every caller
-//! dialect x member dialect pair the plane serves, replayed through the session unit the plane builds
-//! for it, every frame the plane synthesizes held to the vendors' documents by the shared checker.
-//!
-//! - The pairs are the served rows of the cross-dialect table (`xdialect/cells.tsv`), never a list of
-//!   this file's own.
-//! - The corpus. The live captures (`testing/voice-capture/transcripts/`) have not landed, so the GA
-//!   corpus is SYNTHETIC: the three hand-written fixture transcripts [`SYNTHETIC`] names. Every
-//!   capture transcript found under `transcripts/` is replayed too, on every pair whose caller or
-//!   member speaks its dialect; a file there that is neither a transcript nor the slot notes fails.
-//! - Strict: every OpenAI event a bridge synthesizes (to an OpenAI caller, or to an OpenAI member) is
-//!   an instance of its documented schema in `openai-realtime-schemas.json` and carries no member
-//!   that schema does not name (`check_strict`; Rust only, no Python in generic CI). Live frames
-//!   carry only documented members; frames to the carrier carry exactly the documented ones.
-//! - The state invariants of a synthesized OpenAI server stream (one response at a time, exactly
-//!   one `response.done` per `response.created`, items and parts opened and closed in pairs,
-//!   deltas only inside the open response and item), each Live function call told once, and nothing
-//!   after a bridge closes. An interleaving property test drives both bridges with a fixed seed
-//!   ([`SEED`]) and case count ([`CASES`]).
-//! - The xdialect cases replayed in-process on every served row: the scripts complete, the session
-//!   settles the case's bill, and the degraded audit rows equal the case's `dropped[]` entries for
-//!   the pair (XD-DEGRADED-CHECK, held here on every plane build).
-//! - Endings in the caller's dialect: an OpenAI caller's last word is an `error`, a Live caller's a
-//!   `goAway`, the carrier's the close alone.
-//! - Recorded Agents SDK client transcripts (`transcripts/agents-sdk/`) replay with zero `error`
-//!   events; none is recorded yet, and the slot says so.
-//! - The emitted OpenAI frames are the third-party conformance job's input
-//!   (`testing/voice-capture/replays/openai/`, see `testing/voice-capture/README.md`): this suite
-//!   holds the committed inventory to the bridges' own output, frame for frame. After a deliberate
-//!   change, `BUSBAR_BLESS_REPLAYS=1` rewrites it from the bridges.
+//! Cross-dialect bridge replay, schema conformance, stream-invariant, and interleaving tests.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -47,11 +18,8 @@ use crate::plane::Unit;
 use crate::provider::{GEMINI_LIVE, OPENAI_REALTIME};
 use crate::session_unit::{Carry, CumulativeUnits, CLASSES};
 
-/// The telephony caller dialect (the carrier's door).
 const TWILIO: &str = "twilio_media_streams";
 
-/// The synthetic GA corpus, one hand-written transcript per dialect, standing in until the captures
-/// land (`testing/voice-capture/README.md`).
 const SYNTHETIC: [(&str, &str); 3] = [
     (
         OPENAI_REALTIME,
@@ -67,13 +35,10 @@ const SYNTHETIC: [(&str, &str); 3] = [
     ),
 ];
 
-/// The interleaving property test's fixed seed and case count.
 const SEED: u64 = 0x5333_c0de_2026_1123;
 const CASES: usize = 256;
-/// Events per property case, after readiness.
 const STEPS: u64 = 24;
 
-/// The repository root.
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
 }
@@ -83,11 +48,6 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-// ---------------------------------------------------------------------------------------------
-// The pairs and their session units
-// ---------------------------------------------------------------------------------------------
-
-/// A served row of the cross-dialect table: caller dialect, member dialect, case.
 #[derive(Clone, Debug)]
 struct Row {
     caller: String,
@@ -134,7 +94,6 @@ fn dialect_of(door: Door) -> &'static str {
     }
 }
 
-/// The conformance inventory's name for a pair, caller first.
 fn short(dialect: &str) -> &'static str {
     match dialect {
         GEMINI_LIVE => "gemini",
@@ -143,8 +102,6 @@ fn short(dialect: &str) -> &'static str {
     }
 }
 
-/// The operator's lock the replays run under: the member's model and locked instructions, so every
-/// pair, relayed or bridged, writes its far end's configuration rather than relaying the caller's.
 fn lock_for(upstream: &str) -> SessionConfig {
     SessionConfig {
         model: (upstream == GEMINI_LIVE).then(|| "gemini-live-test".to_owned()),
@@ -154,7 +111,6 @@ fn lock_for(upstream: &str) -> SessionConfig {
     }
 }
 
-/// Which way a frame went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum To {
     Caller,
@@ -163,16 +119,13 @@ enum To {
 
 struct Carried {
     to: To,
-    /// The ordinal of the input that produced it (0: the session's opening).
     step: u64,
     bytes: Vec<u8>,
 }
 
-/// Everything a session unit carried, in emission order, and its degraded audit rows.
 #[derive(Default)]
 struct Tape {
     frames: Vec<Carried>,
-    /// (audit action, text) per degraded row.
     rows: Vec<(String, String)>,
     step: u64,
 }
@@ -487,7 +440,6 @@ impl Rig {
     }
 }
 
-/// The three documents' judges.
 struct Docs {
     openai: OpenAi,
     gemini: GeminiDoc,
@@ -504,19 +456,12 @@ impl Docs {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// The invariants
-// ---------------------------------------------------------------------------------------------
-
-/// The response state of a synthesized OpenAI server stream (STREAMS-P3-DESIGN.md s2.5).
 #[derive(Default)]
 struct Responses {
     active: Option<String>,
     created: BTreeSet<String>,
     done: BTreeSet<String>,
-    /// Open output items, by item id, with their response.
     items: BTreeMap<String, String>,
-    /// Open content parts: (item id, content index).
     parts: BTreeSet<(String, u64)>,
     faults: Vec<String>,
 }
@@ -667,10 +612,6 @@ fn live_stream_faults(frames: &[Value]) -> Vec<String> {
     }
     faults
 }
-
-// ---------------------------------------------------------------------------------------------
-// Transcripts
-// ---------------------------------------------------------------------------------------------
 
 #[derive(serde::Deserialize)]
 struct Line {
@@ -839,12 +780,6 @@ fn sources<'t>(
     out
 }
 
-// ---------------------------------------------------------------------------------------------
-// The replay suite
-// ---------------------------------------------------------------------------------------------
-
-/// The corpus says what it is: the synthetic transcripts are named, each exists and is replayed,
-/// and every capture under `transcripts/` is replayed on the pairs of its dialect.
 #[test]
 fn the_corpus_names_its_synthetic_transcripts_and_replays_every_capture() {
     let corpus = synthetic();
@@ -931,10 +866,6 @@ fn every_pair_replays_the_corpus_within_the_documents_and_the_invariants() {
     }
     assert!(faults.is_empty(), "{}", faults.join("\n"));
 }
-
-// ---------------------------------------------------------------------------------------------
-// The xdialect cases, in-process (XD-DEGRADED-CHECK)
-// ---------------------------------------------------------------------------------------------
 
 #[derive(serde::Deserialize)]
 struct CaseScripts {
@@ -1024,9 +955,6 @@ fn case_doc(case: &str) -> (String, Value) {
     (text, doc)
 }
 
-/// Every served row runs its xdialect case in-process: both scripts complete, every synthesized
-/// frame is documented, the degraded audit rows are exactly the case's `dropped[]` entries for the
-/// pair (one row per entry, by audit action), and the ended session settles the case's bill.
 #[test]
 fn every_served_row_runs_its_case_with_exactly_its_declared_drops_and_its_bill() {
     let docs = Docs::new();
@@ -1079,10 +1007,6 @@ fn every_served_row_runs_its_case_with_exactly_its_declared_drops_and_its_bill()
     assert!(faults.is_empty(), "{}", faults.join("\n"));
 }
 
-/// A relayed row (the caller speaks its member's dialect) hands the far end each request fact of
-/// its case at the member's pointer: the far end's `n`th frame holds what `/frames/{n}/...`
-/// names, as the engine's xdialect check 4 reads it (`gemini_live->gemini_live`: "tool_result was
-/// not carried: gemini_live has nothing at /frames/2/toolResponse").
 #[test]
 fn every_relayed_row_hands_its_member_each_request_fact_of_its_case() {
     let mut faults = Vec::new();
@@ -1126,13 +1050,6 @@ fn every_relayed_row_hands_its_member_each_request_fact_of_its_case() {
     assert!(faults.is_empty(), "{}", faults.join("\n"));
 }
 
-// ---------------------------------------------------------------------------------------------
-// Agents SDK
-// ---------------------------------------------------------------------------------------------
-
-/// A Live member that answers: `setupComplete` to the setup, and a short model turn to each turn the
-/// caller completes, left speaking until the caller's next turn completes it (as a member still
-/// talking when the caller barges in or cancels).
 fn live_member_answers(frame: &Value, speaking: &mut bool) -> Vec<&'static [u8]> {
     if frame.get("setup").is_some() {
         return vec![br#"{"setupComplete":{}}"#.as_slice()];
@@ -1185,10 +1102,6 @@ fn playing_item(rig: &Rig, bytes: &[u8]) -> Vec<u8> {
     serde_json::to_vec(&event).expect("a JSON value serializes")
 }
 
-/// Recorded Agents SDK client transcripts replay with zero `error` events: on an OpenAI member
-/// (its recorded server frames) and bridged to a Live member that answers each turn. The recorded
-/// capture (`transcripts/agents-sdk/transcript.jsonl`) and the GA corpus's client side, the same
-/// tools and interruption scenario, are held to the same rule.
 #[test]
 fn agents_sdk_transcripts_replay_with_zero_error_events() {
     let (_, agents) = captures();
@@ -1263,11 +1176,7 @@ fn agents_sdk_transcripts_replay_with_zero_error_events() {
     assert!(faults.is_empty(), "{}", faults.join("\n"));
 }
 
-// ---------------------------------------------------------------------------------------------
-// The interleaving property test
-// ---------------------------------------------------------------------------------------------
-
-/// xorshift64*: the property test's fixed, dependency-free sequence.
+// Deterministic xorshift64* PRNG for interleaving tests.
 struct Rng(u64);
 
 impl Rng {
@@ -1339,10 +1248,6 @@ fn live_on_openai_event(rng: &mut Rng, resp: &mut u64, calls: &mut u64) -> (bool
     }
 }
 
-/// Both bridges under [`CASES`] random interleavings from [`SEED`] (each ready first, then
-/// [`STEPS`] events, then one ending: the ceiling, the member gone, or the caller gone, and the
-/// member still talking after it): every synthesized frame documented, the caller stream's
-/// invariants kept, nothing said after the close.
 #[test]
 fn interleaved_far_and_caller_events_keep_both_bridges_documented_and_their_invariants() {
     let docs = Docs::new();
@@ -1416,11 +1321,6 @@ fn interleaved_far_and_caller_events_keep_both_bridges_documented_and_their_inva
     );
 }
 
-// ---------------------------------------------------------------------------------------------
-// The conformance inventory
-// ---------------------------------------------------------------------------------------------
-
-/// The OpenAI-facing pairs the third-party conformance job validates, caller first.
 const OPENAI_PAIRS: [&str; 4] = [
     "openai-gemini",
     "gemini-openai",
@@ -1428,7 +1328,6 @@ const OPENAI_PAIRS: [&str; 4] = [
     "openai-openai",
 ];
 
-/// The inventory as the bridges write it: relative path -> content.
 fn inventory() -> BTreeMap<String, String> {
     let corpus = synthetic();
     let mut files = BTreeMap::new();
@@ -1466,8 +1365,7 @@ fn inventory() -> BTreeMap<String, String> {
     files
 }
 
-/// The committed conformance inventory is the bridges' own output, frame for frame, and nothing
-/// else is under it. `BUSBAR_BLESS_REPLAYS=1` rewrites it.
+// Re-generate committed replays with `BUSBAR_BLESS_REPLAYS=1` after deliberate bridge output changes.
 #[test]
 fn the_openai_replay_inventory_is_the_bridges_own_output() {
     let base = root().join("testing/voice-capture/replays/openai");

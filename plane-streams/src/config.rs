@@ -1,30 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE `streams:` SECTION — the voice plane's config grammar, and the one place its values are read.
+//! The `streams:` configuration grammar and validation.
 
 use crate::codec::ir::config::{IrVad, MaxOutputTokens, SessionConfig};
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// THE PLANE'S SESSION CEILING, in seconds: the longest a live session of this plane lives. The value
-/// is the provider's specification: OpenAI's Realtime guide, "Session lifecycle": "The maximum
-/// duration of a Realtime session is 60 minutes."
-/// (<https://developers.openai.com/api/docs/guides/realtime-conversations>, read 19 Nov 2026). Every
-/// socket door's far end speaks OpenAI Realtime except Gemini Live, whose own (shorter) limit its
-/// server enforces by ending the session itself; so 60 minutes is the longest any session the plane
-/// relays can live. The plane states it to the engine (`D_SESSION_CEILING_S`), which enforces it.
+/// Maximum live session duration in seconds (matches OpenAI Realtime's 60-minute session limit).
 pub const SESSION_CEILING_SECS: u32 = 3600;
 
-/// Default basis for the provider's history management threshold (32768 tokens).
 fn default_context_window_tokens() -> u32 {
     32_768
 }
-/// Per-response output-token ceiling default — 4096 tokens.
 fn default_max_output_tokens() -> u32 {
     4096
 }
 
-/// The locked session defaults an absent `streams.session:` opens with.
 fn default_session() -> SessionConfig {
     SessionConfig {
         turn_detection: Some(Some(IrVad::default())),
@@ -71,8 +62,6 @@ pub(crate) const VAD_KEYS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The first key under `streams.session` the plane does not model, as its path; `None` when
-/// every key is one it models.
 fn unknown_session_key(session: &serde_json::Value) -> Option<String> {
     let session = session.as_object()?;
     if let Some(key) = session.keys().find(|k| !SESSION_KEYS.contains(&k.as_str())) {
@@ -93,8 +82,7 @@ fn unknown_session_key(session: &serde_json::Value) -> Option<String> {
         .map(|key| format!("session.turn_detection.{key}"))
 }
 
-/// `streams.session`, read strictly: a key the plane does not model is refused with its path,
-/// never dropped.
+/// Deserializes `streams.session` strictly, refusing unmodeled keys rather than dropping them.
 fn strict_session<'de, D: Deserializer<'de>>(d: D) -> Result<SessionConfig, D::Error> {
     use serde::de::Error as _;
     let value = serde_json::Value::deserialize(d)?;
@@ -160,32 +148,23 @@ fn strict_session<'de, D: Deserializer<'de>>(d: D) -> Result<SessionConfig, D::E
     Ok(session)
 }
 
-/// The `streams:` section: flat session settings translated into each provider wire format,
-/// together with the plane's resource ceilings.
+/// The `streams:` configuration section: locked session defaults and resource ceilings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamsCfg {
-    /// The locked session defaults every live session opens with (media formats, voice, instructions,
-    /// turn_detection/VAD, tool set, per-response max_output_tokens). Absent ⇒ [`default_session`]
-    /// (server_vad, 500ms silence).
+    /// Locked session defaults for every live session (defaults to `server_vad`, 500 ms silence).
     #[serde(default = "default_session", deserialize_with = "strict_session")]
     pub session: SessionConfig,
-    /// Hard session wall-clock ceiling, in seconds. OPTIONAL, with no default: absent ⇒ the plane's
-    /// own stated ceiling ([`SESSION_CEILING_SECS`]), which the engine enforces. Zero is refused at
-    /// parse (a ceiling that closes every session at its open is not a ceiling), and so is a
-    /// negative figure or one above [`SESSION_CEILING_SECS`] (the operator may shorten a session,
-    /// never lift it past what the provider allows).
+    /// Optional wall-clock ceiling in seconds (must be in `1..=`[`SESSION_CEILING_SECS`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_max_secs: Option<std::num::NonZeroU32>,
     /// Per-session bridge bounds and configure timer.
     #[serde(default)]
     pub bridge: crate::ir::bridge::Limits,
-    /// Basis for provider history management after reserving tokens for output. Default 32768.
-    /// OpenAI Realtime limits the conversation after instructions and tool definitions. Gemini Live
-    /// uses a compression trigger checked before a turn.
+    /// History-management token budget before subtracting `max_output_tokens` (default 32768).
     #[serde(default = "default_context_window_tokens")]
     pub context_window_tokens: u32,
-    /// Output-token ceiling per response. Default 4096.
+    /// Output-token ceiling per response (default 4096).
     #[serde(default = "default_max_output_tokens")]
     pub max_output_tokens: u32,
 }

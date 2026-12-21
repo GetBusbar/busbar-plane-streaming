@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! ONE GEMINI REPORT, ONE PRICE, WHICHEVER DOOR, for a frame the bridge's whole-frame reader refuses,
-//! whatever the refusal's cause: its size (too many nodes) or its shape (a `goAway` without
-//! `timeLeft`). Equality is the rule, not the refusal's cause (designer 1A, 24 Nov 22:15, p1).
-//! The plane has two readers of Gemini Live's `usageMetadata`:
-//!
-//! - the DIRECT door (a Live caller on a Live member): `GeminiLiveCodec`'s meter, whose
-//!   oversized-frame `projection` reads the report of a frame too large for the whole-frame reader;
-//! - the BRIDGE door (an OpenAI Realtime caller on a Live member): the event reader
-//!   `dialect::gemini_live::read::down`, whose `Down::Usage` the duplex states and whose
-//!   `Down::UsageUnread` marks the unit; a frame it refuses states nothing and marks the unit only
-//!   when the frame names a usage report (`dialect/duplex.rs`, `far_end_piece_into`, s5).
-//!
-//! The same refused frame must read the same through both: its report stated exactly, or, when
-//! the report cannot be read, one unread mark and nothing stated (owner rule UNREADABLE USAGE).
+//! Verifies that direct and bridged doors extract identical Gemini usage or unread marks for refused frames.
 
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 use crate::codec::ir::codec::peek::{Head, MAX_LITE_NODES};
@@ -133,19 +120,6 @@ fn after(frames: &[&[u8]]) -> Duplex {
     unit
 }
 
-/// THE RULE A REFUSED FRAME NAMING USAGE FOLLOWS on the bridge door. A frame the whole-frame reader
-/// refuses, for any cause (its size or its shape), that names `usageMetadata` / `usage_metadata` is
-/// read as the direct door's meter reads it (designer 1A 22:15, p1: equality is the rule, not the
-/// refusal's cause):
-/// - the meter reads its report: the report is stated, equal to the same report read whole, and the
-///   unit is not marked;
-/// - the meter cannot read its report: nothing is stated and the unit carries one LEDGER_UNREAD mark
-///   (s5's mark, `decode` on `gemini_live`); never a statement and a mark for one report, never two
-///   marks.
-///
-/// A frame refused for its shape rather than its size (a `goAway` without `timeLeft`) follows the
-/// same rule: a report the meter reads is stated, equal to the same report read whole, and the unit
-/// is not marked; a report it cannot read marks the unit once and states nothing.
 #[test]
 fn a_refused_frame_naming_usage_is_stated_when_the_meter_reads_it_and_marked_once_when_not() {
     let mark = Some(UsageUnread {

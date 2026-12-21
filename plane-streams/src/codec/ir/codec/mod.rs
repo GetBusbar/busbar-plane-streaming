@@ -24,33 +24,26 @@ pub(crate) mod openai_wire {
     pub(crate) const ITEM_FN_CALL: &str = "function_call";
 }
 
-/// ONE WIRE EVENT — the opaque, dialect-shaped message a session relays: the JSON bytes of one
-/// event.
+/// Opaque dialect-shaped JSON event bytes relayed by a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WireEvent(pub bytes::Bytes);
 
-/// One metering fact reported by a provider frame.
+/// One metering fact extracted from a provider frame.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Metered {
-    /// A usage report. Where the dialect's report closes its turn
-    /// ([`DuplexReader::REPORT_ENDS_TURN`]) the turn closes with it; else it is the open turn's
-    /// usage as reported so far, a later report of the same turn replaces it, and the turn's end
-    /// ([`Metered::TurnEnd`]) settles the last one.
+    /// Usage report; closes the turn if [`DuplexReader::REPORT_ENDS_TURN`] is true, otherwise updates the open turn.
     Usage(IrDuplexUsage),
-    /// A usage report (or the tool activity a turn bills) that is present but cannot be read, named
-    /// by its reason (a closed word, `decode`). Owner rule UNREADABLE USAGE: nothing is stated for it,
-    /// never an estimate; the session is marked unread, once, and the turn it rides on still ends.
+    /// Present usage or tool-activity report that could not be decoded; marks the session unread with a closed reason word.
     Unread(&'static str),
-    /// The far end ended its turn: the turn closes with its last usage report.
+    /// Signals turn completion so the pump settles the turn's last usage report.
     TurnEnd,
-    /// The number of tool calls opened by this frame.
+    /// Number of tool calls opened by this frame.
     ToolOpens(u64),
 }
 
-/// Where a meter reads a frame's facts into, in frame order: a session's reused list, or the frame
-/// arena's own list for a reader that holds only the frame's arena.
+/// Sink for metering facts extracted from a single frame, in frame order.
 pub trait MeterOut {
-    /// Record one fact after the ones already recorded.
+    /// Appends one metering fact.
     fn push(&mut self, fact: Metered);
 }
 
@@ -66,27 +59,16 @@ impl MeterOut for bumpalo::collections::Vec<'_, Metered> {
     }
 }
 
-/// The most characters of an unreadable value a log line repeats.
 const SPELLED_CHARS: usize = 64;
 
-/// The reason an unread usage report is marked with ([`Metered::Unread`]): the dialect's reader
-/// could not read it (a count that is no count, a member that is no object, a frame the reader
-/// cannot take whole and no projection reads). A closed word: no byte of the frame reaches the mark.
+// Closed reason words for Metered::Unread; never contain raw frame bytes.
 pub(crate) const UNREAD_DECODE: &str = "decode";
-
-/// The reason a session cut before its final usage report arrived is marked with (INTERFACE-MOVE row
-/// 11, LU_TRUNCATED): it ended with a turn open whose report never came. A closed word.
 pub(crate) const UNREAD_TRUNCATED: &str = "truncated";
 
-/// Why a usage report is unreadable, in the words the meter's log line says, the unreadable
-/// value named by its spelling (its first [`SPELLED_CHARS`] characters).
 #[derive(Clone, Copy)]
 pub(crate) enum Unreadable<'l, 'a> {
-    /// Words of the reader's own.
     Said(&'static str),
-    /// A billed count that is present but is no count.
     NotCount(&'static str, &'l Lite<'a>),
-    /// A usage member that is present but is no object.
     NotObject(&'static str, &'l Lite<'a>),
 }
 
@@ -108,7 +90,7 @@ impl fmt::Display for Unreadable<'_, '_> {
     }
 }
 
-/// Keep a reported zero distinct from a missing count when attributing aggregate usage.
+// Keeps reported 0 distinct from an absent count.
 fn reported_count<'l, 'a>(
     o: Option<&'l Lite<'a>>,
     key: &'static str,
@@ -121,8 +103,6 @@ fn reported_count<'l, 'a>(
     }
 }
 
-/// A present usage report `u` that is not an object: unreadable, never an all-zero report. The caller
-/// marks it unread ([`unread_usage`]).
 pub(crate) fn usage_object<'l, 'a>(
     u: &'l Lite<'a>,
     member: &'static str,
@@ -133,9 +113,6 @@ pub(crate) fn usage_object<'l, 'a>(
     Err(Unreadable::NotObject(member, u))
 }
 
-/// An unreadable report (owner rule UNREADABLE USAGE): nothing is stated for it, never an estimate,
-/// and the session is marked unread. Logged here at debug with the reader's words; the plane warns
-/// once per (dialect, reason) when it writes the session's mark.
 pub(crate) fn unread_usage(report_len: usize, message: impl fmt::Display) -> Metered {
     crate::log_bridge::plane_debug!(
         delivered = report_len,
@@ -144,31 +121,26 @@ pub(crate) fn unread_usage(report_len: usize, message: impl fmt::Display) -> Met
     Metered::Unread(UNREAD_DECODE)
 }
 
-/// THE METER'S READS of one dialect, both directions. Stateless: nothing a frame says changes how another frame is interpreted.
+/// Stateless per-dialect frame meter for both directions.
 pub trait DuplexReader {
-    /// The provider protocol represented by this codec.
+    /// Provider protocol name for this codec.
     const DIALECT: &'static str;
 
-    /// The top-level member names a far-end frame's head is read for ([`Head::read_naming`]):
-    /// a frame that names one is one [`Self::meter_head`] may meter.
+    /// Top-level member names that [`Head::read_naming`] flags for full metering.
     const METERED_MEMBERS: &'static [&'static str] = &[];
 
-    /// Read the provider frame's header, including any dialect-specific control classification.
+    /// Reads the provider frame's header, including dialect-specific control classification.
     fn provider_head<'a>(frame: &'a [u8], arena: &'a bumpalo::Bump) -> Option<Head<'a>> {
         Head::read_naming_in(frame, Self::METERED_MEMBERS, arena)
     }
 
-    /// Whether a usage report closes its turn (OpenAI's `response.done` reports one response,
-    /// once). `false`: a report states the open turn's usage so far, and the turn closes on the
-    /// far end's [`Metered::TurnEnd`], billing the turn's last report.
+    /// If `true`, a usage report closes the turn immediately; if `false`, [`Metered::TurnEnd`] settles the turn's last report.
     const REPORT_ENDS_TURN: bool = true;
 
-    /// What a far-end frame whose head the caller already read as `head` (`None`: it is not a
-    /// JSON object) reports. Push usage before its turn boundary so the pump
-    /// settles the report on the correct turn. A frame can report no facts.
+    /// Extracts metering facts from a provider frame; emit usage before any turn boundary.
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut dyn MeterOut);
 
-    /// Meter a frame using session-owned parser storage when the dialect needs it.
+    /// Like [`Self::meter_head`], reusing a session-owned parser arena.
     fn meter_head_in(
         &self,
         head: Option<&Head<'_>>,
@@ -179,8 +151,7 @@ pub trait DuplexReader {
         self.meter_head(head, frame, out);
     }
 
-    /// For each uplink audio blob in the caller frame, pass its stated format and decoded byte
-    /// count to `admit`. A missing format uses the session's current ingress format.
+    /// Invokes `admit(format, decoded_bytes)` for each uplink audio blob; `None` format uses the session's ingress format.
     fn uplink_audio(
         &self,
         top: &Lite<'_>,
@@ -188,10 +159,8 @@ pub trait DuplexReader {
     ) -> Result<(), crate::splice::Unmeterable>;
 }
 
-/// What a far-end frame says that a session meters, as a list of its own: the tests' reading.
 #[cfg(test)]
 pub(crate) trait MeterDown {
-    /// [`DuplexReader::meter_head`] of a frame read here, into a list of its own.
     fn meter_down(&self, frame: &[u8]) -> Vec<Metered>;
 }
 
@@ -205,7 +174,7 @@ impl<R: DuplexReader + ?Sized> MeterDown for R {
     }
 }
 
-/// THE OpenAI Realtime GA DIALECT CODEC. A unit struct: stateless and shareable.
+/// OpenAI Realtime GA dialect meter.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OpenAiRealtimeCodec;
 
@@ -480,13 +449,9 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
             usage_object(details, member)?;
         }
     }
-    // Owner rule LEDGER-PLANE-DECIDES (A33A-R, as A33A-S does for Gemini Live): every count is the
-    // one OpenAI reported, used verbatim, never the larger of two related counts, never clamped,
-    // and never a count OpenAI did not state. A direction is stated by its scalar
-    // (`input_tokens` / `output_tokens`) or by a breakdown row; an unstated one, or rows above the
-    // count they itemize, is unreadable (owner rule UNREADABLE USAGE), never read as 0.
+    // Counts are used verbatim (never clamped or fabricated). Unstated directions or
+    // breakdown sums exceeding their scalar fail closed as unreadable.
     let over = Unreadable::Said("usage breakdown rows exceed the count they itemize");
-    /// Whether `rows` sum above the stated `count` (an overflowing sum is above any count).
     fn exceeds(rows: &[u64], count: Option<u64>) -> bool {
         count.is_some_and(|n| {
             rows.iter()
@@ -494,8 +459,7 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
                 .is_none_or(|sum| sum > n)
         })
     }
-    // Cached input is a slice of input: a cached row names the modality of input tokens only where
-    // `input_token_details` states no row for it, and it never exceeds a stated input row.
+    // Cached rows attribute input modality only when input_token_details omits it, and cannot exceed stated input rows.
     let cached_details = ind.and_then(|details| details.get("cached_tokens_details"));
     let mut input_stated = false;
     let mut rows_in = [0u64; 3];
@@ -531,9 +495,7 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
     if exceeds(&rows_in, reported_input) || exceeds(&rows_out, reported_output) {
         return Err(over);
     }
-    // The reported scalar is the direction's count, as 1.5.5's OpenAI readers billed
-    // `input_tokens` / `output_tokens`: text is what it leaves after the stated audio and image
-    // rows. With no scalar, the breakdown's text row is the text count.
+    // When a direction scalar is present, text gets the remainder after explicit non-text rows.
     let text_in = reported_input.map_or(text_row_in, |input| input - audio_in - image_in);
     let text_out = reported_output.map_or(text_row_out_n, |output| output - audio_out);
     let input = [audio_in, image_in, text_in]
@@ -556,8 +518,7 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
         image_in,
         video_in: 0,
         cached: cached.unwrap_or_default(),
-        // A stated total above the itemized counts: counted as its own class, never attributed to
-        // input or output.
+        // Any excess in total_tokens over itemized counts goes to `unitemized`, not input/output.
         unitemized: total.map_or(0, |total| {
             total - itemized.into_iter().fold(0, u64::saturating_add)
         }),
@@ -565,7 +526,7 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
     })
 }
 
-/// The second dialect, Gemini Live (`BidiGenerateContent`). See [`gemini::GeminiLiveCodec`].
+/// Gemini Live (`BidiGenerateContent`) dialect meter.
 pub mod gemini;
 
 #[cfg(test)]

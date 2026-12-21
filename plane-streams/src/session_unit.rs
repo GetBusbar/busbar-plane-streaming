@@ -44,17 +44,13 @@ pub const TEXT_TOKENS_OUT: u32 = 3;
 // A whole LEDGER count is converted to signed 64-bit ledger micro-units.
 const MAX_WHOLE_UNITS: u64 = i64::MAX as u64 / 1_000_000;
 
-/// The session's units so far, per class, each as the far end reported it (INTERFACE-MOVE row 20: no floor).
-/// Each class must fit the host ledger.
+/// Cumulative metered session totals per class, clamped to the host ledger's signed micro-unit range.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CumulativeUnits {
     /// Cumulative amounts in declared class order.
     pub totals: [u64; CLASSES.len()],
-    /// A far-end usage report could not be read (owner rule UNREADABLE USAGE): nothing was stated for
-    /// it, and this is the session's one mark, the first such report's reason and dialect. The plane
-    /// states it as one LEDGER_UNREAD record (INTERFACE-MOVE row 11).
+    /// First unreadable or truncated usage report seen on this session, emitted as `LEDGER_UNREAD`.
     pub unread: Option<UsageUnread>,
-    /// A settled class exceeded the largest cumulative amount the host can record.
     overflowed: bool,
 }
 
@@ -192,10 +188,7 @@ where
         }
     }
 
-    /// The session `door` serves over `codec`, locked to `locked`: the telephony door puts the
-    /// carrier's envelope on the caller's side, and the sideband's far end mirrors the browser
-    /// call busbar placed, whose own session already meters the provider's events (a mirrored
-    /// usage report or tool call is never billed twice; docs/voice.md, the sideband door).
+    /// Opens a session for `door` over `codec` (telephony uses the carrier bridge; sideband mirrors its call without double-billing).
     pub fn open_for(codec: C, locked: SessionConfig, door: Door) -> Self {
         let negotiate_input = door == Door::Sdp && locked.input_audio_format.is_none();
         let mut session = Self::open(codec, locked, crate::dialect::is_carrier(door));

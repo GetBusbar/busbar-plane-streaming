@@ -1,25 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Borrowed session events shared by the dialect readers and writers.
+//! Borrowed session events shared by dialect readers and writers.
 //!
-//! The frame and its one-read Lite arena outlive every event/fact returned by a
-//! reader. Collections below are slices allocated in that arena, never owned DOMs.
-//! A frame can contain several events (notably Live model parts plus usage).
-//! Readers return them in wire order; an event's origin is the entire source frame.
-//!
-//! Same-dialect relay may use Origin.bytes. A reconstruction test withholds those
-//! bytes: writers must render the modeled fields plus the borrowed raw members.
-//! Unmodeled members are preserved only for their source dialect; translating them
-//! requires the session's seam drop, never silent omission. Native events likewise
-//! require a same-dialect relay or a seam drop. Native exceptions are enumerated in
-//! events.tsv, including all four output_audio_buffer events (no media carrier).
-//!
-//! Audio conversion is ONE stage owned by the session unit in the IR layer, chosen
-//! at open from (caller format, far format), with resampler state held per session.
-//! Dialect writers accept only their own format. Chunk identifies the payload form;
-//! AudioFormat is open to another encoding (including future 48 kHz Opus) without
-//! changing Up or Down. There is no Track reader/writer in 1.6.0.
+//! All slices live in the frame's `Lite` arena; same-dialect relays may reuse `Origin::bytes`,
+//! while reconstruction tests withhold them to verify modeled and unmodeled fields. Audio format
+//! conversion is owned by the session unit so dialect writers only emit their own format.
 
 use crate::codec::ir::usage::IrDuplexUsage;
 
@@ -492,8 +478,7 @@ pub enum Down<'f> {
     TurnComplete,
     /// Meter facts; settlement timing remains session-owned.
     Usage(IrDuplexUsage),
-    /// A usage report that is present but cannot be read: nothing is stated for it (owner rule
-    /// UNREADABLE USAGE: never estimated), and the session marks itself unread.
+    /// Usage report present on the wire but unreadable; marks the session unread without estimating.
     UsageUnread,
     /// Advance notice of provider shutdown, as the source duration string.
     GoAway {

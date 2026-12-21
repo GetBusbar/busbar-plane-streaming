@@ -1,34 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The plane's settings.
-//!
-//! The bag is the `streams:` section itself (the locked `session`, its ceilings), with core's
-//! `public_url` written at `/public_url` by core, and the section's `models`: the plane's members at
-//! its declared member path ([`MEMBER_PATH`]), which core reads with its own member grammar and the
-//! plane passes over (they stay in the bag as written). Streaming is new in 1.6.0: no older shape is
-//! read or converted, and a key the section does not own is refused.
+//! Settings parser for the `streams:` configuration section.
 
 use crate::config::StreamsCfg;
 
-/// The key core writes its top-level `public_url` under (D_PUBLIC_URL_PATH is `/public_url`).
 const PUBLIC_URL_KEY: &str = "public_url";
 
-/// The one root config key this plane owns (`D_ROOT_TERM`): core hands the plane the whole
-/// `streams:` block, opaque.
+/// Root configuration key owned by this plane (`D_ROOT_TERM`).
 pub const ROOT_TERM: &str = crate::plane::ROOT_TERM;
 
-/// The key of the section's member map: core's, read at [`MEMBER_PATH`].
 const MEMBERS_KEY: &str = "models";
 
-/// Where this plane's members sit in its block (`D_UPSTREAM_PATH`, RFC 6901): every entry of the
-/// section's `models` map is one member, read by core with its member grammar and served on this
-/// plane alone (ROOT-TERM-CUT G4).
+/// RFC 6901 pointer to this plane's members (`D_UPSTREAM_PATH`).
 pub const MEMBER_PATH: &str = "/models/*";
 
-/// `D_METRIC_LABEL` (plane kind, 1.6 growth): the `(slot, word)` pairs this plane states, the label keys core
-/// publishes a member set and a member under and the nouns it speaks its members in. The plane has no
-/// member sets of its own (its settings refuse a `pools` key), so it states no member-set noun.
+/// Metric label keys and member nouns declared via `D_METRIC_LABEL`.
 pub const METRIC_WORDS: &[(&str, &str)] = &[
     ("member_set_label", "pool"),
     ("member_label", "model"),
@@ -36,18 +23,18 @@ pub const METRIC_WORDS: &[(&str, &str)] = &[
     ("noun.members", "models"),
 ];
 
-/// The plane's settings, read.
+/// Parsed `streams:` settings and resolved model/voice selection.
 #[derive(Debug)]
 pub struct Read {
-    /// The section the plane runs on.
+    /// Validated `streams:` configuration.
     pub cfg: StreamsCfg,
     pub(crate) selection: crate::selection::Selection,
 }
 
-/// Judge `settings` with the plane's grammar; an empty bag is the default section.
+/// Parses and validates the `streams:` settings JSON; an empty slice returns defaults.
 ///
 /// # Errors
-/// The words the operator is refused in, naming the setting.
+/// Returns an operator-facing message naming the invalid setting.
 pub fn read(settings: &[u8]) -> Result<Read, String> {
     if settings.is_empty() {
         return Ok(Read {

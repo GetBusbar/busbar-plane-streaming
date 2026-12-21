@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The second dialect, Google **Gemini Live** (`BidiGenerateContent`): what a session meters off each frame.
+//! Google Gemini Live (`BidiGenerateContent`) dialect metering.
 
 mod projection;
 pub(crate) mod usage;
@@ -20,33 +20,24 @@ use crate::codec::ir::config::{setup_from_session_config, IrVad, MaxOutputTokens
 #[cfg(test)]
 use serde_json::{json, Value};
 
-/// The canonical message keys the usage conversion reads.
 mod wire {
     pub(crate) const USAGE_METADATA: &str = "usageMetadata";
 }
 
-/// THE Gemini Live DIALECT CODEC — the plane's SECOND dialect. A unit struct: stateless and
-/// shareable, exactly like [`super::OpenAiRealtimeCodec`].
+/// Stateless Gemini Live dialect meter.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GeminiLiveCodec;
 
-/// The mime prefix of an audio blob (matched ignoring case, as [`audio_format_from_mime`] reads
-/// the type): a blob of another type is not audio, and is not metered as audio.
 const AUDIO_MIME_PREFIX: &str = "audio/";
 
-/// Why a Live caller's `setup` cannot open the admitted stream model.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SetupRefusal {
-    /// The frame is not a Live message.
     Unreadable,
-    /// `setup.model` is present but empty.
     Empty,
-    /// `setup.model` names another model: the name as sent, without its `models/` prefix.
     Other(String),
 }
 
-/// Validate the caller's selector before any lock splice can overwrite it. Other
-/// message payloads are skipped, including base64 audio.
+// Validates the caller's model selector before lock splicing can overwrite it.
 pub(crate) fn check_setup_model(frame: &[u8], entry: &str, wire: &str) -> Result<(), SetupRefusal> {
     use serde::Deserialize;
     #[derive(Deserialize, Default)]
@@ -81,9 +72,7 @@ pub(crate) fn check_setup_model(frame: &[u8], entry: &str, wire: &str) -> Result
     Ok(())
 }
 
-/// Map a Gemini UPLINK audio `mimeType` to the shared [`AudioFormat`] its bytes are metered at.
-/// Counts `audio/pcm` case-insensitively at 16000 or 24000 Hz. A missing rate means 16000 Hz.
-/// Repeated rate parameters must agree, whether their values are tokens or quoted strings.
+/// Maps a Gemini uplink audio `mimeType` (`audio/pcm` at 16000 or 24000 Hz, default 16000 Hz) to [`AudioFormat`].
 #[must_use]
 pub fn audio_format_from_mime(mime: &str) -> Option<AudioFormat> {
     match crate::codec::ir::media::pcm_rate_parameter(mime)? {
@@ -159,10 +148,9 @@ fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unread
     .ok_or(UNSTATABLE)
 }
 
-/// Usage metadata is independent of the message kind. A malformed tool list, or a report that
-/// cannot be read, marks the session unread once (owner rule UNREADABLE USAGE: never estimated); a
-/// readable report always keeps its own classes. A well-formed tool list past the bounded reader
-/// beside a report is only logged: that report bills equal on both doors.
+// Usage metadata is independent of message kind. Malformed tools or usage mark the session
+// unread without discarding an otherwise valid usage report; an oversized well-formed tool list
+// alongside a report is logged so the report still meters identically across doors.
 fn emit_usage_and_tools(
     usage: Result<Option<IrDuplexUsage>, Unreadable<'_, '_>>,
     tools: Result<usize, Unreadable<'_, '_>>,
@@ -192,13 +180,10 @@ fn emit_usage_and_tools(
     }
 }
 
-/// A report whose counts cannot stand as Google stated them (A33A-S J1/J2, see
-/// [`UsageMetadata::classes`]): unread, never zeroed or estimated.
 const UNSTATABLE: Unreadable<'static, 'static> = Unreadable::Said(
     "Gemini usageMetadata states inconsistent token counts (cached slice without prompt count, modality rows above their count, or total below itemized counts)",
 );
 
-/// A well-formed `functionCalls` list longer than the bounded reader counts.
 const TOOL_BOUND: &str = "Gemini functionCalls exceeds the bounded tool count";
 
 const INVALID_TOOL_ENTRY: Unreadable<'static, 'static> =
@@ -372,9 +357,8 @@ fn realtime_audio(
     }
     for (index, chunk) in chunks.iter().enumerate() {
         let len = validate_blob(chunk)?;
-        // The provider consumes only the first legacy element, so only it is counted. Every
-        // later audio element must still state a format the plane can meter: audio it cannot
-        // meter is refused whole, never relayed unmetered (Reviewer 1 money, FINAL-REPIN (a)).
+        // Provider consumes only the first legacy element, so only index 0 is counted;
+        // later audio elements are still validated so unmeterable audio is refused fail-closed.
         if is_audio(chunk)? {
             if index == 0 {
                 if audio.is_some() {

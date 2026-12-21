@@ -21,137 +21,117 @@ use crate::codec::ir::config::{MaxOutputTokens, RuleSpec};
 #[cfg(test)]
 use serde_json::{Map, Value};
 
-/// Where in a dialect's caller frame the governed object sits, and what is done to it: compiled
-/// once at the lock ([`config::RuleSpec::compile`]), so every byte the splice writes that is not
-/// the caller's own is already written, never built per frame.
+/// Compiled splice rule for one top-level governed JSON object ([`config::RuleSpec::compile`]).
 #[derive(Debug)]
 pub struct Rule {
-    /// The top-level member holding the governed object.
+    /// Top-level member holding the governed object.
     pub at: &'static str,
-    /// The far end reads the object as protobuf JSON, which takes a field under its original
-    /// snake_case name as well as its lowerCamelCase JSON name (`system_instruction` is
-    /// `systemInstruction`): every key is compared under the lowerCamelCase name, so each spelling
-    /// of a governed field is governed.
+    /// If `true`, match keys under ProtoJSON camelCase/snake_case equivalence.
     pub proto_names: bool,
-    /// The governed object's own level.
+    /// Root splice node for the governed object.
     pub node: Node,
 }
 
-/// One object level of a rule: the keys a caller never authors here, the locked members put in
-/// (each over the caller's own; an object over an object is merged member by member), the
-/// numeric members capped here, and the levels below that any of them reach into.
+/// One JSON object level in a compiled splice [`Rule`].
 #[derive(Debug, Default)]
 pub struct Node {
-    /// The keys a caller never authors here.
+    /// Keys stripped at this level.
     pub cut: Vec<&'static str>,
-    /// The members a cut deeper down reaches into, each with its level in [`Node::children`]:
-    /// rebuilt where the caller wrote them.
+    /// Members containing deeper cuts, paired with their [`Node::children`] index.
     pub reach: Vec<(&'static str, usize)>,
-    /// The locked members, in the order they are written.
+    /// Locked members written in order.
     pub set: Vec<SetMember>,
-    /// The objects a cap reaches into that no locked member names, in name order.
+    /// Objects reached by caps but not named in `set`, in key order.
     pub under: Vec<UnderMember>,
-    /// The caps on this level's own members ([`Cap`]), in rule order.
+    /// Numeric caps enforced on direct members of this level.
     pub caps: Vec<CapMember>,
-    /// The levels below the members a cut, a merged locked object or a cap reaches into.
+    /// Child nodes referenced by `reach`, `set`, and `under`.
     pub children: Vec<Node>,
 }
 
-/// One locked member, its key and value already written.
+/// Pre-encoded locked member for a [`Node`].
 #[derive(Debug)]
 pub struct SetMember {
-    /// The key.
+    /// Member key.
     pub key: String,
-    /// The key as written, then its colon.
+    /// JSON-encoded key followed by `:`.
     pub head: Vec<u8>,
-    /// The value is an object merged member by member into the caller's own object, where the
-    /// caller wrote one: the level it is merged under, in [`Node::children`].
+    /// Child node index when merging into a caller object; `None` replaces wholesale.
     pub merge: Option<usize>,
-    /// The value as written where it is not merged (under the caps written in the caller's
-    /// absence).
+    /// Pre-encoded JSON value used when not merging.
     pub whole: Vec<u8>,
 }
 
-/// An object a cap reaches into that no locked member names.
+/// Child object reached by a [`Cap`] without an enclosing [`SetMember`].
 #[derive(Debug)]
 pub struct UnderMember {
-    /// The key.
+    /// Member key.
     pub key: &'static str,
-    /// The key as written, then its colon.
+    /// JSON-encoded key followed by `:`.
     pub head: Vec<u8>,
-    /// The level below, in [`Node::children`].
+    /// Child node index in [`Node::children`].
     pub child: usize,
-    /// A cap below is written in the caller's absence.
+    /// Whether any descendant cap emits a default when absent.
     pub when_absent: bool,
-    /// The object written in place of whatever else the caller wrote there, or in its absence.
+    /// Pre-encoded object written when absent or replacing a non-object caller value.
     pub fresh: Vec<u8>,
 }
 
-/// A cap on one of a level's own members.
+/// Compiled numeric cap on a direct member of a [`Node`].
 #[derive(Debug)]
 pub struct CapMember {
-    /// The member's key.
+    /// Member key.
     pub key: &'static str,
-    /// The key as written, then its colon.
+    /// JSON-encoded key followed by `:`.
     pub head: Vec<u8>,
-    /// The minimum numeric value.
+    /// Lower bound.
     pub floor: u64,
-    /// The ceiling.
+    /// Upper bound.
     pub ceiling: u64,
-    /// The member is written at `ceiling` where the caller wrote none.
+    /// Whether to write `ceiling` when the caller omits the key.
     pub when_absent: bool,
 }
 
-/// A numeric member a rule clamps to `floor..=ceiling`. When the caller gives several
-/// values, the lowest whole number is used. A value that is not a whole number, such as
-/// `"inf"`, is treated as `ceiling`.
+/// Numeric member clamped to `floor..=ceiling` (non-integers such as `"inf"` clamp to `ceiling`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cap {
-    /// The objects, from the governed one down, the member sits in (`[]`: the governed object's
-    /// own member).
+    /// Path of enclosing objects from the governed object (`&[]` for direct members).
     pub path: &'static [&'static str],
-    /// The member's key.
+    /// Member key.
     pub key: &'static str,
-    /// The minimum numeric value (at most `ceiling`).
+    /// Minimum numeric value.
     pub floor: u64,
-    /// The ceiling.
+    /// Maximum numeric value.
     pub ceiling: u64,
-    /// Whether the member is written at `ceiling` where the caller wrote none; otherwise a frame
-    /// that does not name the key is left without it.
+    /// Whether to emit `ceiling` if the caller omits the key.
     pub when_absent: bool,
 }
 
-/// The dialect's governed keys: which caller frames a session's lock splices, and how.
+/// Dialect-specific governance rules for splicing, instruction checks, and control frames.
 pub trait LockedKeys {
-    /// Every top-level member a rule governs or a check below reads: a JSON object naming none of
-    /// them passes every rule and every check as it came.
+    /// Top-level keys that require inspection or splicing; frames naming none pass unchanged.
     const GOVERNED: &'static [&'static str];
-    /// A configuration member that may appear only in the first client frame.
+    /// Configuration key permitted only on the first client frame.
     const INITIAL_ONLY_CONFIG: Option<&'static str> = None;
-    /// When `Some`, every top-level key of a native client frame must appear here.
+    /// Allowlist of top-level client keys, if closed.
     const ALLOWED_CLIENT_KEYS: Option<&'static [&'static str]> = None;
-    /// Discriminator required for a native configuration event, if the dialect has one.
+    /// Required discriminator for native configuration frames, if any.
     const CONFIGURE_TYPE: Option<&'static str> = None;
-    /// The rule for the object that configures the session (`session.update`'s `session`, `setup`),
-    /// locked to `locked`.
+    /// Builds the session configuration splice [`Rule`].
     fn configure_rule(&self, locked: &SessionConfig) -> Rule;
-    /// The rule for the object that asks for one response under its own settings, capped at the
-    /// output ceiling `locked` states; `None` for a dialect with no such object.
+    /// Builds the per-response splice [`Rule`], if the dialect supports per-response overrides.
     fn response_rule(&self, locked: &SessionConfig) -> Option<Rule>;
-    /// The frame that tells the far end the session is locked to `locked`, in the shape its
-    /// socket reads, for a caller-side envelope that configures nothing itself (the telephony
-    /// carrier).
+    /// Encodes a standalone configuration frame carrying `locked`.
     fn locked_frame_into(&self, locked: &SessionConfig, out: &mut BytesMut) -> Option<Bytes>;
-    /// The tests' owned reading of the locked frame.
+    /// Test helper returning an owned locked frame.
     #[cfg(test)]
     fn locked_frame(&self, locked: &SessionConfig) -> Option<Bytes> {
         self.locked_frame_into(locked, &mut BytesMut::new())
     }
-    /// The caller's session-end frame. `window` is the configured ceiling for
-    /// `session_expired`, or the remaining drain window for `server_draining`.
+    /// Encodes a session-end control frame (`window` is ceiling for `session_expired` or drain time for `server_draining`).
     fn ceiling_frame_into(&self, code: &str, window: Duration, out: &mut BytesMut)
         -> Option<Bytes>;
-    /// The tests' owned reading of the ceiling frame.
+    /// Test helper returning an owned ceiling frame.
     #[cfg(test)]
     fn ceiling_frame(&self, code: &str, ceiling_secs: u64) -> Option<Bytes> {
         self.ceiling_frame_into(
@@ -160,29 +140,22 @@ pub trait LockedKeys {
             &mut BytesMut::new(),
         )
     }
-    /// The frame that tells the far end the caller heard only the first `audio_end_ms` of the
-    /// model audio item `item_id` before speaking over it, so its conversation keeps only what was
-    /// heard; `None` for a dialect with no such frame (the cut is then the far end's to make).
+    /// Encodes a playback truncation frame for `item_id` at `audio_end_ms`, if supported.
     fn truncate_frame_into(
         &self,
         item_id: &str,
         audio_end_ms: u64,
         out: &mut BytesMut,
     ) -> Option<Bytes>;
-    /// Whether `frame` carries an item the caller may never author: a conversation item, or a
-    /// per-response input item, in a role that instructs the model (`system`, `developer`). Such a
-    /// frame goes nowhere. A frame whose bytes cannot be read here is answered `true`.
+    /// Returns `true` if `frame` attempts to author a `system`/`developer` item (or is unreadable).
     fn authors_instructions(&self, frame: &[u8]) -> bool;
-    /// Check the already parsed caller frame. By default the dialect checks its original bytes.
+    /// Checks an already-parsed caller frame for disallowed instruction roles.
     fn authors_instructions_in(&self, frame: &[u8], _read: &Lite<'_>) -> bool {
         self.authors_instructions(frame)
     }
-    /// The uplink audio format `frame` configures the session to (`Ok(None)`: it names none), read
-    /// from every key the dialect's far end reads one from. `Err` when it names one the plane
-    /// cannot meter, or names two that disagree: such a frame goes nowhere, because the far end
-    /// would read audio at a rate the plane does not count it at.
+    /// Reads the uplink audio format configured by `frame`; fails closed on unknown or conflicting formats.
     fn uplink_format(&self, frame: &[u8]) -> Result<Option<AudioFormat>, Unmeterable>;
-    /// Read a format from the parsed caller frame, preserving the dialect's raw reader by default.
+    /// Reads the uplink audio format from an already-parsed frame.
     fn uplink_format_in(
         &self,
         frame: &[u8],
@@ -192,10 +165,8 @@ pub trait LockedKeys {
     }
 }
 
-/// The roles an item instructs the model in: never the caller's to author.
 const INSTRUCTING_ROLES: &[&str] = &["system", "developer"];
 
-/// Every occurrence of a decoded object key, including duplicates and escaped spellings.
 fn members_named<'r, 'f>(
     value: &'r Lite<'f>,
     key: &'static str,
@@ -215,9 +186,7 @@ fn instructing_role(role: &str) -> bool {
         .any(|r| r.eq_ignore_ascii_case(role.trim()))
 }
 
-/// The OpenAI Realtime `error` event, its members in name order. The document requires an
-/// `event_id` of every server event; the plane writes one such event per session, so the id
-/// `evt_<code>` is unique within it.
+// OpenAI Realtime requires `event_id` on every server event.
 #[derive(Serialize)]
 struct ErrorEvent<'a> {
     error: ErrorBody<'a>,
@@ -226,7 +195,6 @@ struct ErrorEvent<'a> {
     kind: &'static str,
 }
 
-/// An `error` event's `error`, its members in name order.
 #[derive(Serialize)]
 struct ErrorBody<'a> {
     code: &'a str,
@@ -235,7 +203,6 @@ struct ErrorBody<'a> {
     kind: &'static str,
 }
 
-/// The OpenAI Realtime `conversation.item.truncate` client event.
 #[derive(Serialize)]
 struct TruncateEvent<'a> {
     #[serde(rename = "type")]
@@ -692,7 +659,6 @@ pub fn splice(frame: &[u8], rule: &Rule) -> Option<Vec<u8>> {
     }
 }
 
-/// Match an ordinary JSON name or a declared ProtoJSON field spelling.
 fn named(key: &str, proto: bool, name: &str) -> bool {
     if proto {
         crate::codec::ir::codec::peek::proto_field_matches(key, name)
@@ -701,19 +667,14 @@ fn named(key: &str, proto: bool, name: &str) -> bool {
     }
 }
 
-/// Write the separator before every member but the first.
 fn sep(out: &mut Vec<u8>, first: &mut bool) {
     if !std::mem::take(first) {
         out.push(b',');
     }
 }
 
-/// The object at `b[open]`, rebuilt into `out`: the caller's members not cut, not set and not
-/// capped, in order and byte for byte; then each `set` member (merged into the caller's when both
-/// are objects); then each object a cap reaches into that no `set` member names (the caller's
-/// object, rebuilt under its caps, or a new one in place of whatever else the caller wrote
-/// there, `null` included, or where a cap is written in the caller's absence); then each cap on
-/// this object's own members ([`Cap`]).
+// Rebuilds the object at `b[open]` into `out`: preserving un-governed caller keys verbatim,
+// then applying `set` (merging objects), `under` (capped child objects), and direct `caps`.
 fn object(b: &[u8], open: usize, node: &Node, proto: bool, out: &mut Vec<u8>) -> Option<()> {
     out.push(b'{');
     let mut first = true;

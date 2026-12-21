@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! A FRAME READ FOR THE METER, NOT FOR ITS PAYLOAD.
-//!
-//! Each read borrows a bump arena for its objects, arrays and escaped strings. The native
-//! caller pump resets its arena between frames and retains a bounded chunk for the next read.
+//! Arena-backed JSON frame parser for metering and head inspection.
 
 #[path = "decimal.rs"]
 pub(crate) mod decimal;
@@ -15,12 +12,9 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt;
 
-/// The most values (every string, number, member name, object and array) one frame is read into:
-/// a frame of more is not read at all, so a hostile frame of tiny members cannot be multiplied in
-/// memory before anything judges it. Far above any frame a dialect writes.
+/// Maximum JSON values parsed per frame; larger frames are rejected to bound memory.
 pub const MAX_LITE_NODES: usize = 1 << 16;
 
-/// Maximum parser backing storage kept for the next frame, including chunk metadata.
 pub(crate) const MAX_RETAINED_ARENA_BYTES: usize = 4 * 1024;
 pub(crate) fn reset_frame_arena(arena: &mut Bump) {
     arena.reset();
@@ -29,35 +23,33 @@ pub(crate) fn reset_frame_arena(arena: &mut Bump) {
     }
 }
 
-/// One JSON value, read as a whole-frame `serde_json::Value` read takes it, with its strings
-/// borrowed from the frame where they hold no escape and from the read's arena where they do;
-/// its objects and arrays live in the arena. Nothing in it owns heap memory.
+/// Arena-borrowed JSON value (strings borrowed from the frame or arena; no per-value heap allocation).
 #[derive(Debug)]
 pub enum Lite<'a> {
-    /// A string.
+    /// JSON string.
     Str(Cow<'a, str>),
-    /// An object's members, in the order written.
+    /// JSON object members in wire order.
     Obj(&'a [(Cow<'a, str>, Lite<'a>)]),
-    /// An array.
+    /// JSON array.
     Arr(&'a [Lite<'a>]),
-    /// JSON `null` (ProtoJSON reads a null field as unset).
+    /// JSON `null`.
     Null,
-    /// A boolean.
+    /// JSON boolean.
     Bool(bool),
-    /// A JSON number, including the exact digits produced by the arbitrary-precision reader.
+    /// JSON number.
     Num(Num<'a>),
 }
 
-/// A number a reader handed as one, as the `serde_json::Number` it would read it into holds it.
+/// Parsed JSON number preserving exact arbitrary-precision digits when supplied.
 #[derive(Debug, Clone, Copy)]
 pub enum Num<'a> {
-    /// A whole number of no sign.
+    /// Unsigned integer.
     Unsigned(u64),
-    /// A whole number that may be negative.
+    /// Signed integer.
     Signed(i64),
-    /// A finite float.
+    /// Finite floating-point value.
     Float(f64),
-    /// Exact digits of a JSON number, supplied by the parser.
+    /// Exact decimal text from the parser.
     Decimal(&'a str),
 }
 
