@@ -59,3 +59,44 @@ fn the_gate_does_not_keep_a_large_frames_arena() {
         .is_some());
     assert!(turn.arena.allocated_bytes_including_metadata() <= MAX_RETAINED_ARENA_BYTES);
 }
+
+/// Non-setup caller frames that contain JSON escapes or a nested `"setup"` substring must not
+/// trigger a full `Lite` parse, while literal and escaped top-level `setup` keys must still work.
+#[test]
+fn setup_scan_skips_nested_escapes_and_detects_escaped_top_level_setup() {
+    use crate::counts::{get, LITE_READS};
+
+    let mut turn = Turn::default();
+    let mut out = Delivery::default();
+
+    let before = get(&LITE_READS);
+    turn.setup(
+        br#"{"clientContent":{"turns":[{"parts":[{"text":"line1\nline2 \"setup\""}]}]}}"#,
+        &mut out,
+    );
+    turn.setup(br#"{"realtimeInput":{"text":"hello\nworld"}}"#, &mut out);
+    assert_eq!(
+        get(&LITE_READS) - before,
+        0,
+        "non-setup caller frames with escapes or nested \"setup\" must not trigger Lite::read_in"
+    );
+    assert!(!turn.requested);
+
+    turn.setup(
+        br#"{"s\u0065tup":{"outputAudioTranscription":{}}}"#,
+        &mut out,
+    );
+    assert!(turn.requested, "escaped top-level setup must be detected");
+
+    turn.setup(
+        br#"{"other":1,"\u0073\u0065\u0074\u0075\u0070":{}}"#,
+        &mut out,
+    );
+    assert!(
+        !turn.requested,
+        "fully escaped top-level setup after another key must be detected"
+    );
+
+    turn.setup(br#"{"setup":{"output_audio_transcription":{}}}"#, &mut out);
+    assert!(turn.requested, "literal top-level setup must be detected");
+}
