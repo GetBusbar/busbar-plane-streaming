@@ -1,33 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The streaming plane as a MIN-3 `kind: plane` plugin: [`Streaming`] implements the SDK's `Open` and
-//! `Plane` traits and nothing else of the host's surface.
-//!
-//! ## What the plane states
-//!
-//! `describe` declares the one root config key it owns (`D_ROOT_TERM`, `streams`); six doors
-//! (`D_ROUTE`, [`Door`]): the ticket mint, the SDP offer door, and four socket doors marked
-//! `ROUTE_UPGRADE` (sideband, Gemini Live, telephony, plain OpenAI Realtime), each with its caller
-//! class (`D_ROUTE_CALLER`), the SDP door alone declaring media sessions (`D_ROUTE_MEDIA`); the
-//! realtime far-end dialects it dials (`D_PROVIDER_PROTOCOL`, the provider words; the telephony caller dialect is never dialled and is not one); the billable classes a
-//! session counts in (`D_USAGE_CLASS`) and the `tokens` sum of its token classes (`D_UNIT_SUM`); core's `public_url` position (`D_PUBLIC_URL_PATH`); each
-//! far-end protocol word's default outbound binding (`D_PROTOCOL_AUTH`: an auth style and its
-//! settings), which core binds for a keyed provider that states no `auth:`. How a
-//! caller is verified, and any other outbound presentation, is core configuration.
-//!
-//! ## What a session is
-//!
-//! The per-request protocol state is [`Session`], owned by the shim's slots: the mint's locked config,
-//! the SDP door's call, or one live duplex session over [`SessionUnit`] (the pump, the codec's decode
-//! state, the cumulative units). Nothing is kept across requests except [`Calls`], the live calls busbar
-//! placed (a sideband attaches only to its own subject's call).
-//!
-//! ## What the plane never does
-//!
-//! It never opens a socket, issues a credential, signs, routes, retries, prices or authenticates.
-//! It states intents (`I_ISSUE_FOR_RESOURCE`, `ENTITLE`, `RENDEZVOUS`, `UP_NEW`, `FORWARD`) and
-//! reports usage; core decides and runs them.
+//! Streaming plane plugin (`Streaming`) implementing the SDK `Open` and `Plane` traits.
 
 use std::time::Duration;
 
@@ -55,10 +29,8 @@ use crate::reply;
 use crate::session_unit::{Carry, CumulativeUnits, SessionUnit, CLASSES};
 use crate::settings;
 
-/// JSON Schema for the streaming section passed to the lifecycle reader.
 const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
 
-/// Why a gated voice session refuses a member reached through a protocol bridge.
 pub(crate) const GATED_TRANSLATION_TEXT: &str =
     "the gated voice session requires a far end that speaks the door's own protocol";
 
@@ -70,33 +42,19 @@ fn rendered_cut(h: &impl HostExt) {
     );
 }
 
-/// The class key the per-session fee is counted under.
+/// Ledger class key for the per-session fee.
 pub const PER_SESSION: &str = meta::CLASS_SESSION;
 
-/// The session-duration thing (its unit in its name): the whole milliseconds a session ran from its far end's
-/// acceptance, stated as it grows. It is a thing of `LEDGER_THINGS` but not of the turn counters
-/// (`session_unit::CLASSES`): a session's time grows without any frame, so the plane measures it on its own
-/// clock (`SessionClock`), not per turn.
+/// Ledger class key for elapsed session duration in milliseconds (measured via `SessionClock`).
 pub const SESSION_MS: &str = meta::CLASS_SESSION_MS;
 
-/// The upstream dialects the plane dials, in the order D_PROVIDER_PROTOCOL lists them: the two realtime
-/// far-end dialects, which are the `protocol` words a realtime provider entry states (its own
-/// `providers:` entry, owned by this plane). The telephony caller dialect (`twilio_media_streams`)
-/// is an ingress dialect, never dialled, so it is no provider word and core refuses an entry
-/// stating it. The model plane's words (`openai`, `gemini`) are not this plane's: one word is
-/// claimed by one plane.
+/// Upstream realtime provider protocols dialed by this plane (`D_PROVIDER_PROTOCOL`).
 pub const DIALECTS: [&str; 2] = [
     crate::provider::OPENAI_REALTIME,
     crate::provider::GEMINI_LIVE,
 ];
 
-/// The default outbound binding of each far-end protocol word (`D_PROTOCOL_AUTH`: word, auth style,
-/// settings JSON), which core binds opaque for a keyed provider (`api_key`) that states no `auth:`:
-/// an implicit outbound instance of that style with the provider's key as its credential (sealed by
-/// core; the plane never sees it) and these settings verbatim. OpenAI Realtime presents the key as
-/// `Authorization: Bearer`, Gemini Live in `x-goog-api-key`. The settings are byte-identical to what
-/// core wrote from the retired D_DIALECT_AUTH rows. The telephony dialect dials no keyed provider
-/// and states none.
+// Default outbound auth bindings (`D_PROTOCOL_AUTH`) when a keyed provider omits `auth:`.
 pub(crate) const PROTOCOL_AUTH: [(&str, &str, &str); 2] = [
     (
         crate::provider::OPENAI_REALTIME,
@@ -110,21 +68,12 @@ pub(crate) const PROTOCOL_AUTH: [(&str, &str, &str); 2] = [
     ),
 ];
 
-/// The protocol word a socket far end is dialled under (`T_PROTOCOL`): core picks the client
-/// transport whose `D_PROTOCOL` is this word. A request/answer far end (the mint, the provider call)
-/// states no word: `CARRIER_DEFAULT` rides the member URL's own carrier.
 pub(crate) const WEBSOCKET_PROTOCOL: &str = "websocket";
 
-/// The JSON Schema of the provider keys this plane owns in a resolved `providers:` entry
-/// (D_PROVIDER_SCHEMA, IF §8.6 provider keys): none. A session reads only what core hands every
-/// attempt in its own vocabulary (`Target.protocol`, `Target.member`, `Target.base_path`, from core's
-/// `protocol`, the model and `base_url`/`path`), so the closed empty object admits exactly the
-/// projection of a provider that names core's keys alone. Stating it is what makes core build this
-/// plane a provider catalog: the configured models it serves resolve only through that catalog.
+// Empty closed provider schema: plane reads only core-provided Target fields while still registering a provider catalog.
 pub(crate) const PROVIDER_SCHEMA: &str =
     r#"{"type":"object","additionalProperties":false,"properties":{}}"#;
 
-/// The things a session may state (generic D_LEDGER, SDK rc.2), in declared order.
 const LEDGER_THINGS: [&str; 12] = [
     meta::CLASS_AUDIO_TOKENS_IN,
     meta::CLASS_AUDIO_TOKENS_OUT,
@@ -140,8 +89,6 @@ const LEDGER_THINGS: [&str; 12] = [
     meta::CLASS_UNITEMIZED_TOKENS,
 ];
 
-/// The token classes a session reports (each a thing of [`LEDGER_THINGS`] named in [`TOKENS_SUM`]), in the order the plane
-/// declares them: the members of the one unit sum this plane declares.
 const TOKEN_CLASSES: [&str; 6] = [
     meta::CLASS_AUDIO_TOKENS_IN,
     meta::CLASS_AUDIO_TOKENS_OUT,
@@ -151,20 +98,15 @@ const TOKEN_CLASSES: [&str; 6] = [
     meta::CLASS_VIDEO_TOKENS_IN,
 ];
 
-/// The one ledger sum this plane declares (D_LEDGER_SUM): the count of its six token classes together, a
-/// unit in the same list as the classes, priced, limited and budgeted under this name.
 const TOKENS_SUM: &str = "tokens";
 
-/// The body of the `D_LEDGER_SUM` item: [`TOKENS_SUM`] over exactly [`TOKEN_CLASSES`] (the tests read it back with
-/// the engine's loader rule; describe writes it with `Describe::ledger_sum`).
 #[cfg(test)]
 fn tokens_sum_item() -> Vec<u8> {
     busbar_plugin_sdk::unit_sum::body(TOKENS_SUM, &TOKEN_CLASSES)
         .expect("each text fits one length byte")
 }
 
-/// Apply the section's per-response output cap (keeping a lower session cap) and the configured
-/// basis for the provider's history management threshold.
+/// Applies the section's per-response output cap (keeping a lower session cap) and history budget.
 #[must_use]
 pub fn with_ceilings(mut locked: SessionConfig, cfg: &StreamsCfg) -> SessionConfig {
     let cap = match locked.max_output_tokens {
@@ -176,11 +118,7 @@ pub fn with_ceilings(mut locked: SessionConfig, cfg: &StreamsCfg) -> SessionConf
     locked
 }
 
-/// The session `door` locks under `cfg`: the section's session, with the carrier's 8 kHz µ-law both
-/// ways on the telephony door (so it passes straight through with no resample; the format is
-/// physical, so it is asserted again after any later edit), with the section's token settings.
-/// The telephony lock names no tool: the carrier speaks only media, mark and clear, so a tool call
-/// would hang the turn on an answer nobody can give.
+/// Builds the locked session config for `door` under `cfg` (forcing 8 kHz u-law and clearing tools on Twilio).
 #[must_use]
 pub fn locked_for(
     door: Door,
@@ -329,15 +267,9 @@ fn deadline(now: u64, seconds: u32) -> u64 {
     now.saturating_add(u64::from(seconds) * 1_000_000_000)
 }
 
-/// The period of a live session's checkpoint wake, in seconds. Core checks a session's budgets when an
-/// answer states its usage, and a quiet session (no frame, no turn) states none on its own, so without a
-/// regular wake its growing `session_ms` would go unstated until it ends. Waking every 10 s states the
-/// running duration that often, which bounds how far a session can run past a time budget that has
-/// dried to about one period. A shorter period wakes every held session more often for little gain.
+// Periodic wake interval so idle sessions still report growing `session_ms` for budget enforcement.
 const CHECKPOINT_SECS: u32 = 10;
 
-/// Ask core for the session's next wake: the earliest of the bridge's configure timer, the wall-clock
-/// ceiling, the provider's disconnect and the next checkpoint. An ended session asks for none.
 fn arm(live: &Live, out: &mut impl Sink) -> Result<(), Full> {
     if live.ended {
         return Ok(());
@@ -355,9 +287,6 @@ fn arm(live: &Live, out: &mut impl Sink) -> Result<(), Full> {
     Ok(())
 }
 
-/// The next checkpoint, a period from `now_ns`: only for a live session the far end accepted that owes
-/// the session fee. A sideband's time is its call's (`SessionUnit::owes_session_fee`), and an ended
-/// session keeps none, so no wake outlives the session.
 fn schedule_checkpoint(live: &mut Live, now_ns: u64) {
     let owes = live
         .unit
@@ -535,33 +464,23 @@ impl reply::MintTarget {
     }
 }
 
-/// A session's duration on the host's monotonic clock (`Host::mono_ns`, the reading core hands each
-/// entry): from the far end's acceptance to the latest reading, in whole milliseconds. The figure only
-/// grows: a measurement below the one already taken keeps the earlier one, so the running total core
-/// is told never decreases.
+// Monotonic elapsed duration in whole ms from far-end acceptance; never decreases.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SessionClock {
-    /// The reading at which the far end accepted the session; none before it.
     accepted_at: Option<u64>,
-    /// The latest reading this session was handed.
     read_ns: u64,
-    /// The duration last measured, in whole milliseconds.
     ms: u64,
 }
 
 impl SessionClock {
-    /// Take this entry's reading.
     fn read(&mut self, now_ns: u64) {
         self.read_ns = now_ns;
     }
 
-    /// The far end accepted the session at the latest reading (the first acceptance counts).
     fn accept(&mut self) {
         self.accepted_at.get_or_insert(self.read_ns);
     }
 
-    /// Measure the duration at the latest reading: 0 before the far end accepted, and never less than
-    /// the last measurement.
     fn measure(&mut self) -> u64 {
         if let Some(at) = self.accepted_at {
             self.ms = self.ms.max(self.read_ns.saturating_sub(at) / 1_000_000);
@@ -569,10 +488,7 @@ impl SessionClock {
         self.ms
     }
 
-    /// The session's last measurement, at its `end`. A session that already `ended` at a piece (the
-    /// caller's close, the far end's, a failure, its ceiling) was read at that piece: core's reading for
-    /// `end` comes after the far end was let go and the unit booked, time the caller never had, so it is
-    /// not taken. A session still live ends at `now_ns`.
+    // Sessions already ended during a piece keep that piece's timestamp so teardown latency isn't billed.
     fn last(&mut self, now_ns: u64, ended: bool) {
         if !ended {
             self.read(now_ns);
@@ -581,9 +497,7 @@ impl SessionClock {
     }
 }
 
-/// The pieces a session's duration is measured on: core's timer and every way a session ends. An
-/// ordinary frame is not one (measuring there would restate every total on every frame); the duration
-/// also rides along whenever another total moves ([`Streaming::live_usage`]).
+// Piece flags that trigger a clock measurement (ordinary frames omit measurement to avoid restating totals on every frame).
 const MEASURED_ON: u32 =
     p::P_TIMER | p::P_ENDING | p::P_END | p::P_ERROR | p::P_CLIENT_GONE | p::P_EXHAUSTED;
 
@@ -644,7 +558,7 @@ impl std::fmt::Debug for Mint {
     }
 }
 
-/// One request's protocol state (IF §6.5: owned by the shim slots).
+/// Per-request protocol state owned by the plugin shim.
 #[derive(Debug)]
 pub struct Session {
     state: State,
@@ -658,7 +572,6 @@ enum State {
     Live(Box<Live>),
 }
 
-/// The named principal's offer while core decides its member grant. No call row or media peer exists.
 struct PendingCall {
     subject: String,
     entry: String,
@@ -672,19 +585,13 @@ impl std::fmt::Debug for PendingCall {
     }
 }
 
-/// The fixed head of a RENDEZVOUS record (its exchange and flags words), before its description.
 const RENDEZVOUS_HEAD: usize = 8;
-
-/// The check id the plane's one `ENTITLE`, `I_ISSUE_FOR_RESOURCE` or `RENDEZVOUS` intent carries.
 const CHECK: u32 = 1;
-
-/// The SDP door's client exchange (the browser's media session) and the RTC leg busbar dials.
 const CLIENT_EXCHANGE: u32 = 1;
 const RTC_EXCHANGE: u32 = 0;
-/// The upstream HTTP exchange that carries busbar's own call form.
 const CALL_EXCHANGE: u32 = 1;
 
-/// The plugin: the section it runs on, and the live calls it brokered.
+/// Streaming plane plugin instance holding validated settings and brokered calls.
 pub struct Streaming {
     log: tracing::Dispatch,
     cfg: StreamsCfg,
@@ -930,16 +837,9 @@ fn finish(out: &mut impl Sink) -> Result<(), Full> {
     out.finish()
 }
 
-/// At most this many distinct (dialect, reason) pairs are remembered for the unread-usage WARN; both
-/// sets are closed and far smaller, so the bound only keeps the set finite.
 const UNREAD_WARN_KEYS: usize = 64;
 
-/// The session's one LEDGER_UNREAD record (INTERFACE-MOVE row 11: THE one form of "this usage could
-/// not be read"; it replaces the interim `usage.unread` audit row), and its log line: WARN the first
-/// time this process sees the (dialect, reason) pair, debug after, so a provider format change across
-/// many sessions writes one WARN line per pair. A report present but not readable (`decode`) is
-/// LU_UNREADABLE on the wire; a session cut before its report came (`truncated`) is LU_TRUNCATED; the
-/// dialect stays in the log only.
+// Emits LEDGER_UNREAD and logs WARN on the first (dialect, reason) seen per process, DEBUG thereafter.
 fn unread_usage(out: &mut impl Sink, mark: crate::session_unit::UsageUnread) -> Result<(), Full> {
     let (dialect, reason) = (mark.dialect, mark.reason);
     if unread_warn_fresh(dialect, reason) {
@@ -957,8 +857,6 @@ fn unread_usage(out: &mut impl Sink, mark: crate::session_unit::UsageUnread) -> 
             "a far-end usage report could not be read or never came"
         );
     }
-    // A session cut before its report came is LU_TRUNCATED (the CUT RULE); every other reason the
-    // readers mark is LU_UNREADABLE.
     let wire = if reason == crate::codec::ir::codec::UNREAD_TRUNCATED {
         ledger::LU_TRUNCATED
     } else {
@@ -967,8 +865,6 @@ fn unread_usage(out: &mut impl Sink, mark: crate::session_unit::UsageUnread) -> 
     out.ledger_unread(wire)
 }
 
-/// Whether the unread-usage pair is the first this process saw. Memory only: one short list of
-/// `&'static` pairs behind a lock, no store, no wait.
 fn unread_warn_fresh(dialect: &'static str, reason: &'static str) -> bool {
     use std::sync::OnceLock;
     static SEEN: OnceLock<Mutex<Vec<(&'static str, &'static str)>>> = OnceLock::new();
@@ -983,28 +879,19 @@ fn unread_warn_fresh(dialect: &'static str, reason: &'static str) -> bool {
     true
 }
 
-/// What a session last told core of its usage: its units by class, whether it owes the fee, and its duration.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Told {
     units: CumulativeUnits,
     accepted: bool,
-    /// The session's duration in whole milliseconds ([`SESSION_MS`]), 0 = none stated.
     session_ms: u64,
 }
 
-/// Each LEDGER row is the session's total so far for its thing, in millionths (SDK rc.2): core keeps the
-/// latest per thing, so an answer states each total that moved since core was last told (`told`) and nothing
-/// when none did. The accepted session's fee is one unit ([`PER_SESSION`]); the session's duration
-/// ([`SESSION_MS`]) is its whole milliseconds. A total that reads lower is stated as it is (a correction).
-/// `told` moves only once every row is written, so an answer that fills partway leaves the rest to the next
-/// one, which restates what it must (restating a total is harmless).
+// Emits cumulative LEDGER rows in micro-units for any total that changed; updates `told` only after all writes succeed.
 fn usage(out: &mut impl Sink, told: &mut Told, now: Told) -> Result<(), Full> {
     if *told == now {
         return Ok(());
     }
     for ((class, said), total) in CLASSES.iter().zip(told.units.totals).zip(now.units.totals) {
-        // INTERFACE-MOVE row 20: usage the plane read is stated as read, never floored or estimated; usage it
-        // could not read is marked with LEDGER_UNREAD below.
         if total != said {
             out.ledger(class, total.saturating_mul(ledger::MICROS))?;
         }
@@ -1015,8 +902,6 @@ fn usage(out: &mut impl Sink, told: &mut Told, now: Told) -> Result<(), Full> {
     if now.session_ms != told.session_ms {
         out.ledger(SESSION_MS, now.session_ms.saturating_mul(ledger::MICROS))?;
     }
-    // MONEY, owner rule UNREADABLE USAGE (INTERFACE-MOVE rows 11, 20): the session's first unreadable
-    // report is marked once, with LEDGER_UNREAD in the answer that first sees it.
     if let (None, Some(mark)) = (told.units.unread, now.units.unread) {
         unread_usage(out, mark)?;
     }
@@ -1310,12 +1195,7 @@ impl Plugin for Streaming {
             d.provider_protocol(dialect);
         }
         d.provider_schema(PROVIDER_SCHEMA);
-        // Where this plane's members sit in its block: every `streams.models` entry is one member,
-        // read by core with its member grammar and served on this plane alone (ROOT-TERM-CUT G4).
-        // A session dials the member its model names; with no member path no model reaches here.
         d.upstream_path(settings::MEMBER_PATH);
-        // The words core publishes its series under and names its members by. No member-set path: no member
-        // set sits in the `streams:` block.
         for &(slot, word) in settings::METRIC_WORDS {
             d.metric_label(slot, word);
         }
@@ -1658,9 +1538,7 @@ fn answer_issued(
     }
 }
 
-/// The session the SDP door's call starts from: the record core handed back with the request (the
-/// one the mint door asked core to keep with the ticket) when there is one, else the section's
-/// session. Old-format or unreadable records have no redeemable provider credential (D9105).
+// Recovers the locked session and provider grant from a ticket record; empty record falls back to section defaults.
 fn session_base(
     record: &[u8],
     section: &SessionConfig,
@@ -1893,11 +1771,7 @@ impl Streaming {
             state: State::Call(call),
         };
         out.rendezvous(CLIENT_EXCHANGE, p::RV_ACCEPT, offer)?;
-        // MEDIA-ANSWER-FIRST (INTERFACE-MOVE row 25): the walk the call forwards after its answer is
-        // stated once, right after the one RV_ACCEPT of this answer, so core admits it (grant, money,
-        // an issued ticket's member) with the request; a ticketed call with no W_MEMBER here is refused.
-        // The one want is W_MEMBER = the entry; the deferred FORWARD (`forward_call`, `Call::member`)
-        // restates exactly this walk, nothing more.
+        // State W_MEMBER right after RV_ACCEPT so core admits the grant/ticket member before deferred FORWARD.
         out.fact_text(p::W_MEMBER, entry)?;
         Ok(session)
     }
@@ -1944,9 +1818,7 @@ impl Streaming {
             }
         };
         locked.output_transcription = req.flags() & p::RQ_OUTPUT != 0;
-        // FORWARD: core picks the member and calls `upstream`. The upgrade route's commit, RESPOND(101),
-        // is the answer to the far end's acceptance (the attempt rule): a request answer never carries
-        // both a FORWARD and a to-client record (IF §8.6, FAULT BadRecords naming FORWARD).
+        // Upgrade commit (RESPOND 101) waits for upstream acceptance; FORWARD cannot accompany to-client records.
         out.forward(p::FWD_STREAM)?;
         out.fact_text(p::W_MEMBER, entry)?;
         out.fact(p::W_STREAM, 1)?;
@@ -2168,9 +2040,7 @@ impl Streaming {
                     return Self::fail_call(call, 0, out);
                 };
                 Self::answer_browser(call, out, answer)?;
-                // The one deferred FORWARD never rides beside a to-client record (IF `piece`,
-                // MEDIA-ANSWER-FIRST: FAULT, the call refused 502): core is asked to wake the
-                // session now, and the FORWARD is stated alone in that FROM_CORE P_TIMER answer.
+                // Deferred FORWARD cannot ride beside a to-client record; wake immediately to emit it alone.
                 if !call.forwarded {
                     out.wake_at(h.mono_ns())?;
                 }
@@ -2517,8 +2387,7 @@ impl Streaming {
                     }
                     let screened: &[u8] = &frame;
                     let wire = live.locked.model.as_deref().unwrap_or(&live.entry);
-                    // Only the initial message configures a Live session: a later `setup` is
-                    // dropped and never reaches the far end (a75afe1), so its selector is moot.
+                    // Only the initial setup configures a Live session; later setups are dropped.
                     let selected = if each!(unit, |u| u.lock_sent()) {
                         Ok(())
                     } else {
@@ -3084,11 +2953,8 @@ impl Plane for Streaming {
             )?;
             return Ok(());
         }
-        // The output gate screens the far end's frames in the caller's own dialect, so a gated
-        // session is never bridged to a far end of another dialect. Where the caller selected a
-        // model of another dialect than its door's (`?model=` naming a bridged entry), no
-        // candidate can serve it and the session is refused (31d8441); on the door's own model,
-        // an off-protocol candidate is declined so core walks on (audit 6f81f08).
+        // Output gate screens frames in the caller's dialect, so gated sessions cannot bridge.
+        // Refuse if the caller explicitly selected a bridged model; otherwise decline so core tries other candidates.
         if session_lock.output_transcription && crate::dialect::translated(door, target.protocol())
         {
             let bridged_selection = match &s.state {
@@ -3283,8 +3149,7 @@ impl Plane for Streaming {
                         granted: 1
                     }))
                 ) && answers.next().is_none();
-                // A denied member grant is core's REFUSED answer, with no intent and no call
-                // reserved (audit 6513365, lost in merge 20cdd17).
+                // Denied member grant returns REFUSED with no intent or call reservation.
                 if !granted {
                     return Err(Fail::refused_because(
                         refused::R_DENIED,
@@ -3369,10 +3234,7 @@ impl Plane for Streaming {
     }
 }
 
-// The declared root term (PLANE-RENAME-NOUNS-S2-S2).
 pub(crate) const ROOT_TERM: &str = "streams";
-// Alias first, then the 1.6-dev alias and identity this plane had before the noun rename: a
-// plugins: row naming either still loads (the "sqlite,busbar-store-sqlite-plugin" pattern).
 busbar_plugin_sdk::typed_plugin!(Plane, Streaming, former_names: "streams,streaming,busbar-plane-streaming");
 
 #[cfg(test)]

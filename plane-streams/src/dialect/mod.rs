@@ -236,8 +236,7 @@ pub(crate) fn far_door(door: Door, dialect: &str) -> Door {
     }
 }
 
-/// Additive engine facts assigned in STREAMS-P3-ENGINE-PROBE-S1, plane ABI: the caller's
-/// dialect and the member's, once per bridged session.
+// Records caller and upstream dialect facts once per bridged session.
 pub(crate) fn translation(door: Door, far: Door, out: &mut impl Sink) -> Result<(), Full> {
     if let (Some(from), Some(to)) = (door.provider(), far.provider()) {
         out.fact_text(0x20c, from)?;

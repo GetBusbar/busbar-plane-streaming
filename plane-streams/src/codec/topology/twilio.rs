@@ -19,8 +19,7 @@ use bytes::BytesMut;
 /// Carrier scratch above this is released after the frame is delivered.
 const MAX_RETAINED_FRAME_BYTES: usize = 64 * 1024;
 
-/// The longest `streamSid` a call starts with (docs/voice.md: a nonempty streamSid of up to 8 KiB
-/// of UTF-8); every frame to the carrier repeats it.
+// Maximum streamSid length (8 KiB UTF-8); repeated on every outbound carrier frame.
 const MAX_STREAM_SID_BYTES: usize = 8 * 1024;
 
 #[derive(Debug)]
@@ -273,8 +272,7 @@ impl TwilioBridge {
                     CallerStep::Append { frame, audio_len }
                 }
             }
-            // A stop naming another stream than the bound one is not this call's; with no stream bound, or
-            // no stream named, a stop ends the call (audit 1d99378).
+            // Stops for an unbound stream are ignored; unbound or unnamed stops end the call.
             Up::Carrier(Carrier::Stop) if !stream_sid.is_empty() && self.started() && !bound => {
                 CallerStep::Nothing
             }
@@ -339,10 +337,8 @@ impl TwilioBridge {
         result
     }
 
-    /// A valid provider event too wide for the typed reader's tree budget still carries its
-    /// playback control: a barge-in still clears the carrier and cuts the playing item, and an
-    /// announced or completed assistant message is still tracked by its named id (audit 778c77c,
-    /// bb5d8a9, lost in merge 20cdd17). Nothing of such an event is relayed.
+    // Valid provider events exceeding the typed tree budget still drive barge-in clears and
+    // assistant item tracking without relaying the oversized payload.
     fn wide_control(
         &mut self,
         frame: &[u8],

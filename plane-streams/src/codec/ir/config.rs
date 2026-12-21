@@ -7,34 +7,29 @@ use crate::codec::ir::codec::peek::decimal::Decimal;
 use crate::codec::ir::media::AudioFormat;
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// Deserialize a PRESENT key into `Some(_)`, so an `Option<Option<T>>` field can tell an absent key from an explicit null.
+/// Deserializes a present key into `Some(_)` so `Option<Option<T>>` distinguishes absent from explicit `null`.
 fn deserialize_some<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 
-/// THE GA `max_output_tokens` FIELD — either an explicit cap or the `"inf"` sentinel (uncapped). A
-/// bespoke (de)serialize keeps the int-or-string wire union without dragging an untagged-enum null
-/// ambiguity into the config.
+/// OpenAI GA `max_output_tokens` setting: an explicit token cap or the `"inf"` sentinel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaxOutputTokens {
-    /// An explicit output-token ceiling for a response.
+    /// Explicit per-response output token ceiling.
     Limit(u32),
-    /// The `"inf"` sentinel — no plane-imposed ceiling.
+    /// Uncapped (`"inf"`).
     Inf,
 }
 
-/// The smallest explicit output-token limit OpenAI Realtime accepts.
 const REALTIME_MIN_OUTPUT_TOKENS: u32 = 1;
 
-/// The most output tokens OpenAI Realtime's GA socket takes for one response (`1` to `4096`, or
-/// `"inf"`): a higher figure is refused there, with every other key of the update it rides in.
+// OpenAI Realtime GA rejects values above 4096 along with the entire enclosing session.update.
 pub(crate) const REALTIME_MAX_OUTPUT_TOKENS: u32 = 4096;
 
 impl MaxOutputTokens {
-    /// The ceiling as OpenAI Realtime takes it: a limit within `1..=`[`REALTIME_MAX_OUTPUT_TOKENS`]
-    /// (a higher one is told as the socket's own maximum, never sent as a refused figure).
+    /// Clamps explicit limits to `1..=`[`REALTIME_MAX_OUTPUT_TOKENS`] for OpenAI Realtime.
     #[must_use]
     pub fn realtime(self) -> Self {
         match self {
@@ -107,7 +102,6 @@ impl From<&str> for Voice {
     }
 }
 
-/// serde glue for the optional negotiated audio formats — the enum carries its own dialect tokens for serialization.
 mod opt_audio_fmt {
     use super::AudioFormat;
     use serde::{Deserialize, Deserializer, Serializer};
@@ -168,53 +162,35 @@ pub struct SessionConfig {
         with = "opt_audio_fmt"
     )]
     pub input_audio_format: Option<AudioFormat>,
-    /// Negotiated OUTPUT (downlink) audio format — the format the truncate math measures against.
+    /// Negotiated output (downlink) audio format; used for audio truncation math.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "opt_audio_fmt"
     )]
     pub output_audio_format: Option<AudioFormat>,
-    /// Voice-activity-detection config — THREE-STATE, because the GA wire gives each state a
-    /// different meaning and a partial `session.update` patches only what it names:
-    ///
-    /// - `None` — the key was ABSENT. The patch says nothing about turn detection, so re-encoding
-    ///   omits the key and whatever the session already had keeps applying.
-    /// - `Some(None)` — the key was an explicit `null`. That is GA's "disable VAD"; the client
-    ///   drives turn boundaries. Re-encoded as `null`.
-    /// - `Some(Some(vad))` — a configured detector, re-encoded verbatim.
-    ///
-    /// Collapsing absent and `null` into one `None` (which is what a plain `Option` does) makes a
-    /// patch that merely renames the voice re-frame upstream with `"turn_detection": null`, which
-    /// silently DISABLES server VAD — the upstream then waits for a client-driven turn that a
-    /// VAD-expecting client never sends, and the model never answers. The `deserialize_some` shim is
-    /// required: serde maps a wire `null` onto the OUTER `Option` by default, which would collapse
-    /// the two states again no matter how the field is typed.
+    /// Three-state VAD config: `None` omits the key (preserves existing session VAD),
+    /// `Some(None)` sends explicit `null` (disables server VAD), and `Some(Some(vad))` sets it.
+    /// Uses `deserialize_some` so serde does not collapse wire `null` into outer `None`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_some"
     )]
     pub turn_detection: Option<Option<IrVad>>,
-    /// The tool set, opaque JSON the plane locks. A function, written in either provider's shape, is
-    /// told each provider in its own (`realtime_tools`, `live_tools`); every other tool is carried
-    /// verbatim.
+    /// Locked tool definitions; function tools are translated per provider, others pass verbatim.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<serde_json::Value>,
-    /// Tool-choice policy (`"auto"` / `"none"` / `"required"` / a forced-call object), opaque.
+    /// Opaque tool-choice policy (`"auto"`, `"none"`, `"required"`, or forced-call object).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<serde_json::Value>,
     /// Per-response output-token ceiling, or `"inf"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<MaxOutputTokens>,
-    /// The configured basis for a provider's history management threshold, in tokens.
-    /// Dialects project it after reserving output tokens into OpenAI Realtime's post-instructions
-    /// truncation threshold or Gemini Live's pre-turn compression trigger.
+    /// Token basis for provider history-management thresholds after reserving output tokens.
     #[serde(skip)]
     pub context_window_tokens: Option<u32>,
-    /// Core attached an output gate to this request. This is runtime authority, never a
-    /// caller session key or a ticket claim. OpenAI audio responses always carry transcripts;
-    /// Gemini requires the explicit setup member emitted below.
+    /// Runtime-only flag set when core attaches an output gate (requests Gemini output transcription).
     #[serde(skip)]
     pub output_transcription: bool,
 }
@@ -349,18 +325,17 @@ impl SessionConfig {
     }
 }
 
-/// SEMANTIC-VAD EAGERNESS — how eagerly the model judges end-of-turn. The GA `semantic_vad` knob,
-/// a closed set of dialect tokens.
+/// Semantic VAD end-of-turn eagerness setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Eagerness {
     /// Waits longest before closing a turn.
     Low,
-    /// The middle setting.
+    /// Balanced end-of-turn latency.
     Medium,
-    /// Closes a turn quickly.
+    /// Closes turns quickly.
     High,
-    /// Let the model pick.
+    /// Model-selected eagerness.
     Auto,
 }
 
@@ -370,14 +345,12 @@ pub(crate) fn default_threshold() -> serde_json::Number {
 fn default_prefix_padding_ms() -> u32 {
     300
 }
-/// OpenAI's default trailing-silence window: 500 milliseconds.
 fn default_silence_duration_ms() -> u32 {
     500
 }
 fn default_true() -> bool {
     true
 }
-/// GA's default `semantic_vad` eagerness.
 fn default_eagerness() -> Eagerness {
     Eagerness::Auto
 }
@@ -395,17 +368,16 @@ impl Default for IrVad {
     }
 }
 
-/// The server or semantic detector settings. The enclosing session represents
-/// explicit disablement as `Some(None)` and omission as `None`.
+/// Server or semantic voice-activity detector settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IrVad {
-    /// Server-side voice-activity detection with amplitude threshold and silence windows.
+    /// Server-side amplitude-threshold VAD.
     ServerVad {
-        /// Activation threshold (0.0–1.0).
+        /// Activation threshold (0.0-1.0).
         #[serde(default = "default_threshold")]
         threshold: serde_json::Number,
-        /// Audio (ms) retained BEFORE detected speech, folded into the turn.
+        /// Audio (ms) retained before detected speech.
         #[serde(default = "default_prefix_padding_ms")]
         prefix_padding_ms: u32,
         /// Trailing silence (ms) that ends a turn.
@@ -414,31 +386,30 @@ pub enum IrVad {
         /// Whether the server auto-issues `response.create` at end-of-turn.
         #[serde(default = "default_true")]
         create_response: bool,
-        /// Whether a new detected turn interrupts an in-flight response (barge-in).
+        /// Whether detected speech interrupts an in-flight response.
         #[serde(default = "default_true")]
         interrupt_response: bool,
-        /// Idle time (ms) after which the server prompts the model; absent = never.
+        /// Idle timeout (ms) before prompting the model; `None` disables it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idle_timeout_ms: Option<u32>,
     },
-    /// Semantic (model-judged) end-of-turn detection with an eagerness knob.
+    /// Model-judged end-of-turn detection.
     SemanticVad {
-        /// How eagerly the model closes a turn; GA's default, `auto`, where none is written.
+        /// End-of-turn eagerness (defaults to `auto`).
         #[serde(default = "default_eagerness")]
         eagerness: Eagerness,
         /// Whether the server auto-issues `response.create` at end-of-turn.
         #[serde(default = "default_true")]
         create_response: bool,
-        /// Whether a new detected turn interrupts an in-flight response (barge-in).
+        /// Whether detected speech interrupts an in-flight response.
         #[serde(default = "default_true")]
         interrupt_response: bool,
-        /// Idle time (ms) after which the server prompts the model; absent = never.
+        /// Idle timeout (ms) before prompting the model; `None` disables it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idle_timeout_ms: Option<u32>,
     },
 }
 
-/// The `setup` members a session locked to `cfg` states, as the governed splice puts them over a caller setup.
 #[must_use]
 pub(crate) fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, serde_json::Value> {
     use serde_json::Value;
@@ -451,9 +422,7 @@ pub(crate) fn setup_locked(cfg: &SessionConfig) -> serde_json::Map<String, serde
     }
 }
 
-/// The VAD knobs a Gemini Live `setup` cannot carry, which the locked session sets away from their
-/// defaults: each is told to no one by [`setup_from_session_config`], so the caller of this names
-/// them where it can be heard (a warning, an audit row) rather than dropping them silently.
+/// Returns locked VAD keys that Gemini Live `setup` cannot express, so callers can warn/audit them.
 #[must_use]
 pub(crate) fn gemini_dropped_vad(cfg: &SessionConfig) -> Vec<&'static str> {
     if let Some(authored) = &cfg.authored_vad {
@@ -498,10 +467,8 @@ pub(crate) fn gemini_dropped_vad(cfg: &SessionConfig) -> Vec<&'static str> {
     dropped
 }
 
-/// The members of a function declaration both providers read alike.
 const DECLARATION_KEYS: [&str; 3] = ["name", "description", "parameters"];
 
-/// The `functionDeclarations` of a locked tool written in Gemini Live's shape (it names no `type`).
 fn live_declarations(tool: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
     if tool.get("type").is_some() {
         return None;
@@ -511,12 +478,10 @@ fn live_declarations(tool: &serde_json::Value) -> Option<&Vec<serde_json::Value>
         .as_array()
 }
 
-/// Whether a locked tool is written as an OpenAI Realtime function tool.
 fn realtime_function(tool: &serde_json::Value) -> bool {
     tool.get("type").and_then(serde_json::Value::as_str) == Some("function")
 }
 
-/// The members of `function` both providers read alike, as one object.
 fn declaration(function: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
     DECLARATION_KEYS
         .iter()
@@ -524,9 +489,7 @@ fn declaration(function: &serde_json::Value) -> serde_json::Map<String, serde_js
         .collect()
 }
 
-/// The locked tools as OpenAI Realtime reads them. `streams.session.tools` is one list every door
-/// shares, its functions written in either provider's shape: each Gemini Live function declaration
-/// becomes an OpenAI function tool; every other tool is carried verbatim.
+/// Translates shared tool configs to OpenAI Realtime shape; non-function tools pass verbatim.
 pub(crate) fn realtime_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
     let mut out = Vec::with_capacity(tools.len());
     for tool in tools {
@@ -542,8 +505,6 @@ pub(crate) fn realtime_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Val
     out
 }
 
-/// The locked tools as Gemini Live reads them: the OpenAI function tools become one tool's
-/// `functionDeclarations`, first; every other tool is carried verbatim.
 fn live_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
     let declared: Vec<serde_json::Value> = tools
         .iter()
@@ -563,10 +524,8 @@ fn live_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
     out
 }
 
-/// The Gemini Live message member the locked setup is told in.
 const GEMINI_SETUP: &str = "setup";
 
-/// THE `setup` FRAME a session locked to `cfg` is told, with the locked session's members in Gemini's wire shape.
 pub(crate) fn setup_from_session_config(cfg: &SessionConfig) -> serde_json::Value {
     use serde_json::{json, Value};
     let mut setup = serde_json::Map::new();
@@ -685,40 +644,25 @@ impl AudioFormat {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// THE LOCK, COMPILED. A session's governed splices ([`crate::splice::Rule`]) and the frame that
-// tells its far end the lock are built here once, at the session's open, from its locked config:
-// every byte the per-frame splice writes that is not the caller's own is written now.
-
 use crate::splice::{Cap, CapMember, Node, Rule, SetMember, UnderMember};
 
-/// The OpenAI Realtime member a response's output ceiling is written in.
 const MAX_OUTPUT_TOKENS: &str = "max_output_tokens";
-/// The pre-GA spelling of a session's per-response output ceiling, which a far end may still read.
+// Pre-GA spelling that a far end may still accept.
 const MAX_RESPONSE_OUTPUT_TOKENS: &str = "max_response_output_tokens";
 
-/// Gemini Live's `setup` member holding the output ceiling.
 const GENERATION_CONFIG: &str = "generationConfig";
-/// The path to Gemini Live's output ceiling under `setup`.
 const GENERATION_CONFIG_PATH: &[&str] = &[GENERATION_CONFIG];
-/// Gemini Live's output ceiling, under `setup.generationConfig`.
 const MAX_OUTPUT_TOKENS_LIVE: &str = "maxOutputTokens";
 
-/// OpenAI Realtime: `session.update`'s `session`, and `response.create`'s `response`. A stored
-/// prompt (`prompt`) carries its own instructions and tools, so it is cut with them.
+// Stored `prompt` carries its own instructions/tools, so cut it alongside them.
 const REALTIME_CUT: &[&str] = &["instructions", "tools", "prompt"];
-/// The input transcription a caller may not switch on: the locked session models none, and the
-/// provider bills a transcription model the plane does not meter (the GA spelling, by its path).
+// Cut input transcription because the provider bills an unmetered transcription model.
 const TRANSCRIPTION_PATH: &[&str] = &["audio", "input", "transcription"];
-/// The pre-GA spelling of the input transcription.
 const LEGACY_TRANSCRIPTION: &str = "input_audio_transcription";
-/// The members the lock writes whole. A partial merge can mix VAD variants or preserve
-/// undeclared properties on a custom voice or opaque tool choice.
+// Replaced wholesale so partial merges cannot mix VAD variants or keep undeclared fields.
 const WHOLE: &[&str] = &["turn_detection", "voice", "tool_choice", "voiceConfig"];
-/// Gemini Live: the `setup` members the caller cannot author.
 const LIVE_CUT: &[&str] = &["systemInstruction", "tools", "inputAudioTranscription"];
 
-/// The output ceiling `locked` states, as a whole number; `None` for none (or `"inf"`).
 fn output_ceiling(locked: &SessionConfig) -> Option<u64> {
     match locked.max_output_tokens {
         Some(MaxOutputTokens::Limit(n)) => Some(u64::from(n)),
@@ -726,7 +670,6 @@ fn output_ceiling(locked: &SessionConfig) -> Option<u64> {
     }
 }
 
-/// [`output_ceiling`] as OpenAI Realtime takes it: within the range its GA socket accepts.
 fn realtime_ceiling(locked: &SessionConfig) -> Option<u64> {
     match locked.max_output_tokens.map(MaxOutputTokens::realtime) {
         Some(MaxOutputTokens::Limit(n)) => Some(u64::from(n)),
@@ -734,29 +677,25 @@ fn realtime_ceiling(locked: &SessionConfig) -> Option<u64> {
     }
 }
 
-/// A governed splice as it is stated: where the governed object sits, the keys a caller never
-/// authors there (`cut`) or deeper down (`cut_under`, each by its path from the governed object:
-/// `["audio", "input", "transcription"]` is two objects down, then the key), the locked members
-/// put in (`set`), whether keys are read as protobuf JSON names, and the numeric members capped.
+/// Declarative splice specification compiled into a [`Rule`] at session open.
 #[derive(Debug)]
 pub struct RuleSpec {
-    /// The top-level member holding the governed object.
+    /// Top-level member holding the governed object.
     pub at: &'static str,
-    /// The keys a caller never authors there.
+    /// Keys stripped directly under `at`.
     pub cut: Vec<&'static str>,
-    /// The keys a caller never authors deeper down, each by its path from the governed object.
+    /// Nested key paths stripped under `at`.
     pub cut_under: Vec<&'static [&'static str]>,
-    /// The locked members put in, each over the caller's own (an object over an object is merged
-    /// member by member).
+    /// Locked members overlaid onto the caller object (objects merge per-key unless in `WHOLE`).
     pub set: serde_json::Map<String, serde_json::Value>,
-    /// Keys are read under their lowerCamelCase protobuf JSON name.
+    /// Match keys under lowerCamelCase protobuf JSON names.
     pub proto_names: bool,
-    /// The numeric members capped at the session's ceiling ([`Cap`]).
+    /// Numeric ceilings enforced on caller fields ([`Cap`]).
     pub caps: Vec<Cap>,
 }
 
 impl RuleSpec {
-    /// The rule compiled: every level it reaches, with the bytes it writes there.
+    /// Compiles this specification into a [`Rule`].
     #[must_use]
     pub fn compile(&self) -> Rule {
         Rule {
@@ -767,15 +706,12 @@ impl RuleSpec {
     }
 }
 
-/// `key` as JSON, then its colon.
 fn head(key: &str) -> Vec<u8> {
     let mut out = serde_json::to_vec(key).unwrap_or_default();
     out.push(b':');
     out
 }
 
-/// One compiled level: its own cuts, the cuts below it (by path), the locked members put in it,
-/// and the caps from it down.
 fn level(
     cut: &[&'static str],
     cut_under: &[&'static [&'static str]],
@@ -874,8 +810,6 @@ fn level(
     node
 }
 
-/// `locked` as a new object where the caller wrote none, with each cap that is written in the
-/// caller's absence ([`Cap::when_absent`]) at its ceiling.
 fn fresh(locked: &serde_json::Map<String, serde_json::Value>, caps: &[Cap]) -> serde_json::Value {
     use serde_json::{Map, Value};
     let mut m = locked.clone();
@@ -895,14 +829,10 @@ fn fresh(locked: &serde_json::Map<String, serde_json::Value>, caps: &[Cap]) -> s
     Value::Object(m)
 }
 
-/// OpenAI Realtime's `session.update` rule: the locked keys in the GA `session` shape the GA
-/// socket reads; each locked key's pre-GA spelling is cut, so neither spelling of it is the
-/// caller's, and so is input transcription.
 pub(crate) fn realtime_configure_rule(locked: &SessionConfig) -> Rule {
     let mut set = locked.ga_session();
     set.remove(MAX_OUTPUT_TOKENS);
-    // Model is set on the connection, not on session.update — including it would make every
-    // caller session.update carry a model the provider rejects (same strip as locked_frame).
+    // Model is bound on the WebSocket handshake; OpenAI rejects `model` inside `session.update`.
     set.remove("model");
     let mut cut = REALTIME_CUT.to_vec();
     cut.push("model");

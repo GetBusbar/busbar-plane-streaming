@@ -1,44 +1,27 @@
-//! The plane's per-turn bookkeeping: the counters a turn keeps that no usage report carries, and a
-//! closed turn's counts per declared class.
+//! Per-turn metering counters and closed-turn class totals.
 
 use crate::codec::ir::{AudioFormat, IrDuplexUsage};
 use crate::meta;
 
-/// The plane's own bookkeeping for the current, still-open turn.
+/// Per-turn counters for fields not reported by provider usage frames.
 ///
-/// OpenAI response completion and Gemini turn completion settle the admitted audio and tool
-/// calls for a turn. Session shutdown settles the remaining counters. A provider error event
-/// or barge-in leaves those counters open until a turn boundary or shutdown.
-///
-/// **The session is one unit, so its uplink audio is converted once.** Two
-/// positions are carried from turn to turn rather than reset with the turn's counts: the bytes of
-/// admitted audio short of a whole millisecond (a frame's bytes do not divide into milliseconds
-/// evenly, and flooring each frame lost the remainder every frame), and the milliseconds the
-/// session's earlier turns already settled. A closed turn bills the DIFFERENCE of the session's
-/// cumulative seconds figure ([`class_amounts`]), so the sum over every turn is the session's total
-/// milliseconds converted once — rounding each turn up on its own billed 20 turns of 1050 ms as 40 s
-/// of audio rather than 21 s. Each frame is counted at its own format, and a session may carry more
-/// than one (a Gemini caller may send 16 kHz and 24 kHz blobs), so the remainder is kept in
-/// [`TICKS_PER_MS`] ticks, a unit every format's byte is a whole number of: a remainder carried from
-/// a frame of one format onto a frame of another stays exact.
+/// Settled on response/turn completion or shutdown (not on errors or barge-in). Carries
+/// sub-millisecond remainders in [`TICKS_PER_MS`] ticks and cumulative settled seconds across
+/// turns so multi-turn sessions round up once overall rather than once per turn.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TurnCounters {
     /// Milliseconds of ingress audio admitted since the turn opened.
     pub audio_ms_in: u64,
-    /// Tool calls the upstream opened since the turn opened.
+    /// Tool calls opened by upstream since the turn opened.
     pub tool_calls: u64,
-    /// Milliseconds of ingress audio the session's closed turns settled before this one (carried).
     audio_ms_before: u64,
-    /// Admitted ingress audio short of a whole millisecond, in [`TICKS_PER_MS`] ticks (carried).
     audio_ticks_rem: u64,
-    /// The carried remainder when this turn opened: it is not new audio by itself.
+    // Carried remainder at turn open; prevents an empty turn from appearing non-empty.
     audio_ticks_at_open: u64,
-    /// The rounded cumulative seconds already settled by earlier turns.
     audio_seconds_before: u64,
 }
 
-/// The ticks a millisecond of audio divides into: the least common multiple of every format's
-/// bytes per millisecond (48, 32 and 8), so one byte of any format is a whole number of ticks.
+// LCM of every AudioFormat's bytes_per_ms (48, 32, 8) so every byte is an exact integer tick.
 const TICKS_PER_MS: u64 = 96;
 
 const _: () = {
@@ -49,8 +32,7 @@ const _: () = {
 };
 
 impl TurnCounters {
-    /// Count `bytes` of admitted uplink audio, read under `format`. The part of a millisecond the
-    /// bytes leave over is carried onto the next frame, never floored away.
+    /// Counts `bytes` of admitted uplink audio under `format`, carrying sub-millisecond remainders.
     pub fn admit_audio(&mut self, format: AudioFormat, bytes: usize) {
         let ticks = (bytes as u64).saturating_mul(TICKS_PER_MS / format.bytes_per_ms());
         let total = self.audio_ticks_rem.saturating_add(ticks);
@@ -58,12 +40,12 @@ impl TurnCounters {
         self.audio_ticks_rem = total % TICKS_PER_MS;
     }
 
-    /// Count the tool calls the upstream opened in this frame.
+    /// Adds upstream-opened tool calls for this turn.
     pub fn open_tool_calls(&mut self, count: u64) {
         self.tool_calls = self.tool_calls.saturating_add(count);
     }
 
-    /// Whether nothing has been counted since the turn opened.
+    /// Returns `true` if no new audio or tool calls were recorded since turn open.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.audio_ms_in == 0
@@ -71,9 +53,7 @@ impl TurnCounters {
             && self.tool_calls == 0
     }
 
-    /// Close the turn: answer its counters as they stood, and leave in their place the next
-    /// turn's, zero apart from the session's carried audio position (the settled milliseconds
-    /// now include this turn's, and the sub-millisecond remainder rides on).
+    /// Returns the completed turn's counters and resets for the next turn while carrying audio position.
     pub fn close(&mut self) -> TurnCounters {
         let closed = *self;
         *self = TurnCounters {
@@ -86,10 +66,7 @@ impl TurnCounters {
         closed
     }
 
-    /// The `audio_seconds_in` this turn bills: the session's cumulative seconds after it less
-    /// the cumulative seconds before it, each converted through [`meta::audio_seconds_in`] — so
-    /// a session's turns sum to its exact admitted duration rounded up once, including
-    /// fractions.
+    /// Incremental `audio_seconds_in` billed by this turn (cumulative seconds delta via [`meta::audio_seconds_in`]).
     #[must_use]
     pub fn audio_seconds_in(&self) -> u64 {
         self.cumulative_audio_seconds()
@@ -105,10 +82,7 @@ impl TurnCounters {
     }
 }
 
-/// A CLOSED TURN'S RAW COUNTS PER DECLARED CLASS — the lines this plane's `meter` emits for a
-/// turn whose answer reported `usage` (`None` for an ending that reported none: an upstream
-/// error, a carrier stop, a session torn down mid-turn) and whose own bookkeeping is
-/// `counters`.
+/// Non-zero metered class counts for a closed turn.
 #[cfg(test)]
 #[must_use]
 pub fn class_counts(

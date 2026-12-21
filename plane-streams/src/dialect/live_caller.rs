@@ -214,11 +214,7 @@ impl LiveDuplex {
         self.far_end_piece_into(frame, to)
     }
     pub fn output_mark(&mut self, _to: &mut dyn Carry) {}
-    /// The session ends: its open turn settles once. CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED),
-    /// the session door's own rule ([`mark_cut`]): the member's report rides its `response.done`,
-    /// which ends the turn, so an open turn never holds one; where the open turn counted caller
-    /// audio or a tool call, or the last turn's report never came, the unit is marked truncated,
-    /// once. The counters it did read still settle.
+    /// Ends the session and settles the open turn, marking truncated if a turn report was missed.
     pub fn end_session(&mut self) {
         if !self.closed() {
             mark_cut(
@@ -232,8 +228,7 @@ impl LiveDuplex {
             self.phase = Phase::Closing
         }
     }
-    /// The session ends on the gateway's terms: Live's only word for it is `goAway`, with the
-    /// drain window where core gave one and no time left otherwise.
+    /// Closes the session with a Gemini `goAway` frame (using `seconds` for `server_draining`).
     pub fn close_with_reason_into(&mut self, code: &str, seconds: u64, to: &mut dyn Carry) {
         if self.closed() {
             return;
@@ -843,7 +838,6 @@ impl LiveDuplex {
         serve::tool_call(id, name, args, &mut self.buf, to);
     }
     fn done(&mut self, usage: Option<IrDuplexUsage>, how: dial::Ended, to: &mut dyn Carry) {
-        // A turn whose report could not be read still ends; its report is owed (the CUT RULE).
         self.owed = usage.is_none();
         self.settled.turn_closed(usage.as_ref(), self.turn.close());
         let cancelled = how == dial::Ended::Cancelled;

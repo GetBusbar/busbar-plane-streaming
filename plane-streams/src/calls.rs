@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The live calls busbar placed for its SDP door, by busbar's own call id: each with the verified
-//! subject whose offer placed it (a sideband attaches only to its own subject's call, and may attach
-//! again after its sideband closes) and the provider's call id once the provider named it.
+//! Brokered live calls placed by the SDP door, indexed by Busbar call ID.
 //!
-//! A call leaves when its session ends, or when it is older than [`REALTIME_CALL_MAX_MS`] (it has
-//! certainly ended: OpenAI's published limit). Expiry is read on the host's monotonic clock at each
-//! record and attach: no tick runs for it. Calls beyond [`MAX_CALLS_PER_SUBJECT`] are refused without
-//! evicting live work, and at [`MAX_BROKERED_CALLS`] unexpired rows a new offer is refused instead.
+//! Sidebands attach only to live calls owned by the same verified subject. Rows expire lazily
+//! against [`REALTIME_CALL_MAX_MS`] on the host monotonic clock; per-subject and global caps refuse
+//! new offers rather than evicting live calls.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -63,12 +60,9 @@ pub const MAX_BROKERED_CALLS: usize = 4096;
 /// The most live brokered calls one subject keeps at once.
 pub const MAX_CALLS_PER_SUBJECT: usize = MAX_BROKERED_CALLS / 64;
 
-/// The principal core admits a caller of an open chain as when it presents no credential: one
-/// subject every such caller shares (core matches it by this text, fail-closed). It verifies no
-/// caller, so a call it places is owned by no subject, exactly like a call placed with none.
+// Shared anonymous principal name from core; treated as unowned so sidebands cannot attach.
 pub(crate) const ANONYMOUS_SUBJECT: &str = "anonymous";
 
-/// `subject` as a call owner: empty for no verified caller (none, or the shared anonymous one).
 fn owner(subject: &str) -> &str {
     if subject == ANONYMOUS_SUBJECT {
         ""
@@ -77,17 +71,12 @@ fn owner(subject: &str) -> &str {
     }
 }
 
-/// The longest an OpenAI Realtime call lives, in milliseconds: OpenAI's published limit, "The
-/// maximum duration of a Realtime session is 60 minutes."
+/// Maximum lifetime of an OpenAI Realtime call in milliseconds (60 minutes).
 pub const REALTIME_CALL_MAX_MS: u64 = 60 * 60 * 1000;
 
-/// One brokered call's row.
 struct Row {
-    /// The verified subject whose offer created the call.
     owner: String,
-    /// Published once the provider accepts the call and names it.
     attachment: Option<Arc<Attachment>>,
-    /// Monotonic milliseconds at reservation, then at acceptance for the live call.
     recorded: u64,
 }
 

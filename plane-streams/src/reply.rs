@@ -1,28 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The words and bodies the plane answers a client in: the OpenAI REST error envelope the realtime
-//! SDKs read, the mint's answer, busbar's own call id and the upstream call's form. Every body here
-//! is written once per mint, call or refusal: the cold path, never per frame.
+//! Cold-path HTTP/JSON reply builders: error envelopes, mint responses, call IDs, and SDP forms.
 
 use crate::codec::ir::config::SessionConfig;
 
-/// The lifetime the ticket core issues is asked for, in seconds (core may clamp it).
+/// Default ticket lifetime requested from core, in seconds.
 pub const TTL_SECS: u64 = 600;
 
-/// The mint's refusal of a body that is not the client-secrets request.
 const MINT_BODY_UNREAD_TEXT: &str =
     "the client secret request body is not a JSON object with expires_after and session";
-
-/// The mint's refusal of an invalid lifetime or an unsupported anchor.
 const MINT_SECONDS_TEXT: &str = "expires_after.seconds must be an integer from 10 to 7200";
 const MINT_ANCHOR_TEXT: &str = "expires_after.anchor must be created_at";
-
-/// The mint's refusal of a body session the locked session does not say.
 const MINT_SESSION_CONFLICT_TEXT: &str =
     "the requested session conflicts with the session this endpoint is locked to";
 
-/// The client-secrets request body: the ticket's lifetime and the session it should sell.
 #[derive(serde::Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct MintAsk {
@@ -30,26 +22,20 @@ pub(crate) struct MintAsk {
     session: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
-/// The lifetime the mint asks core for, read from the mint's request `body` against the `locked`
-/// session the ticket sells: the body's `expires_after.seconds` under the [`TTL_SECS`] ceiling (the
-/// ceiling when the body names none). A body `session` is accepted only when the locked session
-/// says every member it names, with the same value: the ticket sells the locked session and
-/// nothing else, so any other is refused rather than dropped.
+/// Parses a mint request body, validates requested session keys against `locked`, and returns the capped TTL.
 ///
 /// # Errors
-/// The reason the mint refuses the body.
+/// Returns a static refusal message if the body, lifetime, or requested session conflicts with `locked`.
 pub fn mint_ttl(body: &[u8], locked: &SessionConfig) -> Result<u64, &'static str> {
     MintAsk::read(body)?.ttl(locked)
 }
 
-/// A request whose structure and lifetime can be validated before its member grant arrives.
 pub(crate) struct MintRequest {
     pub ttl_s: u64,
     session: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl MintAsk {
-    /// The request body: empty, or a JSON object.
     pub(crate) fn read(body: &[u8]) -> Result<Self, &'static str> {
         match body.trim_ascii_start().first().copied() {
             None => Ok(Self::default()),
@@ -206,8 +192,7 @@ pub const GEMINI_EGRESS: &str = "gemini_live";
 /// Diagnostic 7110: a field was dropped or approximated at the seam (declared in `ERRORS`).
 pub const FIELD_DROPPED: u16 = 7110;
 
-/// Diagnostic 7113: a session-end control frame was rendered to the caller (core's own 7113,
-/// PLANE_NEST_CROSS_CLAIM, is a different namespace and stays unchanged).
+/// Diagnostic 7113: a session-end control frame was rendered to the caller.
 pub const SESSION_END_RENDERED: u16 = 7113;
 
 /// The provider refused or closed the translated session before readiness.
@@ -247,16 +232,12 @@ pub fn entry_resource(entry: &str) -> String {
     crate::cold::words(format_args!("{kind}:{entry}"))
 }
 
-/// The OpenAI REST error envelope of type `kind`, `message` and `code` as given, its members in name
-/// order (`param` is always `null`).
 #[must_use]
 fn error_shape(kind: &str, message: &str, code: Option<&str>) -> Vec<u8> {
-    /// The envelope.
     #[derive(serde::Serialize)]
     struct Envelope<'a> {
         error: Body<'a>,
     }
-    /// The envelope's `error`.
     #[derive(serde::Serialize)]
     struct Body<'a> {
         code: Option<&'a str>,
@@ -276,7 +257,6 @@ fn error_shape(kind: &str, message: &str, code: Option<&str>) -> Vec<u8> {
     .unwrap_or_default()
 }
 
-/// The OpenAI REST error envelope: `status` read as the error's type.
 #[must_use]
 fn error_envelope(status: u32, message: &str, code: Option<&str>) -> Vec<u8> {
     let kind = match status {
@@ -290,10 +270,7 @@ fn error_envelope(status: u32, message: &str, code: Option<&str>) -> Vec<u8> {
     error_shape(kind, message, code)
 }
 
-/// The status a core refusal is answered with in the realtime dialects: a spent budget carries the
-/// dialects' own quota status (docs/migration-1.6.md: OpenAI `insufficient_quota` and Gemini
-/// `RESOURCE_EXHAUSTED` are both 429) in place of core's generic 402; every other refusal keeps the
-/// status core chose. The status only: the refusal itself stands.
+/// Maps a core refusal status/code to the realtime dialect HTTP status (`R_BUDGET` maps to 429).
 #[must_use]
 pub const fn refusal_status(status: u32, code: u32) -> u32 {
     match code {
@@ -354,28 +331,22 @@ pub fn call_failed(status: u32) -> Vec<u8> {
     )
 }
 
-/// The prefix the OpenAI Realtime dialect presents a client secret under (`ek_...`, the
-/// vendor document's form, which browser SDKs check). Core's credential follows it unchanged, and
-/// core admits a short prefix before its own credential text, so the presented secret redeems.
+// OpenAI Realtime browser SDKs expect client secrets prefixed with `ek_`.
 const EPHEMERAL_KEY_PREFIX: &str = "ek_";
 
-/// The caller's answer to a mint: core's credential presented as the dialect's ephemeral key and
-/// its expiry and the provider's native session metadata, without reconstructing a session response
-/// from request configuration.
+/// Formats the mint response with core's credential prefixed as an OpenAI ephemeral key.
 #[must_use]
 pub fn minted_body(
     credential: &str,
     expires_at: u64,
     session: &serde_json::Map<String, serde_json::Value>,
 ) -> Vec<u8> {
-    /// The answer.
     #[derive(serde::Serialize)]
     struct Minted<'a> {
         expires_at: u64,
         session: &'a serde_json::Map<String, serde_json::Value>,
         value: EphemeralKey<'a>,
     }
-    /// Core's credential under the dialect's prefix, written as one JSON string with no copy.
     struct EphemeralKey<'a>(&'a str);
     impl serde::Serialize for EphemeralKey<'_> {
         fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
@@ -522,8 +493,7 @@ impl TicketRecord {
     }
 }
 
-/// Serialize once into the existing core sealing intent; no provider credential appears in the
-/// public mint answer, describe, metrics or logs (D9105).
+// Serializes v2 ticket payload for core's sealed ticket store; never exposed in responses or logs.
 pub(crate) fn ticket_record(
     entry: &str,
     locked: &SessionConfig,
@@ -593,13 +563,10 @@ pub fn call_form(locked: &SessionConfig) -> Vec<u8> {
     .into_bytes()
 }
 
-/// The lowercase hex digits a call id spells its randomness in.
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-/// How long busbar's own call id is: [`CALL_ID_PREFIX`] and two hex digits per random byte.
 const CALL_ID_LEN: usize = CALL_ID_PREFIX.len() + 32;
 
-/// Busbar's own call id, from 16 bytes of the host's randomness.
+/// Formats a `rtc_` call ID from 16 random bytes.
 #[must_use]
 pub fn call_id(random: &[u8; 16]) -> String {
     let mut id = [0u8; CALL_ID_LEN];

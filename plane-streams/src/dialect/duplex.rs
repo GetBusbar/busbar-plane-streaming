@@ -210,14 +210,12 @@ impl Duplex {
         self.owed = false;
     }
     fn settle_turn_end(&mut self, closing: Option<IrDuplexUsage>) {
-        // A report on the closing frame supersedes any earlier report for this turn, never
-        // below what that earlier report already stated (row 16 never-lower).
+        // Closing report supersedes earlier reports for this turn without lowering any counter.
         let final_report = match (self.report.take(), closing) {
             (Some(held), Some(closing)) => Some(held.at_least(closing)),
             (held, closing) => closing.or(held),
         };
-        // A closed turn whose report is still owed is never settled by a later turn's own report:
-        // its report was lost, as at a cut (the CUT RULE).
+        // A still-owed report from a prior closed turn cannot be satisfied by a later turn.
         mark_cut(
             &mut self.settled,
             None,
@@ -231,10 +229,7 @@ impl Duplex {
             self.settled.turn_closed(final_report.as_ref(), counters);
         }
     }
-    /// The session ends: its open turn settles once. CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED),
-    /// the session door's own rule ([`mark_cut`]): where the member's report never came (the open
-    /// turn counted caller audio or a tool call and has none, or a completed turn's report is still
-    /// owed) the unit is marked truncated, once; the counters it did read still settle.
+    /// Settles the open turn at session end, marking truncated if a turn report was missed.
     pub fn end_session(&mut self) {
         if !self.closed() {
             mark_cut(
@@ -687,9 +682,7 @@ impl Duplex {
     }
     fn far_end_piece_in(&mut self, bytes: &[u8], arena: &bumpalo::Bump, to: &mut dyn Carry) {
         let Some(frame) = far_reader(bytes, arena) else {
-            // A frame the reader cannot read states nothing (owner rule UNREADABLE USAGE: no byte
-            // floor). The unit is marked unread, once, only when a usage report was lost with it:
-            // the frame names a top-level usage member (a lenient head read, nothing of it read).
+            // Unreadable frames state nothing; mark unread only if a top-level usage member was lost.
             crate::log_bridge::plane_debug!(
                 delivered = bytes.len(),
                 "unreadable provider frame: nothing is stated for it"
@@ -921,8 +914,7 @@ impl Duplex {
             // The preceding boundary already settled its counters. This turn stays open.
             self.settled.turn_closed(Some(&u), TurnCounters::default());
         } else {
-            // The open turn's report is stated as it arrives (`units`): a later one of the same
-            // turn never lowers it (row 16 never-lower).
+            // Keep running turn usage monotonic across updates.
             self.report = Some(match self.report.take() {
                 Some(held) => held.at_least(u),
                 None => u,

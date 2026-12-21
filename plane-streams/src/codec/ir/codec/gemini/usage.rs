@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Gemini's native token counts and their shared live and staged billing projection.
+//! Gemini `usageMetadata` extraction into shared billing classes.
 //!
-//! Owner rule LEDGER-PLANE-DECIDES (A33A-S, as busbar-plane-llm ledgers the same `usageMetadata`):
-//! every count is the one Google reported, used verbatim, never the larger of two related counts
-//! and never a count Google did not state. `toolUsePromptTokenCount` is its own class
-//! (`tool_use_prompt_tokens`), never input; the part of a stated `totalTokenCount` the itemized
-//! counts do not reach is its own class (`unitemized_tokens`), never attributed to input or output.
+//! Reported counts are used verbatim (never clamped or fabricated). `toolUsePromptTokenCount` maps
+//! to `tool_use_prompt_tokens`, and any excess in `totalTokenCount` maps to `unitemized_tokens`.
 
 use crate::codec::ir::usage::IrDuplexUsage;
 
@@ -73,34 +70,21 @@ impl UsageMetadata {
         self.tool_count.unwrap_or(self.tool.total)
     }
 
-    /// The report's classes, or `None` when its counts cannot stand as Google stated them (owner
-    /// rule UNREADABLE USAGE: the report is unread, nothing is stated, never estimated). One rule
-    /// with the OpenAI Realtime reader (A33A-R):
-    /// - a cached slice with no prompt count: an input of 0 would read the absent count as fact;
-    /// - cached above the prompt count, a cached row above the stated prompt row of its modality,
-    ///   or cache rows above `cachedContentTokenCount`;
-    /// - breakdown rows above the scalar they break down (the full row sum, text and unspecified
-    ///   rows included; the response's against `responseTokenCount` alone): billing them would
-    ///   exceed Google's own count, and text is never zeroed to make room;
-    /// - a stated total below the itemized counts: never a saturating 0.
+    // Returns None if reported counts are self-contradictory (cached without prompt, breakdown rows
+    // exceeding their scalar, cached row exceeding its prompt row, or total below itemized counts).
     pub(crate) fn classes(&self) -> Option<IrDuplexUsage> {
-        // Rows that sum past the widest count state no total at all (never a wrapped one).
         if [self.prompt, self.cache, self.tool, self.response]
             .iter()
             .any(|split| split.overflowed)
         {
             return None;
         }
-        // The prompt count Google reported, or its breakdown's when the scalar is absent. The cached
-        // slice is attribution inside the prompt, never a prompt count of its own.
         let prompt_stated = self.prompt_count.is_some() || self.prompt.total != 0;
         let input = self.prompt_count.unwrap_or(self.prompt.total);
         let cached = self.cached_count.unwrap_or(self.cache.total);
         if cached != 0 && !prompt_stated
             || cached > input
             || self.cached_count.is_some_and(|n| self.cache.total > n)
-            // c4, one rule with the OpenAI reader's `exceeds`: a breakdown's FULL row sum (text and
-            // unspecified rows included) above the scalar it breaks down.
             || self.prompt_count.is_some_and(|n| self.prompt.total > n)
             || self.response_count.is_some_and(|n| self.response.total > n)
         {

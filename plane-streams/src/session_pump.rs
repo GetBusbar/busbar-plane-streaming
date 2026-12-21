@@ -36,22 +36,15 @@ pub struct Outbound {
     pub downlink: Vec<WireEvent>,
 }
 
-/// Receives settled counter increments and provider usage adjustments.
+/// Receives settled turn counters and provider usage adjustments.
 pub trait TurnSink {
-    /// Apply these counters and any reported usage. A late report can arrive after its turn.
+    /// Applies settled counters and any reported usage (late reports may arrive after a turn).
     fn turn_closed(&mut self, usage: Option<&IrDuplexUsage>, counters: TurnCounters);
-    /// A far-end usage report of `dialect` could not be read (`reason`, a closed word): nothing is
-    /// stated for it (owner rule UNREADABLE USAGE: never estimated); the session is marked unread.
+    /// Marks the session unread with a closed reason word when a usage report cannot be read.
     fn unread(&mut self, _reason: &'static str, _dialect: &'static str) {}
 }
 
-/// CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED), the one statement of it both doors call (the
-/// session door's [`SessionPump::settle_open_turn`] and the bridge door's `Duplex::end_session` and
-/// `LiveDuplex::end_session`):
-/// a session that ends with its open turn's report never come (`report` is none while the open
-/// `turn` counted something, or a closed turn's report is still `owed`) marks `sink` truncated, for
-/// the far end's `dialect`. The sink keeps its first mark, so a session already marked is never
-/// marked twice; the counters it did read still settle (the caller settles them).
+// Marks `sink` truncated if the session ends with an unbilled open turn or an owed report.
 pub(crate) fn mark_cut(
     sink: &mut dyn TurnSink,
     report: Option<&IrDuplexUsage>,
@@ -295,14 +288,12 @@ where
             }
         }
         if ends_turn || (C::REPORT_ENDS_TURN && report.is_some()) {
-            // A report on the closing frame supersedes any earlier report for this turn, never
-            // below what that earlier report already stated (row 16 never-lower).
+            // Closing report supersedes earlier reports for this turn without lowering any counter.
             let final_report = match (self.report.take(), report) {
                 (Some(held), Some(closing)) => Some(held.at_least(closing)),
                 (held, closing) => closing.or(held),
             };
-            // A closed turn whose report is still owed is never settled by a later turn's own
-            // report: its report was lost, as at a cut (the CUT RULE).
+            // A still-owed report from a prior closed turn cannot be satisfied by a later turn.
             if !self.mirrored {
                 mark_cut(
                     sink,
@@ -319,11 +310,10 @@ where
             }
         } else if let Some(usage) = report {
             if std::mem::take(&mut self.report_owed) {
-                // The preceding boundary already settled its counters. This turn stays open.
+                // Previous boundary already settled its counters; keep the current turn open.
                 sink.turn_closed(Some(&usage), TurnCounters::default());
             } else {
-                // The open turn's report is stated as it arrives ([`Self::open_report`]): a later
-                // one of the same turn never lowers it (row 16 never-lower).
+                // Keep running turn usage monotonic across updates.
                 self.report = Some(match self.report.take() {
                     Some(held) => held.at_least(usage),
                     None => usage,
@@ -558,11 +548,7 @@ where
         self.report.as_ref()
     }
 
-    /// The session ends with a turn open: the turn's counters and its last usage report settle,
-    /// once. CUT RULE (INTERFACE-MOVE row 11, LU_TRUNCATED): where the session was cut before a
-    /// report came (its open turn counted something and has none, or a closed turn's report is still
-    /// owed) the sink is marked truncated, once; the counters it did read still settle. A mirrored
-    /// session meters no far-end report, so it owes none.
+    /// Settles open turn counters and any pending report at session end, marking truncated if a report was missed.
     pub fn settle_open_turn(&mut self, sink: &mut dyn TurnSink) {
         let owed = std::mem::take(&mut self.report_owed);
         let report = self.report.take();

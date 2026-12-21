@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Coded tracing events forwarded to the host, copied from plane-llm's host bridge.
+//! Coded tracing events forwarded to the plugin host without hot-path dispatcher overhead.
 use busbar_plugin_sdk::host::{level, HostExt};
 use std::cell::{Cell, RefCell};
 use std::fmt::{self, Write as _};
-/// THE LOG BRIDGE: a `tracing` subscriber over the host the instance was opened with. The plane runs
-/// each call inside it ([`within`]), so a codec warn reaches core's log under the calling instance,
-/// and a coded one (`diag = <number>`, a number of [`crate::reply::ERRORS`]) carries that number.
-/// Spans are not kept.
+
+/// Tracing subscriber forwarding crate events (and coded `diag` fields) to the active host.
 pub struct LogBridge {
     host: &'static dyn HostLog,
 }
 
-/// The host's log calls, object-safe: what the bridge needs of the host the instance was opened with.
 trait HostLog: Send + Sync {
     fn line(&self, at: u32, number: Option<u16>, message: &str);
     fn enabled(&self, at: u32) -> bool;
@@ -31,7 +28,7 @@ impl<H: HostExt + Send + Sync> HostLog for H {
 }
 
 impl LogBridge {
-    /// The bridge over `host`, as a dispatcher.
+    /// Wraps `host` in a `tracing::Dispatch` backed by [`LogBridge`].
     #[must_use]
     pub fn dispatch(host: &'static (impl HostExt + Send + Sync)) -> tracing::Dispatch {
         tracing::Dispatch::new(LogBridge { host })
@@ -39,17 +36,12 @@ impl LogBridge {
 }
 
 thread_local! {
-    /// The host bound to the plane call currently running on this thread ([`within`]).
     static ACTIVE: Cell<Option<&'static dyn HostLog>> = const { Cell::new(None) };
-    /// The dispatcher a plane call displaced, while a cold log event runs under the bridge (`emit`).
     static OUTER: RefCell<Option<tracing::Dispatch>> = const { RefCell::new(None) };
-    /// The plane's own lines a piece raised on a linked image, held until the cold log event
-    /// returns (`emit`). `None` outside a cold log event, and in a loaded image, whose lines go
-    /// to the host as they are raised.
+    // Buffered plane lines in linked builds so host log calls do not re-enter the bridge.
     static HELD: RefCell<Option<Vec<Held>>> = const { RefCell::new(None) };
 }
 
-/// Restores the previously active plane host when [`within`] returns or unwinds.
 struct Reset(Option<&'static dyn HostLog>);
 
 impl Drop for Reset {
@@ -58,7 +50,6 @@ impl Drop for Reset {
     }
 }
 
-/// One of the plane's own lines, as the host takes it.
 struct Held {
     host: &'static dyn HostLog,
     at: u32,
@@ -67,13 +58,10 @@ struct Held {
 }
 
 impl Held {
-    /// Hand the line to the host: with its declared number, where it has one.
     fn send(self) {
         self.host.line(self.at, self.number, &self.message);
     }
 
-    /// Hold the line where the running piece holds the plane's own lines, or send it now where
-    /// none does (a loaded image, or a line raised outside a piece).
     fn hold_or_send(self) {
         let unheld = HELD.with(|slot| match slot.borrow_mut().as_mut() {
             Some(held) => {
@@ -88,11 +76,8 @@ impl Held {
     }
 }
 
-/// Puts the previously displaced dispatcher back when a call under the bridge returns or unwinds,
-/// then, for the piece that opened the hold, sends the plane's own lines it held.
 struct Restore {
     outer: Option<tracing::Dispatch>,
-    /// Whether this call opened the hold ([`HELD`]): it, not a call nested in it, releases it.
     holds: bool,
 }
 
@@ -109,10 +94,7 @@ impl Drop for Restore {
     }
 }
 
-/// Bind `bridge`'s host in thread-local storage for the duration of `f`, without installing a
-/// scoped `tracing` dispatcher on the hot path. Cold log sites (`plane_warn!`, `plane_debug!`)
-/// enter `tracing::dispatcher::with_default` only when a diagnostic actually fires and the host
-/// has that level enabled, avoiding cross-core global atomic contention on every streaming frame.
+/// Binds `bridge`'s host in TLS for `f` without installing a hot-path tracing dispatcher.
 #[inline]
 pub fn within<R>(bridge: &tracing::Dispatch, f: impl FnOnce() -> R) -> R {
     let host = bridge.downcast_ref::<LogBridge>().map(|lb| lb.host);
@@ -120,14 +102,8 @@ pub fn within<R>(bridge: &tracing::Dispatch, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Run one cold tracing event under the active plane host's [`LogBridge`], or under the ambient
-/// tracing subscriber when called outside [`within`] (unit tests).
-///
-/// A linked image shares core's `tracing`, so the line core's log sink writes for a host log the
-/// plane makes during `f` is dispatched to the bridge and handed to the displaced dispatcher. The
-/// plane's own lines are held until `f` returns and the displaced dispatcher is restored, then
-/// flushed to the host. A loaded image, whose own copy of `tracing` displaced no real dispatcher,
-/// sends them immediately.
+// Runs a cold tracing event under LogBridge. In linked builds sharing core's tracing,
+// holds plane lines until the outer dispatcher is restored so core's sink doesn't recurse.
 #[cold]
 #[inline(never)]
 pub(crate) fn emit(at: u32, f: impl FnOnce()) {
