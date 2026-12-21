@@ -140,10 +140,13 @@ macro_rules! form_boundary {
 }
 
 /// The boundary of the upstream call's form.
-pub const FORM_BOUNDARY: &str = form_boundary!();
+const FORM_BOUNDARY: &str = form_boundary!();
 
-/// The upstream call's content type: a form under [`FORM_BOUNDARY`].
+/// The upstream call's content type: a form under `FORM_BOUNDARY`.
 pub const CALL_FORM_TYPE: &str = concat!("multipart/form-data; boundary=", form_boundary!());
+
+/// The closing boundary line of the upstream call's multipart form.
+pub const FORM_CLOSING: &[u8] = concat!("\r\n--", form_boundary!(), "--\r\n").as_bytes();
 
 /// The prefix of a call id, busbar's and the provider's alike.
 const CALL_ID_PREFIX: &str = "rtc_";
@@ -578,7 +581,7 @@ pub fn call_id(random: &[u8; 16]) -> String {
         pair[1] = HEX_DIGITS[usize::from(b & 0x0f)];
     }
     std::str::from_utf8(&id)
-        .map(crate::cold::owned)
+        .map(str::to_owned)
         .unwrap_or_default()
 }
 
@@ -590,7 +593,7 @@ pub fn call_location(id: &str) -> String {
 
 /// A call id in a `Location`: the last path segment that is one, less any query or fragment.
 #[must_use]
-pub fn call_id_of(location: &str) -> Option<String> {
+pub fn call_id_of(location: &str) -> Option<&str> {
     location
         .split(['?', '#'])
         .next()
@@ -601,7 +604,6 @@ pub fn call_id_of(location: &str) -> Option<String> {
             seg.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
-        .map(crate::cold::owned)
 }
 
 /// A 400, 401, 403, 404 or 429 refusal body in the `{"error":{"code","message","status"}}` shape:

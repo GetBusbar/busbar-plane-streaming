@@ -90,14 +90,26 @@ pub struct Calls {
 }
 
 impl Calls {
+    fn release_subject(&mut self, owner: &str) {
+        if let Some(rows) = self.per_subject.get_mut(owner) {
+            *rows = rows.saturating_sub(1);
+            if *rows == 0 {
+                self.per_subject.remove(owner);
+            }
+        }
+    }
+
     /// Free rows at least [`REALTIME_CALL_MAX_MS`] old when any row could have expired.
     fn expire(&mut self, now_ms: u64) {
-        while let Some((recorded, call)) = self.recorded.first() {
+        while let Some((recorded, _)) = self.recorded.first() {
             if now_ms.saturating_sub(*recorded) < REALTIME_CALL_MAX_MS {
                 break;
             }
-            let call = Arc::clone(call);
-            self.end(&call);
+            if let Some((_, call)) = self.recorded.pop_first() {
+                if let Some(row) = self.rows.remove(call.as_ref()) {
+                    self.release_subject(row.owner.as_str());
+                }
+            }
         }
     }
 
@@ -128,17 +140,18 @@ impl Calls {
         // A call placed with no verified subject (none, or the shared anonymous principal) is no
         // sideband's to attach to: it counts toward the instance's bound, but toward no subject's cap.
         if !subject.is_empty() {
-            *self
-                .per_subject
-                .entry(crate::cold::owned(subject))
-                .or_insert(0) += 1;
+            if let Some(rows) = self.per_subject.get_mut(subject) {
+                *rows += 1;
+            } else {
+                self.per_subject.insert(String::from(subject), 1);
+            }
         }
         let call: Arc<str> = Arc::from(call);
         self.recorded.insert((now_ms, Arc::clone(&call)));
         self.rows.insert(
             call,
             Row {
-                owner: crate::cold::owned(subject),
+                owner: String::from(subject),
                 attachment: None,
                 recorded: now_ms,
             },
@@ -202,7 +215,7 @@ impl Calls {
         self.rows
             .get(call)
             .filter(|row| !subject.is_empty() && row.owner == subject)
-            .and_then(|row| row.attachment.clone())
+            .and_then(|row| row.attachment.as_ref().map(Arc::clone))
     }
 
     /// Whether busbar's call `call` is held at all (any subject's): the tests' reading.
@@ -217,12 +230,7 @@ impl Calls {
         let Some((call, row)) = self.rows.remove_entry(call) else {
             return false;
         };
-        if let Some(rows) = self.per_subject.get_mut(row.owner.as_str()) {
-            *rows = rows.saturating_sub(1);
-            if *rows == 0 {
-                self.per_subject.remove(row.owner.as_str());
-            }
-        }
+        self.release_subject(row.owner.as_str());
         self.recorded.remove(&(row.recorded, call));
         true
     }

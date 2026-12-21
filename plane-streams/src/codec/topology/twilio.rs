@@ -75,7 +75,7 @@ fn remaining_ns(value: &str) -> Option<u64> {
         .checked_add(fraction)
 }
 
-fn refused(why: read::Error<'_>) -> CallerStep {
+fn refused(why: &read::Error<'_>) -> CallerStep {
     crate::log_bridge::plane_warn!("the telephony carrier's frame ends the call: {why}");
     CallerStep::Refused
 }
@@ -194,7 +194,7 @@ impl TwilioBridge {
             Err(read::Error::FormatMismatch { .. }) if self.started() => {
                 return CallerStep::Nothing
             }
-            Err(why) => return refused(why),
+            Err(why) => return refused(&why),
         };
         let bound = self
             .stream
@@ -204,26 +204,26 @@ impl TwilioBridge {
             Up::Carrier(Carrier::Start { .. }) if self.started() => CallerStep::Nothing,
             Up::Carrier(Carrier::Start { format, .. }) => {
                 if *format != FORMAT {
-                    return refused(read::Error::FormatMismatch {
+                    return refused(&read::Error::FormatMismatch {
                         encoding: format.encoding,
                         sample_rate: u64::from(format.rate),
                         channels: u64::from(format.channels),
                     });
                 }
                 if stream_sid.is_empty() || stream_sid.len() > MAX_STREAM_SID_BYTES {
-                    return refused(read::Error::Malformed);
+                    return refused(&read::Error::Malformed);
                 }
                 #[cfg(test)]
                 crate::counts::bump(&crate::counts::SID_ESCAPES);
                 self.stream = Some((
-                    stream_sid.to_owned(),
+                    String::from(stream_sid),
                     write::Envelope::new(stream_sid, &mut self.out),
                 ));
                 self.omitted(to, "start")
             }
             Up::Audio(chunk) => {
                 let Some((payload, audio_len)) = write::audio(*chunk) else {
-                    return refused(read::Error::BadPayload);
+                    return refused(&read::Error::BadPayload);
                 };
                 if !bound {
                     return CallerStep::Nothing;
@@ -237,7 +237,7 @@ impl TwilioBridge {
                 let chunk = match self.conversion.as_mut() {
                     Some(conversion) => {
                         let Some((data, _)) = conversion.uplink.convert(payload, true) else {
-                            return refused(read::Error::BadPayload);
+                            return refused(&read::Error::BadPayload);
                         };
                         crate::ir::event::Chunk {
                             format: crate::ir::event::AudioFormat {
