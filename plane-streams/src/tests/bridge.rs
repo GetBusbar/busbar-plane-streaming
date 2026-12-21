@@ -1364,3 +1364,154 @@ fn a_cancelled_playout_leaves_no_resampler_history() {
         assert_eq!(delta["delta"], crate::media::base64_encode(&[0xff; 160]));
     }
 }
+
+#[test]
+fn queued_mixed_content_item_preserves_input_audio_format_across_session_update() {
+    use base64::Engine as _;
+    let mut u = bridge();
+    ready(&mut u);
+    // Start an active response so a subsequent mixed text+audio item is queued in `text`.
+    let active = send(
+        &mut u,
+        false,
+        json!({"serverContent":{"modelTurn":{"parts":[{"text":"hi"}],"role":"model"}}}),
+    );
+    assert!(!active.end);
+
+    // 16,000 bytes of PCM16 silence: 333ms (1 billed second) under Pcm16 vs 2000ms (2s) under G711Ulaw.
+    let pcm_zeros = crate::media::base64_encode(&vec![0u8; 16_000]);
+    let queued = send(
+        &mut u,
+        true,
+        json!({
+            "type": "conversation.item.create",
+            "item": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "hello"},
+                    {"type": "input_audio", "audio": pcm_zeros}
+                ]
+            }
+        }),
+    );
+    assert!(
+        queued.to_far_end.is_empty(),
+        "mixed item must queue while response is active"
+    );
+
+    // Change session input audio format to G.711 mu-law before the queued item flushes.
+    send(
+        &mut u,
+        true,
+        json!({
+            "type": "session.update",
+            "session": {
+                "type": "realtime",
+                "audio": {"input": {"format": {"type": "audio/pcmu"}}}
+            }
+        }),
+    );
+
+    // Completing the turn flushes the queued item.
+    let flushed = send(
+        &mut u,
+        false,
+        json!({"serverContent":{"turnComplete":true}}),
+    );
+    assert!(!flushed.end);
+    assert_eq!(
+        u.units().totals[4],
+        1,
+        "queued PCM16 audio must be metered at its capture format (1s), not reinterpreted as G.711 (2s)"
+    );
+    let far = frames(&flushed, false);
+    let audio_b64 = far
+        .iter()
+        .find_map(|f| f["clientContent"]["turns"][0]["parts"][0]["inlineData"]["data"].as_str())
+        .expect("flushed audio part sent to far end");
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(audio_b64)
+        .expect("valid base64 audio");
+    assert!(
+        decoded.iter().all(|&b| b == 0),
+        "PCM16 silence must remain silent rather than decoding as mu-law 0x00 full-scale noise"
+    );
+}
+
+#[test]
+fn tool_call_overflow_still_meters_all_calls_in_the_provider_frame() {
+    let mut u = Duplex::new(
+        SessionConfig {
+            model: Some("test".into()),
+            ..Default::default()
+        },
+        Limits {
+            calls: 1,
+            ..Default::default()
+        },
+    );
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        false,
+        json!({
+            "toolCall": {
+                "functionCalls": [
+                    {"id": "c1", "name": "lookup", "args": {}},
+                    {"id": "c2", "name": "lookup", "args": {}},
+                    {"id": "c3", "name": "lookup", "args": {}}
+                ]
+            },
+            "usageMetadata": {"responseTokenCount": 5}
+        }),
+    );
+    assert!(
+        p.end,
+        "second tool call past limits.calls=1 overflows the bridge"
+    );
+    assert_eq!(
+        u.units().totals[5],
+        3,
+        "all three provider tool calls in the frame must be metered even when rendering overflows"
+    );
+}
+
+#[test]
+fn suppressed_inline_function_calls_are_still_metered() {
+    let mut u = bridge();
+    ready(&mut u);
+    // Open a response and cancel it so `suppress` is active until turnComplete.
+    send(
+        &mut u,
+        false,
+        json!({"serverContent":{"modelTurn":{"parts":[{"text":"hi"}],"role":"model"}}}),
+    );
+    send(&mut u, true, json!({"type": "response.cancel"}));
+
+    let p = send(
+        &mut u,
+        false,
+        json!({
+            "serverContent": {
+                "modelTurn": {
+                    "role": "model",
+                    "parts": [
+                        {"functionCall": {"id": "f1", "name": "lookup", "args": {}}},
+                        {"functionCall": {"id": "f2", "name": "lookup", "args": {}}}
+                    ]
+                },
+                "turnComplete": true
+            }
+        }),
+    );
+    assert!(
+        p.to_caller.is_empty(),
+        "suppressed model turn must not render frames to caller"
+    );
+    assert_eq!(
+        u.units().totals[5],
+        2,
+        "inline function calls inside a suppressed turn must still be metered"
+    );
+}

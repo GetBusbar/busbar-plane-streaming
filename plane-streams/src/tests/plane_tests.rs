@@ -66,6 +66,39 @@ fn a_bridged_piece_rendered_as_two_frames_states_one_output() {
 }
 
 #[test]
+fn oversized_gated_provider_frame_still_meters_usage() {
+    let mut live = accepted_live(Door::Realtime);
+    live.output = Some(Box::new(SocketOutput::new(Door::Realtime)));
+
+    let padding = "x".repeat(crate::dialect::output::LIMIT + 1024);
+    let oversized = format!(
+        r#"{{"type":"response.done","event_id":"e_big","response":{{"id":"r1","object":"realtime.response","status":"completed","output":[{{"id":"i1","object":"realtime.item","type":"message","status":"completed","role":"assistant","content":[{{"type":"text","text":"{padding}"}}]}}],"usage":{{"total_tokens":30,"input_tokens":20,"output_tokens":10,"input_token_details":{{"text_tokens":20}},"output_token_details":{{"text_tokens":10}}}}}}}}"#
+    );
+    assert!(oversized.len() > crate::dialect::output::LIMIT);
+
+    let mut out = Reply::new();
+    let screened = Streaming::screen_piece(
+        &mut live,
+        p::P_TEXT | p::P_FIN,
+        oversized.as_bytes(),
+        &mut out,
+    );
+    assert!(
+        matches!(screened, Ok(false)),
+        "oversized provider frame must still be rejected by the output gate"
+    );
+    let units = each!(live.unit.as_ref().expect("unit"), |u| u.units());
+    assert_eq!(
+        units.totals[2], 20,
+        "oversized gated frame must still meter reported input text tokens"
+    );
+    assert_eq!(
+        units.totals[TEXT_TOKENS_OUT as usize], 10,
+        "oversized gated frame must still meter reported output text tokens"
+    );
+}
+
+#[test]
 fn control_response_pieces_share_one_bound() {
     let mut body = Vec::new();
     assert!(append_bounded(&mut body, b"ab", 4));
