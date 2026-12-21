@@ -79,7 +79,19 @@ fn main() {
     let manifest_path = manifest_dir.join("Cargo.toml");
     let manifest_text = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
-    let direct_deps = parse_manifest_deps(&manifest_text, include_dev);
+    let (ws_manifest, workspace_renames) = parse_workspace_dep_renames(&manifest_dir);
+    if let Some(ws_path) = ws_manifest {
+        println!("cargo:rerun-if-changed={}", ws_path.display());
+    }
+    let direct_deps = parse_manifest_deps(&manifest_text, include_dev, &workspace_renames);
+    let dev_only_deps: BTreeSet<String> = if include_dev {
+        BTreeSet::new()
+    } else {
+        parse_manifest_deps(&manifest_text, true, &workspace_renames)
+            .difference(&direct_deps)
+            .cloned()
+            .collect()
+    };
 
     for dep in &direct_deps {
         if is_banned(dep) {
@@ -94,7 +106,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", lock_path.display());
         let lock_text = fs::read_to_string(&lock_path)
             .unwrap_or_else(|e| panic!("read {}: {e}", lock_path.display()));
-        check_lockfile_graph(&pkg_name, &direct_deps, &lock_text);
+        check_lockfile_graph(&pkg_name, &direct_deps, &dev_only_deps, &lock_text);
     }
 
     let src_dir = manifest_dir.join("src");
@@ -129,119 +141,302 @@ fn find_lockfile(start: &Path) -> Option<PathBuf> {
     None
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DepSection {
-    Other,
-    Table,
-    Subtable,
+fn strip_toml_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'"' if !in_single => in_double = !in_double,
+            b'\'' if !in_double => in_single = !in_single,
+            b'#' if !in_double && !in_single => return raw[..i].trim(),
+            _ => {}
+        }
+        i += 1;
+    }
+    raw.trim()
 }
 
-fn classify_section(header: &str, include_dev: bool) -> (DepSection, Option<String>) {
-    let trimmed = header.trim();
-    if !trimmed.starts_with('[') || !trimmed.ends_with(']') || trimmed.starts_with("[[") {
-        return (DepSection::Other, None);
-    }
-    let inner = &trimmed[1..trimmed.len() - 1];
-    let is_dev_table = inner == "dev-dependencies" || inner.ends_with(".dev-dependencies");
-    let is_norm_table = inner == "dependencies"
-        || inner == "build-dependencies"
-        || inner.ends_with(".dependencies")
-        || inner.ends_with(".build-dependencies");
-    if is_norm_table || (include_dev && is_dev_table) {
-        return (DepSection::Table, None);
-    }
-    for prefix in [
-        "dependencies.",
-        "build-dependencies.",
-        ".dependencies.",
-        ".build-dependencies.",
-    ] {
-        if let Some((_, sub)) = inner.rsplit_once(prefix) {
-            let name = sub.trim().trim_matches('"').trim_matches('\'');
-            if !name.is_empty() && !name.contains('.') {
-                return (DepSection::Subtable, Some(name.to_owned()));
-            }
-        }
-    }
-    if include_dev {
-        for prefix in ["dev-dependencies.", ".dev-dependencies."] {
-            if let Some((_, sub)) = inner.rsplit_once(prefix) {
-                let name = sub.trim().trim_matches('"').trim_matches('\'');
-                if !name.is_empty() && !name.contains('.') {
-                    return (DepSection::Subtable, Some(name.to_owned()));
+fn split_toml_dotted(input: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if in_double {
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
                 }
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                current.push(ch);
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '.' => {
+                    let seg = current.trim();
+                    if !seg.is_empty() {
+                        parts.push(seg.to_owned());
+                    }
+                    current.clear();
+                }
+                _ => current.push(ch),
             }
         }
     }
-    (DepSection::Other, None)
+    let seg = current.trim();
+    if !seg.is_empty() {
+        parts.push(seg.to_owned());
+    }
+    parts
 }
 
-fn extract_quoted_value(text: &str, key: &str) -> Option<String> {
-    let mut rest = text;
-    while let Some(pos) = rest.find(key) {
-        let before_ok = pos == 0
-            || !rest[..pos]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        rest = &rest[pos + key.len()..];
-        if !before_ok {
-            continue;
+fn split_toml_kv(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'"' if !in_single => in_double = !in_double,
+            b'\'' if !in_double => in_single = !in_single,
+            b'=' if !in_double && !in_single => {
+                return Some((line[..i].trim(), line[i + 1..].trim()));
+            }
+            _ => {}
         }
-        let after_eq = rest.trim_start().strip_prefix('=')?;
-        let after_ws = after_eq.trim_start();
-        let quote = after_ws.chars().next()?;
-        if quote != '"' && quote != '\'' {
-            continue;
-        }
-        let body = &after_ws[1..];
-        let end = body.find(quote)?;
-        return Some(body[..end].to_owned());
+        i += 1;
     }
     None
 }
 
-fn parse_manifest_deps(manifest: &str, include_dev: bool) -> BTreeSet<String> {
-    let mut deps = BTreeSet::new();
-    let mut section = DepSection::Other;
-    let mut pending_subtable: Option<String> = None;
+fn parse_toml_string_literal(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            } else if ch == '"' {
+                return Some(out);
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        rest.find('\'').map(|end| rest[..end].to_owned())
+    } else {
+        None
+    }
+}
 
-    for raw_line in manifest.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+fn parse_inline_table(rhs: &str) -> Vec<(String, String)> {
+    let trimmed = rhs.trim();
+    let Some(after_open) = trimmed.strip_prefix('{') else {
+        return Vec::new();
+    };
+    let inner = after_open.strip_suffix('}').unwrap_or(after_open);
+    let bytes = inner.as_bytes();
+    let mut entries = Vec::new();
+    let mut start = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i <= bytes.len() {
+        let at_end = i == bytes.len();
+        let is_sep = !at_end && !in_double && !in_single && depth == 0 && bytes[i] == b',';
+        if at_end || is_sep {
+            let entry = inner[start..i].trim();
+            if let Some((k, v)) = split_toml_kv(entry) {
+                let parts = split_toml_dotted(k);
+                let mut iter = parts.into_iter();
+                if let (Some(key), None) = (iter.next(), iter.next()) {
+                    entries.push((key, v.to_owned()));
+                }
+            }
+            start = i + 1;
+        } else {
+            match bytes[i] {
+                b'\\' if in_double => {
+                    i += 2;
+                    continue;
+                }
+                b'"' if !in_single => in_double = !in_double,
+                b'\'' if !in_double => in_single = !in_single,
+                b'[' | b'{' if !in_double && !in_single => depth += 1,
+                b']' | b'}' if !in_double && !in_single => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    entries
+}
+
+fn dep_section_offset(path: &[String], include_dev: bool, workspace_only: bool) -> Option<usize> {
+    if workspace_only {
+        return (path.len() >= 2 && path[0] == "workspace" && path[1] == "dependencies")
+            .then_some(2);
+    }
+    if let Some(first) = path.first().map(String::as_str) {
+        if matches!(first, "dependencies" | "build-dependencies")
+            || (include_dev && first == "dev-dependencies")
+        {
+            return Some(1);
+        }
+        if first == "target"
+            && path.get(2).is_some_and(|s| {
+                matches!(s.as_str(), "dependencies" | "build-dependencies")
+                    || (include_dev && s == "dev-dependencies")
+            })
+        {
+            return Some(3);
+        }
+    }
+    None
+}
+
+fn parse_dep_entries(
+    manifest: &str,
+    include_dev: bool,
+    workspace_only: bool,
+) -> BTreeMap<(Vec<String>, String), (Option<String>, bool)> {
+    let mut current_table: Vec<String> = Vec::new();
+    let mut entries: BTreeMap<(Vec<String>, String), (Option<String>, bool)> = BTreeMap::new();
+
+    for raw in manifest.lines() {
+        let line = strip_toml_comment(raw);
         if line.is_empty() {
             continue;
         }
-        if line.starts_with('[') {
-            if let Some(sub) = pending_subtable.take() {
-                deps.insert(sub);
+        if line.starts_with('[') && line.ends_with(']') {
+            if line.starts_with("[[") {
+                current_table.clear();
+                continue;
             }
-            let (next_section, sub_name) = classify_section(line, include_dev);
-            section = next_section;
-            pending_subtable = sub_name;
+            let header = line[1..line.len() - 1].trim();
+            current_table = split_toml_dotted(header);
+            if let Some(dep_idx) = dep_section_offset(&current_table, include_dev, workspace_only) {
+                if let Some(dep_key) = current_table.get(dep_idx) {
+                    entries
+                        .entry((current_table[..dep_idx].to_vec(), dep_key.clone()))
+                        .or_insert((None, false));
+                }
+            }
             continue;
         }
-        match section {
-            DepSection::Other => {}
-            DepSection::Subtable => {
-                if let Some(pkg) = extract_quoted_value(line, "package") {
-                    pending_subtable = Some(pkg);
+        let Some((lhs, rhs)) = split_toml_kv(line) else {
+            continue;
+        };
+        let lhs_parts = split_toml_dotted(lhs);
+        if lhs_parts.is_empty() {
+            continue;
+        }
+        let mut full_path = Vec::with_capacity(current_table.len() + lhs_parts.len());
+        full_path.extend(current_table.iter().cloned());
+        full_path.extend(lhs_parts);
+        let Some(dep_idx) = dep_section_offset(&full_path, include_dev, workspace_only) else {
+            continue;
+        };
+        let Some(dep_key) = full_path.get(dep_idx).cloned() else {
+            continue;
+        };
+        let scope = full_path[..dep_idx].to_vec();
+        let rest = &full_path[dep_idx + 1..];
+        let state = entries.entry((scope, dep_key)).or_insert((None, false));
+        match rest {
+            [] => {
+                for (k, v) in parse_inline_table(rhs) {
+                    match k.as_str() {
+                        "package" => {
+                            if let Some(pkg) = parse_toml_string_literal(&v) {
+                                state.0 = Some(pkg);
+                            }
+                        }
+                        "workspace" if v == "true" => {
+                            state.1 = true;
+                        }
+                        _ => {}
+                    }
                 }
             }
-            DepSection::Table => {
-                if let Some((key, val)) = line.split_once('=') {
-                    let key_name = key.trim().trim_matches('"').trim_matches('\'');
-                    if key_name.is_empty() {
-                        continue;
+            [sub] if sub == "package" => {
+                if let Some(pkg) = parse_toml_string_literal(rhs) {
+                    state.0 = Some(pkg);
+                }
+            }
+            [sub] if sub == "workspace" && rhs.trim() == "true" => {
+                state.1 = true;
+            }
+            _ => {}
+        }
+    }
+    entries
+}
+
+fn parse_workspace_dep_renames(manifest_dir: &Path) -> (Option<PathBuf>, BTreeMap<String, String>) {
+    let mut dir = manifest_dir.parent();
+    for _ in 0..5 {
+        let Some(cur) = dir else {
+            break;
+        };
+        let candidate = cur.join("Cargo.toml");
+        if candidate.is_file() {
+            if let Ok(text) = fs::read_to_string(&candidate) {
+                if text.lines().any(|l| strip_toml_comment(l) == "[workspace]") {
+                    let mut renames = BTreeMap::new();
+                    for ((_, dep_key), (pkg, _)) in parse_dep_entries(&text, false, true) {
+                        if let Some(real_pkg) = pkg {
+                            renames.insert(dep_key, real_pkg);
+                        }
                     }
-                    let real_name =
-                        extract_quoted_value(val, "package").unwrap_or_else(|| key_name.to_owned());
-                    deps.insert(real_name);
+                    return (Some(candidate), renames);
                 }
             }
         }
+        dir = cur.parent();
     }
-    if let Some(sub) = pending_subtable {
-        deps.insert(sub);
+    (None, BTreeMap::new())
+}
+
+fn parse_manifest_deps(
+    manifest: &str,
+    include_dev: bool,
+    workspace_renames: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut deps = BTreeSet::new();
+    for ((_, dep_key), (pkg, uses_workspace)) in parse_dep_entries(manifest, include_dev, false) {
+        let resolved = match pkg {
+            Some(real_pkg) => real_pkg,
+            None if uses_workspace => workspace_renames.get(&dep_key).cloned().unwrap_or(dep_key),
+            None => dep_key,
+        };
+        deps.insert(resolved);
     }
     deps
 }
@@ -293,7 +488,12 @@ fn parse_lockfile_adj(lock_text: &str) -> BTreeMap<String, BTreeSet<String>> {
     adj
 }
 
-fn check_lockfile_graph(pkg_name: &str, direct_deps: &BTreeSet<String>, lock_text: &str) {
+fn check_lockfile_graph(
+    pkg_name: &str,
+    direct_deps: &BTreeSet<String>,
+    dev_only_deps: &BTreeSet<String>,
+    lock_text: &str,
+) {
     let adj = parse_lockfile_adj(lock_text);
     let mut visited = BTreeSet::new();
     let mut parent: BTreeMap<String, String> = BTreeMap::new();
@@ -303,6 +503,14 @@ fn check_lockfile_graph(pkg_name: &str, direct_deps: &BTreeSet<String>, lock_tex
         if visited.insert(dep.clone()) {
             parent.insert(dep.clone(), pkg_name.to_owned());
             queue.push_back(dep.clone());
+        }
+    }
+    if let Some(lock_deps) = adj.get(pkg_name) {
+        for dep in lock_deps {
+            if !dev_only_deps.contains(dep) && visited.insert(dep.clone()) {
+                parent.insert(dep.clone(), pkg_name.to_owned());
+                queue.push_back(dep.clone());
+            }
         }
     }
 
