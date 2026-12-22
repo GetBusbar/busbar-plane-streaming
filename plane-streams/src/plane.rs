@@ -1173,6 +1173,7 @@ impl Plugin for Streaming {
     fn describe(d: &mut Describe<'_>) {
         d.public_url_path("/public_url");
         d.ending();
+        d.single_ask();
         d.output_content_type(crate::dialect::output::CONTENT_TYPE);
         d.root_term(settings::ROOT_TERM);
         d.errors(reply::ERRORS);
@@ -1457,7 +1458,46 @@ fn internal() -> Fail {
 /// as the record core keeps with it and hands back once with the request that presents it. Core
 /// issues, seals, stores and verifies the credential; the plane names only the resource. Where it
 /// cannot be asked (no member to bind it to, a record that does not serialize or exceeds
-/// `MAX_ISSUED_RECORD`), the caller is answered instead.
+/// `MAX_ISSUED_RECORD`), the caller is answered instead and `Ok(false)` is returned.
+fn ask_issue_or_respond(
+    out: &mut impl Sink,
+    locked: &SessionConfig,
+    entry: Option<&str>,
+    minted: &reply::ProviderMint,
+    target: &reply::MintTarget,
+    now_s: u64,
+    requested_ttl_s: u64,
+) -> Result<bool, Full> {
+    let Some(entry) = entry.filter(|entry| !entry.is_empty()) else {
+        respond_json(
+            out,
+            reply::MINT_FAILED_STATUS,
+            &reply::mint_failed(reply::NO_SESSION_MEMBER_TEXT),
+        )?;
+        return Ok(false);
+    };
+    let ttl_s = minted.expires_at.saturating_sub(now_s).min(requested_ttl_s);
+    if ttl_s == 0 {
+        respond_json(
+            out,
+            reply::MINT_FAILED_STATUS,
+            &reply::mint_failed("provider mint expired"),
+        )?;
+        return Ok(false);
+    }
+    let record = match reply::ticket_record(entry, locked, entry, minted, target) {
+        Ok(record) => record,
+        Err(reason) => {
+            respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(&reason))?;
+            return Ok(false);
+        }
+    };
+    let resource = reply::entry_resource(entry);
+    out.issue_for_resource(CHECK, p::ISSUE_ONCE, ttl_s, &resource, &record)?;
+    Ok(true)
+}
+
+#[cfg(test)]
 fn ask_issue(
     out: &mut impl Sink,
     locked: &SessionConfig,
@@ -1467,29 +1507,7 @@ fn ask_issue(
     now_s: u64,
     requested_ttl_s: u64,
 ) -> Result<(), Full> {
-    let Some(entry) = entry.filter(|entry| !entry.is_empty()) else {
-        return respond_json(
-            out,
-            reply::MINT_FAILED_STATUS,
-            &reply::mint_failed(reply::NO_SESSION_MEMBER_TEXT),
-        );
-    };
-    let ttl_s = minted.expires_at.saturating_sub(now_s).min(requested_ttl_s);
-    if ttl_s == 0 {
-        return respond_json(
-            out,
-            reply::MINT_FAILED_STATUS,
-            &reply::mint_failed("provider mint expired"),
-        );
-    }
-    let record = match reply::ticket_record(entry, locked, entry, minted, target) {
-        Ok(record) => record,
-        Err(reason) => {
-            return respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(&reason));
-        }
-    };
-    let resource = reply::entry_resource(entry);
-    out.issue_for_resource(CHECK, p::ISSUE_ONCE, ttl_s, &resource, &record)
+    ask_issue_or_respond(out, locked, entry, minted, target, now_s, requested_ttl_s).map(|_| ())
 }
 
 /// Ask core whether the presenting principal may use this public session member. Minting a
@@ -1829,6 +1847,9 @@ impl Streaming {
         };
         locked.output_transcription = req.flags() & p::RQ_OUTPUT != 0;
         // Upgrade commit (RESPOND 101) waits for upstream acceptance; FORWARD cannot accompany to-client records.
+        // Socket upgrade doors dial via `t_protocol("websocket")` in `Plane::upstream` rather than inline
+        // plain-HTTP `req.candidate_target()` records.
+        let _ = req.candidate_target();
         out.forward(p::FWD_STREAM)?;
         out.fact_text(p::W_MEMBER, entry)?;
         out.fact(p::W_STREAM, 1)?;
@@ -1866,6 +1887,7 @@ impl Streaming {
     }
 
     /// Grant, provider mint, then core-sealed issuance. Provider bytes never go to the client.
+    /// Returns `true` when a final client response completed the mint with no pending intent or retry.
     fn piece_mint(
         m: &mut Mint,
         from: u32,
@@ -1873,7 +1895,7 @@ impl Streaming {
         bytes: &[u8],
         now_s: u64,
         out: &mut impl Sink,
-    ) -> Result<(), Fail> {
+    ) -> Result<bool, Fail> {
         if from == p::FROM_CORE && flags & p::P_ENTITLE != 0 && m.stage == MintStage::Grant {
             let request = m.request.take().ok_or_else(internal)?;
             if granted(bytes) {
@@ -1884,7 +1906,7 @@ impl Streaming {
                         400,
                         &reply::refusal_render(400, refused::R_INVALID, reason),
                     )?;
-                    return Ok(());
+                    return Ok(true);
                 }
                 m.stage = MintStage::Upstream;
                 out.forward(0)?;
@@ -1899,6 +1921,7 @@ impl Streaming {
                     reply::MINT_NOT_GRANTED_STATUS,
                     &reply::mint_not_granted(entry),
                 )?;
+                return Ok(true);
             }
         } else if from == p::FROM_CORE && flags & p::P_ISSUED != 0 && m.stage == MintStage::Issue {
             m.stage = MintStage::Done;
@@ -1912,29 +1935,57 @@ impl Streaming {
             } else {
                 answer_issued(out, &minted, bytes, now_s)?;
             }
+            return Ok(true);
         } else if from == p::FROM_UPSTREAM && m.stage == MintStage::Upstream {
-            if flags & p::P_HEAD != 0 {
-                m.status = read_head(bytes).0;
+            let (head_bytes, body_bytes) = if flags & p::P_HEAD != 0 {
+                let piece = Piece {
+                    from,
+                    exchange: 0,
+                    flags,
+                    bytes,
+                };
+                match piece.head_and_body() {
+                    Some((head, body)) => (Some(head), body),
+                    None => {
+                        m.failed_provider("provider mint response head was unreadable", out)?;
+                        return Ok(false);
+                    }
+                }
+            } else {
+                (None, bytes)
+            };
+            if let Some(head) = head_bytes {
+                m.status = read_head(head).0;
             }
-            if flags & p::P_BODY != 0
-                && (200..300).contains(&m.status)
-                && !append_bounded(&mut m.remote, bytes, CONTROL_BODY_MAX)
-            {
-                m.failed_provider("provider mint response exceeds available space", out)?;
-                return Ok(());
-            }
+            let inline_body = if flags & p::P_BODY != 0 && (200..300).contains(&m.status) {
+                if flags & (p::P_END | p::P_ERROR) != 0 && m.remote.is_empty() {
+                    if body_bytes.len() > CONTROL_BODY_MAX {
+                        m.failed_provider("provider mint response exceeds available space", out)?;
+                        return Ok(false);
+                    }
+                    Some(body_bytes)
+                } else if !append_bounded(&mut m.remote, body_bytes, CONTROL_BODY_MAX) {
+                    m.failed_provider("provider mint response exceeds available space", out)?;
+                    return Ok(false);
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if flags & (p::P_END | p::P_ERROR) != 0 {
                 m.stage = MintStage::Done;
-                let body = std::mem::take(&mut m.remote);
+                let buffered = std::mem::take(&mut m.remote);
+                let body = inline_body.unwrap_or(&buffered);
                 let minted = if flags & p::P_ERROR == 0 && (200..300).contains(&m.status) {
-                    reply::ProviderMint::read(&body, now_s)
+                    reply::ProviderMint::read(body, now_s)
                 } else {
                     Err("the provider did not accept the mint")
                 };
                 match minted {
                     Ok(minted) => {
                         let target = m.target.as_ref().ok_or_else(internal)?;
-                        ask_issue(
+                        if ask_issue_or_respond(
                             out,
                             &m.locked,
                             Some(&m.entry),
@@ -1942,15 +1993,19 @@ impl Streaming {
                             target,
                             now_s,
                             m.ttl_s,
-                        )?;
-                        m.minted = Some(minted);
-                        m.stage = MintStage::Issue;
+                        )? {
+                            m.minted = Some(minted);
+                            m.stage = MintStage::Issue;
+                        } else {
+                            return Ok(true);
+                        }
                     }
                     Err(reason) if flags & p::P_ERROR == 0 && (200..300).contains(&m.status) => {
                         m.failed_provider(reason, out)?;
                     }
                     Err(reason) => {
-                        respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(reason))?
+                        respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(reason))?;
+                        return Ok(true);
                     }
                 }
             }
@@ -1961,12 +2016,13 @@ impl Streaming {
                 }
                 MintStage::Upstream => "no provider accepted the mint",
                 MintStage::FailedProvider(reason) => reason,
-                _ => return Ok(()),
+                _ => return Ok(false),
             };
             m.stage = MintStage::Done;
             respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(reason))?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// The SDP door's piece.
@@ -2095,8 +2151,25 @@ impl Streaming {
                 out.up_end()?;
             }
             p::FROM_UPSTREAM if exchange == CALL_EXCHANGE && !call.told.accepted => {
-                if flags & p::P_HEAD != 0 {
-                    let (status, location) = read_head(bytes);
+                let (head_bytes, body_bytes) = if flags & p::P_HEAD != 0 {
+                    let piece = Piece {
+                        from,
+                        exchange,
+                        flags,
+                        bytes,
+                    };
+                    match piece.head_and_body() {
+                        Some((head, body)) => (Some(head), body),
+                        None => {
+                            call.remote = Vec::new();
+                            return Self::fail_call(call, 0, out);
+                        }
+                    }
+                } else {
+                    (None, bytes)
+                };
+                if let Some(head) = head_bytes {
+                    let (status, location) = read_head(head);
                     call.status = status;
                     match location.and_then(reply::call_id_of) {
                         Some(id) => {
@@ -2109,7 +2182,7 @@ impl Streaming {
                 }
                 if flags & p::P_BODY != 0
                     && sdp_accepted(call.status)
-                    && !append_bounded(&mut call.remote, bytes, CONTROL_BODY_MAX)
+                    && !append_bounded(&mut call.remote, body_bytes, CONTROL_BODY_MAX)
                 {
                     call.remote = Vec::new();
                     return Self::fail_call(call, 0, out);
@@ -2447,7 +2520,15 @@ impl Streaming {
             // The rest of an attempt the far end refused is not the session's: core walks on.
             p::FROM_UPSTREAM if live.refused_attempt => {}
             p::FROM_UPSTREAM if flags & p::P_HEAD != 0 => {
-                let (status, _) = read_head(bytes);
+                let piece = Piece {
+                    from,
+                    exchange: 0,
+                    flags,
+                    bytes,
+                };
+                let (status, _) = piece
+                    .head_and_body()
+                    .map_or((0, None), |(head, _)| read_head(head));
                 if !upgrade_accepted(status) {
                     if live.committed {
                         live.ended = true;
@@ -3175,7 +3256,12 @@ impl Plane for Streaming {
                 *s = self.start_call(h, &subject, (entry.as_str(), locked, None), &offer, out)?;
                 Ok(())
             }
-            State::Mint(m) => Self::piece_mint(m, from, flags, bytes, h.now_s(), out),
+            State::Mint(m) => {
+                if Self::piece_mint(m, from, flags, bytes, h.now_s(), out)? {
+                    out.finish_closed()?;
+                }
+                Ok(())
+            }
             State::Call(call) => {
                 if from == p::FROM_CORE
                     && exchange == RTC_EXCHANGE
