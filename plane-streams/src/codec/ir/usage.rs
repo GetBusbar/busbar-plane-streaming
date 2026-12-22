@@ -28,19 +28,56 @@ pub struct IrDuplexUsage {
 }
 
 impl IrDuplexUsage {
-    /// Element-wise maximum of two reports for the same turn so running totals never decrease.
+    fn itemized_total(self) -> u128 {
+        u128::from(self.audio_in)
+            + u128::from(self.audio_out)
+            + u128::from(self.text_in)
+            + u128::from(self.text_out)
+            + u128::from(self.image_in)
+            + u128::from(self.video_in)
+            + u128::from(self.tool_use_prompt)
+    }
+
+    /// Element-wise maximum of itemized counts across two reports for the same turn,
+    /// reconciling the unitemized remainder against the cumulative total so reclassified
+    /// tokens are never billed twice while neither itemized counts nor total decrease.
     #[must_use]
     pub fn at_least(self, later: Self) -> Self {
+        let audio_in = self.audio_in.max(later.audio_in);
+        let audio_out = self.audio_out.max(later.audio_out);
+        let text_in = self.text_in.max(later.text_in);
+        let text_out = self.text_out.max(later.text_out);
+        let image_in = self.image_in.max(later.image_in);
+        let video_in = self.video_in.max(later.video_in);
+        let cached = self.cached.max(later.cached);
+        let tool_use_prompt = self.tool_use_prompt.max(later.tool_use_prompt);
+        let min_total = self
+            .itemized_total()
+            .saturating_add(u128::from(self.unitemized))
+            .max(
+                later
+                    .itemized_total()
+                    .saturating_add(u128::from(later.unitemized)),
+            );
+        let merged_itemized = u128::from(audio_in)
+            + u128::from(audio_out)
+            + u128::from(text_in)
+            + u128::from(text_out)
+            + u128::from(image_in)
+            + u128::from(video_in)
+            + u128::from(tool_use_prompt);
+        let unitemized =
+            u64::try_from(min_total.saturating_sub(merged_itemized)).unwrap_or(u64::MAX);
         Self {
-            audio_in: self.audio_in.max(later.audio_in),
-            audio_out: self.audio_out.max(later.audio_out),
-            text_in: self.text_in.max(later.text_in),
-            text_out: self.text_out.max(later.text_out),
-            image_in: self.image_in.max(later.image_in),
-            video_in: self.video_in.max(later.video_in),
-            cached: self.cached.max(later.cached),
-            tool_use_prompt: self.tool_use_prompt.max(later.tool_use_prompt),
-            unitemized: self.unitemized.max(later.unitemized),
+            audio_in,
+            audio_out,
+            text_in,
+            text_out,
+            image_in,
+            video_in,
+            cached,
+            tool_use_prompt,
+            unitemized,
         }
     }
 }

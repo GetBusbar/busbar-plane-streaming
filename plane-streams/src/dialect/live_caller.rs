@@ -220,7 +220,7 @@ impl LiveDuplex {
             mark_cut(
                 &mut self.settled,
                 None,
-                self.owed,
+                self.owed || self.active,
                 self.turn,
                 crate::provider::OPENAI_REALTIME,
             );

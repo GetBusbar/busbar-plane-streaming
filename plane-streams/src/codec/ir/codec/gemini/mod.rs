@@ -315,6 +315,16 @@ impl DuplexReader for GeminiLiveCodec {
         }
         realtime_audio(ri, admit)
     }
+
+    fn carries_turn_content(&self, frame: &[u8], arena: &bumpalo::Bump) -> bool {
+        if let Some(top) = Lite::read_in(frame, arena) {
+            return matches!(
+                proto_value(&top, &["serverContent", "server_content"]),
+                Ok(Some(_))
+            ) || matches!(proto_value(&top, &["toolCall", "tool_call"]), Ok(Some(_)));
+        }
+        projection::carries_turn_content(frame)
+    }
 }
 
 fn realtime_audio(
