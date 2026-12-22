@@ -509,6 +509,20 @@ fn unreadable_added_item_types_are_reported_on_small_frames_too() {
     assert!(matches!(missing.as_slice(), [Metered::Unread(_)]));
 }
 
+/// A completion followed by trailing bytes is no JSON document, but it still ended a turn: its
+/// report is unread, never silently absent.
+#[test]
+fn a_completion_with_trailing_bytes_is_marked_unread_and_ends_its_turn() {
+    let facts = OpenAiRealtimeCodec.meter_down(br#"{"type":"response.done"} trailing"#);
+    assert!(
+        matches!(
+            facts.as_slice(),
+            [Metered::Unread(UNREAD_DECODE), Metered::TurnEnd]
+        ),
+        "{facts:?}"
+    );
+}
+
 #[test]
 fn cached_tokens_breakdown_without_scalar_derives_cached_count() {
     let src = json!({

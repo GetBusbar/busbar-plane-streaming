@@ -38,10 +38,19 @@ use std::{
 struct TextQueue {
     frames: VecDeque<(bytes::Bytes, AudioFormat)>,
     bytes: usize,
+    /// The id of the last waiting item, where the caller gave one short enough to anchor on.
+    last: Option<String>,
 }
 
 impl TextQueue {
-    fn push(&mut self, frame: &[u8], format: AudioFormat, count: usize, bytes: usize) -> bool {
+    fn push(
+        &mut self,
+        frame: &[u8],
+        id: Option<&str>,
+        format: AudioFormat,
+        count: usize,
+        bytes: usize,
+    ) -> bool {
         let size = self.bytes.saturating_add(frame.len());
         if self.frames.len() >= count || size > bytes {
             return false;
@@ -49,11 +58,15 @@ impl TextQueue {
         self.frames
             .push_back((bytes::Bytes::copy_from_slice(frame), format));
         self.bytes = size;
+        self.last = id
+            .filter(|id| id.len() <= crate::playback::MAX_ID_BYTES)
+            .map(String::from);
         true
     }
 
     fn drain(&mut self) -> impl Iterator<Item = (bytes::Bytes, AudioFormat)> + '_ {
         self.bytes = 0;
+        self.last = None;
         self.frames.drain(..)
     }
 }
@@ -103,6 +116,8 @@ pub(crate) struct Duplex {
     drops: Drops,
     held: Queue,
     text: TextQueue,
+    /// The waiting items are being sent: each one's place was checked as it was queued.
+    replaying: bool,
     calls: BTreeMap<String, String>,
     buf: Vec<u8>,
     staged: Staged,
@@ -153,6 +168,7 @@ impl Duplex {
             drops: Drops::default(),
             held: Queue::default(),
             text: TextQueue::default(),
+            replaying: false,
             calls: BTreeMap::new(),
             buf: Vec::new(),
             staged: Staged::default(),
@@ -512,9 +528,21 @@ impl Duplex {
             },
             Up::Delete(_) => self.invalid("conversation.item.delete", e.event_id, to),
             Up::Item(item) => {
-                if matches!(item.previous_id,Field::Value(id) if self.caller.last()!=Some(id))
-                    || (matches!(item.previous_id, Field::Null) && self.caller.last().is_some())
-                {
+                let waits = self.caller.active()
+                    && item.parts.iter().any(|p| matches!(p, Part::Text { .. }));
+                // An item that will wait goes after the last one waiting, where there is one.
+                let queued = waits && !self.text.frames.is_empty();
+                let last = if queued {
+                    self.text.last.as_deref()
+                } else {
+                    self.caller.last()
+                };
+                let misplaced = match item.previous_id {
+                    Field::Value(id) => last != Some(id),
+                    Field::Null => queued || last.is_some(),
+                    Field::Absent => false,
+                };
+                if misplaced && !self.replaying {
                     self.invalid("previous_item_id", e.event_id, to);
                     return;
                 }
@@ -525,10 +553,10 @@ impl Duplex {
                     self.loss("conversation.item.role", Direction::Request, to);
                     return;
                 }
-                if self.caller.active() && item.parts.iter().any(|p| matches!(p, Part::Text { .. }))
-                {
+                if waits {
                     if !self.text.push(
                         e.origin.bytes,
+                        item.id,
                         input,
                         self.limits.text_items,
                         self.limits.text_bytes,
@@ -706,11 +734,13 @@ impl Duplex {
     fn flush(&mut self, text: bool, to: &mut dyn Carry) {
         if text {
             let mut queue = std::mem::take(&mut self.text);
+            self.replaying = true;
             for (frame, format) in queue.drain() {
                 if self.caller_piece_with_input(&frame, format, to) {
                     break;
                 }
             }
+            self.replaying = false;
         } else {
             let mut queue = std::mem::take(&mut self.held);
             for frame in queue.drain() {

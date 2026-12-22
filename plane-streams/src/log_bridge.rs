@@ -37,6 +37,8 @@ impl LogBridge {
 
 thread_local! {
     static ACTIVE: Cell<Option<&'static dyn HostLog>> = const { Cell::new(None) };
+    // The last host's bridge: a dispatcher registers with `tracing` when built, so each is kept.
+    static BRIDGE: RefCell<Option<tracing::Dispatch>> = const { RefCell::new(None) };
     static OUTER: RefCell<Option<tracing::Dispatch>> = const { RefCell::new(None) };
     // Buffered plane lines in linked builds so host log calls do not re-enter the bridge.
     static HELD: RefCell<Option<Vec<Held>>> = const { RefCell::new(None) };
@@ -102,6 +104,31 @@ pub fn within<R>(bridge: &tracing::Dispatch, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether `bridge` forwards to `host`. Hosts of no size can share one address, so theirs is never
+/// taken for another's.
+fn forwards_to(bridge: &tracing::Dispatch, host: &'static dyn HostLog) -> bool {
+    std::mem::size_of_val(host) != 0
+        && bridge
+            .downcast_ref::<LogBridge>()
+            .is_some_and(|kept| std::ptr::addr_eq(kept.host, host))
+}
+
+/// The dispatcher for `host`: this thread's kept one, or a new one kept in its place. No borrow is
+/// held while one is built, which asks the host for its level.
+fn bridge_to(host: &'static dyn HostLog) -> tracing::Dispatch {
+    let kept = BRIDGE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|bridge| forwards_to(bridge, host))
+            .cloned()
+    });
+    kept.unwrap_or_else(|| {
+        let bridge = tracing::Dispatch::new(LogBridge { host });
+        BRIDGE.with(|slot| slot.replace(Some(bridge.clone())));
+        bridge
+    })
+}
+
 // Runs a cold tracing event under LogBridge. In linked builds sharing core's tracing,
 // holds plane lines until the outer dispatcher is restored so core's sink doesn't recurse.
 #[cold]
@@ -114,7 +141,7 @@ pub(crate) fn emit(at: u32, f: impl FnOnce()) {
     if !host.enabled(at) {
         return;
     }
-    let bridge = tracing::Dispatch::new(LogBridge { host });
+    let bridge = bridge_to(host);
     let outer = tracing::dispatcher::get_default(tracing::Dispatch::clone);
     let holds = real(&outer) && HELD.with(|slot| slot.borrow().is_none());
     if holds {
@@ -221,6 +248,14 @@ impl tracing::field::Visit for Line {
 }
 
 impl tracing::Subscriber for LogBridge {
+    // The host's level can change while its dispatcher is kept: every event asks for it.
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         self.host.enabled(level_of(metadata.level()))
     }
@@ -310,5 +345,33 @@ mod tests {
         assert!(lines[0]
             .2
             .contains("carrier audio exceeded the setup queue"));
+    }
+
+    /// Every line of one entry goes through the dispatcher the entry was given: a new one per line
+    /// registers with `tracing` each time.
+    #[test]
+    fn each_line_of_an_entry_reuses_its_dispatcher() {
+        static HOST: Capture = Capture {
+            enabled: true,
+            lines: Mutex::new(Vec::new()),
+        };
+        let bridge = tracing::Dispatch::new(LogBridge { host: &HOST });
+        let mut seen: Vec<tracing::Dispatch> = Vec::new();
+        within(&bridge, || {
+            for _ in 0..2 {
+                emit(level::WARN, || {
+                    seen.push(tracing::dispatcher::get_default(tracing::Dispatch::clone));
+                });
+            }
+        });
+        let bridges: Vec<&LogBridge> = seen
+            .iter()
+            .filter_map(|dispatch| dispatch.downcast_ref::<LogBridge>())
+            .collect();
+        assert_eq!(bridges.len(), 2, "each line runs under the bridge");
+        assert!(
+            std::ptr::eq(bridges[0], bridges[1]),
+            "each line built its own dispatcher"
+        );
     }
 }

@@ -77,7 +77,7 @@ the event bridge. Any other pairing is refused at the door before any dial.
 
 ### Selecting a model for a call
 
-For a support line, set `streams.session.model` to the name of a configured `streams.models` member and give the caller that member in `allowed_streams`. The operator sets the session model. A model name in a client message does not grant another member or switch the locked session. The mint checks that grant before issuing a ticket, SDP uses the ticket's model and lock, and sideband attaches to the same caller's existing call. The signed Twilio door still requires its configured signature verifier.
+For a support line, set `streams.doors.<door>` (`realtime`, `gemini`, `twilio` or `sdp`) to the name of a configured `streams.models` member and grant the caller that member in the key's `allowed_streams`. The operator sets the door's model. A model name in a client message does not grant another member or switch the locked session. The mint checks that grant before issuing a ticket, SDP uses the ticket's model and lock, and sideband attaches to the same caller's existing call. The signed Twilio door still requires its configured signature verifier.
 
 | Socket door | OpenAI Realtime backend | Gemini Live backend |
 | --- | --- | --- |
@@ -107,7 +107,7 @@ entire configuration candidate.
 | `models` | map | none | Streams entries, each naming a provider and optionally an `upstream_model`. Clients may select an entry by either name. |
 | `doors` | map | none | The default entry for each enabled door. Use `realtime`, `gemini`, `twilio` and `sdp`. The last controls client secrets, calls and sideband together. |
 | `session` | object | the locked session defaults below | The shared instructions, modalities, audio formats, turn detection, tools, tool choice and output limit. The optional `voice` map names one voice per served provider protocol. |
-| `bridge` | object | the defaults below | Per-session bounds of an OpenAI Realtime caller bridged to a Gemini Live member. `configure_secs` (5): how long the bridge waits for the caller's first `session.update`, input or bare `response.create` before it sends the Live `setup` on the lock alone. `held_audio_ms` (2000), `held_events` (64), `held_bytes` (4194304): caller input held between `setup` and `setupComplete`. `text_items` (32), `text_bytes` (65536): text items held while a response is active. `calls` (64): open tool calls. `item_ids` (1024): caller item ids remembered per session, the oldest forgotten first (never an error). Exceeding any of the first six ends the session with diagnostic 7117. Each is an operator setting, not a vendor limit; `0` is refused. |
+| `bridge` | object | the defaults below | Per-session bounds of an OpenAI Realtime caller bridged to a Gemini Live member. `configure_secs` (5): how long the bridge waits for the caller's first `session.update`, input or bare `response.create` before it sends the Live `setup` on the lock alone. `held_audio_ms` (2000), `held_events` (64), `held_bytes` (4194304): caller input held between `setup` and `setupComplete`. `text_items` (32), `text_bytes` (65536): text items held while a response is active. `calls` (64): open tool calls, and the tool calls one response holds. `item_ids` (1024): caller item ids remembered per session, the oldest forgotten first (never an error). Exceeding any of the first six ends the session with diagnostic 7117. Each is an operator setting, not a vendor limit; `0` is refused. |
 | `session_max_secs` | integer (seconds) | unset | Accepted range 1–3600 s. A configured duration requests a timer after provider acceptance. See [session deadlines](#session-deadlines) for how the host delivers it. |
 | `context_window_tokens` | integer | `32768` | Basis for the provider's history management threshold after reserving output tokens. |
 | `max_output_tokens` | integer | `4096` | Per-response output ceiling. Must be **below** `context_window_tokens`; `0` is refused. |
@@ -170,7 +170,8 @@ Live, send the initial `setup`, then wait for `setupComplete` before sending aud
 session content.
 
 Caller updates cannot replace the locked instructions, tools, voice, modality, tool choice or
-ceilings. Input transcription is refused by removing its configuration, because the plane does not
+ceilings, and a caller item or Gemini Live `clientContent` turn in a `system` or `developer` role is
+dropped. Input transcription is refused by removing its configuration, because the plane does not
 meter the separate transcription model. The native OpenAI and Gemini doors drop an uplink frame
 whose audio they cannot meter and log a bounded diagnostic. The Twilio bridge ends the call if
 it cannot read the event envelope or its media payload. It ignores an otherwise valid media
@@ -254,9 +255,8 @@ pre-releases counted some Gemini Live tokens in different classes:
   used tools, compared with that session's `usageMetadata`, would settle it. If your invoice bills
   them, price the class at your text input rate.
 - A stated total above the itemized counts was added to input, or to output when Google reported
-  only the prompt. It now goes to `unitemized_tokens`, which is price-required. A
-  `streams.rate_card` that does not price `unitemized_tokens` is refused at apply. Add it, for
-  example at your text input rate.
+  only the prompt. It now goes to `unitemized_tokens`, which is price-optional: it is counted but
+  not billed until you price it in `streams.rate_card`, for example at your text input rate.
 - Where a count and its breakdown disagreed, the larger one was billed. Now the reported scalar is
   billed. Where a prompt modality row and the cached row for the same modality disagreed, the
   larger was billed. Now the prompt row is used, and a cached row above it makes the report
@@ -470,7 +470,8 @@ gate, rewrite or routing hooks reach (a global hook, the section's `hooks`, or a
 It logs the reason at boot and on apply.
 Live sessions that are admitted open a metered unit and retain their admission configuration across
 refreshes. The client-secret mint checks the caller's member grant before dialing the provider
-and asking core for a ticket. The mint opens no metered unit.
+and asking core for a ticket. The mint also runs as a unit on core's walk, so the key's limits and
+gate hooks apply, but it reports no token usage and charges no session fee.
 
 ---
 
@@ -668,7 +669,8 @@ function calls and their responses as `function_call` and `function_call_output`
 `turnComplete: true` becomes `response.create`; `realtimeInput.text` is a user item and a
 `response.create`. Each `toolResponse.functionResponses` entry answering an open call becomes a
 `function_call_output` item, followed by one `response.create` (Live continues the turn by itself;
-Realtime is asked to).
+Realtime is asked to). A `response.create` that falls while a response is in progress is sent once,
+when that response ends.
 
 The member's output is synthesized as Live server messages: model audio and text as
 `serverContent.modelTurn` parts, transcripts as `serverContent.inputTranscription` and (when the

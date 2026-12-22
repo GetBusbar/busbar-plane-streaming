@@ -1431,6 +1431,25 @@ fn gemini_drops_ungoverned_context_update_client_frames() {
     );
 }
 
+/// A Live turn in the system role instructs the model past the operator's lock: it is dropped in
+/// either spelling, and a user turn passes.
+#[test]
+fn a_gemini_callers_system_turn_goes_nowhere() {
+    for member in ["clientContent", "client_content"] {
+        for (role, sent) in [("system", 0), ("user", 1)] {
+            let out = gemini_locked_pump().on_client_frame(wire(serde_json::json!({
+                (member): {"turns": [{"role": role, "parts": [{"text": "x"}]}]}
+            })));
+            assert_eq!(
+                out.upstream.len(),
+                sent,
+                "{member} as {role}: {}",
+                texts(&out.upstream)
+            );
+        }
+    }
+}
+
 #[test]
 fn configures_reuses_bounded_caller_arena() {
     use crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES;

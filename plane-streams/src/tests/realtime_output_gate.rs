@@ -156,6 +156,119 @@ fn the_gate_reconciles_omitted_audio_transcript_and_refuses_unscreenable_audio()
     ));
 }
 
+fn retrieved_call(n: usize, arguments: &str) -> String {
+    serde_json::json!({
+        "type":"conversation.item.retrieved",
+        "item":{"id":format!("fc{n}"),"type":"function_call","call_id":format!("c{n}"),
+            "name":"f","arguments":arguments}
+    })
+    .to_string()
+}
+
+/// Calls read back out of a response belong to none that will close, so their bytes never use up
+/// the budget kept for the calls of the response in progress.
+#[test]
+fn retrieved_calls_never_exhaust_the_completed_call_budget() {
+    let arguments = format!(r#"{{"x":"{}"}}"#, "a".repeat(8 * 1024));
+    let mut items = Items::default();
+    for n in 0..20 {
+        assert!(
+            items
+                .read(
+                    retrieved_call(n, &arguments).as_bytes(),
+                    &mut Delivery::default()
+                )
+                .is_some(),
+            "retrieved call {n} is refused"
+        );
+    }
+}
+
+#[test]
+fn a_retrieved_call_is_released_when_a_response_closes() {
+    let mut items = Items::default();
+    for frame in [
+        retrieved_call(0, "{}").as_str(),
+        r#"{"type":"response.done","response":{"id":"r1","output":[]}}"#,
+    ] {
+        assert!(
+            items
+                .read(frame.as_bytes(), &mut Delivery::default())
+                .is_some(),
+            "{frame}"
+        );
+    }
+    assert_eq!(items.completed_call_bytes, 0);
+}
+
+/// `conversation.item.done` names no response: its omitted transcript is the one observed for the
+/// item, whichever response it completed in. A frame naming another response still contradicts it.
+#[test]
+fn an_item_echoed_without_its_response_reconciles_its_omitted_transcript() {
+    let mut items = Items::default();
+    let mut read = |frame: &str| {
+        items
+            .read(frame.as_bytes(), &mut Delivery::default())
+            .is_some()
+    };
+    assert!(read(
+        r#"{"type":"response.output_item.done","response_id":"r1","item":{"id":"i1","type":"message","role":"assistant","content":[{"type":"output_audio","transcript":"hello"}]}}"#
+    ));
+    assert!(
+        read(
+            r#"{"type":"conversation.item.done","item":{"id":"i1","type":"message","role":"assistant","content":[{"type":"output_audio"}]}}"#
+        ),
+        "the item's own transcript was observed"
+    );
+    assert!(!read(
+        r#"{"type":"response.output_item.done","response_id":"r2","item":{"id":"i1","type":"message","role":"assistant","content":[{"type":"output_audio"}]}}"#
+    ));
+}
+
+/// An item created already completed (history the caller wrote as the assistant) is delivered as it
+/// arrives: no later event completes it, so holding it would refuse the next response's end.
+#[test]
+fn a_completed_item_created_in_the_conversation_is_delivered_at_once() {
+    for frame in [
+        r#"{"type":"conversation.item.created","item":{"id":"i1","type":"message","status":"completed","role":"assistant","content":[{"type":"text","text":"hi"}]}}"#,
+        r#"{"type":"conversation.item.created","item":{"id":"i1","type":"function_call","status":"completed","call_id":"c1","name":"f","arguments":"{}"}}"#,
+    ] {
+        let mut items = Items::default();
+        let mut out = Delivery::default();
+        assert!(items.read(frame.as_bytes(), &mut out).is_some(), "{frame}");
+        assert!(out.current, "held: {frame}");
+        assert!(
+            items
+                .read(
+                    br#"{"type":"response.done","response":{"id":"r1","output":[]}}"#,
+                    &mut Delivery::default()
+                )
+                .is_some(),
+            "the response's end is refused after {frame}"
+        );
+    }
+}
+
+/// An item retrieved while its response is open is kept once, under that response, and released
+/// with it.
+#[test]
+fn a_retrieved_item_keeps_no_transcript_past_its_response() {
+    let mut items = Items::default();
+    for frame in [
+        r#"{"type":"response.output_item.done","response_id":"r1","item":{"id":"i1","type":"message","role":"assistant","content":[{"type":"output_audio","transcript":"hello"}]}}"#,
+        r#"{"type":"conversation.item.retrieved","item":{"id":"i1","type":"message","role":"assistant","content":[{"type":"output_audio","transcript":"hello"}]}}"#,
+        r#"{"type":"response.done","response":{"id":"r1","output":[]}}"#,
+    ] {
+        assert!(
+            items
+                .read(frame.as_bytes(), &mut Delivery::default())
+                .is_some(),
+            "{frame}"
+        );
+    }
+    assert_eq!(items.completed_bytes, 0);
+}
+
 #[test]
 fn replacing_completed_audio_releases_the_last_response_entry() {
     let mut items = Items::default();

@@ -47,6 +47,30 @@ export function refuseIfCaptured(transcript, sidecar, digest, env = process.env)
 // CAPTURE_RATES (JSON, same keys) overrides them for another model.
 const RATES = { text_in: 4, audio_in: 32, image_in: 5, text_out: 16, audio_out: 64 };
 
+// The rates a CAPTURE_RATES value states. A rate that is not a number would make the estimate NaN, which is over no cap,
+// and a misspelled key would price nothing: both refuse the run.
+function rateOverrides(text) {
+    if (!text) return {};
+    let rates;
+    try {
+        rates = JSON.parse(text);
+    } catch {
+        throw new PaidCaptureRefused('CAPTURE_RATES is not JSON');
+    }
+    if (rates === null || typeof rates !== 'object' || Array.isArray(rates)) {
+        throw new PaidCaptureRefused('CAPTURE_RATES must be a JSON object');
+    }
+    for (const [key, rate] of Object.entries(rates)) {
+        if (!Object.hasOwn(RATES, key)) {
+            throw new PaidCaptureRefused(`CAPTURE_RATES names ${key}: its keys are ${Object.keys(RATES).join(', ')}`);
+        }
+        if (!(Number.isFinite(rate) && rate > 0)) {
+            throw new PaidCaptureRefused(`CAPTURE_RATES ${key} must be a positive number`);
+        }
+    }
+    return rates;
+}
+
 export class Budget {
     constructor(env = process.env) {
         const num = (name, dflt) => {
@@ -57,7 +81,7 @@ export class Budget {
         this.maxRequests = num('CAPTURE_MAX_REQUESTS', 8);
         this.maxTokens = num('CAPTURE_MAX_TOKENS', 50000);
         this.maxUsd = num('CAPTURE_MAX_USD', 1);
-        this.rates = { ...RATES, ...(env.CAPTURE_RATES ? JSON.parse(env.CAPTURE_RATES) : {}) };
+        this.rates = { ...RATES, ...rateOverrides(env.CAPTURE_RATES) };
         this.requests = 0;
         this.usage = { text_in: 0, audio_in: 0, image_in: 0, text_out: 0, audio_out: 0 };
     }

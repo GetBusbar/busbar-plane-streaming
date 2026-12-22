@@ -57,13 +57,15 @@ A minimal working configuration defines a `providers:` entry, at least one model
 public_url: https://voice.example.com     # bare HTTP(S) origin; public hosts require HTTPS
 
 providers:
-  openai:
+  openai-rt:
+    protocol: openai_realtime             # the realtime dialect needs a provider entry of its own
+    base_url: https://api.openai.com
     api_key: { env: OPENAI_API_KEY }
 
 streams:
   models:
     realtime-main:
-      provider: openai
+      provider: openai-rt
       upstream_model: gpt-realtime
   doors:
     realtime: realtime-main
@@ -144,7 +146,7 @@ Twilio also needs a signature verifier bound to `streams.routes.5.auth_instances
 
 ## Compatibility
 
-Streaming is new in Busbar 1.6.0: there is no 1.5.5 `streams:` section to migrate. The reader still accepts a few earlier session shapes, and refuses one. For provider-specific metering, unreadable usage reports, and rate-card requirements (including the required Gemini `unitemized_tokens` rate-card entry), see the OpenAI Realtime and Gemini Live notes in [docs/voice.md](docs/voice.md).
+Streaming is new in Busbar 1.6.0: there is no 1.5.5 `streams:` section to migrate. The reader still accepts a few earlier session shapes, and refuses one. For provider-specific metering, unreadable usage reports, and rate-card pricing (including the optional Gemini `unitemized_tokens` rate-card entry), see the OpenAI Realtime and Gemini Live notes in [docs/voice.md](docs/voice.md).
 
 ### Legacy session shapes
 

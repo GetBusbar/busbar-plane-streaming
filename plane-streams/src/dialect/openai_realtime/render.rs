@@ -116,6 +116,7 @@ struct Response {
     open: bool,
     bytes: usize,
     parts: usize,
+    calls: usize,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Transcript {
@@ -138,6 +139,7 @@ pub(super) struct Caller {
     history_limit: usize,
     max_response_bytes: usize,
     max_response_parts: usize,
+    max_response_calls: usize,
     max_kept_bytes: usize,
 }
 impl Caller {
@@ -146,6 +148,7 @@ impl Caller {
             history_limit: limits.item_ids,
             max_response_bytes: limits.text_bytes,
             max_response_parts: limits.text_items,
+            max_response_calls: limits.calls,
             max_kept_bytes: limits.held_bytes.min(limits.text_bytes.saturating_mul(4)),
             ..Self::default()
         }
@@ -327,6 +330,7 @@ impl Caller {
             open: false,
             bytes: 0,
             parts: 0,
+            calls: 0,
         });
     }
     fn add(&mut self, body: Body, to: &mut dyn Carry) {
@@ -498,8 +502,14 @@ impl Caller {
             .len()
             .saturating_add(name.len())
             .saturating_add(args.len());
-        let cur_bytes = self.response.as_ref().map_or(0, |r| r.bytes);
-        if cur_bytes.saturating_add(added) > self.max_response_bytes {
+        let (cur_bytes, cur_calls) = self
+            .response
+            .as_ref()
+            .map_or((0, 0), |r| (r.bytes, r.calls));
+        // An open response keeps every call until it ends, answered or cancelled ones included.
+        if cur_calls >= self.max_response_calls
+            || cur_bytes.saturating_add(added) > self.max_response_bytes
+        {
             return false;
         }
         self.close_item(false, to);
@@ -520,6 +530,7 @@ impl Caller {
             arguments.push_str(args);
         }
         r.bytes += added;
+        r.calls += 1;
         self.close_item(false, to);
         true
     }

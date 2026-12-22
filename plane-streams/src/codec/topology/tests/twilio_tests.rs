@@ -331,6 +331,23 @@ fn governed_fields_have_one_interpretation_for_both_writers() {
     );
 }
 
+/// A stream identity that is no string is malformed, never read as an absent one.
+#[test]
+fn a_stream_sid_that_is_not_a_string_is_malformed() {
+    let arena = bumpalo::Bump::new();
+    for frame in [
+        br#"{"event":"media","streamSid":123,"media":{"payload":"AAAA"}}"#.as_slice(),
+        br#"{"event":"start","streamSid":"MZ1","start":{"streamSid":123,"mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#,
+    ] {
+        assert_eq!(
+            read::up(frame, &arena).err(),
+            Some(read::Error::Malformed),
+            "{}",
+            String::from_utf8_lossy(frame)
+        );
+    }
+}
+
 #[test]
 fn ordinary_carrier_audio_after_large_frame_releases_peak_capacity() {
     use super::{TwilioBridge, MAX_RETAINED_FRAME_BYTES};

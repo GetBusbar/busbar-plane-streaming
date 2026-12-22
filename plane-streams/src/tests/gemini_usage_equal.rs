@@ -58,8 +58,8 @@ fn bridge_reads(frame: &[u8]) -> Read {
 /// A well-formed frame whose other members exceed the bounded whole-frame reader, carrying
 /// `report` as its `usageMetadata`.
 fn oversized(report: &str) -> Vec<u8> {
-    let calls = vec!["{}"; MAX_LITE_NODES].join(",");
-    format!(r#"{{"toolCall":{{"functionCalls":[{calls}]}},"usageMetadata":{report}}}"#).into_bytes()
+    let filler = vec!["{}"; MAX_LITE_NODES].join(",");
+    format!(r#"{{"extension":[{filler}],"usageMetadata":{report}}}"#).into_bytes()
 }
 
 const REPORT: &str = r#"{"promptTokenCount":4,"responseTokenCount":2}"#;

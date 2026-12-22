@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use super::check::{GeminiDoc, OpenAi, Side, TwilioDoc};
 use crate::codec::ir::config::SessionConfig;
+use crate::codec::ir::media::AudioFormat;
 use crate::door::Door;
 use crate::plane::Unit;
 use crate::provider::{GEMINI_LIVE, OPENAI_REALTIME};
@@ -178,6 +179,11 @@ impl Rig {
     fn new(door: Door, upstream: &str) -> Self {
         let far = crate::dialect::far_door(door, upstream);
         let mut lock = lock_for(upstream);
+        if door == Door::Twilio && upstream == OPENAI_REALTIME {
+            // The carrier's own format, as the plane locks it for the telephony door.
+            lock.input_audio_format = Some(AudioFormat::G711Ulaw);
+            lock.output_audio_format = Some(AudioFormat::G711Ulaw);
+        }
         if far != door {
             assert!(
                 crate::dialect::project_lock(&mut lock, door, far).is_ok(),
@@ -329,13 +335,19 @@ impl Rig {
         false
     }
 
+    /// Whether `frame` is one a same-dialect session passed on as it came. A bridge relays nothing:
+    /// an input frame that crosses it is checked like any other.
+    fn relayed(&self, frame: &[u8]) -> bool {
+        self.caller_dialect == self.far_dialect && self.fed.contains(frame)
+    }
+
     /// The frames the plane wrote rather than relayed verbatim, parsed, with their direction.
     fn synthesized(&self) -> Vec<(usize, To, Result<Value, String>)> {
         self.tape
             .frames
             .iter()
             .enumerate()
-            .filter(|(_, f)| !self.fed.contains(&f.bytes))
+            .filter(|(_, f)| !self.relayed(&f.bytes))
             .map(|(n, f)| {
                 let parsed = serde_json::from_slice::<Value>(&f.bytes)
                     .map_err(|e| format!("not JSON ({e}): {}", String::from_utf8_lossy(&f.bytes)));
@@ -426,7 +438,7 @@ impl Rig {
                 To::Far if self.far_dialect == OPENAI_REALTIME => "client",
                 _ => continue,
             };
-            if self.fed.contains(&f.bytes) {
+            if self.relayed(&f.bytes) {
                 continue;
             }
             let text = std::str::from_utf8(&f.bytes).expect("an OpenAI event is UTF-8");
@@ -462,6 +474,7 @@ struct Responses {
     created: BTreeSet<String>,
     done: BTreeSet<String>,
     items: BTreeMap<String, String>,
+    finished: BTreeSet<String>,
     parts: BTreeSet<(String, u64)>,
     faults: Vec<String>,
 }
@@ -521,6 +534,9 @@ impl Responses {
                         format!("item {id} added to {response:?}; active {active:?}"),
                     );
                 }
+                if self.finished.contains(&id) {
+                    self.fault(n, format!("item {id} added again after its done"));
+                }
                 if self
                     .items
                     .insert(id.clone(), response.unwrap_or_default())
@@ -537,6 +553,7 @@ impl Responses {
                 if self.parts.iter().any(|(i, _)| *i == id) {
                     self.fault(n, format!("item {id} done with content parts open"));
                 }
+                self.finished.insert(id);
             }
             "response.content_part.added" => {
                 let index = e["content_index"].as_u64().unwrap_or_default();
@@ -1500,4 +1517,74 @@ fn response_invariant_checker_rejects_deltas_for_unopened_or_closed_content_part
         "{:?}",
         missing_index.faults
     );
+}
+
+/// A bridge relays nothing verbatim: a member's own frame reaching a caller of the other dialect
+/// is a fault, not an exempt relay.
+#[test]
+fn a_member_frame_leaked_across_a_bridge_is_a_fault() {
+    let docs = Docs::new();
+    let mut rig = Rig::new(Door::Realtime, GEMINI_LIVE);
+    let opening = rig.faults(&docs);
+    assert!(opening.is_empty(), "{opening:?}");
+    let leaked = br#"{"serverContent":{"turnComplete":true}}"#.to_vec();
+    rig.fed.insert(leaked.clone());
+    rig.tape.frames.push(Carried {
+        to: To::Caller,
+        step: 1,
+        bytes: leaked,
+    });
+    assert!(
+        !rig.faults(&docs).is_empty(),
+        "a Live frame reached an OpenAI caller unchecked"
+    );
+}
+
+#[test]
+fn response_invariant_checker_rejects_an_item_added_again_after_it_was_done() {
+    use serde_json::json;
+
+    let added =
+        json!({"type": "response.output_item.added", "response_id": "r1", "item": {"id": "i1"}});
+    let mut seen = Responses::default();
+    for (n, ev) in [
+        json!({"type": "response.created", "response": {"id": "r1"}}),
+        added.clone(),
+        json!({"type": "response.output_item.done", "response_id": "r1", "item": {"id": "i1"}}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        seen.see(n, ev);
+    }
+    assert!(seen.faults.is_empty(), "{:?}", seen.faults);
+    seen.see(3, &added);
+    assert!(
+        !seen.faults.is_empty(),
+        "item i1 was added again after its done"
+    );
+}
+
+/// The replayed carrier sessions open as the plane opens them: the member is told the carrier's
+/// G.711 u-law in both directions.
+#[test]
+fn the_replayed_carrier_sessions_state_the_carriers_audio_format() {
+    for session in ["ga-corpus", "xdialect-session"] {
+        let name = format!(
+            "testing/voice-capture/replays/openai/twilio-openai/{session}/transcript.jsonl"
+        );
+        let update = transcript(&name, &read(&name), Some(OPENAI_REALTIME))
+            .frames
+            .iter()
+            .filter(|f| f.1)
+            .filter_map(|f| serde_json::from_slice::<Value>(&f.2).ok())
+            .find(|e| e["type"] == "session.update")
+            .unwrap_or_else(|| panic!("{name}: no session.update"));
+        for side in ["input", "output"] {
+            assert_eq!(
+                update["session"]["audio"][side]["format"]["type"], "audio/pcmu",
+                "{name}: {side}: {update}"
+            );
+        }
+    }
 }

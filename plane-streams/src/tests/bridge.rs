@@ -1516,6 +1516,60 @@ fn suppressed_inline_function_calls_are_still_metered() {
     );
 }
 
+/// Items sent while a response is active wait for it, and an item anchored on a waiting one waits
+/// behind it: both reach the member in order, and the caller is told of no error.
+#[test]
+fn an_item_anchored_on_a_waiting_item_waits_behind_it() {
+    let mut u = bridge();
+    ready(&mut u);
+    send(
+        &mut u,
+        false,
+        json!({"serverContent":{"modelTurn":{"parts":[{"text":"hi"}],"role":"model"}}}),
+    );
+    send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","item":{"id":"a","type":"message","role":"user",
+            "content":[{"type":"input_text","text":"first"}]}}),
+    );
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","previous_item_id":"a","item":{"id":"b","type":"message",
+            "role":"user","content":[{"type":"input_text","text":"second"}]}}),
+    );
+    let told = kinds(&p);
+    assert!(!told.iter().any(|k| k == "error"), "{told:?}");
+    let p = send(
+        &mut u,
+        false,
+        json!({"serverContent":{"turnComplete":true}}),
+    );
+    let texts: Vec<String> = frames(&p, false)
+        .iter()
+        .filter_map(|f| {
+            f["clientContent"]["turns"][0]["parts"][0]["text"]
+                .as_str()
+                .map(String::from)
+        })
+        .collect();
+    assert_eq!(texts, ["first", "second"]);
+}
+
+/// One response holds no more function calls than the session's bound on calls.
+#[test]
+fn a_response_holds_no_more_calls_than_the_bound() {
+    let mut c = Caller::new(Limits {
+        calls: 2,
+        ..Limits::default()
+    });
+    let mut p = Plan::default();
+    assert!(c.tool("c1", "f", "{}", &mut p));
+    assert!(c.tool("c2", "f", "{}", &mut p));
+    assert!(!c.tool("c3", "f", "{}", &mut p), "a third call is refused");
+}
+
 #[test]
 fn null_or_scalar_inline_function_call_does_not_bill_phantom_tool_open() {
     let mut u = bridge();

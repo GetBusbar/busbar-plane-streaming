@@ -96,9 +96,22 @@ fn the_budget_ends_the_run_at_the_first_frame_past_a_cap() {
     assert!(tokens.observe(&usage).is_err(), "1200 tokens");
 
     let mut usd = Budget::from_env(env_of(&[("CAPTURE_MAX_USD", "0.01")])).expect("caps");
-    let done = json!({"type": "response.done", "response": {"usage": {"total_tokens": 500}}});
+    let done = json!({"usageMetadata": {"totalTokenCount": 500}});
     assert!(usd.observe(&done).is_ok(), "500 tokens at 12/M is 0.006");
     assert!(usd.observe(&done).is_err(), "1000 tokens at 12/M is 0.012");
+}
+
+/// An OpenAI report that itemizes nothing may be all audio output, the dearest class: 20000 such
+/// tokens are over the default one-dollar cap.
+#[test]
+fn an_unitemized_openai_report_is_estimated_at_the_dearest_rate() {
+    let mut budget = Budget::from_env(env_of(&[])).expect("defaults");
+    let done = json!({"type": "response.done", "response": {"usage": {"total_tokens": 20000}}});
+    assert!(
+        budget.observe(&done).is_err(),
+        "20000 unitemized tokens are estimated at {}",
+        budget.usd()
+    );
 }
 
 #[test]

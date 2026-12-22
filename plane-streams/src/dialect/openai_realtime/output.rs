@@ -5,7 +5,7 @@ use super::output::{control_text, fields, unique, Delivery, LIMIT};
 use crate::codec::ir::codec::peek::{reset_frame_arena, Lite};
 use crate::ir::event::{Down, Field, Item, Part, ToolCall, ToolResult};
 use bumpalo::Bump;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const COMPLETED_AUDIO_LIMIT: usize = 64 * 1024;
@@ -14,18 +14,20 @@ const COMPLETED_CALL_LIMIT: usize = 64 * 1024;
 #[derive(Debug, Default)]
 pub(crate) struct Items {
     pending: BTreeMap<String, Held>,
-    /// Final audio part transcripts keyed by `response_id -> item_id` for items completed via
+    /// Final audio part transcripts keyed by `item_id` for items completed via
     /// `conversation.item.done` / `response.output_item.done` whose snapshot may be re-sent in a
     /// subsequent completion or `response.done` with an omitted/null audio transcript. Bounded
     /// separately from `self.bytes` so delivered items never starve the pending-frame budget.
-    completed: BTreeMap<Option<String>, BTreeMap<String, CompletedAudio>>,
+    completed: BTreeMap<String, CompletedAudio>,
+    /// Item IDs of completed audio grouped by `response_id` for O(k) cleanup on `response.done`.
+    completed_responses: BTreeMap<Option<Arc<str>>, BTreeSet<String>>,
     completed_bytes: usize,
     /// Completed function call identity and arguments keyed by `item_id`, retained through
     /// `response.done` so subsequent snapshots cannot contradict delivered calls.
     completed_calls: BTreeMap<String, CompletedCall>,
     /// Item IDs of completed function calls grouped by `response_id` for O(k) cleanup on
     /// `response.done`.
-    completed_call_responses: BTreeMap<Option<Arc<str>>, Vec<String>>,
+    completed_call_responses: BTreeMap<Option<Arc<str>>, BTreeSet<String>>,
     completed_call_bytes: usize,
     input: BTreeMap<(String, u64), InputTranscript>,
     bytes: usize,
@@ -39,8 +41,9 @@ pub(crate) struct Items {
     scratch: Bump,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CompletedAudio {
+    response: Option<Arc<str>>,
     text: String,
     ranges: Vec<Option<(usize, usize)>>,
 }
@@ -274,8 +277,8 @@ fn fill_omitted<'f>(
     Some(())
 }
 
-fn completed_entry_cost(resp: Option<&str>, item_id: &str, entry: &CompletedAudio) -> usize {
-    resp.map_or(0, str::len)
+fn completed_entry_cost(item_id: &str, entry: &CompletedAudio) -> usize {
+    entry.response.as_deref().map_or(0, str::len)
         + item_id.len()
         + std::mem::size_of_val(entry.ranges.as_slice())
         + entry.text.len()
@@ -545,15 +548,34 @@ impl Items {
         Some(held)
     }
 
-    fn take_completed(&mut self, response: &Option<String>, id: &str) -> Option<CompletedAudio> {
-        let bucket = self.completed.get_mut(response)?;
-        let entry = bucket.remove(id)?;
-        if bucket.is_empty() {
-            self.completed.remove(response);
-        }
-        let cost = completed_entry_cost(response.as_deref(), id, &entry);
+    /// The completed audio kept for the item `id`. A frame that names no response, or audio that
+    /// completed under none, still agrees; two different responses do not.
+    fn completed_audio(&self, response: Option<&str>, id: &str) -> Option<&CompletedAudio> {
+        self.completed.get(id).filter(|entry| {
+            response.is_none() || entry.response.is_none() || entry.response.as_deref() == response
+        })
+    }
+
+    fn take_completed(&mut self, id: &str) -> Option<CompletedAudio> {
+        let entry = self.completed.remove(id)?;
+        let cost = completed_entry_cost(id, &entry);
         self.completed_bytes = self.completed_bytes.saturating_sub(cost);
         Some(entry)
+    }
+
+    fn drain_completed_audio(&mut self, response: Option<&str>) {
+        let key = response.map(Arc::<str>::from);
+        if let Some(ids) = self.completed_responses.remove(&key) {
+            for item_id in ids {
+                if self
+                    .completed
+                    .get(&item_id)
+                    .is_some_and(|entry| entry.response.as_deref() == response)
+                {
+                    self.take_completed(&item_id);
+                }
+            }
+        }
     }
 
     fn take_completed_call(&mut self, id: &str) -> Option<CompletedCall> {
@@ -571,7 +593,7 @@ impl Items {
         name: &str,
         arguments: &str,
     ) -> Option<()> {
-        let superseded = self.take_completed_call(id);
+        self.take_completed_call(id);
         let resp_arc = response.map(Arc::<str>::from);
         let entry = CompletedCall {
             response: resp_arc.as_ref().map(Arc::clone),
@@ -581,16 +603,18 @@ impl Items {
         };
         let cost = completed_call_cost(id, &entry);
         if self.completed_call_bytes.saturating_add(cost) > COMPLETED_CALL_LIMIT {
-            return None;
+            // Calls bound to no response make room for this one.
+            self.drain_completed_calls(None);
+            if self.completed_call_bytes.saturating_add(cost) > COMPLETED_CALL_LIMIT {
+                return None;
+            }
         }
         self.completed_call_bytes += cost;
         self.completed_calls.insert(String::from(id), entry);
-        if superseded.as_ref().map(|prev| &prev.response) != Some(&resp_arc) {
-            self.completed_call_responses
-                .entry(resp_arc)
-                .or_default()
-                .push(String::from(id));
-        }
+        self.completed_call_responses
+            .entry(resp_arc)
+            .or_default()
+            .insert(String::from(id));
         Some(())
     }
 
@@ -639,8 +663,7 @@ impl Items {
         omitted: &[bool],
         arena: &'f Bump,
     ) -> Option<&'f [Option<&'f str>]> {
-        let resp_key = response.map(String::from);
-        let prev = self.completed.get(&resp_key)?.get(id)?;
+        let prev = self.completed_audio(response, id)?;
         if prev.ranges.len() != item.parts.len() {
             return None;
         }
@@ -834,7 +857,12 @@ impl Items {
                     out.current = true;
                     return Some(());
                 }
-                let done = kind.ends_with(".done") || kind.ends_with(".retrieved");
+                // An item created already completed is history: no later event completes it.
+                let done = kind.ends_with(".done")
+                    || kind.ends_with(".retrieved")
+                    || (kind == "conversation.item.created"
+                        && string(node, "status") == Some("completed")
+                        && !self.pending.contains_key(id));
                 let (mut item, omitted) = known_item(node, arena, done)?;
                 if done && !self.pending.contains_key(id) {
                     if let [Part::ToolCall(call)] = item.parts {
@@ -886,24 +914,28 @@ impl Items {
                         }
                     }
                     // A newer snapshot supersedes the old transcript even if it cannot be cached.
-                    self.take_completed(&held.response, id);
+                    let previous = self.take_completed(id);
                     if has_audio {
-                        let resp_key = held.response;
-                        let item_key = String::from(id);
-                        let cost = resp_key.as_deref().map_or(0, str::len)
-                            + item_key.len()
+                        // A frame that names no response leaves the item under the one it had.
+                        let response = held
+                            .response
+                            .as_deref()
+                            .map(Arc::<str>::from)
+                            .or_else(|| previous.and_then(|entry| entry.response));
+                        let cost = response.as_deref().map_or(0, str::len)
+                            + id.len()
                             + item.parts.len() * std::mem::size_of::<Option<(usize, usize)>>()
                             + text_bytes;
+                        if self.completed_bytes.saturating_add(cost) > COMPLETED_AUDIO_LIMIT {
+                            // Items bound to no response make room for this one.
+                            self.drain_completed_audio(None);
+                        }
                         if self.completed_bytes.saturating_add(cost) <= COMPLETED_AUDIO_LIMIT {
-                            self.completed_bytes += cost;
-                            let entry = self
-                                .completed
-                                .entry(resp_key)
-                                .or_default()
-                                .entry(item_key)
-                                .or_default();
-                            entry.text.clear();
-                            entry.ranges.clear();
+                            let mut entry = CompletedAudio {
+                                response: response.as_ref().map(Arc::clone),
+                                text: String::with_capacity(text_bytes),
+                                ranges: Vec::with_capacity(item.parts.len()),
+                            };
                             for p in item.parts {
                                 if let Part::Text { text, kind } = p {
                                     if matches!(*kind, "audio" | "output_audio") {
@@ -915,6 +947,12 @@ impl Items {
                                 }
                                 entry.ranges.push(None);
                             }
+                            self.completed_bytes += cost;
+                            self.completed_responses
+                                .entry(response)
+                                .or_default()
+                                .insert(String::from(id));
+                            self.completed.insert(String::from(id), entry);
                         }
                     }
                     out.frames.append(&mut held.frames);
@@ -1216,8 +1254,8 @@ impl Items {
                             }
                         } else if has_omitted {
                             let id = item.id?;
-                            let resp_key = closing.map(String::from);
-                            let prev = self.take_completed(&resp_key, id)?;
+                            self.completed_audio(closing, id)?;
+                            let prev = self.take_completed(id)?;
                             if prev.ranges.len() != item.parts.len() {
                                 return None;
                             }
@@ -1240,8 +1278,9 @@ impl Items {
                             }
                             fill_omitted(&mut item, omitted, resolved.into_bump_slice(), arena)?;
                         } else if let Some(id) = item.id {
-                            let resp_key = closing.map(String::from);
-                            self.take_completed(&resp_key, id);
+                            if self.completed_audio(closing, id).is_some() {
+                                self.take_completed(id);
+                            }
                         }
                         out.facts.item(&item)?;
                         out.checkpoint = true;
@@ -1257,15 +1296,13 @@ impl Items {
                     return None;
                 }
                 if kind == "response.done" {
-                    let target_resp = closing.map(String::from);
-                    if let Some(bucket) = self.completed.remove(&target_resp) {
-                        let mut drained = 0usize;
-                        for (item_id, entry) in &bucket {
-                            drained += completed_entry_cost(target_resp.as_deref(), item_id, entry);
-                        }
-                        self.completed_bytes = self.completed_bytes.saturating_sub(drained);
-                    }
+                    self.drain_completed_audio(closing);
                     self.drain_completed_calls(closing);
+                    if closing.is_some() {
+                        // No response closes the items bound to none: any that ends releases them.
+                        self.drain_completed_audio(None);
+                        self.drain_completed_calls(None);
+                    }
                 }
                 out.facts.text("control", kind)?;
                 if let Lite::Obj(members) = response {

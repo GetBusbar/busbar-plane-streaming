@@ -269,6 +269,28 @@ fn content_extensions_survive_item_edits_and_require_their_slot() {
     assert_eq!(out, before);
 }
 
+/// A caller item's modeled members are facts, not extensions as well: kept as raw spans too, they
+/// would be written twice.
+#[test]
+fn a_caller_items_modeled_members_are_not_also_extensions() {
+    for input in [
+        json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"hello"},
+            {"type":"input_audio","audio":"AAAA","transcript":"hi"},
+            {"type":"input_image","image_url":"data:image/png;base64,AAAA"}
+        ]}}),
+        json!({"type":"conversation.item.create","item":{
+            "type":"function_call_output","call_id":"c1","output":"{}"}}),
+    ] {
+        let frame = serde_json::to_vec(&input).expect("JSON");
+        let arena = Bump::new();
+        let event = openai::read::up(&frame, &arena, format())
+            .unwrap_or_else(|| panic!("modeled event: {input}"));
+        let raw: Vec<&str> = event.unmodeled.iter().map(|m| m.name).collect();
+        assert!(raw.is_empty(), "{input}: {raw:?}");
+    }
+}
+
 #[test]
 fn item_edits_refuse_colliding_extension_names_atomically() {
     let bytes = br#"{"type":"response.output_item.done","item":{"type":"message","name":"native","content":[{"type":"output_text","text":"first","transcript":"native"}]}}"#;

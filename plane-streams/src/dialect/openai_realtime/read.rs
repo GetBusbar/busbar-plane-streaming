@@ -621,17 +621,25 @@ fn item_extensions<'f>(
         }
         let start = cursor;
         cursor = span_end(frame, start)?;
+        // A caller-authored member is modeled only as text: any other value stays raw.
+        let text = matches!(member, Lite::Str(_));
         let known = if path.len() == 1 {
             matches!(name.as_ref(), "type" | "id" | "role")
                 || (ty == "message" && name == "content")
                 || (ty == "function_call"
                     && matches!(name.as_ref(), "call_id" | "name" | "arguments"))
+                || (ty == "function_call_output"
+                    && text
+                    && matches!(name.as_ref(), "call_id" | "output"))
         } else {
             name == "type"
                 || match ty {
                     "text" | "output_text" => name == "text",
                     "audio" | "output_audio" => name == "transcript",
                     "refusal" => name == "refusal",
+                    "input_text" => text && name == "text",
+                    "input_audio" => text && matches!(name.as_ref(), "audio" | "transcript"),
+                    "input_image" => text && name == "image_url",
                     _ => false,
                 }
         };

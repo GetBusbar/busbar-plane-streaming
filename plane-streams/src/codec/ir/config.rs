@@ -1749,23 +1749,10 @@ fn realtime_configure_set(locked: &SessionConfig) -> Vec<(Cow<'static, str>, Spe
     set
 }
 
-pub(crate) fn realtime_configure_rule(locked: &SessionConfig) -> Rule {
-    let set = realtime_configure_set(locked);
-    let mut cut = REALTIME_CUT.to_vec();
-    cut.push("model");
-    cut.push(LEGACY_TRANSCRIPTION);
-    for (key, is_locked) in [
-        ("voice", locked.voice.is_some()),
-        ("modalities", !locked.modalities.is_empty()),
-        ("turn_detection", locked.turn_detection.is_some()),
-        ("input_audio_format", locked.input_audio_format.is_some()),
-        ("output_audio_format", locked.output_audio_format.is_some()),
-    ] {
-        if is_locked {
-            cut.push(key);
-        }
-    }
-    let caps = realtime_ceiling(locked)
+/// The locked output ceiling on both spellings of it: the GA one is always written, the legacy one
+/// only where the caller wrote it.
+fn realtime_caps(locked: &SessionConfig) -> Vec<Cap> {
+    realtime_ceiling(locked)
         .map(|ceiling| {
             vec![
                 Cap {
@@ -1784,7 +1771,26 @@ pub(crate) fn realtime_configure_rule(locked: &SessionConfig) -> Rule {
                 },
             ]
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+pub(crate) fn realtime_configure_rule(locked: &SessionConfig) -> Rule {
+    let set = realtime_configure_set(locked);
+    let mut cut = REALTIME_CUT.to_vec();
+    cut.push("model");
+    cut.push(LEGACY_TRANSCRIPTION);
+    for (key, is_locked) in [
+        ("voice", locked.voice.is_some()),
+        ("modalities", !locked.modalities.is_empty()),
+        ("turn_detection", locked.turn_detection.is_some()),
+        ("input_audio_format", locked.input_audio_format.is_some()),
+        ("output_audio_format", locked.output_audio_format.is_some()),
+    ] {
+        if is_locked {
+            cut.push(key);
+        }
+    }
+    let caps = realtime_caps(locked);
     Rule {
         at: "session",
         proto_names: false,
@@ -1825,16 +1831,7 @@ pub(crate) fn realtime_response_rule(locked: &SessionConfig) -> Rule {
             SpecVal::Leaf(choice.as_bytes().to_vec()),
         ));
     }
-    let caps: Vec<Cap> = realtime_ceiling(locked)
-        .map(|ceiling| Cap {
-            path: &[],
-            key: MAX_OUTPUT_TOKENS,
-            floor: u64::from(REALTIME_MIN_OUTPUT_TOKENS),
-            ceiling,
-            when_absent: true,
-        })
-        .into_iter()
-        .collect();
+    let caps = realtime_caps(locked);
     Rule {
         at: "response",
         proto_names: false,

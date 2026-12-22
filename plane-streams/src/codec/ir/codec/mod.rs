@@ -301,7 +301,8 @@ impl DuplexReader for OpenAiRealtimeCodec {
             return;
         }
         let Some(v) = Lite::read_in(frame, arena) else {
-            if head.is_some_and(|h| h.ty == Some(openai_wire::RESPONSE_DONE)) {
+            let ty = head.map_or_else(|| projected_openai_kind(frame), |h| h.ty);
+            if ty == Some(openai_wire::RESPONSE_DONE) {
                 // The response still ends its turn when its usage cannot be read.
                 match projected_usage(frame, arena) {
                     Some(usage) => out.push(Metered::Usage(usage)),
@@ -313,10 +314,7 @@ impl DuplexReader for OpenAiRealtimeCodec {
                         out.push(Metered::TurnEnd);
                     }
                 }
-            } else if head.map_or_else(
-                || projected_openai_kind(frame) == Some(openai_wire::OUTPUT_ITEM_ADDED),
-                |h| h.ty == Some(openai_wire::OUTPUT_ITEM_ADDED),
-            ) {
+            } else if ty == Some(openai_wire::OUTPUT_ITEM_ADDED) {
                 // A tool item past the bounded reader still bills its call; an added item whose
                 // frame or type cannot be read is marked unread, even where only the event's own
                 // type could be recovered.

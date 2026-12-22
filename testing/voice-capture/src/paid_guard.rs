@@ -85,38 +85,46 @@ pub fn refuse_if_captured(record: &Path, digest: &str, force: bool) -> Result<()
 
 /// The per-run cap. Responses are counted at OpenAI `response.created` and Gemini `serverContent.turnComplete`; tokens
 /// from OpenAI `response.done` usage and every Gemini `usageMetadata.totalTokenCount` (summed, an over-estimate if
-/// the server reports running totals). USD is tokens times `CAPTURE_USD_PER_MTOK` (default 12, the highest Live
-/// list price per million, so an over-estimate).
+/// the server reports running totals). USD is each provider's tokens times its dearest list price, an over-estimate;
+/// `CAPTURE_USD_PER_MTOK` replaces both prices.
 pub struct Budget {
     max_responses: u64,
     max_tokens: u64,
     max_usd: f64,
-    usd_per_mtok: f64,
+    usd_per_mtok: Option<f64>,
     responses: u64,
     tokens: u64,
+    usd: f64,
 }
+
+/// The highest Realtime list price per million tokens: audio output.
+const OPENAI_USD_PER_MTOK: f64 = 64.0;
+/// The highest Live list price per million tokens: audio output.
+const GEMINI_USD_PER_MTOK: f64 = 12.0;
 
 impl Budget {
     /// Caps from `CAPTURE_MAX_REQUESTS` (default 8), `CAPTURE_MAX_TOKENS` (100000), `CAPTURE_MAX_USD` (1) and the
-    /// price from `CAPTURE_USD_PER_MTOK` (12).
+    /// price from `CAPTURE_USD_PER_MTOK` (default 64 for OpenAI and 12 for Gemini tokens).
     pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        let num = |name: &str, default: f64| -> Result<f64, String> {
+        let num = |name: &str| -> Result<Option<f64>, String> {
             match get(name) {
-                None => Ok(default),
+                None => Ok(None),
                 Some(v) => v
                     .parse::<f64>()
                     .ok()
                     .filter(|n| n.is_finite() && *n > 0.0)
+                    .map(Some)
                     .ok_or_else(|| format!("{name} must be a positive number")),
             }
         };
         Ok(Self {
-            max_responses: num("CAPTURE_MAX_REQUESTS", 8.0)? as u64,
-            max_tokens: num("CAPTURE_MAX_TOKENS", 100_000.0)? as u64,
-            max_usd: num("CAPTURE_MAX_USD", 1.0)?,
-            usd_per_mtok: num("CAPTURE_USD_PER_MTOK", 12.0)?,
+            max_responses: num("CAPTURE_MAX_REQUESTS")?.unwrap_or(8.0) as u64,
+            max_tokens: num("CAPTURE_MAX_TOKENS")?.unwrap_or(100_000.0) as u64,
+            max_usd: num("CAPTURE_MAX_USD")?.unwrap_or(1.0),
+            usd_per_mtok: num("CAPTURE_USD_PER_MTOK")?,
             responses: 0,
             tokens: 0,
+            usd: 0.0,
         })
     }
 
@@ -125,17 +133,12 @@ impl Budget {
         if event["type"] == "response.created" || event["serverContent"]["turnComplete"] == true {
             self.responses = self.responses.saturating_add(1);
         }
-        let mut n = event["usageMetadata"]["totalTokenCount"]
-            .as_u64()
-            .unwrap_or(0);
+        let gemini = &event["usageMetadata"]["totalTokenCount"];
+        self.spend(gemini, GEMINI_USD_PER_MTOK);
         if event["type"] == "response.done" {
-            n = n.saturating_add(
-                event["response"]["usage"]["total_tokens"]
-                    .as_u64()
-                    .unwrap_or(0),
-            );
+            let openai = &event["response"]["usage"]["total_tokens"];
+            self.spend(openai, OPENAI_USD_PER_MTOK);
         }
-        self.tokens = self.tokens.saturating_add(n);
         if self.responses > self.max_responses {
             return Err(format!(
                 "cap: {} responses > CAPTURE_MAX_REQUESTS {}",
@@ -158,9 +161,16 @@ impl Budget {
         Ok(())
     }
 
+    /// Counts a report of `total` tokens at `list` USD per million, or at the operator's own price.
+    fn spend(&mut self, total: &Value, list: f64) {
+        let tokens = total.as_u64().unwrap_or(0);
+        self.tokens = self.tokens.saturating_add(tokens);
+        self.usd += tokens as f64 * self.usd_per_mtok.unwrap_or(list) / 1e6;
+    }
+
     /// The estimated spend so far.
     pub fn usd(&self) -> f64 {
-        self.tokens as f64 * self.usd_per_mtok / 1e6
+        self.usd
     }
 
     /// The committed capture record: the digest, what was spent and the caps.

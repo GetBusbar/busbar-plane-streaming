@@ -529,7 +529,7 @@ impl LockedKeys for GeminiLiveCodec {
         "toolResponse",
         "tool_response",
     ]);
-    const GOVERNED: &'static [&'static str] = &["setup"];
+    const GOVERNED: &'static [&'static str] = &["setup", "clientContent", "client_content"];
 
     /// `setup`, locked to `locked`.
     fn configure_rule(&self, locked: &SessionConfig) -> Rule {
@@ -601,9 +601,25 @@ impl LockedKeys for GeminiLiveCodec {
         None
     }
 
-    /// Gemini Live's conversation turns are `user` and `model`: no item instructs the model.
-    fn authors_instructions(&self, _frame: &[u8]) -> bool {
-        false
+    /// A `clientContent` turn, in either spelling of the member: its role is the caller's to write,
+    /// so one in an instructing role is an instruction.
+    fn authors_instructions(&self, frame: &[u8]) -> bool {
+        let arena = bumpalo::Bump::new();
+        Lite::read_in(frame, &arena).is_none_or(|read| self.authors_instructions_in(frame, &read))
+    }
+
+    fn authors_instructions_in(&self, _frame: &[u8], read: &Lite<'_>) -> bool {
+        let instructs = |turn: &Lite<'_>| {
+            members_named(turn, "role")
+                .any(|role| matches!(role, Lite::Str(s) if instructing_role(s)))
+        };
+        members_named(read, "clientContent")
+            .chain(members_named(read, "client_content"))
+            .flat_map(|content| members_named(content, "turns"))
+            .any(|turns| match turns {
+                Lite::Arr(turns) => turns.iter().any(instructs),
+                turn => instructs(turn),
+            })
     }
 
     /// Gemini Live states each uplink blob's format on the blob itself (its `mimeType`), and

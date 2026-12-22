@@ -71,6 +71,15 @@ fn text<'f>(value: &'f Lite<'_>, key: &str) -> Option<&'f str> {
     }
 }
 
+/// The stream identity `value` states, if any: one that is not a string identifies nothing.
+fn stream_sid<'f>(value: &'f Lite<'_>) -> Result<Option<&'f str>, Error<'f>> {
+    match value.get("streamSid") {
+        None => Ok(None),
+        Some(Lite::Str(sid)) => Ok(Some(sid.as_ref())),
+        Some(_) => Err(Error::Malformed),
+    }
+}
+
 fn count(value: &Lite<'_>, key: &str) -> u64 {
     value
         .get(key)
@@ -82,17 +91,17 @@ fn count(value: &Lite<'_>, key: &str) -> u64 {
 /// Read a caller envelope with its source members and typed audio or lifecycle facts.
 pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Result<Frame<'f>, Error<'f>> {
     let top = arena.alloc(Lite::read_in(bytes, arena).ok_or(Error::Malformed)?);
-    let mut stream_sid = top.str_at("streamSid");
+    let mut sid = stream_sid(top)?.unwrap_or_default();
     let wire_kind = text(top, "event").ok_or(Error::Malformed)?;
     let kind = match wire_kind {
         "connected" => Up::Carrier(Carrier::Connected),
         "start" => {
             let start = top.get("start").ok_or(Error::Malformed)?;
-            if let Some(nested_sid) = text(start, "streamSid") {
-                if !stream_sid.is_empty() && stream_sid != nested_sid {
+            if let Some(nested_sid) = stream_sid(start)? {
+                if !sid.is_empty() && sid != nested_sid {
                     return Err(Error::Malformed);
                 }
-                stream_sid = nested_sid;
+                sid = nested_sid;
             }
             let media = start.get("mediaFormat").ok_or(Error::Malformed)?;
             let encoding = media.str_at("encoding");
@@ -153,7 +162,7 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Result<Frame<'f>, Error<'f>> 
     Ok(Frame {
         fields: layout.fields.into_bump_slice(),
         tail: &bytes[layout.cursor..],
-        stream_sid,
+        stream_sid: sid,
         event: Event {
             origin: Origin {
                 dialect: Dialect("twilio_media_streams"),

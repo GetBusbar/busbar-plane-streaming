@@ -38,7 +38,7 @@ through busbar `BUSBAR_CAPTURE_URL`, `BUSBAR_CAPTURE_TOKEN`. Check the result is
 `capture-agents-sdk.sh` records it with the OpenAI Agents SDK for JS (`agents-sdk/`, versions locked) and an
 OpenAI key; nothing is compiled locally. It resolves `.busbar-ref` to the engine sha once, takes the engine and
 `busbar-plugin-pack` from `busbar-dev-build/<sha>` and every plugin image from a green `build-linux` job whose
-pipeline's `engine-sha` job resolved that same sha, seals them with a throwaway first-party root for the test-harness
+pipeline's `engine-sha` job resolved that same sha (a dependency's from its default branch only), seals them with a throwaway first-party root for the test-harness
 engine, boots busbar in a linux/arm64 container and runs one session through its realtime door: a `get_weather` tool
 turn, then a long answer that `agents-sdk/barge-in.wav` talks over. Every frame the SDK sends and receives is recorded
 into the schema above, scrubbed and checked for credentials, and written to `transcripts/agents-sdk/transcript.jsonl`.
@@ -84,7 +84,7 @@ live driver (`capture-agents-sdk.sh`) goes through the guard: it refuses to run 
 what the session sends (locked session, node config, conversation script, barge-in audio, SDK lock) and refuses when
 `captures/agents-sdk.json` already holds that digest, or a transcript exists with no record, unless `CAPTURE_FORCE=1`;
 it aborts the run at the first frame past `CAPTURE_MAX_REQUESTS` (default 8 responses), `CAPTURE_MAX_TOKENS` (50000) or
-`CAPTURE_MAX_USD` (1.00, gpt-realtime list prices, cached input at full rate; `CAPTURE_RATES` overrides). It writes
+`CAPTURE_MAX_USD` (1.00, gpt-realtime list prices, cached input at full rate; `CAPTURE_RATES`, a JSON object of positive rates, overrides). It writes
 `captures/agents-sdk.json` (digest, usage, estimate, caps) beside the transcript: commit both.
 
 ## Recorded Agents SDK fixture (one paid capture, owner-approved)

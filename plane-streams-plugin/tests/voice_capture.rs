@@ -22,14 +22,31 @@ const REQUIRED: [(&str, &[&str]); 2] = [
 ];
 
 /// What a transcript line must never contain: the spellings a provider key travels in.
-const CREDENTIAL_MARKS: [&str; 6] = [
+const CREDENTIAL_MARKS: [&str; 7] = [
     "key=",
     "x-goog-api-key",
     "access_token=",
     "authorization",
     "bearer ",
     "api_key",
+    "api-key",
 ];
+
+/// A provider key's own shape: how it starts, and the least key characters after that. An OpenAI API
+/// key, an OpenAI client secret and a Google API key.
+const KEY_SHAPES: [(&str, usize); 3] = [("sk-", 1), ("ek_", 1), ("AIza", 30)];
+
+/// Whether a word of `line` has the shape of a provider key. A prefix inside a longer word (as in
+/// `task-force`, or base64 audio) starts no key.
+fn holds_key_shape(line: &str) -> bool {
+    let is_key = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    KEY_SHAPES.into_iter().any(|(prefix, least)| {
+        line.match_indices(prefix).any(|(at, _)| {
+            let next = line[at + prefix.len()..].chars().take(least);
+            !line[..at].ends_with(is_key) && next.filter(|&c| is_key(c)).count() == least
+        })
+    })
+}
 
 fn is_ms(v: &Value) -> bool {
     v.as_u64().is_some()
@@ -76,6 +93,9 @@ fn check_transcript(text: &str) -> Result<usize, String> {
         let lower = line.to_ascii_lowercase();
         if let Some(m) = CREDENTIAL_MARKS.iter().find(|m| lower.contains(*m)) {
             return Err(format!("line {at}: carries a credential mark ({m})"));
+        }
+        if holds_key_shape(line) {
+            return Err(format!("line {at}: carries a provider key"));
         }
         n += 1;
     }
@@ -331,4 +351,77 @@ fn the_paid_capture_runs_once_under_a_cap_and_never_in_ci() {
             "the capture estimate {usd} is over its cap {cap}"
         );
     }
+}
+
+/// A provider key is refused by its own shape too, wherever in the line it travels: a subprotocol
+/// note, a minted client secret, or a bare API key value.
+#[test]
+fn the_checker_rejects_a_key_by_its_shape() {
+    let bare = format!(
+        r#"{{"dir":"server","t_ms":0,"event":{{"value":"AIza{}"}}}}"#,
+        "a".repeat(35)
+    );
+    for (what, text) in [
+        (
+            "a key in a subprotocol note",
+            r#"{"dir":"meta","t_ms":0,"note":"protocols openai-insecure-api-key.sk-abc123"}"#,
+        ),
+        (
+            "a minted client secret",
+            r#"{"dir":"server","t_ms":0,"event":{"client_secret":{"value":"ek_abc123"}}}"#,
+        ),
+        ("a bare Google key", bare.as_str()),
+    ] {
+        assert!(check_transcript(text).is_err(), "{what} must be rejected");
+    }
+}
+
+/// Ordinary words that merely contain a key prefix are no credential.
+#[test]
+fn the_checker_keeps_words_that_only_contain_a_key_prefix() {
+    let words = r#"{"dir":"meta","t_ms":0,"note":"task-force week_two"}"#;
+    assert_eq!(check_transcript(words), Ok(1));
+}
+
+fn agents_sdk_driver() -> String {
+    fs::read_to_string(kit().join("agents-sdk/capture.mjs")).expect("agents-sdk/capture.mjs")
+}
+
+/// An artifact download is redirected to object storage, which must never be sent the GitLab token.
+#[test]
+fn the_agents_sdk_capture_follows_redirects_itself() {
+    assert!(
+        agents_sdk_driver().contains("redirect: 'manual'"),
+        "a followed redirect carries PRIVATE-TOKEN to another host"
+    );
+}
+
+/// A dependency image comes from its project's default branch, never from any green branch job.
+#[test]
+fn the_agents_sdk_capture_takes_dependency_images_from_the_default_branch() {
+    let driver = agents_sdk_driver();
+    for want in ["default_branch", "j.ref ==="] {
+        assert!(driver.contains(want), "depImage lacks {want}");
+    }
+}
+
+/// The kept log is written outside the scratch directory, which the launcher removes.
+#[test]
+fn the_agents_sdk_capture_keeps_its_log_outside_the_scratch_directory() {
+    assert!(
+        !agents_sdk_driver().contains("path.join(WORK, 'busbar.log')"),
+        "CAPTURE_KEEP_LOG writes a log that is deleted with the scratch directory"
+    );
+}
+
+/// A `CAPTURE_RATES` override is a finite number: any other makes the USD estimate NaN, which no
+/// cap compares greater than.
+#[test]
+fn the_paid_guard_checks_each_overridden_rate() {
+    let guard = fs::read_to_string(kit().join("paid-guard.mjs"))
+        .expect("testing/voice-capture/paid-guard.mjs");
+    assert!(
+        guard.contains("Number.isFinite(rate)"),
+        "paid-guard.mjs takes CAPTURE_RATES unchecked"
+    );
 }
