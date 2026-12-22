@@ -1514,3 +1514,47 @@ fn an_incomplete_24khz_sample_is_neither_forwarded_nor_metered() {
     assert!(says(&p, "realtimeInput.audio.data"));
     assert_eq!(u.units().totals[4], 0);
 }
+
+#[test]
+fn interrupted_text_only_response_before_done_marks_truncated() {
+    let truncated = Some(crate::session_unit::UsageUnread {
+        reason: crate::codec::ir::codec::UNREAD_TRUNCATED,
+        dialect: crate::provider::OPENAI_REALTIME,
+    });
+    let mut u = plain();
+    ready(&mut u, json!({"model": "models/gpt-realtime"}));
+    send(
+        &mut u,
+        true,
+        json!({
+            "clientContent": {
+                "turns": [{"role": "user", "parts": [{"text": "hello"}]}],
+                "turnComplete": true
+            }
+        }),
+    );
+    send(&mut u, false, created("resp_text"));
+    let p = send(
+        &mut u,
+        false,
+        json!({
+            "type": "response.output_text.delta",
+            "event_id": "e_txt",
+            "response_id": "resp_text",
+            "item_id": "item_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": "partial answer"
+        }),
+    );
+    assert!(
+        !p.to_caller.is_empty(),
+        "text delta must have been delivered to caller"
+    );
+    u.end_session();
+    assert_eq!(
+        u.units().unread,
+        truncated,
+        "closing while a text-only response is active before response.done must mark truncated"
+    );
+}

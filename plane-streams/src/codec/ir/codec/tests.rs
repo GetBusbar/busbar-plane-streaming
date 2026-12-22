@@ -508,3 +508,41 @@ fn unreadable_added_item_types_are_reported_on_small_frames_too() {
     let missing = down(&json!({"type": "response.output_item.added"}));
     assert!(matches!(missing.as_slice(), [Metered::Unread(_)]));
 }
+
+#[test]
+fn cached_tokens_breakdown_without_scalar_derives_cached_count() {
+    let src = json!({
+        "type": "response.done",
+        "response": {
+            "usage": {
+                "input_tokens": 8,
+                "output_tokens": 2,
+                "input_token_details": {
+                    "cached_tokens_details": { "text_tokens": 8 }
+                }
+            }
+        }
+    });
+    assert!(
+        matches!(down(&src).as_slice(), [Metered::Usage(u)] if (u.text_in, u.text_out, u.cached) == (8, 2, 8)),
+        "{:?}",
+        down(&src)
+    );
+
+    let overflow = json!({
+        "type": "response.done",
+        "response": {
+            "usage": {
+                "input_tokens": 8,
+                "output_tokens": 2,
+                "input_token_details": {
+                    "cached_tokens_details": {
+                        "audio_tokens": u64::MAX,
+                        "text_tokens": 1
+                    }
+                }
+            }
+        }
+    });
+    assert!(unread_of(&overflow), "{:?}", down(&overflow));
+}

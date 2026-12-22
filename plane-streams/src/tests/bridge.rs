@@ -1515,3 +1515,104 @@ fn suppressed_inline_function_calls_are_still_metered() {
         "inline function calls inside a suppressed turn must still be metered"
     );
 }
+
+#[test]
+fn null_or_scalar_inline_function_call_does_not_bill_phantom_tool_open() {
+    let mut u = bridge();
+    ready(&mut u);
+
+    let p = send(
+        &mut u,
+        false,
+        json!({
+            "serverContent": {
+                "modelTurn": {
+                    "role": "model",
+                    "parts": [
+                        {"text": "hello", "functionCall": null},
+                        {"functionCall": null}
+                    ]
+                },
+                "turnComplete": true
+            }
+        }),
+    );
+    assert_eq!(
+        u.units().totals[5],
+        0,
+        "functionCall: null must never bill a phantom tool_calls unit"
+    );
+    assert!(
+        frames(&p, true)
+            .iter()
+            .any(|f| f["type"] == "response.output_text.delta" && f["delta"] == "hello"),
+        "sibling text part must still be delivered"
+    );
+
+    send(
+        &mut u,
+        false,
+        json!({
+            "serverContent": {
+                "modelTurn": {
+                    "role": "model",
+                    "parts": [{"functionCall": 123}]
+                },
+                "turnComplete": true
+            }
+        }),
+    );
+    assert_eq!(
+        u.units().totals[5],
+        0,
+        "scalar functionCall must never bill a phantom tool_calls unit"
+    );
+}
+
+#[test]
+fn bridged_current_turn_content_usage_marks_prior_reportless_turn_cut_and_bills_once() {
+    let truncated = Some(crate::session_unit::UsageUnread {
+        reason: crate::codec::ir::codec::UNREAD_TRUNCATED,
+        dialect: crate::provider::GEMINI_LIVE,
+    });
+    let mut u = bridge();
+    ready(&mut u);
+
+    // Turn 1 ends without a usage report.
+    send(
+        &mut u,
+        false,
+        json!({"serverContent": {"modelTurn": {"role": "model", "parts": [{"text": "one"}]}}}),
+    );
+    send(
+        &mut u,
+        false,
+        json!({"serverContent": {"turnComplete": true}}),
+    );
+    assert_eq!(u.units().unread, None);
+
+    // Turn 2 sends model content alongside running usage (5), then closes with cumulative 9.
+    send(
+        &mut u,
+        false,
+        json!({
+            "serverContent": {"modelTurn": {"role": "model", "parts": [{"text": "two"}]}},
+            "usageMetadata": {"responseTokenCount": 5}
+        }),
+    );
+    assert_eq!(u.units().unread, truncated);
+    send(
+        &mut u,
+        false,
+        json!({
+            "serverContent": {"turnComplete": true},
+            "usageMetadata": {"responseTokenCount": 9}
+        }),
+    );
+    u.end_session();
+    assert_eq!(
+        u.units().totals[3],
+        9,
+        "bridged turn 2 must bill cumulative 9 once, not 5 + 9 = 14"
+    );
+}

@@ -29,6 +29,7 @@ fn pump() -> SessionPump<OpenAiRealtimeCodec> {
 #[derive(Default)]
 struct Turns {
     closed: Vec<(Option<IrDuplexUsage>, TurnCounters)>,
+    unread: Vec<(&'static str, &'static str)>,
 }
 
 impl TurnSink for Turns {
@@ -37,6 +38,10 @@ impl TurnSink for Turns {
             || serde_json::json!({"settled_units": crate::session::class_amounts(usage, counters)}),
         );
         self.closed.push((usage.copied(), counters));
+    }
+
+    fn unread(&mut self, reason: &'static str, dialect: &'static str) {
+        self.unread.push((reason, dialect));
     }
 }
 
@@ -1450,4 +1455,115 @@ fn configures_reuses_bounded_caller_arena() {
     );
     assert!(pump.configures(many.as_bytes()));
     assert!(pump.caller_arena.allocated_bytes_including_metadata() <= MAX_RETAINED_ARENA_BYTES);
+}
+
+#[test]
+fn reclassified_gemini_unitemized_tokens_are_not_billed_twice() {
+    // Direct unit check on IrDuplexUsage::at_least: reclassifying 20 unitemized tokens into
+    // text_out reconciles unitemized to 0 while keeping total at 100.
+    let first = IrDuplexUsage {
+        text_in: 80,
+        unitemized: 20,
+        ..IrDuplexUsage::default()
+    };
+    let closing = IrDuplexUsage {
+        text_in: 80,
+        text_out: 20,
+        unitemized: 0,
+        ..IrDuplexUsage::default()
+    };
+    let merged = first.at_least(closing);
+    assert_eq!(merged.text_in, 80);
+    assert_eq!(merged.text_out, 20);
+    assert_eq!(merged.unitemized, 0);
+
+    // A regressive report with no reclassification must still preserve the earlier unitemized total.
+    let regressed = IrDuplexUsage {
+        text_in: 80,
+        unitemized: 0,
+        ..IrDuplexUsage::default()
+    };
+    let kept = first.at_least(regressed);
+    assert_eq!((kept.text_in, kept.text_out, kept.unitemized), (80, 0, 20));
+
+    // End-to-end through SessionPump: mid-turn report (80 prompt, 100 total) followed by
+    // closing report (80 prompt, 20 response, 100 total) must bill 100 tokens total, not 120.
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+    p.on_server_frame(
+        wire(serde_json::json!({
+            "usageMetadata": {"promptTokenCount": 80, "totalTokenCount": 100}
+        })),
+        &mut sink,
+    );
+    p.on_server_frame(
+        wire(serde_json::json!({
+            "serverContent": {"turnComplete": true},
+            "usageMetadata": {"promptTokenCount": 80, "responseTokenCount": 20, "totalTokenCount": 100}
+        })),
+        &mut sink,
+    );
+    assert_eq!(sink.closed.len(), 1);
+    let settled = sink.closed[0].0.expect("settled usage");
+    assert_eq!(
+        (settled.text_in, settled.text_out, settled.unitemized),
+        (80, 20, 0)
+    );
+}
+
+#[test]
+fn current_turn_model_content_usage_marks_prior_reportless_turn_cut_and_bills_once() {
+    let mut p = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
+    let mut sink = Turns::default();
+
+    // Turn 1 ends without a usage report.
+    p.on_server_frame(
+        wire(serde_json::json!({"serverContent": {"modelTurn": {"parts": [{"text": "turn1"}]}}})),
+        &mut sink,
+    );
+    p.on_server_frame(wire(gemini_turn_complete()), &mut sink);
+    assert!(sink.unread.is_empty());
+
+    // Turn 2 sends model content together with running usage (5), then closes with cumulative 9.
+    p.on_server_frame(
+        wire(serde_json::json!({
+            "serverContent": {"modelTurn": {"parts": [{"text": "turn2"}]}},
+            "usageMetadata": {"responseTokenCount": 5}
+        })),
+        &mut sink,
+    );
+    assert_eq!(
+        sink.unread,
+        vec![(
+            crate::codec::ir::codec::UNREAD_TRUNCATED,
+            crate::provider::GEMINI_LIVE,
+        )],
+        "prior reportless turn must be marked truncated when next turn carries content+usage"
+    );
+    let text_out = |sink: &Turns| -> u64 {
+        sink.closed
+            .iter()
+            .filter_map(|(u, _)| *u)
+            .map(|u| u.text_out)
+            .sum()
+    };
+    assert_eq!(
+        text_out(&sink),
+        0,
+        "turn 2's running report must not settle against turn 1"
+    );
+
+    p.on_server_frame(
+        wire(serde_json::json!({
+            "serverContent": {"turnComplete": true},
+            "usageMetadata": {"responseTokenCount": 9}
+        })),
+        &mut sink,
+    );
+    p.settle_open_turn(&mut sink);
+    assert_eq!(
+        text_out(&sink),
+        9,
+        "turn 2 must bill cumulative 9 once, not 5 + 9 = 14"
+    );
 }
