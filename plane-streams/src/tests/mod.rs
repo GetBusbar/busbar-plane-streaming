@@ -90,3 +90,6 @@ mod hotpath_copies;
 
 /// Single-pass JSON validation, `text_of` fast-path, `unique()`, and `Document::call` arena reuse.
 mod spans_and_output_tests;
+
+/// Zero production `serde_json::Value`/`Map` DOM paths and `OpenAiRealtimeCodec::meter_head_in` arena reuse.
+mod zero_dom_and_arena_tests;

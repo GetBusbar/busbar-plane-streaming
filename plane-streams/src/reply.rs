@@ -3,7 +3,14 @@
 
 //! Cold-path HTTP/JSON reply builders: error envelopes, mint responses, call IDs, and SDP forms.
 
+use std::collections::BTreeMap;
+
+use bumpalo::Bump;
+
+use crate::codec::ir::codec::peek::decimal::Decimal;
+use crate::codec::ir::codec::peek::{Lite, Num};
 use crate::codec::ir::config::SessionConfig;
+use crate::json_wire::{self, Obj};
 
 /// Default ticket lifetime requested from core, in seconds.
 pub const TTL_SECS: u64 = 600;
@@ -15,11 +22,24 @@ const MINT_ANCHOR_TEXT: &str = "expires_after.anchor must be created_at";
 const MINT_SESSION_CONFLICT_TEXT: &str =
     "the requested session conflicts with the session this endpoint is locked to";
 
-#[derive(serde::Deserialize, Default)]
-#[serde(default)]
 pub(crate) struct MintAsk {
-    expires_after: serde_json::Map<String, serde_json::Value>,
-    session: Option<serde_json::Map<String, serde_json::Value>>,
+    anchor_ok: bool,
+    seconds: Result<u64, &'static str>,
+    model: Option<Result<String, &'static str>>,
+    session_raw: Option<Vec<u8>>,
+    model_taken: bool,
+}
+
+impl Default for MintAsk {
+    fn default() -> Self {
+        Self {
+            anchor_ok: true,
+            seconds: Ok(TTL_SECS),
+            model: None,
+            session_raw: None,
+            model_taken: false,
+        }
+    }
 }
 
 /// Parses a mint request body, validates requested session keys against `locked`, and returns the capped TTL.
@@ -32,28 +52,67 @@ pub fn mint_ttl(body: &[u8], locked: &SessionConfig) -> Result<u64, &'static str
 
 pub(crate) struct MintRequest {
     pub ttl_s: u64,
-    session: Option<serde_json::Map<String, serde_json::Value>>,
+    session_raw: Option<Vec<u8>>,
+    model_taken: bool,
 }
 
 impl MintAsk {
     pub(crate) fn read(body: &[u8]) -> Result<Self, &'static str> {
-        match body.trim_ascii_start().first().copied() {
-            None => Ok(Self::default()),
-            Some(b'{') => serde_json::from_slice(body).map_err(|_| MINT_BODY_UNREAD_TEXT),
-            _ => Err(MINT_BODY_UNREAD_TEXT),
+        let trimmed = body.trim_ascii_start();
+        let Some(&first) = trimmed.first() else {
+            return Ok(Self::default());
+        };
+        if first != b'{' {
+            return Err(MINT_BODY_UNREAD_TEXT);
         }
+        let arena = Bump::new();
+        let top = Lite::read_in(body, &arena).ok_or(MINT_BODY_UNREAD_TEXT)?;
+        if !matches!(top, Lite::Obj(_)) || top.as_number().is_some() {
+            return Err(MINT_BODY_UNREAD_TEXT);
+        }
+        let mut ask = Self::default();
+        match top
+            .only("expires_after")
+            .map_err(|_| MINT_BODY_UNREAD_TEXT)?
+        {
+            None => {}
+            Some(ea @ Lite::Obj(_)) if ea.as_number().is_none() => {
+                ask.anchor_ok = ea
+                    .get("anchor")
+                    .is_none_or(|a| matches!(a, Lite::Str(s) if s == "created_at"));
+                ask.seconds = match ea.get("seconds") {
+                    None => Ok(TTL_SECS),
+                    Some(v) => v
+                        .as_number()
+                        .and_then(|(u, _)| u)
+                        .filter(|s| (10..=7200).contains(s))
+                        .map(|s| s.min(TTL_SECS))
+                        .ok_or(MINT_SECONDS_TEXT),
+                };
+            }
+            Some(_) => return Err(MINT_BODY_UNREAD_TEXT),
+        }
+        match top.only("session").map_err(|_| MINT_BODY_UNREAD_TEXT)? {
+            None | Some(Lite::Null) => {}
+            Some(sess @ Lite::Obj(_)) if sess.as_number().is_none() => {
+                ask.model = match sess.get("model") {
+                    None => None,
+                    Some(Lite::Str(name)) => Some(Ok(name.as_ref().to_owned())),
+                    Some(_) => Some(Err("session.model must be a model name")),
+                };
+                let raw = crate::spans::last_member(body, "session")
+                    .flatten()
+                    .ok_or(MINT_BODY_UNREAD_TEXT)?;
+                ask.session_raw = Some(raw.to_vec());
+            }
+            Some(_) => return Err(MINT_BODY_UNREAD_TEXT),
+        }
+        Ok(ask)
     }
 
     pub(crate) fn take_model(&mut self) -> Result<Option<String>, &'static str> {
-        match self
-            .session
-            .as_mut()
-            .and_then(|fields| fields.remove("model"))
-        {
-            None => Ok(None),
-            Some(serde_json::Value::String(name)) => Ok(Some(name)),
-            Some(_) => Err("session.model must be a model name"),
-        }
+        self.model_taken = true;
+        self.model.take().transpose()
     }
 
     /// The lifetime asked for, once the body session is checked against the `locked` session.
@@ -65,65 +124,124 @@ impl MintAsk {
 
     /// The validated lifetime and the body session, still to be checked against a lock.
     pub(crate) fn request(self) -> Result<MintRequest, &'static str> {
-        if self
-            .expires_after
-            .get("anchor")
-            .is_some_and(|anchor| anchor.as_str() != Some("created_at"))
-        {
+        if !self.anchor_ok {
             return Err(MINT_ANCHOR_TEXT);
         }
-        let ttl_s = match self.expires_after.get("seconds") {
-            None => TTL_SECS,
-            Some(seconds) => seconds
-                .as_u64()
-                .filter(|seconds| (10..=7200).contains(seconds))
-                .ok_or(MINT_SECONDS_TEXT)?
-                .min(TTL_SECS),
-        };
+        let ttl_s = self.seconds?;
         Ok(MintRequest {
             ttl_s,
-            session: self.session,
+            session_raw: self.session_raw,
+            model_taken: self.model_taken,
         })
     }
 }
 
 impl MintRequest {
     pub fn validate_session(&self, locked: &SessionConfig) -> Result<(), &'static str> {
-        if let Some(session) = &self.session {
-            if !session.is_empty()
-                && !said_by(
-                    session,
-                    &locked.ga_session(),
-                    &["audio", "input", "turn_detection", "threshold"],
-                )
-            {
-                return Err(MINT_SESSION_CONFLICT_TEXT);
-            }
+        let Some(raw) = self.session_raw.as_deref() else {
+            return Ok(());
+        };
+        let arena = Bump::new();
+        let asked = Lite::read_in(raw, &arena).ok_or(MINT_SESSION_CONFLICT_TEXT)?;
+        let Lite::Obj(members) = asked else {
+            return Err(MINT_SESSION_CONFLICT_TEXT);
+        };
+        let has_remaining = members
+            .iter()
+            .any(|(k, _)| !(self.model_taken && k.as_ref() == "model"));
+        if !has_remaining {
+            return Ok(());
+        }
+        let mut locked_bytes = Vec::new();
+        locked.write_ga_session(true, &mut locked_bytes);
+        let locked_lite = Lite::read_in(&locked_bytes, &arena).ok_or(MINT_SESSION_CONFLICT_TEXT)?;
+        if !said_by_lite(
+            &asked,
+            &locked_lite,
+            &["audio", "input", "turn_detection", "threshold"],
+            self.model_taken,
+        ) {
+            return Err(MINT_SESSION_CONFLICT_TEXT);
         }
         Ok(())
     }
 }
 
 /// Whether `locked` says every member of `asked`, with the same value (objects member by member).
-fn said_by(
-    asked: &serde_json::Map<String, serde_json::Value>,
-    locked: &serde_json::Map<String, serde_json::Value>,
+fn said_by_lite(
+    asked: &Lite<'_>,
+    locked: &Lite<'_>,
     threshold_path: &[&str],
+    skip_model: bool,
 ) -> bool {
-    asked.iter().all(|(key, value)| {
-        locked.get(key).is_some_and(|held| match (value, held) {
-            (serde_json::Value::Object(asked), serde_json::Value::Object(held)) => {
-                let tail = threshold_path.strip_prefix(&[key.as_str()]).unwrap_or(&[]);
-                said_by(asked, held, tail)
+    let (Lite::Obj(asked_members), Lite::Obj(_)) = (asked, locked) else {
+        return false;
+    };
+    // Deduplicate caller keys in O(n log n) with last-wins semantics matching serde_json::Map.
+    let mut deduped: BTreeMap<&str, &Lite<'_>> = BTreeMap::new();
+    for (key, value) in *asked_members {
+        let key_str = key.as_ref();
+        if skip_model && key_str == "model" {
+            continue;
+        }
+        deduped.insert(key_str, value);
+    }
+    for (key_str, value) in deduped {
+        let Some(held) = locked.get(key_str) else {
+            return false;
+        };
+        let matched = match (value, held) {
+            (Lite::Obj(_), Lite::Obj(_)) => {
+                let tail = threshold_path.strip_prefix(&[key_str]).unwrap_or(&[]);
+                said_by_lite(value, held, tail, false)
             }
-            (serde_json::Value::Number(asked), serde_json::Value::Number(held))
-                if threshold_path == [key.as_str()] =>
-            {
-                crate::codec::ir::codec::peek::decimal::Decimal::equivalent(asked, held)
+            (Lite::Num(a), Lite::Num(b)) if threshold_path == [key_str] => equivalent_num(*a, *b),
+            _ => json_wire::lite_eq(value, held),
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+fn equivalent_num(left: Num<'_>, right: Num<'_>) -> bool {
+    use std::fmt::Write as _;
+    struct Stack([u8; 64], usize);
+    impl Stack {
+        fn format_non_decimal(&mut self, n: Num<'_>) -> Option<&str> {
+            let _ = write!(self, "{n}");
+            std::str::from_utf8(&self.0[..self.1]).ok()
+        }
+    }
+    impl std::fmt::Write for Stack {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let bytes = s.as_bytes();
+            if bytes.len() > self.0.len() - self.1 {
+                return Err(std::fmt::Error);
             }
-            _ => value == held,
-        })
-    })
+            self.0[self.1..self.1 + bytes.len()].copy_from_slice(bytes);
+            self.1 += bytes.len();
+            Ok(())
+        }
+    }
+    let mut a_buf = Stack([0; 64], 0);
+    let mut b_buf = Stack([0; 64], 0);
+    let a = match left {
+        Num::Decimal(raw) => raw,
+        other => match a_buf.format_non_decimal(other) {
+            Some(s) => s,
+            None => return false,
+        },
+    };
+    let b = match right {
+        Num::Decimal(raw) => raw,
+        other => match b_buf.format_non_decimal(other) {
+            Some(s) => s,
+            None => return false,
+        },
+    };
+    Decimal::equivalent_str(a, b)
 }
 
 /// The media type of a session description.
@@ -132,17 +250,14 @@ pub const SDP_CONTENT_TYPE: &str = "application/sdp";
 /// The content type of a JSON body.
 pub const JSON_CONTENT_TYPE: &str = "application/json";
 
-/// The boundary word, written once for both [`FORM_BOUNDARY`] and [`CALL_FORM_TYPE`].
+/// The boundary word, shared across [`CALL_FORM_TYPE`], [`FORM_CLOSING`], and [`call_form`].
 macro_rules! form_boundary {
     () => {
         "busbar-call-form"
     };
 }
 
-/// The boundary of the upstream call's form.
-const FORM_BOUNDARY: &str = form_boundary!();
-
-/// The upstream call's content type: a form under `FORM_BOUNDARY`.
+/// The upstream call's content type: a multipart form using `form_boundary!()`.
 pub const CALL_FORM_TYPE: &str = concat!("multipart/form-data; boundary=", form_boundary!());
 
 /// The closing boundary line of the upstream call's multipart form.
@@ -237,27 +352,19 @@ pub fn entry_resource(entry: &str) -> String {
 
 #[must_use]
 fn error_shape(kind: &str, message: &str, code: Option<&str>) -> Vec<u8> {
-    #[derive(serde::Serialize)]
-    struct Envelope<'a> {
-        error: Body<'a>,
-    }
-    #[derive(serde::Serialize)]
-    struct Body<'a> {
-        code: Option<&'a str>,
-        message: &'a str,
-        param: (),
-        #[serde(rename = "type")]
-        kind: &'a str,
-    }
-    crate::cold::json(&Envelope {
-        error: Body {
-            code,
-            message,
-            param: (),
-            kind,
-        },
-    })
-    .unwrap_or_default()
+    let mut out = Vec::with_capacity(96 + message.len());
+    let mut root = Obj::open(&mut out);
+    root.field_obj("error", |body| {
+        match code {
+            Some(c) => body.field_str("code", c),
+            None => body.field_null("code"),
+        }
+        body.field_str("message", message);
+        body.field_null("param");
+        body.field_str("type", kind);
+    });
+    root.close();
+    out
 }
 
 #[must_use]
@@ -334,43 +441,27 @@ pub fn call_failed(status: u32) -> Vec<u8> {
     )
 }
 
-// OpenAI Realtime browser SDKs expect client secrets prefixed with `ek_`.
+// Browser realtime SDKs expect client secrets prefixed with `ek_`.
 const EPHEMERAL_KEY_PREFIX: &str = "ek_";
 
-/// Formats the mint response with core's credential prefixed as an OpenAI ephemeral key.
+/// Formats the mint response with core's credential prefixed as an ephemeral key.
 #[must_use]
-pub fn minted_body(
-    credential: &str,
-    expires_at: u64,
-    session: &serde_json::Map<String, serde_json::Value>,
-) -> Vec<u8> {
-    #[derive(serde::Serialize)]
-    struct Minted<'a> {
-        expires_at: u64,
-        session: &'a serde_json::Map<String, serde_json::Value>,
-        value: EphemeralKey<'a>,
-    }
-    struct EphemeralKey<'a>(&'a str);
-    impl serde::Serialize for EphemeralKey<'_> {
-        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            s.collect_str(&format_args!("{EPHEMERAL_KEY_PREFIX}{}", self.0))
-        }
-    }
-    crate::cold::json(&Minted {
-        expires_at,
-        session,
-        value: EphemeralKey(credential),
-    })
-    .unwrap_or_default()
+pub fn minted_body(credential: &str, expires_at: u64, session: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + session.len() + credential.len());
+    let mut root = Obj::open(&mut out);
+    root.field_u64("expires_at", expires_at);
+    root.field_raw("session", session);
+    root.field_str_parts("value", &[EPHEMERAL_KEY_PREFIX, credential]);
+    root.close();
+    out
 }
 
 /// Native metadata from the provider, kept apart from the credential sealed by core.
 /// No Debug implementation: neither the raw provider answer nor its secret is diagnostic data.
-#[derive(serde::Deserialize)]
 pub(crate) struct ProviderMint {
     pub value: String,
     pub expires_at: u64,
-    pub session: serde_json::Map<String, serde_json::Value>,
+    pub session: Vec<u8>,
 }
 
 impl ProviderMint {
@@ -382,53 +473,63 @@ impl ProviderMint {
         if bytes.trim_ascii_start().first() != Some(&b'{') {
             return Err(INVALID_MINT);
         }
-        let mut minted: Self = serde_json::from_slice(bytes).map_err(|_| INVALID_MINT)?;
-        // Older provider wrappers identify their session only by its object.
-        // Our GA response also requires the corresponding type discriminator.
-        if !minted.session.contains_key("type") {
-            minted.session.insert("type".into(), "realtime".into());
+        let arena = Bump::new();
+        let top = Lite::read_in(bytes, &arena).ok_or(INVALID_MINT)?;
+        if !matches!(top, Lite::Obj(_)) || top.as_number().is_some() {
+            return Err(INVALID_MINT);
         }
-        if !valid_secret(&minted.value)
-            || minted.expires_at <= now_s
-            || !minted
-                .session
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-            || minted
-                .session
-                .get("object")
-                .and_then(serde_json::Value::as_str)
-                != Some("realtime.session")
-            || minted
-                .session
+        let value = match top.only("value").map_err(|_| INVALID_MINT)? {
+            Some(Lite::Str(s)) => s.as_ref(),
+            _ => return Err(INVALID_MINT),
+        };
+        let expires_at = match top.only("expires_at").map_err(|_| INVALID_MINT)? {
+            Some(v) => v.as_number().and_then(|(u, _)| u).ok_or(INVALID_MINT)?,
+            None => return Err(INVALID_MINT),
+        };
+        let sess = match top.only("session").map_err(|_| INVALID_MINT)? {
+            Some(sess @ Lite::Obj(_)) if sess.as_number().is_none() => sess,
+            _ => return Err(INVALID_MINT),
+        };
+        if !valid_secret(value)
+            || expires_at <= now_s
+            || !matches!(sess.get("id"), Some(Lite::Str(s)) if !s.is_empty())
+            || !matches!(sess.get("object"), Some(Lite::Str(s)) if s == "realtime.session")
+            || sess
                 .get("type")
-                .is_some_and(|kind| kind.as_str() != Some("realtime"))
-            || minted
-                .session
+                .is_some_and(|kind| !matches!(kind, Lite::Str(s) if s == "realtime"))
+            || sess
                 .get("client_secret")
-                .is_some_and(|value| !value.is_null())
-            || minted.session.iter().any(|(key, value)| {
-                key.contains(&minted.value) || contains_secret(value, &minted.value)
-            })
+                .is_some_and(|v| !matches!(v, Lite::Null))
+            || contains_secret_lite(sess, value)
         {
             return Err(INVALID_MINT);
         }
-        Ok(minted)
+        let Lite::Obj(members) = sess else {
+            return Err(INVALID_MINT);
+        };
+        let mut session = Vec::with_capacity(bytes.len());
+        crate::codec::ir::config::put_lite_obj_canonical(
+            &mut session,
+            members,
+            Some(("type", "realtime")),
+        );
+        Ok(Self {
+            value: value.to_owned(),
+            expires_at,
+            session,
+        })
     }
 }
 
 /// A provider response containing its credential in metadata is not safe to publish. Refuse it
 /// without copying, logging or rewriting native metadata.
-fn contains_secret(value: &serde_json::Value, secret: &str) -> bool {
+fn contains_secret_lite(value: &Lite<'_>, secret: &str) -> bool {
     match value {
-        serde_json::Value::String(text) => text.contains(secret),
-        serde_json::Value::Array(values) => {
-            values.iter().any(|value| contains_secret(value, secret))
-        }
-        serde_json::Value::Object(values) => values
+        Lite::Str(text) => text.contains(secret),
+        Lite::Arr(values) => values.iter().any(|v| contains_secret_lite(v, secret)),
+        Lite::Obj(members) => members
             .iter()
-            .any(|(key, value)| key.contains(secret) || contains_secret(value, secret)),
+            .any(|(key, v)| key.contains(secret) || contains_secret_lite(v, secret)),
         _ => false,
     }
 }
@@ -451,21 +552,14 @@ pub(crate) struct MintTarget {
 
 /// Version two of the plane's opaque record, stored only through core's sealed ticket service.
 /// Version one was a bare SessionConfig and had no provider credential; it cannot be redeemed.
-#[derive(serde::Deserialize)]
 pub(crate) struct TicketRecord {
-    version: u32,
     pub locked: SessionConfig,
-    /// Stored outside the public session grammar so callers cannot set this policy field.
-    context_window_tokens: Option<u32>,
-    #[serde(flatten)]
     pub grant: ProviderGrant,
 }
 
 /// Provider-leg custody after core has redeemed a ticket. Never formatted or logged.
-#[derive(serde::Deserialize)]
 pub(crate) struct ProviderGrant {
     /// The canonical member, distinct from the wire model. Absent on earlier v2 tickets.
-    #[serde(default)]
     pub entry: Option<String>,
     pub provider_secret: String,
     pub expires_at: u64,
@@ -484,15 +578,38 @@ impl std::fmt::Debug for ProviderGrant {
 
 impl TicketRecord {
     pub fn read(bytes: &[u8]) -> Result<Self, &'static str> {
-        // Decode through Value for the locked session's tagged VAD settings.
-        let mut ticket: Self = serde_json::from_slice::<serde_json::Value>(bytes)
-            .and_then(serde_json::from_value)
-            .map_err(|_| TICKET_UNREAD_TEXT)?;
-        if ticket.version != 2 || !valid_secret(&ticket.grant.provider_secret) {
+        #[derive(serde::Deserialize)]
+        struct RawTicketRecord {
+            version: u32,
+            locked: SessionConfig,
+            context_window_tokens: Option<u32>,
+            #[serde(default)]
+            entry: Option<String>,
+            provider_secret: String,
+            expires_at: u64,
+            target: MintTarget,
+            #[cfg(test)]
+            #[serde(default)]
+            member: Option<String>,
+        }
+
+        let mut raw: RawTicketRecord =
+            serde_json::from_slice(bytes).map_err(|_| TICKET_UNREAD_TEXT)?;
+        if raw.version != 2 || !valid_secret(&raw.provider_secret) {
             return Err(TICKET_UNREAD_TEXT);
         }
-        ticket.locked.context_window_tokens = ticket.context_window_tokens;
-        Ok(ticket)
+        raw.locked.context_window_tokens = raw.context_window_tokens;
+        Ok(Self {
+            locked: raw.locked,
+            grant: ProviderGrant {
+                entry: raw.entry,
+                provider_secret: raw.provider_secret,
+                expires_at: raw.expires_at,
+                target: raw.target,
+                #[cfg(test)]
+                member: raw.member,
+            },
+        })
     }
 }
 
@@ -529,41 +646,42 @@ pub(crate) fn ticket_record(
 
 /// The provider mint receives the governed session, with the selected provider's wire model.
 pub(crate) fn mint_request(locked: &SessionConfig, ttl_s: u64) -> Vec<u8> {
-    #[derive(serde::Serialize)]
-    struct Expiry {
-        anchor: &'static str,
-        seconds: u64,
-    }
-    #[derive(serde::Serialize)]
-    struct Request {
-        expires_after: Expiry,
-        session: serde_json::Map<String, serde_json::Value>,
-    }
-    crate::cold::json(&Request {
-        expires_after: Expiry {
-            anchor: "created_at",
-            seconds: ttl_s,
-        },
-        session: locked.ga_session(),
-    })
-    .unwrap_or_default()
+    let mut session = Vec::new();
+    locked.write_ga_session(true, &mut session);
+    let mut out = Vec::with_capacity(64 + session.len());
+    let mut root = Obj::open(&mut out);
+    root.field_obj("expires_after", |ea| {
+        ea.field_str("anchor", "created_at");
+        ea.field_u64("seconds", ttl_s);
+    });
+    root.field_raw("session", &session);
+    root.close();
+    out
 }
+
+const CALL_FORM_PREFIX: &[u8] = concat!(
+    "--",
+    form_boundary!(),
+    "\r\nContent-Disposition: form-data; name=\"session\"\r\nContent-Type: application/json\r\n\r\n"
+)
+.as_bytes();
+
+const CALL_FORM_MID: &[u8] = concat!(
+    "\r\n--",
+    form_boundary!(),
+    "\r\nContent-Disposition: form-data; name=\"sdp\"\r\nContent-Type: application/sdp\r\n\r\n"
+)
+.as_bytes();
 
 /// The upstream call's form ([`CALL_FORM_TYPE`]): its body up to the opened part busbar's own
 /// description fills, written once per placed call.
 #[must_use]
 pub fn call_form(locked: &SessionConfig) -> Vec<u8> {
-    let session = serde_json::Value::Object(locked.ga_session());
-    crate::cold::words(format_args!(
-        "--{FORM_BOUNDARY}\r\n\
-         Content-Disposition: form-data; name=\"session\"\r\n\
-         Content-Type: application/json\r\n\r\n\
-         {session}\r\n\
-         --{FORM_BOUNDARY}\r\n\
-         Content-Disposition: form-data; name=\"sdp\"\r\n\
-         Content-Type: {SDP_CONTENT_TYPE}\r\n\r\n"
-    ))
-    .into_bytes()
+    let mut out = Vec::with_capacity(CALL_FORM_PREFIX.len() + CALL_FORM_MID.len() + 128);
+    out.extend_from_slice(CALL_FORM_PREFIX);
+    locked.write_ga_session(true, &mut out);
+    out.extend_from_slice(CALL_FORM_MID);
+    out
 }
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -618,22 +736,13 @@ pub fn status_error_render(code: u32, text: &str) -> Vec<u8> {
         429 => "RESOURCE_EXHAUSTED",
         _ => "PERMISSION_DENIED",
     };
-    #[derive(serde::Serialize)]
-    struct Detail<'a> {
-        code: u32,
-        message: &'a str,
-        status: &'a str,
-    }
-    #[derive(serde::Serialize)]
-    struct Body<'a> {
-        error: Detail<'a>,
-    }
-    serde_json::to_vec(&Body {
-        error: Detail {
-            code,
-            message: text,
-            status,
-        },
-    })
-    .unwrap_or_default()
+    let mut out = Vec::with_capacity(64 + text.len());
+    let mut root = Obj::open(&mut out);
+    root.field_obj("error", |detail| {
+        detail.field_u32("code", code);
+        detail.field_str("message", text);
+        detail.field_str("status", status);
+    });
+    root.close();
+    out
 }

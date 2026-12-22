@@ -411,7 +411,9 @@ fn audit_response_cannot_override_locked_voice_modality_or_tool_choice() {
     let locked = SessionConfig {
         voice: Some("alloy".into()),
         modalities: vec!["text".into()],
-        tool_choice: Some(serde_json::json!("none")),
+        tool_choice: Some(crate::codec::ir::config::RawJson::from_value(
+            &serde_json::json!("none"),
+        )),
         output_audio_format: Some(AudioFormat::G711Ulaw),
         max_output_tokens: Some(MaxOutputTokens::Limit(99)),
         ..SessionConfig::default()
@@ -583,7 +585,7 @@ fn whole_decimal_response_caps_keep_the_callers_lower_ceiling() {
 fn configured_tool_choice_replaces_the_whole_caller_object() {
     let choice = serde_json::json!({"type":"function", "name":"operator"});
     let locked = SessionConfig {
-        tool_choice: Some(choice.clone()),
+        tool_choice: Some(crate::codec::ir::config::RawJson::from_value(&choice)),
         ..SessionConfig::default()
     };
     for (key, rule) in [

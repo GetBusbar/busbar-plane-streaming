@@ -60,7 +60,7 @@ mod c41 {
         let mut cfg = StreamsCfg::default();
         cfg.session.voice = Some(LOCKED_VOICE.into());
         cfg.session.instructions = Some(LOCKED_INSTRUCTIONS.to_owned());
-        cfg.session.tools = vec![tools];
+        cfg.session.tools = vec![crate::codec::ir::config::RawJson::from_value(&tools)];
         locked_for(door, &cfg, cfg.session.clone(), None)
     }
 

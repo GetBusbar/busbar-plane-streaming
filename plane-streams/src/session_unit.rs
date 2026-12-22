@@ -10,7 +10,7 @@ use std::time::Duration;
 use std::sync::Arc;
 
 use crate::calls::CallInputFormat;
-use crate::codec::ir::codec::peek::Head;
+use crate::codec::ir::codec::peek::{reset_frame_arena, Head};
 use crate::codec::ir::codec::DuplexReader;
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::usage::IrDuplexUsage;
@@ -152,6 +152,8 @@ pub struct SessionUnit<C> {
     lock_owed: bool,
     /// A prepared first-frame prefix, retained if the candidate caller frame is discarded.
     prepared_lock: Option<crate::codec::ir::codec::WireEvent>,
+    /// Bounded scratch arena for reading far-end frame headers, reused across frames.
+    head_arena: bumpalo::Bump,
     ended: bool,
 }
 
@@ -184,6 +186,7 @@ where
             playback: Playback::default(),
             lock_owed: false,
             prepared_lock: None,
+            head_arena: bumpalo::Bump::new(),
             ended: false,
         }
     }
@@ -301,25 +304,33 @@ where
             return false;
         }
         // The frame's head is read once: the meter and the carrier's envelope both read it. Its
-        // arena is this piece's own, and holds nothing unless the head's `type` holds an escape.
-        let arena = bumpalo::Bump::new();
+        // arena is reused across pieces and bounded to MAX_RETAINED_ARENA_BYTES.
+        let mut arena = std::mem::take(&mut self.head_arena);
         let head = C::provider_head(bytes, &arena);
         // The far end's own organisation limits are not the caller's to read: the frame is not relayed.
         if head.as_ref().and_then(|h| h.ty)
             == Some(crate::codec::ir::codec::openai_wire::RATE_LIMITS_UPDATED)
         {
+            reset_frame_arena(&mut arena);
+            self.head_arena = arena;
             return false;
         }
-        if self.meter(head.as_ref(), bytes) {
+        let ended = self.meter(head.as_ref(), bytes);
+        reset_frame_arena(&mut arena);
+        self.head_arena = arena;
+        if ended {
             return true;
         }
         self.deliver(bytes, to)
     }
 
     pub(crate) fn meter_output(&mut self, bytes: &[u8]) -> bool {
-        let arena = bumpalo::Bump::new();
+        let mut arena = std::mem::take(&mut self.head_arena);
         let head = C::provider_head(bytes, &arena);
-        self.meter(head.as_ref(), bytes)
+        let ended = self.meter(head.as_ref(), bytes);
+        reset_frame_arena(&mut arena);
+        self.head_arena = arena;
+        ended
     }
 
     fn meter(&mut self, head: Option<&Head<'_>>, bytes: &[u8]) -> bool {

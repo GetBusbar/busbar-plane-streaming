@@ -107,7 +107,9 @@ fn a_provider_mint_requires_realtime_session_discriminators() {
         if let Ok(minted) = result {
             let mut canonical = session.clone();
             canonical["type"] = json!("realtime");
-            assert_eq!(serde_json::Value::Object(minted.session), canonical);
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&minted.session).expect("canonical session json");
+            assert_eq!(parsed, canonical);
         }
     }
 }
@@ -473,7 +475,9 @@ fn the_mint_answer_carries_the_session_the_ticket_is_bound_to() {
     assert_eq!(session["instructions"], "be brief");
     assert_eq!(session["id"], "sess_native_123");
     assert_eq!(session["object"], "realtime.session");
-    assert_eq!(session.as_object(), Some(&native.session));
+    let expected: serde_json::Value =
+        serde_json::from_slice(&native.session).expect("native session JSON");
+    assert_eq!(session, &expected);
     // Nothing of the credential outside `value`.
     let rest = body.windows(13).filter(|w| *w == b"bbt1.cred_abc").count();
     assert_eq!(rest, 1);

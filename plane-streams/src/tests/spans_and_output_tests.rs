@@ -211,3 +211,113 @@ fn document_call_rejects_escaped_duplicate_argument_keys_and_reuses_bounded_aren
     assert!(doc.call(&large).is_some());
     assert!(doc.arena.allocated_bytes_including_metadata() <= MAX_RETAINED_ARENA_BYTES);
 }
+
+#[test]
+fn zero_dom_mint_provider_and_ticket_preserve_l17_04_and_decimal_parity() {
+    use crate::codec::ir::config::{IrVad, MaxOutputTokens, RawJson, SessionConfig};
+    use crate::reply::{
+        self, mint_ttl, minted_body, ticket_record, MintAsk, MintTarget, ProviderMint, TicketRecord,
+    };
+
+    let locked = SessionConfig {
+        model: Some("gpt-realtime".into()),
+        modalities: vec!["audio".into()],
+        instructions: Some("be helpful".into()),
+        voice: Some("marin".into()),
+        turn_detection: Some(Some(IrVad::ServerVad {
+            threshold: "0.50000000000000000001".parse().expect("decimal"),
+            prefix_padding_ms: 300,
+            silence_duration_ms: 500,
+            create_response: true,
+            interrupt_response: true,
+            idle_timeout_ms: Some(10_000),
+        })),
+        tools: vec![RawJson::from_value(
+            &serde_json::json!({"type":"function","name":"lookup","parameters":{"type":"object"}}),
+        )],
+        tool_choice: Some(RawJson::from_value(&serde_json::json!("auto"))),
+        max_output_tokens: Some(MaxOutputTokens::Inf),
+        context_window_tokens: Some(32_768),
+        ..SessionConfig::default()
+    };
+
+    // Duplicate top-level keys in MintAsk are refused fail-closed.
+    assert!(
+        MintAsk::read(br#"{"expires_after":{"seconds":60},"expires_after":{"seconds":60}}"#)
+            .is_err()
+    );
+    assert!(MintAsk::read(br#"{"session":{},"session":{}}"#).is_err());
+    assert!(MintAsk::read(br#"{"expires_after":null}"#).is_err());
+
+    // Equivalent decimal threshold passes, conflicting threshold fails.
+    assert_eq!(
+        mint_ttl(
+            br#"{"expires_after":{"anchor":"created_at","seconds":120},"session":{"audio":{"input":{"turn_detection":{"threshold":50000000000000000001e-20}}}}}"#,
+            &locked
+        ),
+        Ok(120)
+    );
+    assert!(mint_ttl(
+        br#"{"session":{"audio":{"input":{"turn_detection":{"threshold":0.5}}}}}"#,
+        &locked
+    )
+    .is_err());
+
+    // take_model removes model before session validation.
+    let mut ask =
+        MintAsk::read(br#"{"session":{"model":"other-entry","type":"realtime"}}"#).expect("ask");
+    assert_eq!(ask.take_model().expect("model"), Some("other-entry".into()));
+    let req = ask.request().expect("request");
+    assert!(req.validate_session(&locked).is_ok());
+
+    // ProviderMint rejects duplicate top-level keys and shadowed secret leaks, and canonicalizes missing type.
+    assert!(ProviderMint::read(
+        br#"{"value":"ek_s","value":"ek_s","expires_at":200,"session":{"id":"s1","object":"realtime.session"}}"#,
+        100
+    )
+    .is_err());
+    assert!(ProviderMint::read(
+        br#"{"value":"ek_secret","expires_at":200,"session":{"id":"s1","object":"realtime.session","meta":"leak ek_secret","meta":"clean"}}"#,
+        100
+    )
+    .is_err());
+    let minted = ProviderMint::read(
+        br#"{"value":"ek_provider","expires_at":200,"session":{"object":"realtime.session","id":"s1"}}"#,
+        100,
+    )
+    .expect("valid provider mint");
+    assert_eq!(
+        minted.session,
+        br#"{"id":"s1","object":"realtime.session","type":"realtime"}"#
+    );
+    assert_eq!(
+        minted_body("cred", 200, &minted.session),
+        br#"{"expires_at":200,"session":{"id":"s1","object":"realtime.session","type":"realtime"},"value":"ek_cred"}"#
+    );
+
+    // Direct TicketRecord round-trip preserves exact arbitrary-precision threshold, Inf, tools, and tool_choice.
+    let target = MintTarget {
+        provider: "rt".into(),
+        upstream: "up".into(),
+        base_path: "/v1".into(),
+        path: None,
+    };
+    let encoded = ticket_record("voice-eu", &locked, "voice-eu", &minted, &target).expect("record");
+    let decoded = TicketRecord::read(&encoded).expect("decode ticket without Value DOM");
+    assert_eq!(decoded.locked, locked);
+    assert_eq!(decoded.grant.provider_secret, "ek_provider");
+    assert_eq!(decoded.grant.expires_at, 200);
+    assert_eq!(decoded.grant.target, target);
+    assert_eq!(
+        reply::status_error_render(400, "bad\n\"arg\""),
+        br#"{"error":{"code":400,"message":"bad\n\"arg\"","status":"INVALID_ARGUMENT"}}"#
+    );
+
+    // Explicit null token ceilings in settings are rejected rather than silently defaulted.
+    assert!(crate::settings::read(br#"{"context_window_tokens":null}"#).is_err());
+    assert!(crate::settings::read(br#"{"max_output_tokens":null}"#).is_err());
+
+    // RawJson canonicalizes unsorted and duplicate object keys (last-wins).
+    let raw: RawJson = serde_json::from_str(r#"{"z":1,"a":2,"z":3}"#).expect("raw");
+    assert_eq!(raw.as_str(), r#"{"a":2,"z":3}"#);
+}

@@ -15,7 +15,7 @@ pub(crate) struct Selection {
 }
 
 #[derive(Debug, Deserialize)]
-struct Member {
+pub(crate) struct Member {
     provider: Option<String>,
     #[serde(alias = "dialect")]
     protocol: Option<String>,
@@ -24,7 +24,7 @@ struct Member {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Doors {
+pub(crate) struct Doors {
     realtime: Option<String>,
     gemini: Option<String>,
     twilio: Option<String>,
@@ -51,27 +51,25 @@ fn name_in<'a>(protocol: Option<&str>, name: &'a str) -> &'a str {
     }
 }
 
-pub(crate) fn legacy_voices(name: &str) -> serde_json::Value {
-    serde_json::json!({(OPENAI_REALTIME): name, (GEMINI_LIVE): name})
+pub(crate) fn legacy_voices(name: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    map.insert(OPENAI_REALTIME.to_owned(), name.to_owned());
+    map.insert(GEMINI_LIVE.to_owned(), name.to_owned());
+    map
 }
 
 impl Selection {
     pub(crate) fn read(
-        models: Option<serde_json::Map<String, serde_json::Value>>,
-        doors: Option<serde_json::Value>,
-        voices: Option<serde_json::Value>,
+        mut models: BTreeMap<String, Member>,
+        doors: Option<Doors>,
+        voices: Option<BTreeMap<String, String>>,
         legacy: Option<&str>,
     ) -> Result<Self, String> {
-        let mut models: BTreeMap<String, Member> =
-            serde_json::from_value(serde_json::Value::Object(models.unwrap_or_default()))
-                .map_err(|e| format!("streams.models: {e}"))?;
         let doors = match (doors, legacy) {
             (Some(_), Some(_)) => {
                 return Err("streams.session.model has been replaced by streams.doors".into())
             }
-            (Some(value), None) => {
-                serde_json::from_value(value).map_err(|e| format!("streams.doors: {e}"))?
-            }
+            (Some(doors), None) => doors,
             (None, Some(entry)) => {
                 if !models.contains_key(entry) {
                     return Err(format!(
@@ -88,10 +86,6 @@ impl Selection {
             }
             (None, None) => Doors::default(),
         };
-        let voices: Option<BTreeMap<String, String>> = voices
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|e| format!("streams.session.voice: {e}"))?;
         if let Some(map) = &voices {
             for (protocol, voice) in map {
                 if ![OPENAI_REALTIME, GEMINI_LIVE].contains(&protocol.as_str()) || voice.is_empty()
