@@ -161,7 +161,7 @@ impl<'a> Lite<'a> {
 }
 
 /// The member name `serde_json/arbitrary_precision` hands a number under, as a one-member object.
-pub(super) const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+pub(crate) const NUMBER_TOKEN: &str = "$serde_json::private::Number";
 
 /// A value as a whole-frame `serde_json::Value` read would print it (compact; an object's members
 /// in name order, the last one written under each name), cut at `.1` characters: the spelling a

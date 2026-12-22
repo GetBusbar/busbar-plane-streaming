@@ -284,7 +284,7 @@ impl DuplexReader for GeminiLiveCodec {
             }
             return;
         }
-        projection::meter(frame, out);
+        projection::meter_in(frame, out, arena);
     }
 
     /// `realtimeInput`'s GA `audio` blob or first legacy `mediaChunks[]` blob, at its stated format.

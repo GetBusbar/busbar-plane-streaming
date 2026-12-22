@@ -59,30 +59,15 @@ impl Negotiated {
             self.voice = Some(String::from(voice.as_str()));
         }
         // The one locked list, its Gemini-shaped declarations read as the function tools they are.
-        for tool in &crate::codec::ir::config::realtime_tools(&self.lock.tools) {
-            if tool
-                .get("type")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| s != "function")
-            {
-                self.lost.push("tools");
-                continue;
-            }
-            let Some(name) = tool.get("name").and_then(|v| v.as_str()) else {
-                self.lost.push("tools");
-                continue;
-            };
+        let (declared, lost) = crate::codec::ir::config::realtime_functions(&self.lock.tools);
+        for function in declared {
             self.functions.push(Function {
-                name: name.into(),
-                description: tool
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                parameters: tool
-                    .get("parameters")
-                    .and_then(|v| serde_json::value::to_raw_value(v).ok()),
+                name: function.name,
+                description: function.description,
+                parameters: function.parameters,
             });
         }
+        self.lost.extend(std::iter::repeat_n("tools", lost));
         if matches!(self.vad, Some(Some(IrVad::SemanticVad { .. }))) {
             self.lost.push("semantic_vad")
         }

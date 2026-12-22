@@ -100,7 +100,12 @@ pub(super) fn carries_turn_content(frame: &[u8]) -> bool {
     matches!(server_content, Ok(Some(_))) || matches!(tool_call, Ok(Some(_)))
 }
 
+#[cfg(test)]
 pub(super) fn meter(frame: &[u8], out: &mut dyn MeterOut) {
+    meter_in(frame, out, &bumpalo::Bump::new());
+}
+
+pub(super) fn meter_in(frame: &[u8], out: &mut dyn MeterOut, arena: &bumpalo::Bump) {
     if !crate::spans::valid_document(frame) {
         crate::log_bridge::plane_warn!(
             delivered = frame.len(),
@@ -123,11 +128,10 @@ pub(super) fn meter(frame: &[u8], out: &mut dyn MeterOut) {
             }
         }
     }
-    let arena = bumpalo::Bump::new();
     let metadata = metadata.and_then(|report| {
         report
             .map(|raw| {
-                Lite::read_in(raw, &arena).ok_or(Unreadable::Said(
+                Lite::read_in(raw, arena).ok_or(Unreadable::Said(
                     "Gemini usageMetadata exceeds the bounded JSON reader",
                 ))
             })

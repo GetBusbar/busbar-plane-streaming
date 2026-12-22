@@ -244,10 +244,7 @@ fn projected_usage(frame: &[u8], arena: &bumpalo::Bump) -> Option<IrDuplexUsage>
     let response = crate::spans::last_member(frame, "response")??;
     match crate::spans::last_member(response, "usage")? {
         None | Some(b"null") => Some(IrDuplexUsage::default()),
-        Some(raw) => {
-            let arena = bumpalo::Bump::new();
-            extract_usage(&Lite::read_in(raw, &arena)?).ok()
-        }
+        Some(raw) => extract_usage(&Lite::read_in(raw, arena)?).ok(),
     }
 }
 
@@ -284,6 +281,16 @@ impl DuplexReader for OpenAiRealtimeCodec {
 
     /// A `response.done` (its usage) and a `response.output_item.added` that adds a function call are the billable events.
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut dyn MeterOut) {
+        self.meter_head_in(head, frame, out, &bumpalo::Bump::new());
+    }
+
+    fn meter_head_in(
+        &self,
+        head: Option<&Head<'_>>,
+        frame: &[u8],
+        out: &mut dyn MeterOut,
+        arena: &bumpalo::Bump,
+    ) {
         let metered = head.is_none_or(|h| {
             matches!(
                 h.ty,
@@ -293,11 +300,10 @@ impl DuplexReader for OpenAiRealtimeCodec {
         if !metered {
             return;
         }
-        let arena = bumpalo::Bump::new();
-        let Some(v) = Lite::read_in(frame, &arena) else {
+        let Some(v) = Lite::read_in(frame, arena) else {
             if head.is_some_and(|h| h.ty == Some(openai_wire::RESPONSE_DONE)) {
                 // The response still ends its turn when its usage cannot be read.
-                match projected_usage(frame, &arena) {
+                match projected_usage(frame, arena) {
                     Some(usage) => out.push(Metered::Usage(usage)),
                     None => {
                         out.push(unread_usage(
@@ -314,7 +320,7 @@ impl DuplexReader for OpenAiRealtimeCodec {
                 // A tool item past the bounded reader still bills its call; an added item whose
                 // frame or type cannot be read is marked unread, even where only the event's own
                 // type could be recovered.
-                match projected_tool_open(frame, &arena) {
+                match projected_tool_open(frame, arena) {
                     Some(true) => out.push(Metered::ToolOpens(1)),
                     Some(false) => {}
                     None => out.push(unread_usage(

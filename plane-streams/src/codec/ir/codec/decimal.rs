@@ -54,13 +54,15 @@ impl<'a> Decimal<'a> {
 
     /// Match exact decimal values when serde has changed between fixed and scientific notation.
     pub(crate) fn equivalent(left: &serde_json::Number, right: &serde_json::Number) -> bool {
+        Self::equivalent_str(left.as_str(), right.as_str())
+    }
+
+    /// Match exact decimal strings without building `serde_json::Number` wrappers.
+    pub(crate) fn equivalent_str(left: &str, right: &str) -> bool {
         if left == right {
             return true;
         }
-        let (Some(a), Some(b)) = (
-            Decimal::parse(left.as_str()),
-            Decimal::parse(right.as_str()),
-        ) else {
+        let (Some(a), Some(b)) = (Decimal::parse(left), Decimal::parse(right)) else {
             return false;
         };
         if a.coefficient.is_empty() || b.coefficient.is_empty() {

@@ -3,8 +3,16 @@
 
 //! The `streams:` configuration grammar and validation.
 
-use crate::codec::ir::config::{IrVad, MaxOutputTokens, SessionConfig};
+use std::fmt;
+
+use bumpalo::Bump;
+use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::codec::ir::codec::peek::Lite;
+use crate::codec::ir::config::{
+    deserialize_ir_vad_map, opt_audio_fmt, IrVad, MaxOutputTokens, SessionConfig, Voice,
+};
 
 /// Maximum live session duration in seconds (matches OpenAI Realtime's 60-minute session limit).
 pub const SESSION_CEILING_SECS: u32 = 3600;
@@ -62,90 +70,240 @@ pub(crate) const VAD_KEYS: &[(&str, &[&str])] = &[
     ),
 ];
 
-fn unknown_session_key(session: &serde_json::Value) -> Option<String> {
-    let session = session.as_object()?;
-    if let Some(key) = session.keys().find(|k| !SESSION_KEYS.contains(&k.as_str())) {
-        return Some(format!("session.{key}"));
+struct StrictVoice(Option<Voice>);
+
+impl<'de> Deserialize<'de> for StrictVoice {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct VoiceVisitor;
+
+        impl<'de> Visitor<'de> for VoiceVisitor {
+            type Value = StrictVoice;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a voice name, custom voice object, or null")
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictVoice(None))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictVoice(None))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictVoice(Some(Voice::Name(v.to_owned()))))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StrictVoice(Some(Voice::Name(v))))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut id: Option<String> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "id" {
+                        if id.is_some() {
+                            return Err(A::Error::duplicate_field("id"));
+                        }
+                        id = Some(map.next_value()?);
+                    } else {
+                        return Err(A::Error::custom(format!(
+                            "streams.session.voice.{key}: not a key of the locked session"
+                        )));
+                    }
+                }
+                let id = id.ok_or_else(|| A::Error::missing_field("id"))?;
+                Ok(StrictVoice(Some(Voice::Custom { id })))
+            }
+        }
+
+        d.deserialize_any(VoiceVisitor)
     }
-    if let Some(key) = session
-        .get("voice")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|voice| voice.keys().find(|key| key.as_str() != "id"))
-    {
-        return Some(format!("session.voice.{key}"));
+}
+
+struct OptAudioFmt(Option<crate::codec::ir::media::AudioFormat>);
+
+impl<'de> Deserialize<'de> for OptAudioFmt {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        opt_audio_fmt::deserialize(d).map(OptAudioFmt)
     }
-    let vad = session.get("turn_detection")?.as_object()?;
-    let ty = vad.get("type")?.as_str()?;
-    let (_, keys) = VAD_KEYS.iter().find(|(t, _)| *t == ty)?;
-    vad.keys()
-        .find(|k| !keys.contains(&k.as_str()))
-        .map(|key| format!("session.turn_detection.{key}"))
+}
+
+struct StrictTurnDetection {
+    vad: Option<IrVad>,
+    authored: Vec<&'static str>,
+}
+
+impl<'de> Deserialize<'de> for StrictTurnDetection {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct TdVisitor;
+
+        impl<'de> Visitor<'de> for TdVisitor {
+            type Value = StrictTurnDetection;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a turn_detection object or null")
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictTurnDetection {
+                    vad: None,
+                    authored: Vec::new(),
+                })
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictTurnDetection {
+                    vad: None,
+                    authored: Vec::new(),
+                })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let mut authored = Vec::new();
+                let vad = deserialize_ir_vad_map(map, Some(&mut authored))?;
+                Ok(StrictTurnDetection {
+                    vad: Some(vad),
+                    authored,
+                })
+            }
+        }
+
+        d.deserialize_any(TdVisitor)
+    }
+}
+
+/// Incremental builder shared between `StreamsCfg`'s `strict_session` and `settings::read`.
+#[derive(Default)]
+pub(crate) struct StrictSessionBuilder {
+    session: SessionConfig,
+    seen: [bool; 9],
+    authored_vad: Vec<&'static str>,
+}
+
+impl StrictSessionBuilder {
+    /// Reads one session member directly from `map`, rejecting unmodeled keys.
+    pub(crate) fn feed<'de, A: MapAccess<'de>>(
+        &mut self,
+        key: &str,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        match key {
+            "modalities" => {
+                self.seen[0] = true;
+                self.session.modalities = map.next_value()?;
+            }
+            "instructions" => {
+                self.seen[1] = true;
+                self.session.instructions = map.next_value()?;
+            }
+            "voice" => {
+                self.seen[2] = true;
+                self.session.voice = map.next_value::<StrictVoice>()?.0;
+            }
+            "input_audio_format" => {
+                self.seen[3] = true;
+                self.session.input_audio_format = map.next_value::<OptAudioFmt>()?.0;
+            }
+            "output_audio_format" => {
+                self.seen[4] = true;
+                self.session.output_audio_format = map.next_value::<OptAudioFmt>()?.0;
+            }
+            "turn_detection" => {
+                self.seen[5] = true;
+                let td = map.next_value::<StrictTurnDetection>()?;
+                self.session.turn_detection = Some(td.vad);
+                self.authored_vad = td.authored;
+            }
+            "tools" => {
+                self.seen[6] = true;
+                self.session.tools = map.next_value()?;
+            }
+            "tool_choice" => {
+                self.seen[7] = true;
+                self.session.tool_choice = map.next_value()?;
+            }
+            "max_output_tokens" => {
+                self.seen[8] = true;
+                self.session.max_output_tokens = map.next_value()?;
+            }
+            other => {
+                return Err(A::Error::custom(format!(
+                    "streams.session.{other}: not a key of the locked session"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates all cross-field invariants and produces the locked [`SessionConfig`].
+    pub(crate) fn finish<E: serde::de::Error>(mut self) -> Result<SessionConfig, E> {
+        let written: Vec<&'static str> = SESSION_KEYS
+            .iter()
+            .zip(self.seen)
+            .filter_map(|(&k, present)| present.then_some(k))
+            .collect();
+        self.session.written = written;
+        self.session.authored_vad = Some(self.authored_vad);
+        if !self.seen[5] {
+            self.session.turn_detection = default_session().turn_detection;
+        }
+
+        if self.session.max_output_tokens == Some(MaxOutputTokens::Limit(0)) {
+            return Err(E::custom(
+                "streams.session.max_output_tokens: 0 is refused (a response capped at no token \
+                 cannot answer)",
+            ));
+        }
+        let mut arena = Bump::new();
+        for (at, tool) in self.session.tools.iter().enumerate() {
+            arena.reset();
+            let Some(parsed) = Lite::read_in(tool.as_bytes(), &arena) else {
+                return Err(E::custom(format!(
+                    "streams.session.tools[{at}]: tool exceeds the bounded JSON reader"
+                )));
+            };
+            if matches!(parsed.get("type"), Some(Lite::Str(s)) if s == "mcp") {
+                return Err(E::custom(format!(
+                    "streams.session.tools[{at}]: a provider-executed \"mcp\" tool is refused (the \
+                     provider runs it outside the plane, so its calls pass the lock unmetered)"
+                )));
+            }
+        }
+        let one = matches!(self.session.modalities.as_slice(), [m] if m == "audio" || m == "text");
+        if !self.session.modalities.is_empty() && !one {
+            return Err(E::custom(format!(
+                "streams.session.modalities: {:?} is not one of [\"audio\"] or [\"text\"] (a realtime \
+                 session answers in one modality)",
+                self.session.modalities
+            )));
+        }
+        Ok(self.session)
+    }
 }
 
 /// Deserializes `streams.session` strictly, refusing unmodeled keys rather than dropping them.
 fn strict_session<'de, D: Deserializer<'de>>(d: D) -> Result<SessionConfig, D::Error> {
-    use serde::de::Error as _;
-    let value = serde_json::Value::deserialize(d)?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| D::Error::custom("streams.session: expected an object"))?;
-    if let Some(path) = unknown_session_key(&value) {
-        return Err(D::Error::custom(format!(
-            "streams.{path}: not a key of the locked session"
-        )));
-    }
-    let default_vad = !object.contains_key("turn_detection");
-    let authored_vad = value
-        .get("turn_detection")
-        .and_then(serde_json::Value::as_object)
-        .map(|vad| {
-            [
-                "threshold",
-                "create_response",
-                "eagerness",
-                "idle_timeout_ms",
-            ]
-            .into_iter()
-            .filter(|key| vad.contains_key(*key) && !vad[*key].is_null())
-            .collect()
-        });
-    let written = SESSION_KEYS
-        .iter()
-        .copied()
-        .filter(|k| value.get(*k).is_some())
-        .collect();
-    let mut session = SessionConfig::deserialize(value).map_err(D::Error::custom)?;
-    session.written = written;
-    session.authored_vad = Some(authored_vad.unwrap_or_default());
-    if default_vad {
-        session.turn_detection = default_session().turn_detection;
+    struct SessionVisitor;
+
+    impl<'de> Visitor<'de> for SessionVisitor {
+        type Value = SessionConfig;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("streams.session: expected an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut builder = StrictSessionBuilder::default();
+            while let Some(key) = map.next_key::<String>()? {
+                builder.feed(&key, &mut map)?;
+            }
+            builder.finish()
+        }
     }
 
-    if session.max_output_tokens == Some(MaxOutputTokens::Limit(0)) {
-        return Err(D::Error::custom(
-            "streams.session.max_output_tokens: 0 is refused (a response capped at no token \
-             cannot answer)",
-        ));
-    }
-    if let Some(at) = session
-        .tools
-        .iter()
-        .position(|t| t.get("type").and_then(serde_json::Value::as_str) == Some("mcp"))
-    {
-        return Err(D::Error::custom(format!(
-            "streams.session.tools[{at}]: a provider-executed \"mcp\" tool is refused (the \
-             provider runs it outside the plane, so its calls pass the lock unmetered)"
-        )));
-    }
-    let one = matches!(session.modalities.as_slice(), [m] if m == "audio" || m == "text");
-    if !session.modalities.is_empty() && !one {
-        return Err(D::Error::custom(format!(
-            "streams.session.modalities: {:?} is not one of [\"audio\"] or [\"text\"] (a realtime \
-             session answers in one modality)",
-            session.modalities
-        )));
-    }
-    Ok(session)
+    d.deserialize_map(SessionVisitor)
 }
 
 /// The `streams:` configuration section: locked session defaults and resource ceilings.

@@ -21,7 +21,7 @@ use crate::codec::ir::config::{MaxOutputTokens, RuleSpec};
 #[cfg(test)]
 use serde_json::{Map, Value};
 
-/// Compiled splice rule for one top-level governed JSON object ([`config::RuleSpec::compile`]).
+/// Compiled splice rule for one top-level governed JSON object.
 #[derive(Debug)]
 pub struct Rule {
     /// Top-level member holding the governed object.

@@ -10,12 +10,6 @@
 
 use std::fmt;
 
-/// `value` as the one JSON document an error body or event is, or `None` where it cannot be.
-#[cold]
-pub fn json<T: serde::Serialize + ?Sized>(value: &T) -> Option<Vec<u8>> {
-    serde_json::to_vec(value).ok()
-}
-
 /// The failure words `args` spell.
 #[cold]
 pub fn words(args: fmt::Arguments<'_>) -> String {

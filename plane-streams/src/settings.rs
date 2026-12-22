@@ -3,7 +3,17 @@
 
 //! Settings parser for the `streams:` configuration section.
 
-use crate::config::StreamsCfg;
+use std::collections::BTreeMap;
+use std::fmt;
+
+use bumpalo::Bump;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+
+use crate::codec::ir::codec::peek::Lite;
+use crate::codec::ir::config::{RawJson, SessionConfig};
+use crate::config::{StreamsCfg, StrictSessionBuilder};
+use crate::selection::{Doors, Member};
 
 const PUBLIC_URL_KEY: &str = "public_url";
 
@@ -31,6 +41,73 @@ pub struct Read {
     pub(crate) selection: crate::selection::Selection,
 }
 
+fn deserialize_present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+struct SessionParts {
+    session: SessionConfig,
+    legacy_model: Option<RawJson>,
+    voice: Option<RawJson>,
+}
+
+impl<'de> Deserialize<'de> for SessionParts {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct PartsVisitor;
+
+        impl<'de> Visitor<'de> for PartsVisitor {
+            type Value = SessionParts;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("streams.session: expected an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut builder = StrictSessionBuilder::default();
+                let mut legacy_model = None;
+                let mut voice = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "model" => legacy_model = Some(map.next_value::<RawJson>()?),
+                        "voice" => voice = Some(map.next_value::<RawJson>()?),
+                        _ => builder.feed(&key, &mut map)?,
+                    }
+                }
+                Ok(SessionParts {
+                    session: builder.finish()?,
+                    legacy_model,
+                    voice,
+                })
+            }
+        }
+
+        d.deserialize_map(PartsVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSettings {
+    #[serde(default, deserialize_with = "deserialize_present")]
+    public_url: Option<RawJson>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    models: Option<RawJson>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    doors: Option<RawJson>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    session: Option<SessionParts>,
+    #[serde(default)]
+    session_max_secs: Option<std::num::NonZeroU32>,
+    #[serde(default)]
+    bridge: crate::ir::bridge::Limits,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    context_window_tokens: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    max_output_tokens: Option<u32>,
+}
+
 /// Parses and validates the `streams:` settings JSON; an empty slice returns defaults.
 ///
 /// # Errors
@@ -42,71 +119,59 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
             selection: crate::selection::Selection::default(),
         });
     }
-    let serde_json::Value::Object(mut bag) =
-        serde_json::from_slice::<serde_json::Value>(settings).map_err(|e| e.to_string())?
-    else {
+    if settings.trim_ascii_start().first() != Some(&b'{') {
         return Err("streams settings: must be an object".to_owned());
-    };
-    // Core's value: the plane never reads it from the operator's bag, but the bag still holds to the
-    // grammar the schema states for it (a string or null).
-    check_public_url(bag.remove(PUBLIC_URL_KEY).as_ref(), PUBLIC_URL_KEY)?;
-    let mut section = serde_json::Value::Object(bag);
-    // The section's members are core's: it reads each with its member grammar (MEMBER_PATH), so the
-    // plane reads the provider, entry name and upstream name for selection.
-    let mut members = None;
-    if let serde_json::Value::Object(keys) = &mut section {
-        if let Some(map) = keys.remove(MEMBERS_KEY) {
-            match map {
-                serde_json::Value::Object(map) => members = Some(map),
-                serde_json::Value::Null => {}
-                _ => {
-                    return Err(format!(
-                        "streams settings: `{ROOT_TERM}.{MEMBERS_KEY}` must be a map of members"
-                    ));
-                }
-            }
-        }
     }
-    let doors = section
-        .as_object_mut()
-        .and_then(|keys| keys.remove("doors"));
-    let mut session = section
-        .get_mut("session")
-        .and_then(serde_json::Value::as_object_mut);
-    // Only the legacy reader accepts session.model. The request-time session lock
-    // receives its model from selection or a redeemed ticket.
-    let legacy_model = session.as_deref_mut().and_then(|s| s.remove("model"));
-    if doors.is_some() && legacy_model.is_some() {
-        return Err("streams.session.model has been replaced by streams.doors".into());
-    }
-    let legacy_model: Option<String> = legacy_model
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| format!("streams.session.model: {e}"))?
-        .flatten();
-    let voices = match session.and_then(|s| s.remove("voice")) {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) if value.as_object().is_some_and(|m| !m.contains_key("id")) => Some(value),
-        Some(value) if doors.is_none() => {
-            let voice = value
-                .as_str()
-                .or_else(|| {
-                    value
-                        .as_object()
-                        .filter(|m| m.len() == 1)?
-                        .get("id")?
-                        .as_str()
-                })
-                .ok_or("streams.session.voice: expected a voice name")?;
-            Some(crate::selection::legacy_voices(voice))
+    let raw: RawSettings = serde_json::from_slice(settings).map_err(|e| e.to_string())?;
+    check_public_url(raw.public_url.as_ref(), PUBLIC_URL_KEY)?;
+
+    let members: BTreeMap<String, Member> = match raw.models {
+        None => BTreeMap::new(),
+        Some(models) if models.as_str() == "null" => BTreeMap::new(),
+        Some(models) if models.as_bytes().first() == Some(&b'{') => {
+            serde_json::from_str(models.as_str()).map_err(|e| format!("streams.models: {e}"))?
         }
         Some(_) => {
-            return Err(
-                "streams.session.voice: expected a map of provider protocols to voices".into(),
-            )
+            return Err(format!(
+                "streams settings: `{ROOT_TERM}.{MEMBERS_KEY}` must be a map of members"
+            ));
         }
     };
-    let cfg = serde_json::from_value::<StreamsCfg>(section).map_err(|e| e.to_string())?;
+
+    let doors_present = raw.doors.is_some();
+    let doors: Option<Doors> = raw
+        .doors
+        .map(|d| serde_json::from_str(d.as_str()).map_err(|e| format!("streams.doors: {e}")))
+        .transpose()?;
+
+    let (session, legacy_model_raw, voice_raw) = match raw.session {
+        Some(parts) => (parts.session, parts.legacy_model, parts.voice),
+        None => (StreamsCfg::default().session, None, None),
+    };
+
+    if doors_present && legacy_model_raw.is_some() {
+        return Err("streams.session.model has been replaced by streams.doors".into());
+    }
+    let legacy_model: Option<String> = legacy_model_raw
+        .map(|m| {
+            serde_json::from_str::<Option<String>>(m.as_str())
+                .map_err(|e| format!("streams.session.model: {e}"))
+        })
+        .transpose()?
+        .flatten();
+
+    let voices = parse_voices(voice_raw.as_ref(), doors_present)?;
+
+    let defaults = StreamsCfg::default();
+    let cfg = StreamsCfg {
+        session,
+        session_max_secs: raw.session_max_secs,
+        bridge: raw.bridge,
+        context_window_tokens: raw
+            .context_window_tokens
+            .unwrap_or(defaults.context_window_tokens),
+        max_output_tokens: raw.max_output_tokens.unwrap_or(defaults.max_output_tokens),
+    };
     if let Some(reason) = cfg.ceilings_conflict() {
         return Err(reason);
     }
@@ -118,9 +183,47 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
     Ok(Read { selection, cfg })
 }
 
+fn parse_voices(
+    voice_raw: Option<&RawJson>,
+    doors_present: bool,
+) -> Result<Option<BTreeMap<String, String>>, String> {
+    let Some(raw) = voice_raw else {
+        return Ok(None);
+    };
+    if raw.as_str() == "null" {
+        return Ok(None);
+    }
+    let arena = Bump::new();
+    let parsed = Lite::read_in(raw.as_bytes(), &arena)
+        .ok_or_else(|| "streams.session.voice: expected a voice name".to_owned())?;
+    if matches!(parsed, Lite::Obj(_)) && parsed.get("id").is_none() {
+        let map: BTreeMap<String, String> = serde_json::from_str(raw.as_str())
+            .map_err(|e| format!("streams.session.voice: {e}"))?;
+        return Ok(Some(map));
+    }
+    if !doors_present {
+        let legacy = match &parsed {
+            Lite::Str(s) => Some(s.as_ref()),
+            Lite::Obj(members) if members.len() == 1 && members[0].0 == "id" => {
+                match &members[0].1 {
+                    Lite::Str(s) => Some(s.as_ref()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+        .ok_or("streams.session.voice: expected a voice name")?;
+        return Ok(Some(crate::selection::legacy_voices(legacy)));
+    }
+    Err("streams.session.voice: expected a map of provider protocols to voices".into())
+}
+
 /// Check the schema's grammar for a core-owned public URL.
-fn check_public_url(value: Option<&serde_json::Value>, path: &str) -> Result<(), String> {
-    if value.is_some_and(|url| !(url.is_string() || url.is_null())) {
+fn check_public_url(value: Option<&RawJson>, path: &str) -> Result<(), String> {
+    if value.is_some_and(|url| {
+        let bytes = url.as_bytes();
+        !(bytes == b"null" || bytes.first() == Some(&b'"'))
+    }) {
         return Err(format!(
             "streams settings: `{path}` must be a string or null"
         ));
