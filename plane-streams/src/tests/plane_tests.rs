@@ -2019,3 +2019,383 @@ fn piece_call_and_piece_live_read_monotonic_clock_once_per_timer_piece() {
         "piece_live timer must read mono_ns once"
     );
 }
+
+fn coalesce_head_body(head: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut combined = Vec::with_capacity(4 + head.len() + body.len());
+    combined.extend_from_slice(
+        &u32::try_from(head.len())
+            .expect("head fits u32")
+            .to_le_bytes(),
+    );
+    combined.extend_from_slice(head);
+    combined.extend_from_slice(body);
+    combined
+}
+
+#[test]
+fn single_ask_describe_advertises_d_single_ask() {
+    use busbar_plugin_sdk::host::{Host, HostFns};
+    use busbar_plugin_sdk::plugin::__rt::{host::OutLease, image::Admitted};
+    use busbar_plugin_sdk::types::Status;
+
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    let image = Admitted::linked(&crate::PLUGIN).expect("linked plane");
+    let mut lease = OutLease::new(vec![0; 1 << 16], 1 << 16).expect("answer storage");
+    assert_eq!(image.describe(&HOST, &mut lease), Status::OK);
+    let hits: Vec<usize> = lease.with_answer(|bytes| {
+        Records::new(bytes)
+            .map(|r| r.expect("framed"))
+            .filter(|r| r.tag == t::D_SINGLE_ASK)
+            .map(|r| r.body.len())
+            .collect()
+    });
+    assert_eq!(
+        hits,
+        vec![0],
+        "D_SINGLE_ASK must be advertised once with empty body"
+    );
+}
+
+#[test]
+fn single_ask_piece_mint_coalesced_matches_split_and_marks_terminal_close() {
+    let cfg = StreamsCfg::default();
+    let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
+    let make_mint = || Mint {
+        locked: locked.clone(),
+        entry: "realtime".into(),
+        dial: String::new(),
+        request: None,
+        ttl_s: reply::TTL_SECS,
+        target: Some(reply::MintTarget {
+            provider: "openai".into(),
+            upstream: "openai-rt".into(),
+            base_path: "/v1".into(),
+            path: None,
+        }),
+        status: 0,
+        remote: Vec::new(),
+        minted: None,
+        stage: MintStage::Upstream,
+    };
+
+    let head = records(|r| {
+        r.put_pod(gt::H_STATUS, &U32Rec { value: 200, _r: 0 })?;
+        r.put_pair(gt::PAIR, "content-type", b"application/json")
+    });
+    let mut session_obj = locked.ga_session();
+    session_obj.insert("id".into(), serde_json::json!("sess_sa_1"));
+    session_obj.insert("object".into(), serde_json::json!("realtime.session"));
+    let body = serde_json::to_vec(&serde_json::json!({
+        "value": "ek_single_ask_1",
+        "expires_at": 1_800_000_000u64,
+        "session": session_obj,
+    }))
+    .expect("provider mint json");
+    let now_s = 1_799_999_400;
+
+    let mut split = make_mint();
+    let mut split_out = Reply::new();
+    assert!(!Streaming::piece_mint(
+        &mut split,
+        p::FROM_UPSTREAM,
+        p::P_HEAD,
+        head.as_bytes(),
+        now_s,
+        &mut split_out
+    )
+    .expect("split head"));
+    assert!(!Streaming::piece_mint(
+        &mut split,
+        p::FROM_UPSTREAM,
+        p::P_BODY,
+        &body,
+        now_s,
+        &mut split_out
+    )
+    .expect("split body"));
+    assert!(!Streaming::piece_mint(
+        &mut split,
+        p::FROM_UPSTREAM,
+        p::P_END,
+        &[],
+        now_s,
+        &mut split_out
+    )
+    .expect("split end"));
+
+    let mut coalesced = make_mint();
+    let mut coalesced_out = Reply::new();
+    let combined = coalesce_head_body(head.as_bytes(), &body);
+    assert!(!Streaming::piece_mint(
+        &mut coalesced,
+        p::FROM_UPSTREAM,
+        p::P_HEAD | p::P_BODY | p::P_END,
+        &combined,
+        now_s,
+        &mut coalesced_out
+    )
+    .expect("coalesced mint"));
+
+    assert_eq!(coalesced.stage, MintStage::Issue);
+    assert_eq!(coalesced_out.as_bytes(), split_out.as_bytes());
+    assert!(
+        Records::new(coalesced_out.as_bytes())
+            .flatten()
+            .any(|r| r.tag == t::I_ISSUE_FOR_RESOURCE),
+        "successful provider mint emits I_ISSUE_FOR_RESOURCE"
+    );
+
+    // Core issues the sealed ticket -> terminal Mint response requests FINISH_CLOSED.
+    let issued = records(|r| {
+        r.put_pod_tail(
+            t::I_ISSUED,
+            &p::IssuedRec {
+                check: CHECK,
+                status: 0,
+                expires_at_s: 1_800_000_000,
+            },
+            b"busbar_ticket_abc",
+        )
+    });
+    let mut final_out = Reply::new();
+    assert!(
+        Streaming::piece_mint(
+            &mut coalesced,
+            p::FROM_CORE,
+            p::P_ISSUED,
+            issued.as_bytes(),
+            now_s,
+            &mut final_out
+        )
+        .expect("issued answer"),
+        "final issued mint response must close session"
+    );
+    assert_eq!(coalesced.stage, MintStage::Done);
+    assert!(Records::new(final_out.as_bytes())
+        .flatten()
+        .any(|r| r.tag == t::RESPOND));
+
+    // Coalesced upstream 502 refusal terminates Mint and requests FINISH_CLOSED.
+    let err_head = records(|r| r.put_pod(gt::H_STATUS, &U32Rec { value: 502, _r: 0 }));
+    let err_combined = coalesce_head_body(err_head.as_bytes(), br#"{"error":"upstream_down"}"#);
+    let mut err_mint = make_mint();
+    let mut err_out = Reply::new();
+    assert!(
+        Streaming::piece_mint(
+            &mut err_mint,
+            p::FROM_UPSTREAM,
+            p::P_HEAD | p::P_BODY | p::P_END,
+            &err_combined,
+            now_s,
+            &mut err_out
+        )
+        .expect("coalesced error mint"),
+        "non-2xx provider mint refusal must close session"
+    );
+    assert_eq!(err_mint.stage, MintStage::Done);
+    assert!(Records::new(err_out.as_bytes())
+        .flatten()
+        .any(|r| r.tag == t::RESPOND));
+}
+
+#[test]
+fn single_ask_piece_call_coalesced_matches_split() {
+    use busbar_plugin_sdk::host::{Ctx as HostCtx, Host, HostFns};
+
+    extern "C" fn fixed_mono(_: HostCtx<'_>) -> u64 {
+        42_000_000_000
+    }
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: Some(fixed_mono),
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+
+    let make = |id: &str| {
+        let read = settings::read(br#"{"session_max_secs":60}"#).expect("valid settings");
+        let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
+        let mut accepted = Reply::new();
+        let session = Streaming::accept_call(
+            &calls,
+            id.into(),
+            "alice",
+            0,
+            ("voice", read.cfg.session.clone(), None),
+            b"v=0",
+            &mut accepted,
+        )
+        .expect("call accepted");
+        let State::Call(mut call) = session.state else {
+            unreachable!("accept_call returns a Call session");
+        };
+        call.answered = true;
+        call.forwarded = true;
+        call.origin = Some(reply::MintTarget {
+            provider: "openai".into(),
+            upstream: "openai-rt".into(),
+            base_path: "/v1".into(),
+            path: None,
+        });
+        let plane = Streaming {
+            log: tracing::Dispatch::none(),
+            cfg: read.cfg,
+            selection: read.selection,
+            calls,
+        };
+        (plane, call)
+    };
+
+    let head = records(|r| {
+        r.put_pod(gt::H_STATUS, &U32Rec { value: 201, _r: 0 })?;
+        r.put_pair(gt::PAIR, "content-type", b"application/sdp")?;
+        r.put_pair(gt::PAIR, "location", b"/v1/realtime/calls/prov_call_42")
+    });
+    let sdp = b"v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
+
+    let (split_plane, mut split_call) = make("rtc_split");
+    let mut split_out = Reply::new();
+    split_plane
+        .piece_call(
+            &HOST,
+            &mut split_call,
+            (p::FROM_UPSTREAM, CALL_EXCHANGE),
+            p::P_HEAD,
+            head.as_bytes(),
+            &mut split_out,
+        )
+        .expect("split head");
+    split_plane
+        .piece_call(
+            &HOST,
+            &mut split_call,
+            (p::FROM_UPSTREAM, CALL_EXCHANGE),
+            p::P_BODY,
+            sdp,
+            &mut split_out,
+        )
+        .expect("split body");
+    split_plane
+        .piece_call(
+            &HOST,
+            &mut split_call,
+            (p::FROM_UPSTREAM, CALL_EXCHANGE),
+            p::P_END,
+            &[],
+            &mut split_out,
+        )
+        .expect("split end");
+
+    let (coalesced_plane, mut coalesced_call) = make("rtc_coalesced");
+    let mut coalesced_out = Reply::new();
+    let combined = coalesce_head_body(head.as_bytes(), sdp);
+    coalesced_plane
+        .piece_call(
+            &HOST,
+            &mut coalesced_call,
+            (p::FROM_UPSTREAM, CALL_EXCHANGE),
+            p::P_HEAD | p::P_BODY | p::P_END,
+            &combined,
+            &mut coalesced_out,
+        )
+        .expect("coalesced call");
+
+    assert!(coalesced_call.told.accepted);
+    assert_eq!(coalesced_out.as_bytes(), split_out.as_bytes());
+    assert!(Records::new(coalesced_out.as_bytes())
+        .flatten()
+        .any(|r| r.tag == t::RENDEZVOUS));
+}
+
+#[test]
+fn single_ask_piece_live_coalesced_upgrade_refusal_parses_status() {
+    use busbar_plugin_sdk::host::{Host, HostFns};
+
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+
+    let read = settings::read(b"{}").expect("valid settings");
+    let plane = Streaming {
+        log: tracing::Dispatch::none(),
+        cfg: read.cfg,
+        selection: read.selection,
+        calls: std::sync::Arc::default(),
+    };
+    let make_live = || {
+        let mut live = accepted_live(Door::Realtime);
+        live.accepted = false;
+        live.committed = false;
+        live
+    };
+
+    let head = records(|r| {
+        r.put_pod(gt::H_STATUS, &U32Rec { value: 401, _r: 0 })?;
+        r.put_pair(gt::PAIR, "content-type", b"application/json")
+    });
+    let combined = coalesce_head_body(head.as_bytes(), br#"{"error":"unauthorized"}"#);
+
+    let mut split_live = make_live();
+    let mut split_out = Reply::new();
+    plane
+        .piece_live(
+            &HOST,
+            &mut split_live,
+            p::FROM_UPSTREAM,
+            p::P_HEAD,
+            head.as_bytes(),
+            &mut split_out,
+        )
+        .expect("split head");
+
+    let mut coalesced_live = make_live();
+    let mut coalesced_out = Reply::new();
+    plane
+        .piece_live(
+            &HOST,
+            &mut coalesced_live,
+            p::FROM_UPSTREAM,
+            p::P_HEAD | p::P_BODY | p::P_END,
+            &combined,
+            &mut coalesced_out,
+        )
+        .expect("coalesced refusal");
+
+    assert!(coalesced_live.refused_attempt);
+    assert_eq!(coalesced_out.as_bytes(), split_out.as_bytes());
+    assert!(Records::new(coalesced_out.as_bytes())
+        .flatten()
+        .any(|r| r.tag == t::ATTEMPT));
+}
