@@ -467,8 +467,12 @@ fn the_telephony_lock_projects_onto_a_live_member() {
 #[test]
 fn the_telephony_lock_names_no_tool_the_carrier_cannot_answer() {
     let mut cfg = StreamsCfg::default();
-    cfg.session.tools = vec![serde_json::json!({ "type": "function", "name": "lookup" })];
-    cfg.session.tool_choice = Some(serde_json::json!("required"));
+    cfg.session.tools = vec![crate::codec::ir::config::RawJson::from_value(
+        &serde_json::json!({ "type": "function", "name": "lookup" }),
+    )];
+    cfg.session.tool_choice = Some(crate::codec::ir::config::RawJson::from_value(
+        &serde_json::json!("required"),
+    ));
     let twilio = locked_for(Door::Twilio, &cfg, cfg.session.clone(), None);
     assert!(twilio.tools.is_empty(), "{:?}", twilio.tools);
     assert_eq!(twilio.tool_choice, None);
@@ -1150,8 +1154,10 @@ fn a_spent_budget_is_answered_with_the_dialects_status() {
 /// The mint's answer is the ticket and its expiry, members in name order.
 #[test]
 fn the_mint_answers_expiry_then_value() {
+    let mut session = Vec::new();
+    SessionConfig::default().write_ga_session(true, &mut session);
     assert_eq!(
-        reply::minted_body("abc", 1_800_000_000, &SessionConfig::default().ga_session()),
+        reply::minted_body("abc", 1_800_000_000, &session),
         br#"{"expires_at":1800000000,"session":{"type":"realtime"},"value":"ek_abc"}"#
     );
 }
@@ -1655,7 +1661,9 @@ fn dial_target(
 #[test]
 fn gemini_live_refuses_a_locked_tool_choice_and_openai_keeps_it() {
     let lock = SessionConfig {
-        tool_choice: Some(serde_json::json!("required")),
+        tool_choice: Some(crate::codec::ir::config::RawJson::from_value(
+            &serde_json::json!("required"),
+        )),
         ..Default::default()
     };
     let why = lock
@@ -1670,7 +1678,12 @@ fn gemini_live_refuses_a_locked_tool_choice_and_openai_keeps_it() {
     );
     let mut openai = lock;
     assert!(crate::dialect::project_lock(&mut openai, Door::Realtime, Door::Realtime).is_ok());
-    assert_eq!(openai.tool_choice, Some(serde_json::json!("required")));
+    assert_eq!(
+        openai.tool_choice,
+        Some(crate::codec::ir::config::RawJson::from_value(
+            &serde_json::json!("required")
+        ))
+    );
 }
 
 /// An early or stale `P_TIMER` wake on a live session with `session_max_secs` configured must

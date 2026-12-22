@@ -373,7 +373,10 @@ fn locked_function_tools_reach_each_provider_in_its_own_shape() {
     let realtime = serde_json::json!({"type":"function","name":"lookup","description":"d","parameters":parameters});
     let live = serde_json::json!({"functionDeclarations":[{"name":"lookup","description":"d","parameters":parameters}]});
     let search = serde_json::json!({"googleSearch":{}});
-    for tools in [vec![realtime.clone()], vec![live.clone()]] {
+    for tools in [
+        vec![RawJson::from_value(&realtime)],
+        vec![RawJson::from_value(&live)],
+    ] {
         let cfg = SessionConfig {
             tools,
             ..SessionConfig::default()
@@ -390,7 +393,7 @@ fn locked_function_tools_reach_each_provider_in_its_own_shape() {
         );
     }
     let cfg = SessionConfig {
-        tools: vec![search.clone(), realtime],
+        tools: vec![RawJson::from_value(&search), RawJson::from_value(&realtime)],
         ..SessionConfig::default()
     };
     assert_eq!(

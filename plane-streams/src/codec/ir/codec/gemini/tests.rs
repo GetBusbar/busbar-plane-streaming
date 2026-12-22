@@ -44,7 +44,9 @@ fn the_locked_setup_is_told_in_gemini_shape() {
             interrupt_response: true,
             idle_timeout_ms: None,
         })),
-        tools: vec![json!({ "functionDeclarations": [ { "name": "lookup" } ] })],
+        tools: vec![crate::codec::ir::config::RawJson::from_value(&json!({
+            "functionDeclarations": [ { "name": "lookup" } ]
+        }))],
         max_output_tokens: Some(MaxOutputTokens::Limit(2048)),
         ..SessionConfig::default()
     };

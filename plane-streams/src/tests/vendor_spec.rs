@@ -48,8 +48,10 @@ fn locked_sessions() -> Vec<SessionConfig> {
                 interrupt_response: true,
                 idle_timeout_ms: None,
             })),
-            tools: vec![tool.clone()],
-            tool_choice: Some(json!("auto")),
+            tools: vec![crate::codec::ir::config::RawJson::from_value(&tool)],
+            tool_choice: Some(crate::codec::ir::config::RawJson::from_value(&json!(
+                "auto"
+            ))),
             max_output_tokens: Some(MaxOutputTokens::Limit(1024)),
             ..SessionConfig::default()
         },
@@ -64,7 +66,7 @@ fn locked_sessions() -> Vec<SessionConfig> {
                 interrupt_response: false,
                 idle_timeout_ms: None,
             })),
-            tools: vec![tool],
+            tools: vec![crate::codec::ir::config::RawJson::from_value(&tool)],
             max_output_tokens: Some(MaxOutputTokens::Inf),
             ..SessionConfig::default()
         },

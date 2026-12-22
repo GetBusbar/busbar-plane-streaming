@@ -778,9 +778,9 @@ fn a_caller_item_with_an_escaped_string_is_echoed_and_remembered() {
 #[test]
 fn gemini_shaped_locked_tools_are_declared_on_the_bridge() {
     let n = Negotiated::new(SessionConfig {
-        tools: vec![
-            json!({"functionDeclarations":[{"name":"lookup","description":"d"},{"name":"book"}]}),
-        ],
+        tools: vec![crate::codec::ir::config::RawJson::from_value(
+            &json!({"functionDeclarations":[{"name":"lookup","description":"d"},{"name":"book"}]}),
+        )],
         ..Default::default()
     });
     let names: Vec<&str> = n.functions.iter().map(|f| f.name.as_str()).collect();

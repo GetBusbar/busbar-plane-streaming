@@ -86,8 +86,12 @@ fn the_strict_key_lists_are_the_session_objects_own_members() {
         input_audio_format: Some(AudioFormat::Pcm16),
         output_audio_format: Some(AudioFormat::Pcm16),
         turn_detection: Some(None),
-        tools: vec![serde_json::json!({})],
-        tool_choice: Some(serde_json::json!("auto")),
+        tools: vec![crate::codec::ir::config::RawJson::from_value(
+            &serde_json::json!({}),
+        )],
+        tool_choice: Some(crate::codec::ir::config::RawJson::from_value(
+            &serde_json::json!("auto"),
+        )),
         max_output_tokens: Some(MaxOutputTokens::Inf),
         context_window_tokens: Some(1),
         output_transcription: false,

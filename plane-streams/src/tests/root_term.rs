@@ -34,10 +34,12 @@ fn the_audit_and_the_ticket_name_the_root_term() {
     cfg.session.model = Some("voice-eu".to_owned());
     let locked = locked_for(Door::Mint, &cfg, cfg.session.clone(), None);
     let mut out = Staged::new();
+    let mut session = Vec::new();
+    locked.write_ga_session(true, &mut session);
     let minted = reply::ProviderMint {
         value: "ek_provider_fixture".to_owned(),
         expires_at: 1_800_000_000,
-        session: locked.ga_session(),
+        session,
     };
     let target = reply::MintTarget {
         provider: "rt".to_owned(),
