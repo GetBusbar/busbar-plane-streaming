@@ -259,6 +259,9 @@ impl<'f> Reader<'f> {
         })
     }
     fn call(&mut self, node: Node<'f>, index: usize, part: Option<usize>) -> Option<ToolCall<'f>> {
+        if !matches!(node.value, Lite::Obj(_)) {
+            return None;
+        }
         let name_field = part.map_or(Fact::CallName, Fact::PartName);
         let args_field = part.map_or(Fact::CallArgs, Fact::PartArgs);
         let call_id = node
@@ -339,7 +342,12 @@ impl<'f> Reader<'f> {
                             },
                             None => Part::Media(self.media(*value, index, Some(at))?),
                         },
-                        "functionCall" => Part::ToolCall(self.call(*value, index, Some(at))?),
+                        "functionCall" => {
+                            if matches!(value.value, Lite::Null) {
+                                continue;
+                            }
+                            Part::ToolCall(self.call(*value, index, Some(at))?)
+                        }
                         "functionResponse" => {
                             Part::ToolResult(self.result(*value, index, Some(at))?)
                         }

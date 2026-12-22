@@ -759,6 +759,7 @@ impl Duplex {
         // provider tool openings upfront so rendering overflow or suppression never drops charges.
         let mut frame_report: Option<IrDuplexUsage> = None;
         let mut has_turn_complete = false;
+        let mut has_turn_content = false;
         let mut tool_opens: u64 = 0;
         let mut ready = self.phase == Phase::Ready;
         for e in es {
@@ -774,18 +775,26 @@ impl Duplex {
                 Down::UsageUnread => self.settled.unread(UNREAD_DECODE, GEMINI_LIVE),
                 Down::TurnComplete => has_turn_complete = true,
                 Down::ToolOpens(count) if ready => {
+                    has_turn_content = true;
                     tool_opens = tool_opens.saturating_add(*count);
                 }
                 Down::ToolCall { .. } if ready => {
+                    has_turn_content = true;
                     tool_opens = tool_opens.saturating_add(1);
                 }
                 Down::ItemAdded(item) if ready => {
+                    has_turn_content = true;
                     let inline = item
                         .parts
                         .iter()
                         .filter(|part| matches!(part, Part::ToolCall(_)))
                         .count() as u64;
                     tool_opens = tool_opens.saturating_add(inline);
+                }
+                Down::AudioDelta { .. } | Down::TextDelta { .. } | Down::TranscriptDelta { .. }
+                    if ready =>
+                {
+                    has_turn_content = true;
                 }
                 _ => {}
             }
@@ -794,7 +803,7 @@ impl Duplex {
             self.turn.open_tool_calls(tool_opens);
         }
         if let Some(u) = frame_report.take() {
-            if has_turn_complete && self.owed {
+            if (has_turn_complete || has_turn_content) && self.owed {
                 mark_cut(
                     &mut self.settled,
                     None,

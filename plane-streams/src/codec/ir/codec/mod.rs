@@ -157,6 +157,12 @@ pub trait DuplexReader {
         top: &Lite<'_>,
         admit: &mut dyn FnMut(Option<AudioFormat>, usize),
     ) -> Result<(), crate::splice::Unmeterable>;
+
+    /// True when `frame` carries active turn content (such as Gemini `serverContent` or
+    /// `toolCall`) rather than a standalone delayed usage report.
+    fn carries_turn_content(&self, _frame: &[u8], _arena: &bumpalo::Bump) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -501,8 +507,15 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
     let input = [audio_in, image_in, text_in]
         .into_iter()
         .fold(0, u64::saturating_add);
-    let cached = reported_count(ind, "cached_tokens")?;
-    if exceeds(&[cached.unwrap_or_default()], Some(input)) || exceeds(&cached_rows, cached) {
+    let cached_row_sum = cached_rows
+        .iter()
+        .try_fold(0u64, |sum, row| sum.checked_add(*row));
+    let cached_reported = reported_count(ind, "cached_tokens")?;
+    let cached = match cached_reported {
+        Some(n) => n,
+        None => cached_row_sum.ok_or(over)?,
+    };
+    if exceeds(&[cached], Some(input)) || exceeds(&cached_rows, cached_reported) {
         return Err(over);
     }
     let itemized = [audio_in, image_in, text_in, audio_out, text_out];
@@ -517,7 +530,7 @@ fn extract_usage<'l, 'a>(u: &'l Lite<'a>) -> Result<IrDuplexUsage, Unreadable<'l
         text_out,
         image_in,
         video_in: 0,
-        cached: cached.unwrap_or_default(),
+        cached,
         // Any excess in total_tokens over itemized counts goes to `unitemized`, not input/output.
         unitemized: total.map_or(0, |total| {
             total - itemized.into_iter().fold(0, u64::saturating_add)

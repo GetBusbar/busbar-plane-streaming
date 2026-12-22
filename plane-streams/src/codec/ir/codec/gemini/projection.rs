@@ -86,6 +86,20 @@ fn tool_count(calls: &[u8]) -> Result<usize, Unreadable<'static, 'static>> {
     Ok(count)
 }
 
+pub(super) fn carries_turn_content(frame: &[u8]) -> bool {
+    if !crate::spans::valid_document(frame) || frame.get(past_ws(frame, 0)) != Some(&b'{') {
+        return false;
+    }
+    let [server_content, tool_call] = fields(
+        frame,
+        &[
+            ["serverContent", "server_content"],
+            ["toolCall", "tool_call"],
+        ],
+    );
+    matches!(server_content, Ok(Some(_))) || matches!(tool_call, Ok(Some(_)))
+}
+
 pub(super) fn meter(frame: &[u8], out: &mut dyn MeterOut) {
     if !crate::spans::valid_document(frame) {
         crate::log_bridge::plane_warn!(

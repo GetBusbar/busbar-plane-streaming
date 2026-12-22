@@ -281,12 +281,16 @@ where
         reset_frame_arena(&mut self.caller_arena);
         let mut report = None;
         let mut ends_turn = false;
+        let mut has_turn_activity = false;
         for fact in self.metered.drain(..) {
             match fact {
                 Metered::Usage(usage) => report = Some(usage),
                 Metered::Unread(reason) => sink.unread(reason, C::DIALECT),
                 Metered::TurnEnd => ends_turn = true,
-                Metered::ToolOpens(count) => self.turn.open_tool_calls(count),
+                Metered::ToolOpens(count) => {
+                    has_turn_activity = true;
+                    self.turn.open_tool_calls(count);
+                }
             }
         }
         if ends_turn || (C::REPORT_ENDS_TURN && report.is_some()) {
@@ -311,9 +315,29 @@ where
                 sink.turn_closed(final_report.as_ref(), counters);
             }
         } else if let Some(usage) = report {
-            if std::mem::take(&mut self.report_owed) {
-                // Previous boundary already settled its counters; keep the current turn open.
-                sink.turn_closed(Some(&usage), TurnCounters::default());
+            if self.report_owed {
+                let carries_content = has_turn_activity || {
+                    let carries = self.codec.carries_turn_content(frame, &self.caller_arena);
+                    reset_frame_arena(&mut self.caller_arena);
+                    carries
+                };
+                if carries_content {
+                    // Usage attached to the next turn's content cannot settle the preceding
+                    // reportless turn; mark that prior turn cut and keep this report on the
+                    // current open turn.
+                    if !self.mirrored {
+                        mark_cut(sink, None, true, TurnCounters::default(), C::DIALECT);
+                    }
+                    self.report_owed = false;
+                    self.report = Some(match self.report.take() {
+                        Some(held) => held.at_least(usage),
+                        None => usage,
+                    });
+                } else {
+                    // Previous boundary already settled its counters; keep the current turn open.
+                    self.report_owed = false;
+                    sink.turn_closed(Some(&usage), TurnCounters::default());
+                }
             } else {
                 // Keep running turn usage monotonic across updates.
                 self.report = Some(match self.report.take() {
