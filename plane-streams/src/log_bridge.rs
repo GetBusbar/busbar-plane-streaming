@@ -311,4 +311,32 @@ mod tests {
             .2
             .contains("carrier audio exceeded the setup queue"));
     }
+
+    /// Every line of one entry goes through the dispatcher the entry was given: a new one per line
+    /// registers with `tracing` each time.
+    #[test]
+    fn each_line_of_an_entry_reuses_its_dispatcher() {
+        static HOST: Capture = Capture {
+            enabled: true,
+            lines: Mutex::new(Vec::new()),
+        };
+        let bridge = tracing::Dispatch::new(LogBridge { host: &HOST });
+        let mut seen: Vec<tracing::Dispatch> = Vec::new();
+        within(&bridge, || {
+            for _ in 0..2 {
+                emit(level::WARN, || {
+                    seen.push(tracing::dispatcher::get_default(tracing::Dispatch::clone));
+                });
+            }
+        });
+        let bridges: Vec<&LogBridge> = seen
+            .iter()
+            .filter_map(|dispatch| dispatch.downcast_ref::<LogBridge>())
+            .collect();
+        assert_eq!(bridges.len(), 2, "each line runs under the bridge");
+        assert!(
+            std::ptr::eq(bridges[0], bridges[1]),
+            "each line built its own dispatcher"
+        );
+    }
 }

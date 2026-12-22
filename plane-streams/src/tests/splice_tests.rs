@@ -581,6 +581,35 @@ fn whole_decimal_response_caps_keep_the_callers_lower_ceiling() {
     }
 }
 
+/// The legacy spelling of a response's output cap is held to the operator's ceiling as the GA one
+/// is, and is never written where the caller left it out.
+#[test]
+fn the_legacy_response_cap_is_held_to_the_ceiling() {
+    let rule = response_rule(1000);
+    for (cap, expected) in [
+        (serde_json::json!("inf"), 1000),
+        (serde_json::json!(5000), 1000),
+        (serde_json::json!(200), 200),
+    ] {
+        let frame = serde_json::to_vec(&serde_json::json!({
+            "type": "response.create", "response": {"max_response_output_tokens": cap}
+        }))
+        .unwrap();
+        let out = splice(&frame, &rule).expect("spliced");
+        let v: Value = serde_json::from_slice(&out).expect("json");
+        assert_eq!(
+            v["response"]["max_response_output_tokens"], expected,
+            "{cap}: {v}"
+        );
+    }
+    let out = splice(br#"{"type":"response.create","response":{}}"#, &rule).expect("spliced");
+    let v: Value = serde_json::from_slice(&out).expect("json");
+    assert!(
+        v["response"].get("max_response_output_tokens").is_none(),
+        "{v}"
+    );
+}
+
 #[test]
 fn configured_tool_choice_replaces_the_whole_caller_object() {
     let choice = serde_json::json!({"type":"function", "name":"operator"});
