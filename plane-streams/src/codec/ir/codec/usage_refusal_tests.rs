@@ -161,8 +161,8 @@ fn a_present_usage_that_is_not_an_object_states_nothing_and_is_marked_in_both_di
     );
     let ir = GeminiLiveCodec.meter_down(&wire(&json!({"usageMetadata": null})));
     assert!(
-        ir.iter().all(|m| matches!(m, Metered::Usage(_))),
-        "a null Gemini usageMetadata bills no floor: {ir:?}"
+        ir.is_empty(),
+        "a null Gemini usageMetadata is no report: {ir:?}"
     );
 }
 

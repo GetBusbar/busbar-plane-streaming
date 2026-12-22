@@ -728,3 +728,16 @@ fn the_strict_openai_reading_names_every_undocumented_member() {
         Err(why) => panic!("a GA session.created is strict: {why}"),
     }
 }
+
+/// Realtime audio deltas are bare samples: a fixture holding a RIFF container is not one.
+#[test]
+fn the_openai_audio_delta_fixture_is_raw_pcm() {
+    let bytes = std::fs::read(fixtures("openai").join("response.audio.delta.json"))
+        .expect("the audio delta fixture reads");
+    let event: Value = serde_json::from_slice(&bytes).expect("the audio delta fixture is JSON");
+    let delta = event["delta"].as_str().expect("an audio delta");
+    assert!(
+        !delta.starts_with("UklGR"),
+        "the delta is a WAV file, not PCM16 samples"
+    );
+}

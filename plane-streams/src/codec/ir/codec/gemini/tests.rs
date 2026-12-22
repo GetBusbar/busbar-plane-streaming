@@ -1052,9 +1052,10 @@ fn oversized_metered_members_preserve_independent_facts() {
     let frame = format!(
         r#"{{"toolCall":{{"functionCalls":[{calls}]}},"usageMetadata":{{"responseTokenCount":2}}}}"#
     );
-    assert!(
-        matches!(GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(), [Metered::Usage(u)] if u.text_out == 2)
-    );
+    assert!(matches!(
+        GeminiLiveCodec.meter_down(frame.as_bytes()).as_slice(),
+        [Metered::Unread(UNREAD_DECODE), Metered::Usage(u)] if u.text_out == 2
+    ));
 
     let frame = format!(
         r#"{{"usageMetadata":{{"promptTokensDetails":[{calls}]}},"serverContent":{{"turnComplete":true}}}}"#
@@ -1074,18 +1075,47 @@ fn projection_validates_the_entire_frame_before_emitting_usage() {
     let paired = [prefix.as_bytes(), br#""\ud83d\ude00"}"#].concat();
     assert!(matches!(GeminiLiveCodec.meter_down(&paired).as_slice(),
         [Metered::Usage(u)] if u.text_in == 3));
-    let depth = busbar_plugin_sdk::json::MAX_JSON_DEPTH + 1;
-    let too_deep = format!("{}0{}}}", "[".repeat(depth), "]".repeat(depth));
-    for suffix in [
-        &b"[}"[..],
-        b"true} {}",
-        b"\"\xff\"}",
-        br#""\ud800"}"#,
-        too_deep.as_bytes(),
-    ] {
+    for suffix in [&b"[}"[..], b"true} {}", b"\"\xff\"}", br#""\ud800"}"#] {
         let frame = [prefix.as_bytes(), suffix].concat();
         assert!(GeminiLiveCodec.meter_down(&frame).is_empty());
     }
+}
+
+/// The depth limit bounds the tree reader, not the validator: valid JSON nested past it in a member
+/// nobody meters loses neither the frame's usage nor its turn content.
+#[test]
+fn a_deeply_nested_unmetered_member_loses_no_usage_or_turn_content() {
+    let depth = busbar_plugin_sdk::json::MAX_JSON_DEPTH + 1;
+    let frame = format!(
+        r#"{{"usageMetadata":{{"promptTokenCount":3}},"serverContent":{{"modelTurn":{{"parts":[{}]}}}},"extra":{}0{}}}"#,
+        large_parts(),
+        "[".repeat(depth),
+        "]".repeat(depth)
+    );
+    let facts = GeminiLiveCodec.meter_down(frame.as_bytes());
+    assert!(
+        matches!(facts.as_slice(), [Metered::Usage(u)] if u.text_in == 3),
+        "{facts:?}"
+    );
+    let carries = GeminiLiveCodec.carries_turn_content(frame.as_bytes(), &bumpalo::Bump::new());
+    assert!(carries, "the frame carries model content");
+}
+
+/// Tool calls past the bounded count are marked unread beside the usage that could be read.
+#[test]
+fn tool_calls_past_the_bound_are_marked_unread() {
+    let calls = vec!["{}"; super::super::peek::MAX_LITE_NODES].join(",");
+    let frame = format!(
+        r#"{{"toolCall":{{"functionCalls":[{calls}]}},"usageMetadata":{{"responseTokenCount":2}}}}"#
+    );
+    let facts = GeminiLiveCodec.meter_down(frame.as_bytes());
+    assert!(
+        matches!(
+            facts.as_slice(),
+            [Metered::Unread(UNREAD_DECODE), Metered::Usage(u)] if u.text_out == 2
+        ),
+        "{facts:?}"
+    );
 }
 
 #[test]

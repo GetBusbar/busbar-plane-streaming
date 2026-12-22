@@ -3,6 +3,8 @@
 
 //! Verifies plugin source files do not reference internal `busbar_plugin_sdk` wire paths directly.
 
+use std::collections::BTreeMap;
+
 /// The SDK's crate name: every banned path starts here.
 const ROOT: &str = "busbar_plugin_sdk";
 
@@ -38,17 +40,108 @@ enum Tok {
     Comma,
 }
 
-/// Each banned SDK path in `src`, with its 1-based line (`busbar_plugin_sdk::records`, `..::secret::tag`).
+/// Each banned SDK path in `src`, with its 1-based line (`busbar_plugin_sdk::records`, `..::secret::tag`),
+/// named from the crate root or from a name an import binds.
 fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
+    let names = bound_names(&toks);
     let mut found = Vec::new();
-    for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
+    for (i, (_, tok)) in toks.iter().enumerate() {
+        let Tok::Word(word) = tok else {
+            continue;
+        };
+        if !is_path(&toks, i + 1) {
+            continue;
+        }
+        if word == ROOT {
             walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+        } else if i == 0 || !is_path(&toks, i - 1) {
+            if let Some(path) = names.get(word) {
+                walk_tree(&toks, i + 2, &mut path.clone(), &mut found);
+            }
         }
     }
     found
+}
+
+fn is_path(toks: &[(usize, Tok)], at: usize) -> bool {
+    toks.get(at).is_some_and(|t| t.1 == Tok::Path)
+}
+
+/// The local names `toks` imports from the SDK, each with the path it stands for. An import may go
+/// through a name bound further down, so the imports are read until they bind nothing new.
+fn bound_names(toks: &[(usize, Tok)]) -> BTreeMap<String, Vec<String>> {
+    let mut names = BTreeMap::new();
+    loop {
+        let known = names.len();
+        for (i, (_, tok)) in toks.iter().enumerate() {
+            let imports = match tok {
+                Tok::Word(word) if word == "crate" => {
+                    i > 0 && matches!(&toks[i - 1].1, Tok::Word(word) if word == "extern")
+                }
+                Tok::Word(word) => word == "use",
+                _ => false,
+            };
+            if imports {
+                bind_tree(toks, i + 1, &mut Vec::new(), &mut names);
+            }
+        }
+        if names.len() == known {
+            return names;
+        }
+    }
+}
+
+/// Binds the names of the use-tree at `toks[at..]` under `prefix`; returns the index past it.
+fn bind_tree(
+    toks: &[(usize, Tok)],
+    at: usize,
+    prefix: &mut Vec<String>,
+    names: &mut BTreeMap<String, Vec<String>>,
+) -> usize {
+    match toks.get(at) {
+        Some((_, Tok::Path)) if prefix.is_empty() => bind_tree(toks, at + 1, prefix, names),
+        Some((_, Tok::Word(seg))) => {
+            let depth = prefix.len();
+            match names.get(seg) {
+                Some(path) if depth == 0 => prefix.extend(path.iter().cloned()),
+                // `self` in a group is the path before the group.
+                _ if depth > 0 && seg == "self" => {}
+                _ => prefix.push(seg.clone()),
+            }
+            let end = if is_path(toks, at + 1) {
+                bind_tree(toks, at + 2, prefix, names)
+            } else {
+                let (name, end) = match (toks.get(at + 1), toks.get(at + 2)) {
+                    (Some((_, Tok::Word(word))), Some((_, Tok::Word(alias)))) if word == "as" => {
+                        (Some(alias), at + 3)
+                    }
+                    _ => (prefix.last(), at + 1),
+                };
+                if let Some(name) = name.filter(|_| prefix.first().is_some_and(|p| p == ROOT)) {
+                    names.insert(name.clone(), prefix.clone());
+                }
+                end
+            };
+            prefix.truncate(depth);
+            end
+        }
+        Some((_, Tok::Open)) => {
+            let mut i = at + 1;
+            while let Some((_, t)) = toks.get(i) {
+                match t {
+                    Tok::Close => return i + 1,
+                    Tok::Comma => i += 1,
+                    _ => {
+                        let next = bind_tree(toks, i, prefix, names);
+                        i = next.max(i + 1);
+                    }
+                }
+            }
+            i
+        }
+        _ => at,
+    }
 }
 
 /// The use-tree at `toks[at..]` under `prefix`; returns the index past it.
@@ -125,14 +218,22 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
                 while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
                     word.push(c);
                 }
-                if matches!(word.as_str(), "r" | "br") && matches!(chars.peek(), Some('#' | '"')) {
+                if matches!(word.as_str(), "r" | "br") {
+                    let mut ahead = chars.clone();
                     let mut hashes = 0;
-                    while chars.next_if_eq(&'#').is_some() {
+                    while ahead.next_if_eq(&'#').is_some() {
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
-                    continue;
+                    if ahead.next_if_eq(&'"').is_some() {
+                        chars = ahead;
+                        skip_string(&mut chars, &mut line, hashes);
+                        continue;
+                    }
+                    // `r#name` is the identifier `name`, read next.
+                    if hashes == 1 {
+                        chars.next();
+                        continue;
+                    }
                 }
                 out.push((line, Tok::Word(word)));
             }
@@ -206,4 +307,34 @@ fn the_source_names_no_sdk_wire_path() {
         "the typed interface hides the wire:\n{}",
         found.join("\n")
     );
+}
+
+/// An SDK module, or the SDK itself, brought in under a local name still names the wire through it.
+#[test]
+fn a_wire_path_through_an_imported_name_is_found() {
+    for src in [
+        "use busbar_plugin_sdk::host;\nfn f(_: host::HostFns) {}",
+        "use busbar_plugin_sdk as sdk;\nuse sdk::records;",
+    ] {
+        assert!(!scan(src).is_empty(), "{src}");
+    }
+}
+
+#[test]
+fn the_typed_host_names_stay_allowed() {
+    let src = "use busbar_plugin_sdk::host::{level, HostExt};\nfn f() { level::WARN; }";
+    assert!(scan(src).is_empty());
+}
+
+/// A raw identifier opens no string: what follows it is still read.
+#[test]
+fn a_raw_identifier_hides_no_wire_path() {
+    let src = "fn f() { let r#type = 1; busbar_plugin_sdk::records::x(); }";
+    assert!(!scan(src).is_empty());
+}
+
+#[test]
+fn a_raw_string_literal_names_no_wire_path() {
+    let src = r##"fn f() { let s = r#"busbar_plugin_sdk::records"#; }"##;
+    assert!(scan(src).is_empty());
 }

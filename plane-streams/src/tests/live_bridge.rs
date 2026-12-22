@@ -1276,10 +1276,11 @@ fn an_error_of_another_kind_leaves_the_continuation_in_flight() {
     assert_eq!(far[0]["item"]["type"], "function_call_output");
 }
 
-/// The member refusing the caller's own `response.create` owes no continuation, even with a tool
-/// turn left open.
+/// The member refusing the caller's own `response.create` leaves it owed: it is asked for once,
+/// when the response in progress ends, and owes no continuation beside it, even with a tool turn
+/// left open.
 #[test]
-fn a_refused_caller_response_owes_no_continuation() {
+fn a_refused_caller_response_is_asked_for_once_when_the_one_in_progress_ends() {
     let mut u = plain();
     ready(&mut u, json!({"model":"models/gpt-realtime"}));
     send(&mut u, false, created("resp_1"));
@@ -1298,7 +1299,10 @@ fn a_refused_caller_response_owes_no_continuation() {
     );
     send(&mut u, false, created("resp_2"));
     let p = send(&mut u, false, usage_done("resp_2", "completed"));
-    assert!(p.to_far_end.is_empty(), "no continuation is owed");
+    assert_eq!(frames(&p, false), [json!({"type":"response.create"})]);
+    send(&mut u, false, created("resp_3"));
+    let p = send(&mut u, false, usage_done("resp_3", "completed"));
+    assert!(p.to_far_end.is_empty(), "nothing more is owed");
 }
 
 /// A response that ends without its `response.created` having been read is no longer in flight, so
@@ -1513,6 +1517,52 @@ fn an_incomplete_24khz_sample_is_neither_forwarded_nor_metered() {
     assert!(p.to_far_end.is_empty());
     assert!(says(&p, "realtimeInput.audio.data"));
     assert_eq!(u.units().totals[4], 0);
+}
+
+/// The caller's text during a response is answered once that response ends: a `response.create`
+/// sent while it is in progress is refused by the member and the text is never answered.
+#[test]
+fn text_sent_during_a_response_is_answered_once_it_ends() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("r1"));
+    send(&mut u, true, json!({"realtimeInput":{"text":"hi"}}));
+    let p = send(&mut u, false, usage_done("r1", "completed"));
+    assert_eq!(frames(&p, false), [json!({"type":"response.create"})]);
+}
+
+/// An interruption silences the model, not the caller: what the caller said is still transcribed.
+#[test]
+fn the_callers_transcript_is_told_while_the_interrupted_response_is_silenced() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("r"));
+    send(&mut u, false, speech());
+    let p = send(
+        &mut u,
+        false,
+        json!({"type":"conversation.item.input_audio_transcription.completed","event_id":"e8",
+            "item_id":"item_0","content_index":0,"transcript":"hello"}),
+    );
+    assert_eq!(
+        frames(&p, true),
+        [json!({"serverContent":{"inputTranscription":{"text":"hello"}}})]
+    );
+}
+
+/// The response a manual turn's end asked for is still in flight past the end of the one it
+/// interrupted, so speaking again makes it stale: it is cancelled as it starts.
+#[test]
+fn speaking_again_cancels_the_response_the_last_activity_asked_for() {
+    let mut u = manual();
+    send(&mut u, false, created("r1"));
+    let start = || json!({"realtimeInput":{"activityStart":{}}});
+    send(&mut u, true, start());
+    send(&mut u, true, json!({"realtimeInput":{"activityEnd":{}}}));
+    send(&mut u, false, usage_done("r1", "cancelled"));
+    send(&mut u, true, start());
+    let p = send(&mut u, false, created("r2"));
+    assert_eq!(frames(&p, false), [json!({"type":"response.cancel"})]);
 }
 
 #[test]
