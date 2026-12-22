@@ -85,6 +85,9 @@ pub(crate) struct LiveDuplex {
     /// The caller answered calls while a response was in progress or asked for: one
     /// continuation is owed once that response ends.
     continuation: bool,
+    /// The caller asked for a response while one was in progress or asked for: one is owed once
+    /// that response ends, and it answers whatever a continuation would.
+    asked: bool,
     /// The response asked for was interrupted before it started: it is silenced (and cancelled)
     /// when it starts, and its end tells the caller nothing.
     stale: bool,
@@ -154,6 +157,7 @@ impl LiveDuplex {
             active: false,
             requested: Request::Idle,
             continuation: false,
+            asked: false,
             stale: false,
             quiet: false,
             suppress: false,
@@ -309,12 +313,7 @@ impl LiveDuplex {
         if answered && !self.closed() {
             // Live continues the model's turn on a tool response; Realtime is asked to, once the
             // response in progress, or the one already asked for, has ended.
-            if self.active || self.requested != Request::Idle {
-                self.continuation = true;
-            } else {
-                self.continuation = false;
-                self.respond(Request::Continuation, to);
-            }
+            self.respond(Request::Continuation, to);
         }
         self.closed()
     }
@@ -448,6 +447,8 @@ impl LiveDuplex {
             Up::Configure(_) => self.loss("setup", Direction::Request, to),
             Up::Audio(c) => self.audio(c, to),
             Up::ActivityStart if self.barge_in => {
+                // The activity's own end asks for the response that answers all said before it.
+                self.asked = false;
                 if self.active {
                     if !self.suppress {
                         to.far_end(dial::CANCEL);
@@ -589,12 +590,25 @@ impl LiveDuplex {
             serve::turn_end(true, None, &mut self.buf, to);
         }
     }
-    /// Ask the member for a response: in flight until it starts, ends or is refused. A
-    /// continuation already in flight stays one: its refusal still owes the continuation.
+    /// Ask the member for a response: in flight until it starts, ends or is refused. The member
+    /// refuses one asked for while another is in progress, so then, or while one is already in
+    /// flight, it is owed instead and asked for once that one ends.
     fn respond(&mut self, by: Request, to: &mut dyn Carry) {
+        if self.active || self.requested != Request::Idle {
+            self.owe(by);
+            return;
+        }
+        self.asked = false;
+        self.continuation = false;
         to.far_end(dial::RESPOND);
-        if self.requested != Request::Continuation {
-            self.requested = by;
+        self.requested = by;
+    }
+    /// A response asked for by `by` is owed at the end of the one in progress.
+    fn owe(&mut self, by: Request) {
+        match by {
+            Request::Caller => self.asked = true,
+            Request::Continuation => self.continuation = true,
+            Request::Idle => {}
         }
     }
     /// A response of the member is in progress, seen by its `response.created` or, where that
@@ -682,18 +696,19 @@ impl LiveDuplex {
                     // The member ends the session: nothing asked for will start.
                     self.go_away = true;
                     self.requested = Request::Idle;
+                    self.asked = false;
                     self.stale = false;
                 } else {
                     // The member refused the response asked for because one is in progress (the
                     // error names no event of the bridge's, which sends no event ids): it is no
-                    // longer in flight, and a refused continuation is owed again at the end of the
-                    // one in progress, unless an interruption abandoned it. An error of any other
+                    // longer in flight, and is owed again at the end of the one in progress,
+                    // unless an interruption abandoned it. An error of any other
                     // kind may be an item's or the audio's: what is in flight stays so until it
                     // starts or a response ends. Live has no in-band error: the caller is not told.
                     if *code == Some(ACTIVE_RESPONSE) {
                         let refused = std::mem::replace(&mut self.requested, Request::Idle);
-                        if !std::mem::take(&mut self.stale) && refused == Request::Continuation {
-                            self.continuation = true;
+                        if !std::mem::take(&mut self.stale) {
+                            self.owe(refused);
                         }
                     }
                     self.loss("error", Direction::Response, to)
@@ -709,7 +724,9 @@ impl LiveDuplex {
                 // The member's detection heard the caller: Live tells its caller to stop playing
                 // the model whether or not a response is still being generated, and what a
                 // response in progress still says is not sent (the member cancels it at its
-                // cancelled response.done, which ends the turn).
+                // cancelled response.done, which ends the turn). Its detection answers what the
+                // caller says next, and all said before it.
+                self.asked = false;
                 if self.active {
                     if !self.suppress {
                         self.interrupt(to);
@@ -738,7 +755,6 @@ impl LiveDuplex {
             }
             // The arguments' end completes the call; the item's end may follow.
             Down::ToolCall { call, .. } if call.done => self.call(call, to),
-            _ if self.suppress => {}
             Down::AudioDelta { chunk, .. } => {
                 self.start(to);
                 if let (false, Payload::Base64(data)) = (self.suppress, chunk.payload) {
@@ -756,10 +772,11 @@ impl LiveDuplex {
                 input,
                 ..
             } => {
+                // An interruption silences the model only: the caller's own words are still told.
                 if *input {
                     self.heard = true;
                     serve::transcription(true, text, &mut self.buf, to)
-                } else if self.transcribe {
+                } else if self.transcribe && !self.suppress {
                     serve::transcription(false, text, &mut self.buf, to)
                 }
             }
@@ -842,7 +859,7 @@ impl LiveDuplex {
         self.settled.turn_closed(usage.as_ref(), self.turn.close());
         let cancelled = how == dial::Ended::Cancelled;
         // A response that ends unseen (its `response.created` unread, no output) was the one asked
-        // for, stale included; whatever ended, nothing asked for is in flight past it.
+        // for, stale included; whatever ended, nothing sent to the member is in flight past it.
         let quiet = std::mem::take(&mut self.quiet) | std::mem::take(&mut self.stale);
         self.requested = Request::Idle;
         // An interrupted, cancelled or failed response ends its model turn, a function call it
@@ -878,9 +895,16 @@ impl LiveDuplex {
         self.tooled = false;
         self.named.clear();
         self.said.clear();
-        // The calls the caller answered while this response was in progress are continued now.
-        if std::mem::take(&mut self.continuation) && self.phase == Phase::Ready {
-            self.respond(Request::Continuation, to);
+        // What the caller asked for, and the calls it answered, while this response was in
+        // progress are answered now, by one response.
+        let asked = std::mem::take(&mut self.asked);
+        let continuation = std::mem::take(&mut self.continuation);
+        if self.phase == Phase::Ready {
+            if asked {
+                self.respond(Request::Caller, to);
+            } else if continuation {
+                self.respond(Request::Continuation, to);
+            }
         }
     }
 }

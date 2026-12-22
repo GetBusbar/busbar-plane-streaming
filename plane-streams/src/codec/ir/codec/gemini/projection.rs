@@ -8,6 +8,7 @@ use super::{
     Unreadable, FUNCTION_CALLS, INVALID_KIND, SERVER_FIELDS, TURN_COMPLETE,
 };
 use crate::codec::ir::codec::peek::MAX_LITE_NODES;
+use crate::codec::ir::codec::valid_provider_document;
 use crate::spans::{each_element, past_ws, scan, text_of};
 
 type Field<'a> = Result<Option<&'a [u8]>, Unreadable<'static, 'static>>;
@@ -86,8 +87,8 @@ fn tool_count(calls: &[u8]) -> Result<usize, Unreadable<'static, 'static>> {
     Ok(count)
 }
 
-pub(super) fn carries_turn_content(frame: &[u8]) -> bool {
-    if !crate::spans::valid_document(frame) || frame.get(past_ws(frame, 0)) != Some(&b'{') {
+pub(super) fn carries_turn_content(frame: &[u8], arena: &bumpalo::Bump) -> bool {
+    if !valid_provider_document(frame, arena) || frame.get(past_ws(frame, 0)) != Some(&b'{') {
         return false;
     }
     let [server_content, tool_call] = fields(
@@ -106,7 +107,7 @@ pub(super) fn meter(frame: &[u8], out: &mut dyn MeterOut) {
 }
 
 pub(super) fn meter_in(frame: &[u8], out: &mut dyn MeterOut, arena: &bumpalo::Bump) {
-    if !crate::spans::valid_document(frame) {
+    if !valid_provider_document(frame, arena) {
         crate::log_bridge::plane_warn!(
             delivered = frame.len(),
             "a Gemini frame is not JSON: nothing in it is metered"

@@ -17,6 +17,7 @@
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import util from 'node:util';
@@ -44,10 +45,25 @@ const SECRETS = ['OPENAI_API_KEY', 'GITLAB_TOKEN'].map((n) => env(n));
 const log = (...a) => console.error('[capture]', ...a);
 
 // ---------------------------------------------------------------- artifacts
+// Redirects are followed here, not by fetch: an artifact redirects to object storage, and only GitLab's own origin may
+// be sent the token.
 const gl = async (p, raw = false) => {
-    const r = await fetch(`${GITLAB}${p}`, { headers: { 'PRIVATE-TOKEN': process.env.GITLAB_TOKEN } });
-    if (!r.ok) throw new Error(`GitLab ${r.status} for ${p.replace(/\?.*/, '')}`);
-    return raw ? Buffer.from(await r.arrayBuffer()) : r.json();
+    const what = p.replace(/\?.*/, '');
+    let url = new URL(`${GITLAB}${p}`);
+    for (let hop = 0; hop <= 5; hop++) {
+        const own = url.origin === new URL(GITLAB).origin;
+        const r = await fetch(url, { headers: own ? { 'PRIVATE-TOKEN': process.env.GITLAB_TOKEN } : {}, redirect: 'manual' });
+        if ([301, 302, 303, 307, 308].includes(r.status)) {
+            const next = r.headers.get('location');
+            if (!next) throw new Error(`GitLab ${r.status} without a Location for ${what}`);
+            await r.body?.cancel();
+            url = new URL(next, url);
+            continue;
+        }
+        if (!r.ok) throw new Error(`GitLab ${r.status} for ${what}`);
+        return raw ? Buffer.from(await r.arrayBuffer()) : r.json();
+    }
+    throw new Error(`GitLab redirected too many times for ${what}`);
 };
 const proj = (name) => `/projects/${encodeURIComponent(`GetBusbar/${name}`)}`;
 const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
@@ -121,10 +137,14 @@ async function planeImage(dest) {
     throw new Error(`no green build-linux job built at engine ${ENGINE} for HEAD or its last 40 ancestors; push and let CI build first`);
 }
 
-// A dependency image: the newest green build-linux job whose pipeline was built at ENGINE.
+// A dependency image: the newest green build-linux job on the project's default branch whose pipeline was built at
+// ENGINE. A job on any other branch or a tag may hold unmerged code, so it is never taken.
 async function depImage(repo, lib, dest) {
+    const branch = (await gl(proj(repo))).default_branch;
+    if (!branch) throw new Error(`${repo} has no default branch`);
     for (let page = 1; page <= 3; page++) {
-        const jobs = (await gl(`${proj(repo)}/jobs?scope[]=success&per_page=100&page=${page}`)).filter((j) => j.name === 'build-linux');
+        const jobs = (await gl(`${proj(repo)}/jobs?scope[]=success&per_page=100&page=${page}`))
+            .filter((j) => j.name === 'build-linux' && j.ref === branch && !j.tag);
         for (const job of jobs) {
             if ((await pipelineEngine(repo, job.pipeline.id)) !== ENGINE) continue;
             const zip = path.join(WORK, `${repo}.zip`);
@@ -133,7 +153,7 @@ async function depImage(repo, lib, dest) {
             return { sha: job.commit.id, job: job.id, pipeline: job.pipeline.id };
         }
     }
-    throw new Error(`${repo}: no green build-linux job built at engine ${ENGINE} among its last 300 green jobs`);
+    throw new Error(`${repo}: no green build-linux job on ${branch} built at engine ${ENGINE} among its last 300 green jobs`);
 }
 
 // ---------------------------------------------------------------- the throwaway first-party seal
@@ -263,14 +283,16 @@ function scrub(text) {
     for (const s of LIVE) if (s) text = text.split(s).join('[REDACTED]');
     return text.replace(/sk-[A-Za-z0-9_-]{16,}/g, '[REDACTED]').replace(/Bearer\s+[A-Za-z0-9._~+\/=-]+/gi, 'Bearer [REDACTED]');
 }
-// The Rust schema check's marks (plane-streams-plugin/tests/voice_capture.rs CREDENTIAL_MARKS) plus the live values.
-const MARKS = ['key=', 'x-goog-api-key', 'access_token=', 'authorization', 'bearer ', 'api_key', 'sk-proj-', 'sk-svcacct-', 'sk-admin-'];
+// The Rust schema check's marks and key shapes (plane-streams-plugin/tests/voice_capture.rs CREDENTIAL_MARKS and
+// KEY_SHAPES) plus the live values.
+const MARKS = ['key=', 'x-goog-api-key', 'access_token=', 'authorization', 'bearer ', 'api_key', 'api-key'];
+const KEY_SHAPE = /(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]|ek_[A-Za-z0-9_-]|AIza[A-Za-z0-9_-]{30})/;
 function assertClean(text) {
     const lower = text.toLowerCase();
     for (const s of LIVE) if (s && text.includes(s)) throw new Error('a live credential value is in the transcript');
     const mark = MARKS.find((m) => lower.includes(m));
     if (mark) throw new Error(`the transcript carries a credential mark (${mark}); not written`);
-    if (/\bsk-[A-Za-z0-9_-]{16,}/.test(text)) throw new Error('the transcript carries an sk- key shape; not written');
+    if (KEY_SHAPE.test(text)) throw new Error('the transcript carries a provider key shape; not written');
 }
 
 // ---------------------------------------------------------------- the session
@@ -497,7 +519,10 @@ async function main() {
         if (ROWS.length) spend();
         if (BUDGET) log(`paid-guard: ${JSON.stringify(BUDGET.summary())}`);
         if (process.env.CAPTURE_KEEP_LOG === '1') {
-            fs.writeFileSync(path.join(WORK, 'busbar.log'), scrub(logsOf(container)));
+            // Beside WORK, not in it: the launcher removes WORK when this process ends.
+            const kept = path.join(process.env.CAPTURE_TMP || os.tmpdir(), `${container}.log`);
+            fs.writeFileSync(kept, scrub(logsOf(container)), { mode: 0o600 });
+            log(`kept the busbar log at ${kept}`);
         }
         spawnSync('docker', ['rm', '-f', container], { stdio: 'ignore' });
     }

@@ -148,9 +148,9 @@ fn usage_from_metadata<'l, 'a>(um: &'l Lite<'a>) -> Result<IrDuplexUsage, Unread
     .ok_or(UNSTATABLE)
 }
 
-// Usage metadata is independent of message kind. Malformed tools or usage mark the session
-// unread without discarding an otherwise valid usage report; an oversized well-formed tool list
-// alongside a report is logged so the report still meters identically across doors.
+// Usage metadata is independent of message kind. Tools or usage that cannot be read, a tool list
+// past the bounded count included, mark the session unread without discarding an otherwise valid
+// usage report.
 fn emit_usage_and_tools(
     usage: Result<Option<IrDuplexUsage>, Unreadable<'_, '_>>,
     tools: Result<usize, Unreadable<'_, '_>>,
@@ -160,12 +160,6 @@ fn emit_usage_and_tools(
     match tools {
         Ok(0) => {}
         Ok(count) => out.push(Metered::ToolOpens(count as u64)),
-        Err(error @ Unreadable::Said(TOOL_BOUND)) if !matches!(usage, Ok(None)) => {
-            crate::log_bridge::plane_warn!(
-                delivered = len,
-                "{error}: Gemini tool calls are unreadable"
-            );
-        }
         Err(error) => {
             out.push(unread_usage(len, error));
             if !matches!(usage, Ok(Some(_))) {
@@ -323,7 +317,7 @@ impl DuplexReader for GeminiLiveCodec {
                 Ok(Some(_))
             ) || matches!(proto_value(&top, &["toolCall", "tool_call"]), Ok(Some(_)));
         }
-        projection::carries_turn_content(frame)
+        projection::carries_turn_content(frame, arena)
     }
 }
 
