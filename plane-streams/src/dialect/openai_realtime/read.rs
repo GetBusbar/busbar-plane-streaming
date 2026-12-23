@@ -10,10 +10,10 @@ use bumpalo::{collections::Vec as ArenaVec, Bump};
 /// One frame, where its facts live, and whether its unmodeled members are kept beside them. A frame
 /// that is never written back needs none of them, only the refusals an ambiguous member earns.
 #[derive(Clone, Copy)]
-struct Source<'f> {
-    frame: &'f [u8],
-    arena: &'f Bump,
-    layout: bool,
+pub(crate) struct Source<'f> {
+    pub(crate) frame: &'f [u8],
+    pub(crate) arena: &'f Bump,
+    pub(crate) layout: bool,
 }
 
 /// Read a caller event. The caller supplies the negotiated input audio format.
@@ -32,23 +32,8 @@ pub fn up<'f>(
     )
 }
 
-/// [`up`] for a frame that is never written back: only a session's unmodeled members are kept.
-pub(crate) fn up_facts<'f>(
-    frame: &'f [u8],
-    arena: &'f Bump,
-    format: AudioFormat<'f>,
-) -> Option<Event<'f, Up<'f>>> {
-    caller(
-        Source {
-            frame,
-            arena,
-            layout: false,
-        },
-        format,
-    )
-}
-
-fn caller<'f>(source: Source<'f>, format: AudioFormat<'f>) -> Option<Event<'f, Up<'f>>> {
+/// [`up`] from `source`, which says what is kept beside the facts.
+pub(crate) fn caller<'f>(source: Source<'f>, format: AudioFormat<'f>) -> Option<Event<'f, Up<'f>>> {
     let Source { frame, arena, .. } = source;
     let value = arena.alloc(Lite::read_in(frame, arena)?);
     let kind = string(value, "type")?;
@@ -204,23 +189,11 @@ pub fn down<'f>(
     )
 }
 
-/// [`down`] for a frame that is never written back: only a session's unmodeled members are kept.
-pub(crate) fn down_facts<'f>(
-    frame: &'f [u8],
-    arena: &'f Bump,
+/// [`down`] from `source`, which says what is kept beside the facts.
+pub(crate) fn server<'f>(
+    source: Source<'f>,
     format: AudioFormat<'f>,
 ) -> Option<Event<'f, Down<'f>>> {
-    server(
-        Source {
-            frame,
-            arena,
-            layout: false,
-        },
-        format,
-    )
-}
-
-fn server<'f>(source: Source<'f>, format: AudioFormat<'f>) -> Option<Event<'f, Down<'f>>> {
     let Source { frame, arena, .. } = source;
     let value = arena.alloc(Lite::read_in(frame, arena)?);
     let kind = string(value, "type")?;

@@ -55,7 +55,7 @@ pub(crate) mod output;
 mod realtime_output;
 pub mod twilio_media_streams;
 
-use crate::ir::event::{AudioFormat, Chunk, Down, Event};
+use crate::ir::event::{AudioFormat, Chunk, Down, Event, Up};
 use crate::ir::Lite;
 use bumpalo::Bump;
 use bytes::BytesMut;
@@ -92,9 +92,7 @@ impl ModelAudio {
             Self {
                 dialect,
                 pcm: false,
-                read: |frame, _, arena, format| {
-                    openai_realtime::read::down_facts(frame, arena, format)
-                },
+                read: |frame, _, arena, format| member_reader(frame, arena, format),
                 write: openai_realtime::write::append_audio,
             }
         }
@@ -135,7 +133,36 @@ mod far;
 // The translated pairs' readers, chosen here (the one entry to dialect policy) so each duplex
 // connects its caller and far ends only through the event IR.
 use gemini_live::read::down_facts as far_reader;
-use openai_realtime::read::up_facts as caller_reader;
+
+/// A Realtime caller's event, never written back: only a session's unmodeled members are kept.
+fn caller_reader<'f>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    format: AudioFormat<'f>,
+) -> Option<Event<'f, Up<'f>>> {
+    let layout = false;
+    let source = openai_realtime::read::Source {
+        frame,
+        arena,
+        layout,
+    };
+    openai_realtime::read::caller(source, format)
+}
+
+/// A Realtime member's event, kept as [`caller_reader`] keeps its caller's.
+fn member_reader<'f>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    format: AudioFormat<'f>,
+) -> Option<Event<'f, Down<'f>>> {
+    let layout = false;
+    let source = openai_realtime::read::Source {
+        frame,
+        arena,
+        layout,
+    };
+    openai_realtime::read::server(source, format)
+}
 // A Live caller served by a Realtime member: its reader, the member's reader, and the two
 // writers, the caller dialect's server messages and the member dialect's client events.
 #[path = "openai_realtime/dial.rs"]
@@ -145,7 +172,6 @@ mod live_caller;
 mod serve;
 use gemini_live::read::up_facts as live_reader;
 pub(crate) use live_caller::LiveDuplex;
-use openai_realtime::read::down_facts as member_reader;
 
 /// The session's bridge across the event IR, by the caller's dialect.
 #[derive(Debug)]
