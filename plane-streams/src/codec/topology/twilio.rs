@@ -19,6 +19,9 @@ use bytes::BytesMut;
 /// Carrier scratch above this is released after the frame is delivered.
 const MAX_RETAINED_FRAME_BYTES: usize = 64 * 1024;
 
+/// The provider's event that says it took the locked session.
+const LOCK_TAKEN: &str = "session.updated";
+
 // Maximum streamSid length (8 KiB UTF-8); repeated on every outbound carrier frame.
 const MAX_STREAM_SID_BYTES: usize = 8 * 1024;
 
@@ -34,6 +37,9 @@ pub struct TwilioBridge {
     conversion: Option<Box<AudioFilters>>,
     pub limits: Limits,
     awaiting_setup: bool,
+    /// A far end that takes the call's audio at once has not yet taken the locked session: its
+    /// refusal would leave the call on the provider's own defaults.
+    lock_pending: bool,
     held: Queue,
     held_audio: usize,
     /// Remaining time from a provider notice, consumed by the host's monotonic timer.
@@ -131,6 +137,7 @@ impl TwilioBridge {
             }),
             limits: Limits::default(),
             awaiting_setup: model.pcm,
+            lock_pending: !model.pcm,
             held: Queue::default(),
             held_audio: 0,
             go_away_ns: None,
@@ -188,7 +195,7 @@ impl TwilioBridge {
     ) -> CallerStep {
         let read::Frame {
             stream_sid, event, ..
-        } = match read::up(frame, arena) {
+        } = match read::up_facts(frame, arena) {
             Ok(frame) => frame,
             Err(read::Error::Unknown(_)) => return self.omitted(to, "event"),
             Err(read::Error::FormatMismatch { .. }) if self.started() => {
@@ -315,26 +322,63 @@ impl TwilioBridge {
     /// Render the provider's typed event for the carrier. Each cut playback requests (a barge-in
     /// over unheard audio, or a deferred cut released when the item's first part finishes) goes
     /// to `truncate` for the session to write in the far end's dialect. `Err`: a further named
-    /// item could not be tracked, and the call ends before its audio is relayed.
+    /// item could not be tracked, and the call ends before its audio is relayed. `tree` is the
+    /// frame already parsed, where the meter's head read parsed it.
     pub fn rewrite_for_caller(
         &mut self,
         frame: &[u8],
+        tree: Option<&crate::ir::Lite<'_>>,
         playback: &mut Playback,
         to: &mut dyn Carry,
         mut truncate: impl FnMut(Cut<'_>, &mut dyn Carry),
     ) -> Result<(), PlaybackLimit> {
-        let result =
-            self.with_arena(
-                |bridge, arena| match (bridge.model.read)(frame, arena, FORMAT) {
-                    Some(event) => bridge.render(&event.kind, playback, to, &mut truncate),
-                    None => bridge.wide_control(frame, arena, playback, to, &mut truncate),
-                },
-            );
+        let result = self.with_arena(|bridge, arena| {
+            match (bridge.model.read)(frame, tree, arena, FORMAT) {
+                Some(event) => {
+                    bridge.lock_pending &= event.wire_kind != LOCK_TAKEN;
+                    bridge.render(&event.kind, playback, to, &mut truncate)
+                }
+                None => bridge.wide_control(frame, arena, playback, to, &mut truncate),
+            }
+        });
         // Release unusually large carrier scratch after delivery.
         if self.out.capacity() > MAX_RETAINED_FRAME_BYTES {
             self.out = BytesMut::new();
         }
         result
+    }
+
+    /// The provider refused the session the call is locked to, so the call ends: it would run on the
+    /// provider's own instructions, ceiling and audio format.
+    fn setup_refused(&mut self, message: &str) {
+        crate::log_bridge::plane_warn!(
+            diag = u64::from(crate::reply::BRIDGE_UNAVAILABLE),
+            provider = message,
+            "provider refused carrier setup"
+        );
+        self.closed = true;
+    }
+
+    /// Track the assistant item `frame` announces while the output gate holds the frame: the
+    /// carrier's playback is cut at a barge-in whether or not the announcement was delivered.
+    pub(crate) fn announce_held(
+        &self,
+        frame: &[u8],
+        playback: &mut Playback,
+    ) -> Result<(), PlaybackLimit> {
+        use crate::spans::{last_member, text_of};
+        if self.model.pcm || !self.started() {
+            return Ok(());
+        }
+        let kind = last_member(frame, "type")
+            .flatten()
+            .filter(|raw| raw.len() <= 64);
+        if kind.and_then(text_of).as_deref() == Some("response.output_item.added") {
+            if let Some(id) = playback_item_id(frame, true)? {
+                playback.announced(&id)?;
+            }
+        }
+        Ok(())
     }
 
     // Valid provider events exceeding the typed tree budget still drive barge-in clears and
@@ -362,6 +406,10 @@ impl TwilioBridge {
             return Ok(());
         }
         match text_of(raw).as_deref() {
+            Some(LOCK_TAKEN) => self.lock_pending = false,
+            Some("error") if self.lock_pending => {
+                self.setup_refused("the refusal exceeds the bounded reader");
+            }
             Some("input_audio_buffer.speech_started") => {
                 if let Some((_, envelope)) = &self.stream {
                     to.caller(&envelope.clear);
@@ -415,12 +463,11 @@ impl TwilioBridge {
                 self.closed = true;
                 return Ok(());
             }
-            Down::Error { .. } if self.awaiting_setup => {
-                crate::log_bridge::plane_warn!(
-                    diag = u64::from(crate::reply::BRIDGE_UNAVAILABLE),
-                    "provider refused carrier setup"
-                );
-                self.closed = true;
+            // The lock is sent as the call starts, ahead of its audio, so the first error answers it.
+            Down::Error { message, .. }
+                if self.awaiting_setup || (self.lock_pending && self.started()) =>
+            {
+                self.setup_refused(message);
                 return Ok(());
             }
             _ if self.awaiting_setup => return Ok(()),
@@ -589,7 +636,8 @@ impl TwilioBridge {
     #[cfg(test)]
     pub fn carry(&mut self, frame: &[u8]) -> crate::session_unit::Plan {
         let mut plan = crate::session_unit::Plan::default();
-        let _ = self.rewrite_for_caller(frame, &mut Playback::default(), &mut plan, |_, _| {});
+        let mut playback = Playback::default();
+        let _ = self.rewrite_for_caller(frame, None, &mut playback, &mut plan, |_, _| {});
         plan
     }
 

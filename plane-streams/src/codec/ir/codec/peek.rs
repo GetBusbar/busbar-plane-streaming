@@ -587,6 +587,8 @@ pub struct Head<'a> {
     pub named: bool,
     /// The `type` member, where the last one written is a string.
     pub ty: Option<&'a str>,
+    /// The whole frame, where the dialect's head read parsed it: read once, by every reader of it.
+    pub tree: Option<&'a Lite<'a>>,
 }
 
 impl<'a> Head<'a> {
@@ -607,6 +609,7 @@ impl<'a> Head<'a> {
         )
         .map(|(keys, ty)| Head {
             named: keys.any,
+            tree: None,
             ty,
         })
     }

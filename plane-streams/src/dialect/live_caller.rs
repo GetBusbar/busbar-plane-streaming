@@ -57,8 +57,8 @@ pub(crate) struct LiveDuplex {
     /// The member's function calls opened in the response in progress whose arguments have not
     /// ended: call id to name.
     named: BTreeMap<String, Option<String>>,
-    /// The calls of the response in progress already told to the caller, bounded by `item_ids`
-    /// apart from the open calls (a response may tell calls as fast as the caller answers them).
+    /// The calls of the response in progress already told to the caller, bounded by `calls` apart
+    /// from the open calls (a response may tell calls as fast as the caller answers them).
     said: BTreeSet<String>,
     /// The open calls the current model turn told the caller, across its continuations: an
     /// interruption of the turn leaves them unanswerable.
@@ -82,6 +82,10 @@ pub(crate) struct LiveDuplex {
     /// The response the bridge asked the member for that has neither started, ended nor been
     /// refused, and what asked for it.
     requested: Request,
+    /// The request the response in progress is presumed to answer. Its `response.created` may be
+    /// the member's own detection's instead: the member then refuses the bridge's request, which
+    /// is owed again.
+    serving: Request,
     /// The caller answered calls while a response was in progress or asked for: one
     /// continuation is owed once that response ends.
     continuation: bool,
@@ -156,6 +160,7 @@ impl LiveDuplex {
             barge_in: true,
             active: false,
             requested: Request::Idle,
+            serving: Request::Idle,
             continuation: false,
             asked: false,
             stale: false,
@@ -285,6 +290,8 @@ impl LiveDuplex {
     }
     fn caller_piece_in(&mut self, bytes: &[u8], arena: &bumpalo::Bump, to: &mut dyn Carry) -> bool {
         let Some(frame) = live_reader(bytes, arena) else {
+            // Live has no in-band error: the message is dropped whole, and said to be.
+            self.loss("clientMessage", Direction::Request, to);
             return false;
         };
         let Up::Batch(events) = &frame.event.kind else {
@@ -449,6 +456,7 @@ impl LiveDuplex {
             Up::ActivityStart if self.barge_in => {
                 // The activity's own end asks for the response that answers all said before it.
                 self.asked = false;
+                self.serving = Request::Idle;
                 if self.active {
                     if !self.suppress {
                         to.far_end(dial::CANCEL);
@@ -525,7 +533,8 @@ impl LiveDuplex {
                     ),
                     None => self.loss("clientContent.turns.parts", Direction::Request, to),
                 },
-                Part::ToolResult(r) => dial::item(
+                // A result that names no call has nothing to answer.
+                Part::ToolResult(r) if !r.call_id.is_empty() => dial::item(
                     &dial::Item::Output {
                         call_id: r.call_id,
                         output: r
@@ -619,8 +628,9 @@ impl LiveDuplex {
             return;
         }
         self.active = true;
-        self.requested = Request::Idle;
+        self.serving = std::mem::replace(&mut self.requested, Request::Idle);
         if std::mem::take(&mut self.stale) {
+            self.serving = Request::Idle;
             self.suppress = true;
             self.quiet = true;
             to.far_end(dial::CANCEL);
@@ -673,6 +683,9 @@ impl LiveDuplex {
                     self.settled
                         .unread(reason, crate::provider::OPENAI_REALTIME);
                 }
+                _ if self.phase == Phase::Configuring && dial::refuses(bytes, arena) => {
+                    self.fail(crate::reply::BRIDGE_UNAVAILABLE, "bridge_unavailable", to)
+                }
                 _ => {}
             }
             return;
@@ -696,17 +709,23 @@ impl LiveDuplex {
                     // The member ends the session: nothing asked for will start.
                     self.go_away = true;
                     self.requested = Request::Idle;
+                    self.serving = Request::Idle;
                     self.asked = false;
                     self.stale = false;
                 } else {
                     // The member refused the response asked for because one is in progress (the
                     // error names no event of the bridge's, which sends no event ids): it is no
                     // longer in flight, and is owed again at the end of the one in progress,
-                    // unless an interruption abandoned it. An error of any other
+                    // unless an interruption abandoned it. Where that one started first, it was
+                    // taken for the answer and is not. An error of any other
                     // kind may be an item's or the audio's: what is in flight stays so until it
                     // starts or a response ends. Live has no in-band error: the caller is not told.
                     if *code == Some(ACTIVE_RESPONSE) {
-                        let refused = std::mem::replace(&mut self.requested, Request::Idle);
+                        let presumed = std::mem::replace(&mut self.serving, Request::Idle);
+                        let refused = match std::mem::replace(&mut self.requested, Request::Idle) {
+                            Request::Idle => presumed,
+                            asked => asked,
+                        };
                         if !std::mem::take(&mut self.stale) {
                             self.owe(refused);
                         }
@@ -727,6 +746,7 @@ impl LiveDuplex {
                 // cancelled response.done, which ends the turn). Its detection answers what the
                 // caller says next, and all said before it.
                 self.asked = false;
+                self.serving = Request::Idle;
                 if self.active {
                     if !self.suppress {
                         self.interrupt(to);
@@ -833,7 +853,7 @@ impl LiveDuplex {
         if self.suppress || self.said.contains(id) {
             return;
         }
-        if self.said.len() >= self.limits.item_ids || !self.call_room(id) {
+        if self.said.len() >= self.limits.calls || !self.call_room(id) {
             self.overflow(to);
             return;
         }
@@ -862,6 +882,7 @@ impl LiveDuplex {
         // for, stale included; whatever ended, nothing sent to the member is in flight past it.
         let quiet = std::mem::take(&mut self.quiet) | std::mem::take(&mut self.stale);
         self.requested = Request::Idle;
+        self.serving = Request::Idle;
         // An interrupted, cancelled or failed response ends its model turn, a function call it
         // asked for included: the turn's unanswered calls are no longer answerable, and the
         // continuation its answered ones were owed is not asked for. A turn that ends whole leaves

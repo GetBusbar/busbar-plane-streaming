@@ -4,7 +4,10 @@ use super::{
     negotiated::Negotiated,
     wire::{encode, object, Fields, Member, Present},
 };
-use crate::{ir::bridge::Limits, session_unit::Carry};
+use crate::{
+    ir::bridge::{release_peak, Limits},
+    session_unit::Carry,
+};
 use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
@@ -40,6 +43,8 @@ impl Emitter {
                 body,
             },
         ));
+        // One large echo must not hold its peak for the rest of the session.
+        release_peak(&mut self.buf);
     }
 }
 #[derive(Debug, Serialize)]

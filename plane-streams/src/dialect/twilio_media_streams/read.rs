@@ -90,6 +90,15 @@ fn count(value: &Lite<'_>, key: &str) -> u64 {
 
 /// Read a caller envelope with its source members and typed audio or lifecycle facts.
 pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Result<Frame<'f>, Error<'f>> {
+    read(bytes, arena, true)
+}
+
+/// [`up`] for an envelope that is never written back: its facts alone, under the same refusals.
+pub(crate) fn up_facts<'f>(bytes: &'f [u8], arena: &'f Bump) -> Result<Frame<'f>, Error<'f>> {
+    read(bytes, arena, false)
+}
+
+fn read<'f>(bytes: &'f [u8], arena: &'f Bump, keep: bool) -> Result<Frame<'f>, Error<'f>> {
     let top = arena.alloc(Lite::read_in(bytes, arena).ok_or(Error::Malformed)?);
     let mut sid = stream_sid(top)?.unwrap_or_default();
     let wire_kind = text(top, "event").ok_or(Error::Malformed)?;
@@ -156,9 +165,15 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Result<Frame<'f>, Error<'f>> 
         bytes,
         cursor: 0,
     };
-    layout
-        .object(0, top, &[], wire_kind)
-        .ok_or(Error::Malformed)?;
+    let readable = if keep {
+        layout.object(0, top, &[], wire_kind).is_some()
+    } else {
+        layout.cursor = bytes.len();
+        unambiguous(top, wire_kind)
+    };
+    if !readable {
+        return Err(Error::Malformed);
+    }
     Ok(Frame {
         fields: layout.fields.into_bump_slice(),
         tail: &bytes[layout.cursor..],
@@ -174,6 +189,58 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Result<Frame<'f>, Error<'f>> 
             unmodeled: layout.raw.into_bump_slice(),
         },
     })
+}
+
+/// Whether `object` names `name` once, or only with values no reader would take: the refusal
+/// [`Layout::object`] makes as it walks.
+fn once(object: &Lite<'_>, name: &str, reads: fn(&Lite<'_>) -> bool) -> bool {
+    let Lite::Obj(members) = object else {
+        return true;
+    };
+    object.only(name).is_ok()
+        || !members
+            .iter()
+            .any(|(key, value)| key == name && reads(value))
+}
+
+/// Whether every member an envelope of `kind` is read from is stated once.
+fn unambiguous(top: &Lite<'_>, kind: &str) -> bool {
+    fn any(_: &Lite<'_>) -> bool {
+        true
+    }
+    fn object(value: &Lite<'_>) -> bool {
+        matches!(value, Lite::Obj(_))
+    }
+    fn string(value: &Lite<'_>) -> bool {
+        matches!(value, Lite::Str(_))
+    }
+    if !once(top, "event", any) || !once(top, "streamSid", any) {
+        return false;
+    }
+    if !matches!(kind, "start" | "media" | "mark" | "dtmf") {
+        return true;
+    }
+    if !once(top, kind, object) {
+        return false;
+    }
+    let Some(body) = top.get(kind) else {
+        return true;
+    };
+    match kind {
+        "start" => {
+            once(body, "streamSid", any)
+                && once(body, "callSid", string)
+                && once(body, "mediaFormat", object)
+                && body.get("mediaFormat").is_none_or(|media| {
+                    ["encoding", "sampleRate", "channels"]
+                        .iter()
+                        .all(|name| once(media, name, any))
+                })
+        }
+        "media" => once(body, "payload", any),
+        "mark" => once(body, "name", string),
+        _ => once(body, "digit", string),
+    }
 }
 
 /// A source layout keeps only punctuation and unbound values. Modeled values

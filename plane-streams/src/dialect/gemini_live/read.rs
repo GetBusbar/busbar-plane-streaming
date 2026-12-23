@@ -22,15 +22,8 @@ pub(crate) struct Node<'f> {
 
 // Lite has validated structure and depth. Read each raw byte once while pairing
 // every typed value with its original span. Strings can contain escaped delimiters.
-fn string_end(bytes: &[u8], mut at: usize) -> usize {
-    at += 1;
-    loop {
-        match bytes[at] {
-            b'\\' => at += 2,
-            b'"' => return at + 1,
-            _ => at += 1,
-        }
-    }
+fn string_end(bytes: &[u8], at: usize) -> usize {
+    crate::spans::string_end(bytes, at).unwrap_or(bytes.len())
 }
 
 fn skip(bytes: &[u8], at: &mut usize, separator: u8) {
@@ -145,6 +138,17 @@ impl<'f> Node<'f> {
     }
 }
 
+/// What a read keeps beside the facts it models.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// The facts alone, for a frame no one writes back.
+    Facts,
+    /// The members no fact models too, which a session's configuration reports as losses.
+    Unmodeled,
+    /// Every span of the source too, for [`super::write`].
+    Layout,
+}
+
 struct Bound<'f> {
     start: usize,
     end: usize,
@@ -153,6 +157,9 @@ struct Bound<'f> {
 }
 struct Reader<'f> {
     arena: &'f Bump,
+    /// A caller's message: a part it cannot read stays a fact of its own, so the bridge drops that
+    /// part alone. A provider's is refused, for the meter and the output gate judge the whole frame.
+    caller: bool,
     bound: ArenaVec<'f, Bound<'f>>,
     unknown: ArenaVec<'f, RawMember<'f>>,
 }
@@ -160,6 +167,7 @@ impl<'f> Reader<'f> {
     fn new(arena: &'f Bump) -> Self {
         Self {
             arena,
+            caller: false,
             bound: ArenaVec::new_in(arena),
             unknown: ArenaVec::new_in(arena),
         }
@@ -288,8 +296,14 @@ impl<'f> Reader<'f> {
         index: usize,
         part: Option<usize>,
     ) -> Option<ToolResult<'f>> {
-        let id = node.get("id")?;
-        let call_id = self.text(id, index, part.map_or(Fact::ResultId, Fact::PartResultId))?;
+        let id = node
+            .get("id")
+            .and_then(|id| self.text(id, index, part.map_or(Fact::ResultId, Fact::PartResultId)));
+        // A caller's result without its call's id answers nothing: the bridge drops it alone.
+        let call_id = match id {
+            None if self.caller => "",
+            id => id?,
+        };
         let name = node.get("name").and_then(|n| {
             self.text(
                 n,
@@ -317,6 +331,9 @@ impl<'f> Reader<'f> {
         let mut parts = ArenaVec::new_in(self.arena);
         if let Some(array) = node.get("parts") {
             for (_, part) in array.children() {
+                let thought = part
+                    .get("thought")
+                    .is_some_and(|n| matches!(n.value, Lite::Bool(true)));
                 let mut last = [None::<usize>; 4];
                 for (key, value) in part.children() {
                     if let Some(slot) = PART_FIELDS.iter().position(|name| field_matches(key, name))
@@ -333,14 +350,22 @@ impl<'f> Reader<'f> {
                     let fact = match slot.map_or(*key, |i| PART_FIELDS[i]) {
                         "text" => Part::Text {
                             text: self.text(*value, index, Fact::PartText(at))?,
-                            kind: "text",
+                            // The model's reasoning is never its answer.
+                            kind: if thought { "thought" } else { "text" },
                         },
                         "inlineData" => match self.chunk(*value, index, Fact::PartAudio(at)) {
                             Some(chunk) => Part::Audio {
                                 chunk,
                                 transcript: None,
                             },
-                            None => Part::Media(self.media(*value, index, Some(at))?),
+                            None => match self.media(*value, index, Some(at)) {
+                                Some(blob) => Part::Media(blob),
+                                None if self.caller => Part::Native {
+                                    kind: key,
+                                    value: RawJson(value.raw),
+                                },
+                                None => return None,
+                            },
                         },
                         "functionCall" => {
                             if matches!(value.value, Lite::Null) {
@@ -546,6 +571,7 @@ impl<'f> Reader<'f> {
         root: Node<'f>,
         original_events: &'f [T],
         batch: impl FnOnce(&'f [T]) -> T,
+        keep: Keep,
     ) -> Option<Frame<'f, T>> {
         self.bound.sort_unstable_by_key(|bound| bound.start);
         if self
@@ -556,19 +582,23 @@ impl<'f> Reader<'f> {
             return None;
         }
         self.unknown.clear();
-        let mut path = ArenaVec::new_in(self.arena);
-        self.collect_unknown(root, &mut path);
-        let mut pieces = ArenaVec::new_in(self.arena);
-        let mut at = 0;
-        for bound in self.bound {
-            pieces.push(Piece::Raw(&bytes[at..bound.start]));
-            pieces.push(Piece::Fact {
-                event: bound.event,
-                field: bound.field,
-            });
-            at = bound.end;
+        if keep != Keep::Facts {
+            let mut path = ArenaVec::new_in(self.arena);
+            self.collect_unknown(root, &mut path);
         }
-        pieces.push(Piece::Raw(&bytes[at..]));
+        let mut pieces = ArenaVec::new_in(self.arena);
+        if keep == Keep::Layout {
+            let mut at = 0;
+            for bound in self.bound {
+                pieces.push(Piece::Raw(&bytes[at..bound.start]));
+                pieces.push(Piece::Fact {
+                    event: bound.event,
+                    field: bound.field,
+                });
+                at = bound.end;
+            }
+            pieces.push(Piece::Raw(&bytes[at..]));
+        }
         Some(Frame {
             event: Event {
                 origin: Origin {
@@ -587,7 +617,11 @@ impl<'f> Reader<'f> {
 }
 
 pub(crate) fn root<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Node<'f>> {
-    let value = arena.alloc(Lite::read_in(bytes, arena)?);
+    rooted(arena.alloc(Lite::read_in(bytes, arena)?), bytes, arena)
+}
+
+/// The root of `bytes` already parsed as `value`.
+fn rooted<'f>(value: &'f Lite<'f>, bytes: &'f [u8], arena: &'f Bump) -> Option<Node<'f>> {
     if !matches!(value, Lite::Obj(_)) {
         return None;
     }
@@ -598,8 +632,18 @@ pub(crate) fn root<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Node<'f>> {
 /// Read caller facts in member/turn/part order, completing client content after its turns whatever
 /// the members' order. Unknown fields remain borrowed.
 pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
+    caller(bytes, arena, true)
+}
+
+/// [`up`] for a frame that is never written back: only a setup's unmodeled members are kept.
+pub(crate) fn up_facts<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
+    caller(bytes, arena, false)
+}
+
+fn caller<'f>(bytes: &'f [u8], arena: &'f Bump, layout: bool) -> Option<Frame<'f, Up<'f>>> {
     let root = root(bytes, arena)?;
     let mut reader = Reader::new(arena);
+    reader.caller = true;
     let mut events = ArenaVec::new_in(arena);
     for (key, node) in root.fields(["setup", "clientContent", "realtimeInput", "toolResponse"])? {
         match key {
@@ -697,7 +741,13 @@ pub fn up<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Up<'f>>> {
             _ => {}
         }
     }
-    reader.finish(bytes, root, events.into_bump_slice(), Up::Batch)
+    let configures = events.iter().any(|event| matches!(event, Up::Configure(_)));
+    let keep = match (layout, configures) {
+        (true, _) => Keep::Layout,
+        (false, true) => Keep::Unmodeled,
+        (false, false) => Keep::Facts,
+    };
+    reader.finish(bytes, root, events.into_bump_slice(), Up::Batch, keep)
 }
 
 const POSITION: Position<'static> = Position {
@@ -716,11 +766,33 @@ pub fn down<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>>
     whole(bytes, arena).or_else(|| projected(bytes, arena))
 }
 
+/// [`down`] for a frame that is never written back. `tree` is the frame already parsed, if it was.
+pub(crate) fn down_facts<'f>(
+    bytes: &'f [u8],
+    tree: Option<&'f Lite<'f>>,
+    arena: &'f Bump,
+) -> Option<Frame<'f, Down<'f>>> {
+    let root = match tree {
+        Some(tree) => rooted(tree, bytes, arena),
+        None => root(bytes, arena),
+    };
+    root.and_then(|root| server(bytes, root, arena, Keep::Facts))
+        .or_else(|| projected(bytes, arena))
+}
+
 /// The whole-frame reader of a server message: every fact it models, bound to its wire span. `None`
 /// for a frame it refuses (too many nodes, or a shape it does not model); [`down`] reads those as the
 /// meter does. The writer re-reads its own output with this reader, never the meter's projection.
 pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Down<'f>>> {
-    let root = root(bytes, arena)?;
+    server(bytes, root(bytes, arena)?, arena, Keep::Layout)
+}
+
+fn server<'f>(
+    bytes: &'f [u8],
+    root: Node<'f>,
+    arena: &'f Bump,
+    keep: Keep,
+) -> Option<Frame<'f, Down<'f>>> {
     let mut reader = Reader::new(arena);
     let mut events = ArenaVec::new_in(arena);
     for (key, node) in root.fields([
@@ -875,7 +947,7 @@ pub(super) fn whole<'f>(bytes: &'f [u8], arena: &'f Bump) -> Option<Frame<'f, Do
             _ => {}
         }
     }
-    reader.finish(bytes, root, events.into_bump_slice(), Down::Batch)
+    reader.finish(bytes, root, events.into_bump_slice(), Down::Batch, keep)
 }
 
 // Fallback projection for frames rejected by the whole-frame reader so direct and bridged

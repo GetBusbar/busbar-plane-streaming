@@ -4,8 +4,8 @@
 //! Meter the selected fields of a valid server message that exceeds the whole-frame reader.
 
 use super::{
-    emit_boundary, emit_usage_and_tools, unread_usage, usage_from_metadata, Lite, MeterOut,
-    Unreadable, FUNCTION_CALLS, INVALID_KIND, SERVER_FIELDS, TURN_COMPLETE,
+    emit_boundary, emit_usage_and_tools, unread_usage, usage_from_metadata, Head, Lite, MeterOut,
+    Unreadable, FUNCTION_CALLS, INVALID_KIND, SERVER_FIELDS, TURN_COMPLETE, USAGE_METADATA,
 };
 use crate::codec::ir::codec::peek::MAX_LITE_NODES;
 use crate::codec::ir::codec::valid_provider_document;
@@ -112,6 +112,14 @@ pub(super) fn meter_in(frame: &[u8], out: &mut dyn MeterOut, arena: &bumpalo::Bu
             delivered = frame.len(),
             "a Gemini frame is not JSON: nothing in it is metered"
         );
+        // The members it names are read leniently: a report among them is lost, and said to be.
+        let named = Head::read_naming_in(frame, &USAGE_METADATA, arena);
+        if named.is_some_and(|head| head.named) {
+            out.push(unread_usage(
+                frame.len(),
+                "a Gemini frame that names its usage is not valid JSON",
+            ));
+        }
         return;
     }
     if frame.get(past_ws(frame, 0)) != Some(&b'{') {

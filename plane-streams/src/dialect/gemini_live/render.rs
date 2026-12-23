@@ -5,7 +5,7 @@ use super::{
     wire::{encode, object},
 };
 use crate::{
-    codec::ir::config::IrVad,
+    codec::ir::config::{IrVad, Voice},
     ir::event::{Part, Payload},
     session_unit::Carry,
 };
@@ -71,6 +71,18 @@ pub(super) fn setup(cfg: &Negotiated, buf: &mut Vec<u8>, to: &mut dyn Carry) {
         #[serde(skip_serializing_if = "Option::is_none")]
         silence_duration_ms: Option<u32>,
     }
+    /// A prebuilt voice by its name, or a custom one by its id.
+    struct Speaker<'a>(&'a Voice);
+    impl Serialize for Speaker<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            match self.0 {
+                Voice::Name(name) => {
+                    object!("prebuiltVoiceConfig"=>object!("voiceName"=>name)).serialize(serializer)
+                }
+                Voice::Custom { id } => object!("voice"=>id).serialize(serializer),
+            }
+        }
+    }
     let activity = cfg.vad.as_ref().map(|v| {
         let (pad, silence, interrupt) = match v {
             Some(IrVad::ServerVad {
@@ -86,7 +98,9 @@ pub(super) fn setup(cfg: &Negotiated, buf: &mut Vec<u8>, to: &mut dyn Carry) {
             Some(IrVad::SemanticVad {
                 interrupt_response, ..
             }) => (None, None, Some(*interrupt_response)),
-            None => (None, None, None),
+            // The caller signals its own activity: Live would otherwise cut the model off at the
+            // first audio it is sent.
+            None => (None, None, Some(false)),
         };
         Activity {
             automatic_activity_detection: Detection {
@@ -107,7 +121,7 @@ pub(super) fn setup(cfg: &Negotiated, buf: &mut Vec<u8>, to: &mut dyn Carry) {
     let prefix = if model.contains('/') { "" } else { "models/" };
     let body=Setup{model:format_args!("{prefix}{model}"),generation_config:Generation{
         response_modalities:cfg.modality.as_deref().map(|m|[if m=="audio" {"AUDIO"}else{"TEXT"}]),max_output_tokens:cfg.limit,
-        speech_config:cfg.voice.as_ref().map(|s|object!("voiceConfig"=>object!("prebuiltVoiceConfig"=>object!("voiceName"=>s))))},
+        speech_config:cfg.voice.as_ref().map(|voice|object!("voiceConfig"=>Speaker(voice)))},
         system_instruction:cfg.instructions.as_ref().map(|s|object!("parts"=>[object!("text"=>s)])),
         declarations:Tools{tools:(!cfg.functions.is_empty()).then_some([Declarations{function_declarations:&cfg.functions}])},
         realtime_input_config:activity,context_window_compression:cfg.lock.context_window_tokens.map(|n|object!("triggerTokens"=>n.saturating_sub(cfg.limit.unwrap_or(0)),"slidingWindow"=>Empty{})),output_audio_transcription:Empty{}};

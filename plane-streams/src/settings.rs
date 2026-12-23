@@ -11,7 +11,7 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::codec::ir::codec::peek::Lite;
-use crate::codec::ir::config::{RawJson, SessionConfig};
+use crate::codec::ir::config::{RawJson, SessionConfig, Voice};
 use crate::config::{StreamsCfg, StrictSessionBuilder};
 use crate::selection::{Doors, Member};
 
@@ -178,7 +178,10 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
     let selection =
         crate::selection::Selection::read(members, doors, voices, legacy_model.as_deref())?;
     if selection.can_reach_live() {
-        crate::dialect::validate_lock(&cfg.session).map_err(String::from)?;
+        crate::dialect::validate_live_lock(&cfg.session).map_err(String::from)?;
+    }
+    if selection.can_reach_realtime() {
+        crate::dialect::validate_realtime_lock(&cfg.session).map_err(String::from)?;
     }
     Ok(Read { selection, cfg })
 }
@@ -186,7 +189,7 @@ pub fn read(settings: &[u8]) -> Result<Read, String> {
 fn parse_voices(
     voice_raw: Option<&RawJson>,
     doors_present: bool,
-) -> Result<Option<BTreeMap<String, String>>, String> {
+) -> Result<Option<BTreeMap<String, Voice>>, String> {
     let Some(raw) = voice_raw else {
         return Ok(None);
     };
@@ -199,21 +202,22 @@ fn parse_voices(
     if matches!(parsed, Lite::Obj(_)) && parsed.get("id").is_none() {
         let map: BTreeMap<String, String> = serde_json::from_str(raw.as_str())
             .map_err(|e| format!("streams.session.voice: {e}"))?;
-        return Ok(Some(map));
+        let named = map.into_iter().map(|(p, name)| (p, Voice::Name(name)));
+        return Ok(Some(named.collect()));
     }
     if !doors_present {
         let legacy = match &parsed {
-            Lite::Str(s) => Some(s.as_ref()),
+            Lite::Str(s) => Some(Voice::Name(s.to_string())),
             Lite::Obj(members) if members.len() == 1 && members[0].0 == "id" => {
                 match &members[0].1 {
-                    Lite::Str(s) => Some(s.as_ref()),
+                    Lite::Str(s) => Some(Voice::Custom { id: s.to_string() }),
                     _ => None,
                 }
             }
             _ => None,
         }
         .ok_or("streams.session.voice: expected a voice name")?;
-        return Ok(Some(crate::selection::legacy_voices(legacy)));
+        return Ok(Some(crate::selection::legacy_voices(&legacy)));
     }
     Err("streams.session.voice: expected a map of provider protocols to voices".into())
 }

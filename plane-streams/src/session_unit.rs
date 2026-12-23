@@ -10,7 +10,7 @@ use std::time::Duration;
 use std::sync::Arc;
 
 use crate::calls::CallInputFormat;
-use crate::codec::ir::codec::peek::{reset_frame_arena, Head};
+use crate::codec::ir::codec::peek::{reset_frame_arena, Head, Lite};
 use crate::codec::ir::codec::DuplexReader;
 use crate::codec::ir::config::SessionConfig;
 use crate::codec::ir::usage::IrDuplexUsage;
@@ -152,6 +152,11 @@ pub struct SessionUnit<C> {
     lock_owed: bool,
     /// A prepared first-frame prefix, retained if the candidate caller frame is discarded.
     prepared_lock: Option<crate::codec::ir::codec::WireEvent>,
+    /// The caller's own first configuration carried the lock and the far end has not answered it.
+    /// A far end that refuses it whole refuses the lock with it.
+    lock_unconfirmed: bool,
+    /// The far end refused that configuration: it is told the lock on its own.
+    lock_refused: bool,
     /// Bounded scratch arena for reading far-end frame headers, reused across frames.
     head_arena: bumpalo::Bump,
     ended: bool,
@@ -186,6 +191,8 @@ where
             playback: Playback::default(),
             lock_owed: false,
             prepared_lock: None,
+            lock_unconfirmed: false,
+            lock_refused: false,
             head_arena: bumpalo::Bump::new(),
             ended: false,
         }
@@ -232,19 +239,43 @@ where
     /// session it carries the lock spliced over it, in its place; any other frame is preceded by
     /// the lock. So the far end reads one client configuration in the protocol's order, and nothing
     /// of the caller's reaches it unlocked.
+    ///
+    /// A far end that takes a configuration at any time may refuse the caller's own whole, the lock
+    /// it carries included. So the lock counts as delivered by it only once the far end says the
+    /// session was updated: a refusal is answered with the lock on its own, and a caller frame sent
+    /// before the answer is preceded by it.
     pub fn owe_lock(&mut self) {
         if !self.pump.locked_told {
             self.lock_owed = true;
         }
     }
 
+    /// The far end's answer to the caller's own configuration that carried the lock, read off its
+    /// frame's head.
+    fn judge_lock(&mut self, head: Option<&Head<'_>>) {
+        if !self.lock_unconfirmed {
+            return;
+        }
+        match head.and_then(|head| head.ty) {
+            Some("session.updated") => {
+                self.lock_unconfirmed = false;
+                self.prepared_lock = None;
+            }
+            Some("error") => {
+                self.lock_unconfirmed = false;
+                self.lock_refused = true;
+            }
+            _ => {}
+        }
+    }
+
     /// A native socket's caller frame, the owed lock settled first.
     fn relay_native(&mut self, bytes: &[u8], to: &mut dyn Carry) {
-        if !self.lock_owed {
+        if !self.lock_owed && !self.lock_unconfirmed {
             relay_caller(&mut self.pump, bytes, to);
             return;
         }
-        let configures = self.pump.configures(bytes);
+        let configures = self.lock_owed && self.pump.configures(bytes);
         if !configures && self.prepared_lock.is_none() {
             self.prepared_lock = self.pump.locked_update();
         }
@@ -258,6 +289,7 @@ where
         }
         to.far_end(relayed.as_deref().unwrap_or(bytes));
         self.lock_owed = false;
+        self.lock_unconfirmed = configures && C::INITIAL_ONLY_CONFIG.is_none();
         self.pump.locked_told = true;
     }
 
@@ -315,13 +347,12 @@ where
             self.head_arena = arena;
             return false;
         }
-        let ended = self.meter(head.as_ref(), bytes);
+        // A dialect whose head is the whole frame's tree lends it to the carrier's envelope too.
+        let tree = head.as_ref().and_then(|head| head.tree);
+        let ended = self.meter(head.as_ref(), bytes) || self.deliver(bytes, tree, to);
         reset_frame_arena(&mut arena);
         self.head_arena = arena;
-        if ended {
-            return true;
-        }
-        self.deliver(bytes, to)
+        ended
     }
 
     pub(crate) fn meter_output(&mut self, bytes: &[u8]) -> bool {
@@ -334,6 +365,7 @@ where
     }
 
     fn meter(&mut self, head: Option<&Head<'_>>, bytes: &[u8]) -> bool {
+        self.judge_lock(head);
         // A mirrored frame is the provider's copy of what the call it mirrors already metered: it
         // closes no turn, opens no tool call and floors nothing here.
         if !self.pump.mirrored {
@@ -347,7 +379,27 @@ where
     }
 
     pub(crate) fn deliver_output(&mut self, frame: &[u8], to: &mut dyn Carry) -> bool {
-        self.deliver(frame, to)
+        self.deliver(frame, None, to)
+    }
+
+    /// The output gate holds `frame`: an assistant item it announces is tracked from now, so a
+    /// barge-in before the item's first audio interrupts it as on a route with no gate. `true` when
+    /// the item could not be tracked and the call ends.
+    pub(crate) fn hold_output(&mut self, frame: &[u8]) -> bool {
+        let Some(bridge) = &self.carrier else {
+            return false;
+        };
+        let tracked = bridge.announce_held(frame, &mut self.playback);
+        tracked.is_err() && self.end_at_playback_limit()
+    }
+
+    /// The call ends because a further item's playback could not be tracked.
+    fn end_at_playback_limit(&mut self) -> bool {
+        crate::log_bridge::plane_warn!(
+            "the carrier's playback accounting limit was reached; ending the call"
+        );
+        self.end_session();
+        true
     }
 
     pub(crate) fn output_mark(&mut self, to: &mut dyn Carry) {
@@ -356,22 +408,26 @@ where
         }
     }
 
-    fn deliver(&mut self, bytes: &[u8], to: &mut dyn Carry) -> bool {
+    /// Deliver a far-end frame, `tree` its parsed form where its head read built one.
+    fn deliver(&mut self, bytes: &[u8], tree: Option<&Lite<'_>>, to: &mut dyn Carry) -> bool {
+        if std::mem::take(&mut self.lock_refused) {
+            let prepared = self.prepared_lock.take();
+            if let Some(lock) = prepared.or_else(|| self.pump.locked_update()) {
+                to.far_end(&lock.0);
+            }
+        }
         match self.carrier.as_mut() {
             Some(bridge) => {
                 // The items the caller spoke over are cut, in the far end's dialect, at what they
                 // heard; a dialect with no such frame cuts its own turn.
-                let result = bridge.rewrite_for_caller(bytes, &mut self.playback, to, |cut, to| {
-                    if let Some(w) = self.pump.truncate(cut.item_id, cut.audio_end_ms) {
-                        to.far_end(&w.0);
-                    }
-                });
+                let result =
+                    bridge.rewrite_for_caller(bytes, tree, &mut self.playback, to, |cut, to| {
+                        if let Some(w) = self.pump.truncate(cut.item_id, cut.audio_end_ms) {
+                            to.far_end(&w.0);
+                        }
+                    });
                 if result.is_err() {
-                    crate::log_bridge::plane_warn!(
-                        "Twilio playback accounting limit reached; ending the call"
-                    );
-                    self.end_session();
-                    return true;
+                    return self.end_at_playback_limit();
                 }
                 self.pump.client_append(bridge.flush_ready(to));
                 if bridge.closed {
