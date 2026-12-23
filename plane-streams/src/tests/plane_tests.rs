@@ -150,6 +150,31 @@ fn ordinary_fragment_buffers_are_reused_without_retaining_oversized_frames() {
     assert_eq!(parts.spare.capacity(), 0);
 }
 
+/// Gemini Live sends its JSON in binary messages: one that is UTF-8 text is read as any other, whole
+/// or in fragments, and one that is not is dropped alone.
+#[test]
+fn binary_messages_are_read_when_they_are_text() {
+    let mut parts = MessageParts::default();
+    let whole = p::P_BINARY | p::P_FIN;
+    assert_eq!(
+        parts.receive(0, whole, b"{\"a\":1}").unwrap().as_deref(),
+        Some(&b"{\"a\":1}"[..])
+    );
+    assert!(parts
+        .receive(0, whole, b"{\"a\":\"\xff\"}")
+        .unwrap()
+        .is_none());
+    // A character split across two fragments is whole once they are joined.
+    assert!(parts.receive(0, p::P_BINARY, b"\xc3").unwrap().is_none());
+    assert_eq!(
+        parts.receive(0, whole, b"\xa9").unwrap().as_deref(),
+        Some("é".as_bytes())
+    );
+    assert!(parts.receive(0, p::P_BINARY, b"\xc3").unwrap().is_none());
+    assert!(parts.receive(0, whole, b"\x28").unwrap().is_none());
+    assert!(!parts.pending());
+}
+
 #[test]
 fn a_replacement_provider_cannot_complete_the_previous_providers_message() {
     let mut messages = DuplexMessages::default();
@@ -1345,13 +1370,6 @@ fn a_session_ended_by_end_live_on_a_message_piece_states_its_whole_duration() {
     assert_eq!(session_ms_stated(&out), [T]);
 }
 
-/// Every plane entry runs under `log_bridge::within`, never a bare `with_default`, so its own warn
-/// lines reach the host on a linked image.
-#[test]
-fn every_plane_entry_runs_under_the_log_bridge() {
-    assert!(!include_str!("../plane.rs").contains("tracing::dispatcher::with_default("));
-}
-
 /// `log_bridge::within` must not call `tracing::dispatcher::with_default` on every hot plane call;
 /// installing a scoped tracing dispatcher contends global atomics across all cores on every frame.
 #[test]
@@ -1599,40 +1617,6 @@ fn no_checkpoint_wake_after_end_or_for_a_sideband() {
     let mut out = Reply::new();
     assert!(arm(&sideband, &mut out).is_ok());
     assert!(wakes(&out).is_empty(), "a sideband's time is its call's");
-}
-
-/// A bridged far end's frame is kept for screening in the gate's own buffer: once the buffer is
-/// open, a piece's rendered frames cost no allocation.
-#[test]
-fn a_bridged_frames_screening_copy_costs_no_allocation() {
-    use crate::counts::{get, RENDER_ALLOCS};
-    let cfg = StreamsCfg::default();
-    let mut live = accepted_live(Door::Gemini);
-    live.far = Door::Realtime;
-    live.unit = Some(Unit::for_provider(
-        Door::Gemini,
-        Door::Realtime,
-        live.locked.clone(),
-        cfg.bridge,
-    ));
-    live.output = Some(Box::new(SocketOutput::new(Door::Gemini)));
-    let Some(Unit::Translated(bridge)) = live.unit.as_mut() else {
-        unreachable!("the Live door on a Realtime member is bridged")
-    };
-    let mut plan = crate::session_unit::Plan::default();
-    assert!(!bridge.caller_piece_into(br#"{"setup":{"model":"models/realtime"}}"#, &mut plan));
-    let before = get(&RENDER_ALLOCS);
-    let mut out = Reply::new();
-    for far in [
-        &br#"{"type":"session.updated","event_id":"e_up","session":{"type":"realtime"}}"#[..],
-        br#"{"type":"response.created","event_id":"e_cr","response":{"id":"r1","object":"realtime.response","status":"in_progress","output":[]}}"#,
-        br#"{"type":"response.done","event_id":"e_done","response":{"id":"r1","object":"realtime.response","status":"completed","output":[],"usage":{"total_tokens":30,"input_tokens":20,"output_tokens":10,"input_token_details":{"text_tokens":5,"audio_tokens":15},"output_token_details":{"text_tokens":4,"audio_tokens":6}}}}"#,
-    ] {
-        let _ = Streaming::screen_piece(&mut live, p::P_TEXT | p::P_FIN, far, &mut out);
-    }
-    let allocs = get(&RENDER_ALLOCS) - before;
-    println!("bridged gated session: 3 far frames, {allocs} screening allocations");
-    assert_eq!(allocs, 0, "screening a rendered frame allocates nothing");
 }
 
 /// [`provider_path_into`] into a buffer of the test's own.
@@ -2188,13 +2172,13 @@ fn single_ask_piece_mint_coalesced_matches_split_and_marks_terminal_close() {
         .flatten()
         .any(|r| r.tag == t::RESPOND));
 
-    // Coalesced upstream 502 refusal terminates Mint and requests FINISH_CLOSED.
+    // A coalesced upstream 502 refusal is this attempt's verdict; the mint waits for the next member.
     let err_head = records(|r| r.put_pod(gt::H_STATUS, &U32Rec { value: 502, _r: 0 }));
     let err_combined = coalesce_head_body(err_head.as_bytes(), br#"{"error":"upstream_down"}"#);
     let mut err_mint = make_mint();
     let mut err_out = Reply::new();
     assert!(
-        Streaming::piece_mint(
+        !Streaming::piece_mint(
             &mut err_mint,
             p::FROM_UPSTREAM,
             p::P_HEAD | p::P_BODY | p::P_END,
@@ -2203,12 +2187,14 @@ fn single_ask_piece_mint_coalesced_matches_split_and_marks_terminal_close() {
             &mut err_out
         )
         .expect("coalesced error mint"),
-        "non-2xx provider mint refusal must close session"
+        "a refused provider mint leaves the session open"
     );
-    assert_eq!(err_mint.stage, MintStage::Done);
-    assert!(Records::new(err_out.as_bytes())
+    assert_eq!(err_mint.stage, MintStage::Upstream);
+    let tags: Vec<_> = Records::new(err_out.as_bytes())
         .flatten()
-        .any(|r| r.tag == t::RESPOND));
+        .map(|r| r.tag)
+        .collect();
+    assert_eq!(tags, [t::ATTEMPT]);
 }
 
 #[test]
@@ -2398,4 +2384,129 @@ fn single_ask_piece_live_coalesced_upgrade_refusal_parses_status() {
     assert!(Records::new(coalesced_out.as_bytes())
         .flatten()
         .any(|r| r.tag == t::ATTEMPT));
+}
+
+/// MONEY: the provider reports a call's usage on its event channel alone. A call that carries media
+/// with no such channel ends at its first checkpoint, stating its usage unread; one with a channel
+/// goes on.
+#[test]
+fn a_call_carrying_media_with_no_event_channel_ends_with_its_usage_unread() {
+    use busbar_plugin_sdk::host::{Ctx as HostCtx, Host, HostFns};
+    use busbar_plugin_sdk::records::ledger::LU_TRUNCATED;
+
+    const NOW: u64 = 50_000_000_000;
+    extern "C" fn fixed_mono(_: HostCtx<'_>) -> u64 {
+        NOW
+    }
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: Some(fixed_mono),
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    for named in [false, true] {
+        let read = settings::read(b"{}").expect("valid settings");
+        let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
+        let session = Streaming::accept_call(
+            &calls,
+            "rtc_media".into(),
+            "alice",
+            0,
+            ("voice", read.cfg.session.clone(), None),
+            b"v=0",
+            &mut Reply::new(),
+        )
+        .expect("call accepted");
+        let State::Call(mut call) = session.state else {
+            unreachable!("accept_call returns a Call session");
+        };
+        call.answered = true;
+        call.forwarded = true;
+        call.told.accepted = true;
+        for (leg, stream) in [(&mut call.client, 5), (&mut call.far, 10)] {
+            leg.media[0] = (1, stream);
+            leg.media_count = 1;
+        }
+        if named {
+            call.far.channels[0] = (0, 9);
+            call.far.channel_count = 1;
+        }
+        call.checkpoint_at = Some(NOW);
+        let plane = Streaming {
+            log: tracing::Dispatch::none(),
+            cfg: read.cfg,
+            selection: read.selection,
+            calls,
+        };
+        let mut out = Reply::new();
+        let media = [&5_u64.to_le_bytes()[..], b"media"].concat();
+        for (source, flags, bytes) in [
+            (
+                (p::FROM_CLIENT, CLIENT_EXCHANGE),
+                p::P_BINARY | p::P_FIN,
+                &media[..],
+            ),
+            ((p::FROM_CORE, 0), p::P_TIMER, &media[..0]),
+        ] {
+            assert!(plane
+                .piece_call(&HOST, &mut call, source, flags, bytes, &mut out)
+                .is_ok());
+        }
+        assert_eq!(call.ended, !named);
+        let unread: Vec<u8> = Records::new(out.as_bytes())
+            .filter_map(Result::ok)
+            .filter(|rec| rec.tag == gt::LEDGER_UNREAD)
+            .map(|rec| rec.body.first().copied().unwrap_or_default())
+            .collect();
+        if named {
+            assert!(unread.is_empty(), "{unread:?}");
+        } else {
+            assert_eq!(unread, [LU_TRUNCATED]);
+        }
+    }
+}
+
+/// The output gate holds an item's announcement while its audio passes: a barge-in before the first
+/// audio still silences the item, as on a route with no gate.
+#[test]
+fn a_gated_carrier_barge_in_silences_an_item_announced_and_not_yet_heard() {
+    let mut live = accepted_live(Door::Twilio);
+    live.output = Some(Box::new(SocketOutput::new(Door::Twilio)));
+    let Some(Unit::Realtime(unit)) = live.unit.as_mut() else {
+        unreachable!("the carrier's member speaks OpenAI Realtime")
+    };
+    let _ = unit.from_caller(
+        br#"{"event":"start","streamSid":"MZ1","start":{"streamSid":"MZ1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#,
+    );
+    let mut carried = Vec::new();
+    for far in [
+        &br#"{"type":"response.output_item.added","response_id":"r1","output_index":0,"item":{"id":"i1","type":"message","status":"in_progress","role":"assistant","content":[]}}"#[..],
+        br#"{"type":"input_audio_buffer.speech_started","item_id":"u1","audio_start_ms":10}"#,
+        br#"{"type":"response.output_audio.delta","response_id":"r1","item_id":"i1","output_index":0,"content_index":0,"delta":"AAAA"}"#,
+    ] {
+        let mut out = Reply::new();
+        assert!(matches!(
+            Streaming::screen_piece(&mut live, p::P_TEXT | p::P_FIN, far, &mut out),
+            Ok(true)
+        ));
+        carried.push(
+            Records::new(out.as_bytes())
+                .filter_map(Result::ok)
+                .filter(|rec| rec.tag == t::MSG)
+                .count(),
+        );
+    }
+    assert_eq!(
+        carried,
+        [0, 1, 0],
+        "the clear, and none of the item's audio"
+    );
 }

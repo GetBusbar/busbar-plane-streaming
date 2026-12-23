@@ -277,6 +277,34 @@ fn fill_omitted<'f>(
     Some(())
 }
 
+/// A completed function call the provider cut short (a barge-in, a token limit): its arguments
+/// stop mid-document, so there is no call for the caller to run.
+fn cut_call<'a, 'f>(node: &Lite<'_>, item: &'a Item<'f>) -> Option<&'a ToolCall<'f>> {
+    let [Part::ToolCall(call)] = item.parts else {
+        return None;
+    };
+    (string(node, "status") == Some("incomplete") && !call.arguments.is_some_and(is_json))
+        .then_some(call)
+}
+
+fn is_json(text: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+}
+
+/// Take the item `id` out of its response's completed items, keeping no empty set.
+fn unlist(
+    groups: &mut BTreeMap<Option<Arc<str>>, BTreeSet<String>>,
+    response: &Option<Arc<str>>,
+    id: &str,
+) {
+    if let Some(ids) = groups.get_mut(response) {
+        ids.remove(id);
+        if ids.is_empty() {
+            groups.remove(response);
+        }
+    }
+}
+
 fn completed_entry_cost(item_id: &str, entry: &CompletedAudio) -> usize {
     entry.response.as_deref().map_or(0, str::len)
         + item_id.len()
@@ -351,6 +379,21 @@ fn history_item<'f>(node: &'f Lite<'f>, arena: &'f Bump) -> Option<(Item<'f>, bo
                         match part.get("transcript") {
                             None | Some(Lite::Null) => "",
                             _ => string(part, "transcript")?,
+                        }
+                    }
+                    // The caller's own image: no text policy reads it, like its audio.
+                    "input_image" if role == Some("user") => {
+                        fields(part, &["type", "image_url", "detail"])?;
+                        if part.get("detail").is_some() {
+                            string(part, "detail")?;
+                        }
+                        unread = true;
+                        match part.get("image_url") {
+                            None | Some(Lite::Null) => "",
+                            // Inline bytes are no text; a link is.
+                            _ => Some(string(part, "image_url")?)
+                                .filter(|url| !url.starts_with("data:"))
+                                .unwrap_or_default(),
                         }
                     }
                     _ => return None,
@@ -560,6 +603,7 @@ impl Items {
         let entry = self.completed.remove(id)?;
         let cost = completed_entry_cost(id, &entry);
         self.completed_bytes = self.completed_bytes.saturating_sub(cost);
+        unlist(&mut self.completed_responses, &entry.response, id);
         Some(entry)
     }
 
@@ -582,6 +626,7 @@ impl Items {
         let entry = self.completed_calls.remove(id)?;
         let cost = completed_call_cost(id, &entry);
         self.completed_call_bytes = self.completed_call_bytes.saturating_sub(cost);
+        unlist(&mut self.completed_call_responses, &entry.response, id);
         Some(entry)
     }
 
@@ -885,6 +930,12 @@ impl Items {
                 // The frame that completes its item is delivered as it arrived, not held.
                 let held = self.hold_frame(id, response_id, bytes, (!done).then_some(&mut *out))?;
                 let resolved = held.snapshot(&item, omitted, done, arena)?;
+                if done && cut_call(node, &item).is_some() {
+                    // No call came of it: the frames held for it are never delivered.
+                    let held = self.release(id)?;
+                    self.bytes -= held.bytes;
+                    return Some(());
+                }
                 if done {
                     fill_omitted(&mut item, omitted, resolved, arena)?;
                     out.facts.item(&item)?;
@@ -1177,6 +1228,10 @@ impl Items {
                     held.arguments.delta.push_str(args);
                 } else {
                     held.arguments.complete(args)?;
+                    if !is_json(args) {
+                        // Cut short, or malformed: the item's own status says which.
+                        return Some(());
+                    }
                     if let Some(name) = held.function.as_deref() {
                         let call = ToolCall {
                             call_id: held.call_id.as_deref(),
@@ -1241,6 +1296,19 @@ impl Items {
                     for node in *items {
                         let (mut item, omitted) = known_item(node, arena, true)?;
                         let has_omitted = omitted.iter().any(|&o| o);
+                        if let Some(call) = cut_call(node, &item) {
+                            if let Some(mut held) = item.id.and_then(|id| self.release(id)) {
+                                held.bind_response(closing)?;
+                                held.snapshot(&item, omitted, true, arena)?;
+                                self.bytes -= held.bytes;
+                            }
+                            // The response still shows what was said of it.
+                            for text in [call.name, call.arguments].into_iter().flatten() {
+                                out.facts.text("argument_value", text)?;
+                            }
+                            out.checkpoint = true;
+                            continue;
+                        }
                         if let Some(mut held) = item.id.and_then(|id| self.release(id)) {
                             held.bind_response(closing)?;
                             let resolved = held.snapshot(&item, omitted, true, arena)?;
@@ -1254,29 +1322,10 @@ impl Items {
                             }
                         } else if has_omitted {
                             let id = item.id?;
-                            self.completed_audio(closing, id)?;
-                            let prev = self.take_completed(id)?;
-                            if prev.ranges.len() != item.parts.len() {
-                                return None;
-                            }
-                            let mut resolved: bumpalo::collections::Vec<'_, Option<&str>> =
-                                bumpalo::collections::Vec::with_capacity_in(
-                                    prev.ranges.len(),
-                                    arena,
-                                );
-                            for (index, range) in prev.ranges.iter().enumerate() {
-                                if omitted.get(index).copied().unwrap_or(false) {
-                                    let (start, end) = (*range)?;
-                                    let text = prev.text.get(start..end)?;
-                                    if text.trim().is_empty() {
-                                        return None;
-                                    }
-                                    resolved.push(Some(arena.alloc_str(text)));
-                                } else {
-                                    resolved.push(None);
-                                }
-                            }
-                            fill_omitted(&mut item, omitted, resolved.into_bump_slice(), arena)?;
+                            let resolved =
+                                self.reconcile_completed_audio(closing, id, &item, omitted, arena)?;
+                            self.take_completed(id);
+                            fill_omitted(&mut item, omitted, resolved, arena)?;
                         } else if let Some(id) = item.id {
                             if self.completed_audio(closing, id).is_some() {
                                 self.take_completed(id);

@@ -2,7 +2,7 @@
 //! Project the negotiated fields once per setup and report exactly the fields the bridge serves.
 use super::wire::object;
 use crate::codec::ir::{
-    config::{IrVad, MaxOutputTokens, SessionConfig},
+    config::{IrVad, MaxOutputTokens, SessionConfig, Voice},
     media::AudioFormat,
 };
 use crate::ir::event::{Field, SessionPatch};
@@ -24,7 +24,7 @@ pub(super) struct Negotiated {
     pub output: AudioFormat,
     pub functions: Vec<Function>,
     pub instructions: Option<String>,
-    pub voice: Option<String>,
+    pub voice: Option<Voice>,
     pub modality: Option<String>,
     pub limit: Option<u32>,
     pub vad: Option<Option<IrVad>>,
@@ -55,9 +55,7 @@ impl Negotiated {
 
     /// The locked voice and tools, built straight into this setup's own fields (once per setup).
     fn declare(&mut self) {
-        if let Some(voice) = &self.lock.voice {
-            self.voice = Some(String::from(voice.as_str()));
-        }
+        self.voice.clone_from(&self.lock.voice);
         // The one locked list, its Gemini-shaped declarations read as the function tools they are.
         let (declared, lost) = crate::codec::ir::config::realtime_functions(&self.lock.tools);
         for function in declared {
@@ -212,7 +210,7 @@ impl Negotiated {
         struct Output<'a, F: Serialize> {
             format: F,
             #[serde(skip_serializing_if = "Option::is_none")]
-            voice: Option<&'a str>,
+            voice: Option<&'a Voice>,
         }
         #[derive(Serialize)]
         struct Vad {
@@ -273,7 +271,7 @@ impl Negotiated {
             instructions: self.instructions.as_deref(),
             output_modalities: self.modality.as_deref().map(|s| [s]),
             max_output_tokens: self.limit,
-            audio: object!("input"=>Input{format:ga_format(self.input),turn_detection:vad},"output"=>Output{format:ga_format(self.output),voice:self.voice.as_deref()}),
+            audio: object!("input"=>Input{format:ga_format(self.input),turn_detection:vad},"output"=>Output{format:ga_format(self.output),voice:self.voice.as_ref()}),
             tools: Tools(&self.functions),
         }
     }

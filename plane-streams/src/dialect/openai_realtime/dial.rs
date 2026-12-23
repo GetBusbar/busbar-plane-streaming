@@ -247,6 +247,12 @@ pub(super) fn projected<'a>(frame: &'a [u8], arena: &bumpalo::Bump) -> Option<Pr
     }
 }
 
+/// Whether a frame no reader models leaves the setup unanswered for good: an error whose own shape
+/// is not readable, or no message at all.
+pub(super) fn refuses(frame: &[u8], arena: &bumpalo::Bump) -> bool {
+    OpenAiRealtimeCodec::provider_head(frame, arena).is_none_or(|head| head.ty == Some("error"))
+}
+
 /// How a response ended, by its `response.done`'s status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ended {

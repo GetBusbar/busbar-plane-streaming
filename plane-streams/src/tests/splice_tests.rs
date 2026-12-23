@@ -687,3 +687,29 @@ fn gemini_splice_preserves_unknown_names_that_resemble_a_governed_field() {
     assert!(value["setup"].get("input_audio_transcription").is_none());
     assert_eq!(value["setup"]["input__audio_transcription"]["future"], 1);
 }
+
+/// A locked format replaces the caller's whole: a G.711 format keeps no PCM rate beside it, a shape
+/// the provider's schema does not define.
+#[test]
+fn a_locked_audio_format_replaces_the_callers_whole() {
+    let locked = SessionConfig {
+        input_audio_format: Some(AudioFormat::G711Alaw),
+        output_audio_format: Some(AudioFormat::G711Ulaw),
+        ..SessionConfig::default()
+    };
+    let pcm = serde_json::json!({"type":"audio/pcm","rate":24000});
+    let frame = serde_json::to_vec(&serde_json::json!({"type":"session.update","session":{
+        "audio":{"input":{"format":pcm},"output":{"format":pcm}}}}))
+    .unwrap();
+    let out = splice(&frame, &OpenAiRealtimeCodec.configure_rule(&locked)).unwrap();
+    let value: Value = serde_json::from_slice(&out).unwrap();
+    let audio = &value["session"]["audio"];
+    assert_eq!(
+        audio["input"]["format"],
+        serde_json::json!({"type":"audio/pcma"})
+    );
+    assert_eq!(
+        audio["output"]["format"],
+        serde_json::json!({"type":"audio/pcmu"})
+    );
+}

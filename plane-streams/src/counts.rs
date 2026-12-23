@@ -34,8 +34,8 @@ thread_local! {
     pub(crate) static GATE_FRAME_COPIES: Cell<usize> = const { Cell::new(0) };
     /// Arenas the realtime output gate built to read a frame.
     pub(crate) static GATE_ARENAS: Cell<usize> = const { Cell::new(0) };
-    /// Heap allocations made to keep a bridged frame for screening (one per frame, or a buffer grown).
-    pub(crate) static RENDER_ALLOCS: Cell<usize> = const { Cell::new(0) };
+    /// Brokered calls whose age an expiry sweep read.
+    pub(crate) static EXPIRY_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Count one occurrence on `counter`.

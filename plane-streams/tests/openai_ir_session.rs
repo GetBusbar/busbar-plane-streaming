@@ -308,7 +308,8 @@ fn malformed_and_ambiguous_session_members_are_refused() {
         r#"{"instructions":[]}"#,
         r#"{"model":"a","model":"b"}"#,
         r#"{"audio":{"input":{},"input":{}}}"#,
-        r#"{"audio":{"output":{"format":{"type":"audio/pcm","rate":16000}}}}"#,
+        r#"{"audio":{"output":{"format":"pcm16"}}}"#,
+        r#"{"audio":{"output":{"format":{"type":"audio/pcm","type":"audio/pcmu"}}}}"#,
         r#"{"audio":{"output":{"voice":{"id":"a","id":"b"}}}}"#,
         r#"{"tools":[{"type":"function","name":"a","name":"b"}]}"#,
         r#"{"tools":[{"type":"mcp","server_label":"a","server_label":"b"}]}"#,
@@ -321,6 +322,32 @@ fn malformed_and_ambiguous_session_members_are_refused() {
             "{session}"
         );
     }
+}
+
+/// A format outside the model is an extension like any other: the rest of the session is read.
+#[test]
+fn an_unsupported_session_format_is_kept_as_an_extension() {
+    let arena = Bump::new();
+    let event = openai::read::up(
+        br#"{"type":"session.update","session":{"instructions":"hi","audio":{"output":{"format":{"type":"audio/pcm","rate":16000}}}}}"#,
+        &arena,
+        pcm(),
+    )
+    .expect("Configure");
+    let Up::Configure(patch) = &event.kind else {
+        panic!("Configure")
+    };
+    assert_eq!(patch.instructions, Field::Value("hi"));
+    assert_eq!(patch.output_audio, Field::Absent);
+    let kept: Vec<_> = event
+        .unmodeled
+        .iter()
+        .map(|m| (m.name, m.value.0))
+        .collect();
+    assert_eq!(
+        kept,
+        [("format", &br#"{"type":"audio/pcm","rate":16000}"#[..])]
+    );
 }
 
 #[test]

@@ -107,7 +107,7 @@ entire configuration candidate.
 | `models` | map | none | Streams entries, each naming a provider and optionally an `upstream_model`. Clients may select an entry by either name. |
 | `doors` | map | none | The default entry for each enabled door. Use `realtime`, `gemini`, `twilio` and `sdp`. The last controls client secrets, calls and sideband together. |
 | `session` | object | the locked session defaults below | The shared instructions, modalities, audio formats, turn detection, tools, tool choice and output limit. The optional `voice` map names one voice per served provider protocol. |
-| `bridge` | object | the defaults below | Per-session bounds of an OpenAI Realtime caller bridged to a Gemini Live member. `configure_secs` (5): how long the bridge waits for the caller's first `session.update`, input or bare `response.create` before it sends the Live `setup` on the lock alone. `held_audio_ms` (2000), `held_events` (64), `held_bytes` (4194304): caller input held between `setup` and `setupComplete`. `text_items` (32), `text_bytes` (65536): text items held while a response is active. `calls` (64): open tool calls, and the tool calls one response holds. `item_ids` (1024): caller item ids remembered per session, the oldest forgotten first (never an error). Exceeding any of the first six ends the session with diagnostic 7117. Each is an operator setting, not a vendor limit; `0` is refused. |
+| `bridge` | object | the defaults below | Per-session bounds of an OpenAI Realtime caller bridged to a Gemini Live member. `configure_secs` (5): how long the bridge waits for the caller's first `session.update`, input or bare `response.create` before it sends the Live `setup` on the lock alone. `held_audio_ms` (2000), `held_events` (64), `held_bytes` (4194304): caller input held between `setup` and `setupComplete`. `text_items` (32), `text_bytes` (65536): text items held while a response is active. `calls` (64): open tool calls, and the tool calls one response holds or tells its caller. `item_ids` (1024): caller item ids remembered per session, the oldest forgotten first (never an error). Exceeding any of the first six ends the session with diagnostic 7117. Each is an operator setting, not a vendor limit; `0` is refused. |
 | `session_max_secs` | integer (seconds) | unset | Accepted range 1–3600 s. A configured duration requests a timer after provider acceptance. See [session deadlines](#session-deadlines) for how the host delivers it. |
 | `context_window_tokens` | integer | `32768` | Basis for the provider's history management threshold after reserving output tokens. |
 | `max_output_tokens` | integer | `4096` | Per-response output ceiling. Must be **below** `context_window_tokens`; `0` is refused. |
@@ -407,9 +407,9 @@ Five doors accept credential holders. The SDP door also accepts the single-use b
 
 | Route | Method | What it does |
 |---|---|---|
-| `/v1/realtime/client_secrets` | POST | Checks the caller's grant of the session's model, mints the provider's own client secret over core's walk (a unit: the key's limits run, and a gate hook refuses before any provider is dialled), and asks core to seal it in the browser's short-lived, single-use ticket (at most 600 seconds), so neither the long-lived provider key nor the provider's secret reaches a browser. The requested lifetime defaults to 600 seconds, is capped at 600 seconds, and can be shortened by either issuer. |
+| `/v1/realtime/client_secrets` | POST | Checks the caller's grant of the session's model, mints the provider's own client secret over core's walk (a unit: the key's limits run, and a gate hook refuses before any provider is dialled; a provider that refuses the mint fails that attempt alone, and core tries the next member), and asks core to seal it in the browser's short-lived, single-use ticket (at most 600 seconds), so neither the long-lived provider key nor the provider's secret reaches a browser. The requested lifetime defaults to 600 seconds, is capped at 600 seconds, and can be shortened by either issuer. |
 | `/v1/realtime/calls` | POST | On a route with a media listener, accepts the browser's SDP offer under a key or a ticket issued by core, terminates the media and places a separate provider call. Calls are tracked per caller. A full table refuses new calls (`429`) and keeps live calls. |
-| `/v1/realtime/sideband/{call_id}` | GET (upgrade) | The browser session's control socket. It attaches only to a call the same caller's offer placed (otherwise `404`), inherits that call's lock and does not bill mirrored provider usage again. |
+| `/v1/realtime/sideband/{call_id}` | GET (upgrade) | The browser session's control socket. It attaches only to a call the same caller's offer placed (otherwise `404`; `429` while that call is still connecting to the provider, worth another try), inherits that call's lock and does not bill mirrored provider usage again. |
 | `/v1/realtime` | GET (upgrade) | Plain server-to-server OpenAI Realtime over a socket. |
 | `/v1/realtime/gemini/{call_id}` | GET (upgrade) | Gemini Live: a native full-duplex proxy, client socket on one side, the provider's on the other, Busbar metering and governing in the middle. Gemini has no mint or SDP concept, so it gains one route. |
 | `/twilio/{call_id}` | GET (upgrade) | Twilio Media Streams telephony. The carrier sends and receives mono 8 kHz G.711 µ-law on either backend. |
@@ -419,6 +419,16 @@ Busbar buffers up to 32 MiB for a provider mint response or SDP answer. An overs
 Busbar reassembles socket messages through the final fragment before applying session settings, counting usage or relaying the event. Each direction can hold up to 32 MiB minus 24 bytes of unfinished payload buffers across up to eight streams. A single message has the same byte limit. Exceeding either limit ends the session. A completed binary message with invalid UTF-8 is dropped. An upstream retry releases fragments from the replaced provider leg.
 
 The 24 bytes leave room for the largest message record header in the default 32 MiB plane output buffer. Rewritten events, additional records and a smaller configured `limits.request_body_max_bytes` can reduce the usable payload size. If a complete answer exceeds the host output limit, the host discards that answer and cancels the session.
+
+**The operator's lock.** On a native OpenAI Realtime socket the lock rides the caller's own first
+`session.update`, and goes ahead of any other first frame. OpenAI Realtime rejects a whole update it
+cannot apply, so a lock that rode one counts as taken only at the provider's `session.updated`: until
+then the next caller frame is preceded by the lock on its own, and an `error` is answered with it. The caller's rejected settings are lost, never the operator's.
+
+**A call with no data channel.** The provider reports a call's usage on its event channel alone. A
+browser call whose provider leg carried media but had named no channel by the first checkpoint (10 s)
+ends, and the plane logs why. A call that ends earlier without one states `LEDGER_UNREAD`
+(`LU_TRUNCATED`).
 
 **Browser sideband.** On a host that can place the browser call, the sideband carries control and
 mirrored events. Audio injected directly on the sideband still contributes ingress seconds. A
@@ -437,7 +447,7 @@ provide the deployment ID or marker, the new instance opens with its own empty r
 restart, a separately loaded plugin image or an older generation without this support also starts a
 separate registry. In those cases a sideband routed to the new registry cannot find an older call.
 
-**Telephony.** On OpenAI Realtime, the lock requests µ-law in both directions. On Gemini Live, the bridge converts caller audio to 16 kHz PCM16 and model audio from 24 kHz PCM16 back to µ-law. It sends setup on carrier start and buffers up to two seconds or 64 media frames until `setupComplete`. Input seconds count the source audio forwarded to the provider. Exceeding the queue closes the call with diagnostic 7117.
+**Telephony.** On OpenAI Realtime, the lock requests µ-law in both directions. A provider that answers it with an `error` ends the call with diagnostic 7111: the call would otherwise run on the provider's own instructions and audio format. On Gemini Live, the bridge converts caller audio to 16 kHz PCM16 and model audio from 24 kHz PCM16 back to µ-law. It sends setup on carrier start and buffers up to two seconds or 64 media frames until `setupComplete`. Input seconds count the source audio forwarded to the provider. Exceeding the queue closes the call with diagnostic 7117.
 
 - The carrier's `connected` and `start` frames bind the call to a session; nothing of them is sent to the provider.
 - The bridge accepts a nonempty `streamSid` of up to 8 KiB of UTF-8 when the call starts.
@@ -554,7 +564,7 @@ plane's egress. See [Observability](https://github.com/GetBusbar/busbar/blob/mai
 
 The plane declares plugin diagnostic 7113 and emits it through `Host::log_error` at info
 level after writing a session-end control frame into the host output. It is emitted once
-for a rendered cut on live sockets and calls; Twilio has no such frame and emits none.
+for a rendered cut on live sockets and calls, however many frames the cut writes; Twilio has no such frame and emits none.
 This number belongs to the plugin's diagnostic namespace (`BUSBAR-<plugin>-7113`),
 separate from core's unchanged `BUSBAR-7113` (`PLANE_NEST_CROSS_CLAIM`).
 
@@ -610,7 +620,9 @@ echoing its `event_id`.
 - `tool_choice`: the Live API has no tool-choice policy, so it is dropped.
 - `tools` other than functions: dropped; function tools become Live function declarations.
 - `semantic_vad`, and the VAD `threshold`, `create_response`, `eagerness` and `idle_timeout_ms` settings: the Live API's automatic activity detection has no peer, so they are dropped.
-- `noise_reduction`, `speed`, `truncation`, `tracing`, `include` and any other `session.update` member (`session.update.extension`): no Live peer, dropped.
+- `noise_reduction`, `speed`, `truncation`, `tracing`, `include` and any other `session.update` member (`session.update.extension`, an audio format the bridge does not convert among them): no Live peer, dropped.
+- `client_event`: an event the bridge cannot read is dropped with an `invalid_request_error`.
+- `input_audio_buffer.append`: audio that is not valid base64 of whole samples is dropped.
 - `input_audio_buffer.commit` with turn detection off: approximated as Live `activityEnd`; the member answers without a `response.create`.
 - `input_audio_buffer.clear`: dropped; audio already sent stays in the member's context.
 - `conversation.item.truncate`: dropped; unheard audio stays in the member's context.
@@ -628,9 +640,10 @@ echoing its `event_id`.
 - `function_call_output.unknown_call` (a call id the member never asked for, or already answered): dropped.
 - `output_audio_buffer.clear`, `session.close` and `transcription_session.update`: no Live peer, dropped.
 - `session.input_audio_buffer.append` (any other OpenAI client event the bridge does not model): dropped.
-- `serverContent.modelTurn.part` (a model part that is neither text, 24 kHz audio nor a function call): dropped.
+- `serverContent.modelTurn.part` (a model part that is neither text, 24 kHz audio nor a function call, or one the member marks as its reasoning): dropped.
 - `serverContent.outputTranscription` arriving with no audio part to attach it to: dropped.
 - `groundingMetadata`, `urlContextMetadata` and `sessionResumptionUpdate`: no OpenAI Realtime peer, dropped.
+- With turn detection off, the Live `setup` asks for `NO_INTERRUPTION`: the caller's audio never cuts the model off by itself.
 - A Live `toolCall` ends the synthesized response (`behavior` is never set on a declaration); later model audio opens a new response.
 
 The bridge ends the session in the caller's dialect: an OpenAI Realtime `error` with code
@@ -694,8 +707,9 @@ The Live API has no in-band error, so a Live caller is never sent one.
 - `realtimeInput.activityEnd`: an activity signal while automatic detection is on; dropped.
 - `realtimeInput.audio.rate`: caller audio at a rate other than 16 or 24 kHz; dropped.
 - `realtimeInput.video` and `realtimeInput.mediaResolution`: the member takes no video; dropped.
-- `clientContent.turns.parts`: a history part the member cannot take (model audio, media, a function call with no name); dropped.
-- `toolResponse.functionResponses.id`: a response for a call the member never made, or already answered; dropped.
+- `clientMessage`: a message the bridge cannot read; dropped whole.
+- `clientContent.turns.parts`: a history part the member cannot take (model audio, media, a function call with no name, a function response with no id); dropped.
+- `toolResponse.functionResponses.id`: a response with no id, or for a call the member never made or already answered; dropped.
 - `error`: an error the member reports after setup (other than its session limit); the Live caller is not told.
 - `function_call.arguments`: arguments that are not a JSON object are sent as `{}`.
 

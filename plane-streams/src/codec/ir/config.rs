@@ -939,7 +939,31 @@ pub(crate) fn gemini_dropped_vad(cfg: &SessionConfig) -> Vec<&'static str> {
 }
 
 // Sorted alphabetically to match canonical JSON key order.
-const DECLARATION_KEYS: [&str; 3] = ["description", "name", "parameters"];
+const DECLARATION_KEYS: [&str; 3] = ["description", "name", PARAMETERS];
+const PARAMETERS: &str = "parameters";
+
+/// A declaration's schema, in any spelling the Live API takes.
+fn declared_parameters<'l, 'a>(function: &'l Lite<'a>) -> Option<&'l Lite<'a>> {
+    [PARAMETERS, "parametersJsonSchema", "parameters_json_schema"]
+        .iter()
+        .find_map(|key| function.get(key))
+}
+
+/// The other tools a function-declarations object carries, which only the Live API runs.
+fn undeclared_members(tool: &Lite<'_>) -> usize {
+    let Lite::Obj(members) = tool else {
+        return 0;
+    };
+    members
+        .iter()
+        .filter(|(key, value)| {
+            !matches!(
+                key.as_ref(),
+                "functionDeclarations" | "function_declarations"
+            ) && !matches!(value, Lite::Null)
+        })
+        .count()
+}
 
 fn live_declarations_lite<'l, 'a>(tool: &'l Lite<'a>) -> Option<&'l [Lite<'a>]> {
     if tool.get("type").is_some() {
@@ -1034,7 +1058,7 @@ fn extract_declared_function(
         Some(Lite::Str(desc)) => Some(desc.as_ref().to_owned()),
         _ => None,
     };
-    let parameters = tool.get("parameters").and_then(|params| {
+    let parameters = declared_parameters(tool).and_then(|params| {
         raw_buf.clear();
         put_lite_canonical(raw_buf, params);
         let text = std::str::from_utf8(raw_buf).ok()?.to_owned();
@@ -1061,6 +1085,7 @@ pub(crate) fn realtime_functions(tools: &[RawJson]) -> (Vec<DeclaredFunction>, u
             continue;
         };
         if let Some(declared) = live_declarations_lite(&parsed) {
+            lost += undeclared_members(&parsed);
             for function in declared {
                 match extract_declared_function(function, false, &mut raw_buf) {
                     Some(decl) => out.push(decl),
@@ -1087,7 +1112,12 @@ fn write_realtime_tools_elems(tools: &[RawJson], arr: &mut Arr<'_>) {
                 for function in declared {
                     arr.elem_obj(|o| {
                         for key in DECLARATION_KEYS {
-                            if let Some(value) = function.get(key) {
+                            let value = if key == PARAMETERS {
+                                declared_parameters(function)
+                            } else {
+                                function.get(key)
+                            };
+                            if let Some(value) = value {
                                 raw_buf.clear();
                                 put_lite_canonical(&mut raw_buf, value);
                                 o.field_raw(key, &raw_buf);
@@ -1359,7 +1389,13 @@ const REALTIME_CUT: &[&str] = &["instructions", "tools", "prompt"];
 const TRANSCRIPTION_PATH: &[&str] = &["audio", "input", "transcription"];
 const LEGACY_TRANSCRIPTION: &str = "input_audio_transcription";
 // Replaced wholesale so partial merges cannot mix VAD variants or keep undeclared fields.
-const WHOLE: &[&str] = &["turn_detection", "voice", "tool_choice", "voiceConfig"];
+const WHOLE: &[&str] = &[
+    "turn_detection",
+    "voice",
+    "tool_choice",
+    "voiceConfig",
+    "format",
+];
 const LIVE_CUT: &[&str] = &["systemInstruction", "tools", "inputAudioTranscription"];
 
 fn output_ceiling(locked: &SessionConfig) -> Option<u64> {

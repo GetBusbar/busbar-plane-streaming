@@ -564,10 +564,6 @@ pub(crate) struct ProviderGrant {
     pub provider_secret: String,
     pub expires_at: u64,
     pub target: MintTarget,
-    /// Public catalog member approved at issue. Earlier version-two records omit it. Only the ticket fixtures
-    /// read it (the SDP door names a ticket's member by `entry`).
-    #[cfg(test)]
-    pub member: Option<String>,
 }
 
 impl std::fmt::Debug for ProviderGrant {
@@ -588,9 +584,6 @@ impl TicketRecord {
             provider_secret: String,
             expires_at: u64,
             target: MintTarget,
-            #[cfg(test)]
-            #[serde(default)]
-            member: Option<String>,
         }
 
         let mut raw: RawTicketRecord =
@@ -606,8 +599,6 @@ impl TicketRecord {
                 provider_secret: raw.provider_secret,
                 expires_at: raw.expires_at,
                 target: raw.target,
-                #[cfg(test)]
-                member: raw.member,
             },
         })
     }

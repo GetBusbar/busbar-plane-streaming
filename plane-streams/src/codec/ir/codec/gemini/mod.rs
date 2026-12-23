@@ -255,6 +255,19 @@ impl DuplexReader for GeminiLiveCodec {
     /// never closes the turn. The turn's last report is billed when `turnComplete` ends it.
     const REPORT_ENDS_TURN: bool = false;
 
+    /// Every frame that matters is read whole, so the head is the whole frame's tree, parsed once
+    /// for the meter and the carrier's envelope. `None` for a frame past the bounded reader (the
+    /// meter projects it).
+    fn provider_head<'a>(frame: &'a [u8], arena: &'a bumpalo::Bump) -> Option<Head<'a>> {
+        let tree: &'a Lite<'a> = arena.alloc(Lite::read_in(frame, arena)?);
+        let named = tree.keys()?.any(|key| Self::METERED_MEMBERS.contains(&key));
+        Some(Head {
+            named,
+            ty: None,
+            tree: Some(tree),
+        })
+    }
+
     /// Each call a `toolCall` opens, each usage report, and the end of a turn a `serverContent`
     /// states (a frame that is a `setupComplete` opens no calls).
     fn meter_head(&self, head: Option<&Head<'_>>, frame: &[u8], out: &mut dyn MeterOut) {
@@ -270,6 +283,10 @@ impl DuplexReader for GeminiLiveCodec {
     ) {
         let metered = head.is_none_or(|h| h.named);
         if !metered {
+            return;
+        }
+        if let Some(top) = head.and_then(|h| h.tree) {
+            read_server(top, frame.len(), out);
             return;
         }
         if let Some(top) = Lite::read_in(frame, arena) {

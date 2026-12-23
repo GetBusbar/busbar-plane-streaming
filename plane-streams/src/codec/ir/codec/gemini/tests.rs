@@ -937,6 +937,14 @@ fn a_frame_with_invalid_utf8_inside_a_string_is_not_json_and_is_not_billed_a_flo
     let mut frame = br#"{"usageMetadata":""#.to_vec();
     frame.push(0xff);
     frame.extend_from_slice(br#""}"#);
+    // No count is made up for the report it names; the session says it lost one.
+    assert!(matches!(
+        GeminiLiveCodec.meter_down(&frame).as_slice(),
+        [Metered::Unread(UNREAD_DECODE)]
+    ));
+    let mut frame = br#"{"serverContent":""#.to_vec();
+    frame.push(0xff);
+    frame.extend_from_slice(br#""}"#);
     assert!(GeminiLiveCodec.meter_down(&frame).is_empty());
 }
 
@@ -1075,7 +1083,7 @@ fn projection_validates_the_entire_frame_before_emitting_usage() {
     let paired = [prefix.as_bytes(), br#""\ud83d\ude00"}"#].concat();
     assert!(matches!(GeminiLiveCodec.meter_down(&paired).as_slice(),
         [Metered::Usage(u)] if u.text_in == 3));
-    for suffix in [&b"[}"[..], b"true} {}", b"\"\xff\"}", br#""\ud800"}"#] {
+    for suffix in [&b"[}"[..], b"true} {}"] {
         let frame = [prefix.as_bytes(), suffix].concat();
         assert!(GeminiLiveCodec.meter_down(&frame).is_empty());
     }
@@ -1187,6 +1195,24 @@ fn quoted_gemini_counts_state_nothing_and_mark_the_report_unread() {
             down(&json!({"usageMetadata":{"responseTokenCount":text}})),
             vec![Metered::Unread(UNREAD_DECODE)],
             "{text}"
+        );
+    }
+}
+
+/// A frame whose text is not valid Unicode is not read, but it named a usage report: the report is
+/// lost, and the session says so.
+#[test]
+fn an_unreadable_frame_that_names_its_usage_is_marked_unread() {
+    let prefix = br#"{"usageMetadata":{"promptTokenCount":3},"serverContent":{"outputTranscription":{"text":"#;
+    for text in [&br#""\ud800"}}}"#[..], b"\"\xff\"}}}"] {
+        let frame = [&prefix[..], text].concat();
+        assert!(
+            matches!(
+                GeminiLiveCodec.meter_down(&frame).as_slice(),
+                [Metered::Unread(UNREAD_DECODE)]
+            ),
+            "{}",
+            String::from_utf8_lossy(&frame)
         );
     }
 }

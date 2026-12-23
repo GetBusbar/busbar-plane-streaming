@@ -114,6 +114,7 @@ fn an_expired_call_frees_its_subjects_capacity_below_the_instance_limit() {
 
 #[test]
 fn live_subject_cap_refusals_skip_sweeps_until_the_next_possible_expiry() {
+    use crate::counts::{get, EXPIRY_READS};
     let mut calls = Calls::default();
     assert!(calls.record("rtc_first", "bob", 0));
     assert!(calls.record("rtc_second", "bob", 10));
@@ -121,18 +122,22 @@ fn live_subject_cap_refusals_skip_sweeps_until_the_next_possible_expiry() {
         assert!(calls.record(&format!("rtc_{n}"), "alice", 20));
     }
 
+    // A refusal reads the oldest call's age and no other while that call is live.
+    let refused = |calls: &mut Calls, now_ms: u64| {
+        let before = get(&EXPIRY_READS);
+        assert!(!calls.record("rtc_over", "alice", now_ms));
+        get(&EXPIRY_READS) - before
+    };
     assert!(calls.end("rtc_first"));
     assert_eq!(calls.recorded.first().map(|entry| entry.0), Some(10));
-    assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS));
+    assert_eq!(refused(&mut calls, REALTIME_CALL_MAX_MS), 1);
     assert_eq!(calls.recorded.first().map(|entry| entry.0), Some(10));
 
     assert!(calls.end("rtc_second"));
-    for advance in 1..10 {
-        assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS + advance));
+    for advance in 1..=10 {
+        assert_eq!(refused(&mut calls, REALTIME_CALL_MAX_MS + advance), 1);
         assert_eq!(calls.recorded.first().map(|entry| entry.0), Some(20));
     }
-    assert!(!calls.record("rtc_over", "alice", REALTIME_CALL_MAX_MS + 10));
-    assert_eq!(calls.recorded.first().map(|entry| entry.0), Some(20));
 
     for n in 0..MAX_CALLS_PER_SUBJECT {
         assert!(calls.end(&format!("rtc_{n}")));
@@ -154,6 +159,26 @@ fn an_accepted_call_retains_its_full_live_window_after_setup() {
         .is_none());
     assert!(calls.record("rtc_pending", "alice", 0));
     assert!(!calls.activate("rtc_pending", REALTIME_CALL_MAX_MS));
+}
+
+/// A sideband opened before the provider accepted its caller's own call is told to try again; one
+/// that names another subject's call, or none, is not told the call exists.
+#[test]
+fn a_call_is_connecting_for_its_own_subject_until_its_provider_accepts_it() {
+    let mut calls = Calls::default();
+    assert!(calls.record("rtc_a", "alice", 0));
+    assert!(calls.record("rtc_open", ANONYMOUS_SUBJECT, 0));
+    assert!(calls.connecting("rtc_a", "alice"));
+    assert!(!calls.connecting("rtc_a", "bob"));
+    assert!(!calls.connecting("rtc_none", "alice"));
+    assert!(!calls.connecting("rtc_open", ANONYMOUS_SUBJECT));
+    assert!(calls.named("rtc_a", attachment("rtc_provider"), 0));
+    assert!(!calls.connecting("rtc_a", "alice"));
+    assert!(calls.record("rtc_b", "alice", 0));
+    assert!(calls
+        .attach("rtc_b", "alice", REALTIME_CALL_MAX_MS)
+        .is_none());
+    assert!(!calls.connecting("rtc_b", "alice"), "the call expired");
 }
 
 /// A call older than the provider's published limit has certainly ended: it no longer attaches, and

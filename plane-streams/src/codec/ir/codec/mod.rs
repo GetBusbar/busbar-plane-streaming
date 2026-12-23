@@ -18,6 +18,7 @@ pub(crate) mod openai_wire {
     pub(crate) const ITEM_TRUNCATE: &str = "conversation.item.truncate";
     pub(crate) const RESPONSE_CREATE: &str = "response.create";
     pub(crate) const INPUT_AUDIO_PART: &str = "input_audio";
+    pub(crate) const OUTPUT_AUDIO_PART: &str = "output_audio";
     pub(crate) const OUTPUT_ITEM_ADDED: &str = "response.output_item.added";
     pub(crate) const RESPONSE_DONE: &str = "response.done";
     pub(crate) const RATE_LIMITS_UPDATED: &str = "rate_limits.updated";
@@ -198,6 +199,7 @@ fn projected_openai_head(frame: &[u8], arena: &bumpalo::Bump) -> Option<Head<'st
     Some(Head {
         ty: Some(ty),
         named: false,
+        tree: None,
     })
 }
 
@@ -401,7 +403,7 @@ fn frame_type<'l>(top: &'l Lite<'_>) -> Result<&'l str, crate::splice::Unmeterab
         return Ok("");
     };
     let mut types = members.iter().filter(|(k, _)| k == "type").map(|(_, v)| v);
-    let audio_bearing = |v: &Lite<'_>| matches!(v, Lite::Str(t) if matches!(t.as_ref(), openai_wire::INPUT_AUDIO_APPEND | openai_wire::ITEM_CREATE | openai_wire::RESPONSE_CREATE | openai_wire::INPUT_AUDIO_PART));
+    let audio_bearing = |v: &Lite<'_>| matches!(v, Lite::Str(t) if matches!(t.as_ref(), openai_wire::INPUT_AUDIO_APPEND | openai_wire::ITEM_CREATE | openai_wire::RESPONSE_CREATE | openai_wire::INPUT_AUDIO_PART | openai_wire::OUTPUT_AUDIO_PART));
     if types.clone().nth(1).is_some() && types.any(audio_bearing) {
         return Err(crate::splice::Unmeterable);
     }
@@ -419,7 +421,7 @@ fn audio_len(holder: &Lite<'_>) -> Result<Option<usize>, crate::splice::Unmetera
     }
 }
 
-/// Each `input_audio` content part of `item`.
+/// Each content part of `item` that carries audio: the caller's, or the assistant's replayed.
 fn item_audio(
     item: Option<&Lite<'_>>,
     admit: &mut dyn FnMut(Option<AudioFormat>, usize),
@@ -429,8 +431,14 @@ fn item_audio(
     };
     if let Some(Lite::Arr(parts)) = only(item, "content")? {
         for part in parts.iter() {
-            if frame_type(part)? == openai_wire::INPUT_AUDIO_PART {
-                admit(None, audio_len(part)?.unwrap_or_default());
+            match frame_type(part)? {
+                openai_wire::INPUT_AUDIO_PART => admit(None, audio_len(part)?.unwrap_or_default()),
+                openai_wire::OUTPUT_AUDIO_PART => {
+                    if let Some(len) = audio_len(part)? {
+                        admit(None, len);
+                    }
+                }
+                _ => {}
             }
         }
     }

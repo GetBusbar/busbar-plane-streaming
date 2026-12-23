@@ -1181,6 +1181,8 @@ fn the_callers_own_session_update_carries_the_lock_in_its_place() {
         up["session"]["max_output_tokens"], 100,
         "the lock rides the caller's own update: {up}"
     );
+    let taken = json(serde_json::json!({"type":"session.updated","session":{"type":"realtime"}}));
+    assert!(s.from_far_end(&taken).to_far_end.is_empty());
     let item = json(serde_json::json!({"type":"conversation.item.create",
         "item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}));
     assert_eq!(
@@ -1664,4 +1666,82 @@ fn a_later_lower_report_of_an_open_turn_never_lowers_its_stated_units() {
     assert_eq!(s.units().totals[out], 11, "the next turn adds its own");
     let _ = s.end();
     assert_eq!(s.units().totals[out], 11, "settled once");
+}
+
+/// MONEY: OpenAI Realtime refuses a whole update it cannot apply, the lock it carries included. The
+/// refusal is answered with the lock on its own, so nothing after it runs on the provider's defaults.
+#[test]
+fn a_refused_first_update_is_answered_with_the_lock_on_its_own() {
+    let mut s = accepted_realtime();
+    let update = json(serde_json::json!({"type":"session.update",
+        "session":{"type":"realtime","bogus":1}}));
+    assert_eq!(
+        kinds(&s.from_caller(&update).to_far_end),
+        ["session.update"]
+    );
+    let refused = json(serde_json::json!({"type":"error","event_id":"e1","error":{
+        "type":"invalid_request_error","code":"unknown_parameter","message":"Unknown parameter: 'session.bogus'."}}));
+    let plan = s.from_far_end(&refused);
+    assert_eq!(kinds(&plan.to_caller), ["error"], "the caller is told");
+    assert_eq!(kinds(&plan.to_far_end), ["session.update"], "{plan:?}");
+    let lock: serde_json::Value = serde_json::from_slice(&plan.to_far_end[0]).unwrap();
+    assert_eq!(lock["session"]["max_output_tokens"], 100, "{lock}");
+    assert!(lock["session"].get("bogus").is_none(), "{lock}");
+    let create = json(serde_json::json!({"type":"response.create"}));
+    assert_eq!(
+        kinds(&s.from_caller(&create).to_far_end),
+        ["response.create"]
+    );
+}
+
+/// Until the provider takes the caller's own update, the lock it carries is not in force: the next
+/// caller frame is preceded by the lock on its own.
+#[test]
+fn a_frame_sent_before_the_update_is_taken_is_preceded_by_the_lock() {
+    let update = json(serde_json::json!({"type":"session.update",
+        "session":{"type":"realtime","output_modalities":["text"]}}));
+    let create = json(serde_json::json!({"type":"response.create"}));
+    let mut s = accepted_realtime();
+    s.from_caller(&update);
+    assert_eq!(
+        kinds(&s.from_caller(&create).to_far_end),
+        ["session.update", "response.create"]
+    );
+    assert_eq!(
+        kinds(&s.from_caller(&create).to_far_end),
+        ["response.create"]
+    );
+}
+
+/// A Gemini Live frame on the telephony door is parsed once, for its meter and its carrier envelope.
+#[test]
+fn a_gemini_carrier_frame_is_parsed_once() {
+    use crate::codec::ir::codec::gemini::GeminiLiveCodec;
+    use crate::counts::{get, LITE_READS};
+    let mut s = SessionUnit::open_for(GeminiLiveCodec, SessionConfig::default(), Door::Twilio);
+    s.from_caller(&start("audio/x-mulaw"));
+    s.from_far_end(br#"{"setupComplete":{}}"#);
+    let audio = json(
+        serde_json::json!({"serverContent":{"modelTurn":{"parts":[{"inlineData":{
+        "mimeType":"audio/pcm;rate=24000","data":crate::media::base64_encode(&[0; 960])}}]}}}),
+    );
+    let before = get(&LITE_READS);
+    let plan = s.from_far_end(&audio);
+    assert!(!plan.to_caller.is_empty(), "the carrier hears it");
+    assert_eq!(get(&LITE_READS) - before, 1);
+}
+
+/// Each Gemini Live frame is parsed into the session's one head arena, kept between frames.
+#[test]
+fn gemini_provider_meter_reuses_frame_storage() {
+    use crate::codec::ir::codec::gemini::GeminiLiveCodec;
+    use crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES;
+    let mut s = SessionUnit::open(GeminiLiveCodec, SessionConfig::default(), false);
+    let delta = br#"{"serverContent":{"outputTranscription":{"text":"hello"}}}"#;
+    s.from_far_end(delta);
+    assert!(s.head_arena.allocated_bytes() > 0);
+    let limit = Some(2 * MAX_RETAINED_ARENA_BYTES);
+    s.head_arena.set_allocation_limit(limit);
+    s.from_far_end(delta);
+    assert_eq!(s.head_arena.allocation_limit(), limit);
 }

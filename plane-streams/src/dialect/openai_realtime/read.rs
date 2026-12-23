@@ -7,12 +7,34 @@ use crate::codec::ir::codec::peek::{decimal::Decimal, Lite, Num};
 use crate::ir::event::*;
 use bumpalo::{collections::Vec as ArenaVec, Bump};
 
+/// One frame, where its facts live, and whether its unmodeled members are kept beside them. A frame
+/// that is never written back needs none of them, only the refusals an ambiguous member earns.
+#[derive(Clone, Copy)]
+pub(crate) struct Source<'f> {
+    pub(crate) frame: &'f [u8],
+    pub(crate) arena: &'f Bump,
+    pub(crate) layout: bool,
+}
+
 /// Read a caller event. The caller supplies the negotiated input audio format.
 pub fn up<'f>(
     frame: &'f [u8],
     arena: &'f Bump,
     format: AudioFormat<'f>,
 ) -> Option<Event<'f, Up<'f>>> {
+    caller(
+        Source {
+            frame,
+            arena,
+            layout: true,
+        },
+        format,
+    )
+}
+
+/// [`up`] from `source`, which says what is kept beside the facts.
+pub(crate) fn caller<'f>(source: Source<'f>, format: AudioFormat<'f>) -> Option<Event<'f, Up<'f>>> {
+    let Source { frame, arena, .. } = source;
     let value = arena.alloc(Lite::read_in(frame, arena)?);
     let kind = string(value, "type")?;
     let (event, modeled): (Up<'f>, &[&str]) = match kind {
@@ -59,14 +81,7 @@ pub fn up<'f>(
                         structured_output: None,
                     };
                     if matches!(previous_id, Field::Absent) {
-                        return envelope(
-                            frame,
-                            arena,
-                            value,
-                            Up::ToolResult(result),
-                            &["item"],
-                            false,
-                        );
+                        return envelope(source, value, Up::ToolResult(result), &["item"], false);
                     }
                     parts.push(Part::ToolResult(result));
                 }
@@ -86,6 +101,11 @@ pub fn up<'f>(
                         parts.push(match kind {
                             "input_text" | "output_text" | "text" => Part::Text {
                                 text: string(part, "text")?,
+                                kind,
+                            },
+                            // Replayed history: the words the assistant spoke.
+                            "output_audio" | "audio" => Part::Text {
+                                text: string(part, "transcript")?,
                                 kind,
                             },
                             "input_audio" => Part::Audio {
@@ -150,7 +170,7 @@ pub fn up<'f>(
         _ => return None,
     };
 
-    envelope(frame, arena, value, event, modeled, false)
+    envelope(source, value, event, modeled, false)
 }
 
 /// Read a provider event. Audio uses the actual negotiated output format.
@@ -159,6 +179,22 @@ pub fn down<'f>(
     arena: &'f Bump,
     format: AudioFormat<'f>,
 ) -> Option<Event<'f, Down<'f>>> {
+    server(
+        Source {
+            frame,
+            arena,
+            layout: true,
+        },
+        format,
+    )
+}
+
+/// [`down`] from `source`, which says what is kept beside the facts.
+pub(crate) fn server<'f>(
+    source: Source<'f>,
+    format: AudioFormat<'f>,
+) -> Option<Event<'f, Down<'f>>> {
+    let Source { frame, arena, .. } = source;
     let value = arena.alloc(Lite::read_in(frame, arena)?);
     let kind = string(value, "type")?;
     let position = position(value);
@@ -169,8 +205,7 @@ pub fn down<'f>(
         "error" => {
             let error = value.only("error").ok()??;
             return nested_envelope(
-                frame,
-                arena,
+                source,
                 value,
                 Down::Error {
                     class: Some(string(error, "type")?),
@@ -186,8 +221,7 @@ pub fn down<'f>(
         "response.created" => {
             let response = value.only("response").ok()??;
             return nested_envelope(
-                frame,
-                arena,
+                source,
                 value,
                 Down::RespStart {
                     id: string(response, "id"),
@@ -260,7 +294,7 @@ pub fn down<'f>(
             | Down::AudioDone(_)
             | Down::ToolCall { .. }
     );
-    envelope(frame, arena, value, event, modeled, positioned)
+    envelope(source, value, event, modeled, positioned)
 }
 
 /// The borrowed facts used by both reconstruction and gated item assembly.
@@ -472,16 +506,14 @@ fn position<'f>(value: &'f Lite<'f>) -> Position<'f> {
 }
 
 fn envelope<'f, T>(
-    frame: &'f [u8],
-    arena: &'f Bump,
+    source: Source<'f>,
     value: &'f Lite<'f>,
     kind: T,
     modeled: &[&str],
     positioned: bool,
 ) -> Option<Event<'f, T>> {
     build_envelope(
-        frame,
-        arena,
+        source,
         value,
         kind,
         Projection {
@@ -502,14 +534,22 @@ struct Projection<'a> {
 }
 
 fn build_envelope<'f, T>(
-    frame: &'f [u8],
-    arena: &'f Bump,
+    source: Source<'f>,
     value: &'f Lite<'f>,
     kind: T,
     projection: Projection<'_>,
 ) -> Option<Event<'f, T>> {
+    let Source {
+        frame,
+        arena,
+        layout,
+    } = source;
     let mut raw = ArenaVec::new_in(arena);
-    collect_raw(frame, arena, value, &mut raw, &[], projection)?;
+    if layout {
+        collect_raw(frame, arena, value, &mut raw, &[], projection)?;
+    } else {
+        unambiguous(value, arena, projection)?;
+    }
     Some(Event {
         origin: Origin {
             dialect: Dialect("openai_realtime"),
@@ -534,6 +574,47 @@ fn unique_members(members: &[(std::borrow::Cow<'_, str>, Lite<'_>)], arena: &Bum
     names.extend(members.iter().map(|(name, _)| name.as_ref()));
     names.sort_unstable();
     names.windows(2).all(|pair| pair[0] != pair[1])
+}
+
+/// The refusals of [`collect_raw`] for a read that keeps no spans: every object it would walk names
+/// each member once and has the shape its facts were read under.
+fn unambiguous(value: &Lite<'_>, arena: &Bump, projection: Projection<'_>) -> Option<()> {
+    let Lite::Obj(members) = value else {
+        return None;
+    };
+    if !unique_members(members, arena) {
+        return None;
+    }
+    if projection.modeled.contains(&"item") {
+        if let Some(item) = value.get("item") {
+            typed(item, arena)?;
+            if string(item, "type") == Some("message") {
+                match item.get("content") {
+                    Some(Lite::Arr(parts)) => {
+                        for part in *parts {
+                            typed(part, arena)?;
+                        }
+                    }
+                    Some(_) => return None,
+                    None => {}
+                }
+            }
+        }
+    }
+    let nested = projection.nested.and_then(|(name, ..)| value.get(name));
+    match nested {
+        Some(Lite::Obj(members)) => unique_members(members, arena).then_some(()),
+        Some(_) => None,
+        None => Some(()),
+    }
+}
+
+/// An object that names each member once and states its type.
+fn typed(value: &Lite<'_>, arena: &Bump) -> Option<()> {
+    let Lite::Obj(members) = value else {
+        return None;
+    };
+    (unique_members(members, arena) && string(value, "type").is_some()).then_some(())
 }
 
 // Locate each original value once. Only the modeled object's children need a
@@ -690,8 +771,7 @@ fn span_end(frame: &[u8], start: usize) -> Option<usize> {
 
 // Null and future non-string optional fields stay raw: None must not erase them.
 fn nested_envelope<'f, T>(
-    frame: &'f [u8],
-    arena: &'f Bump,
+    source: Source<'f>,
     value: &'f Lite<'f>,
     kind: T,
     name: &'static str,
@@ -699,8 +779,7 @@ fn nested_envelope<'f, T>(
     optional: &[&str],
 ) -> Option<Event<'f, T>> {
     build_envelope(
-        frame,
-        arena,
+        source,
         value,
         kind,
         Projection {
@@ -843,12 +922,28 @@ impl<'f> SessionReader<'f> {
                     } else {
                         super::OUTPUT_FORMAT
                     };
-                    let format = supplied(field, || self.format(span, field, format_path))?;
-                    if input {
-                        self.patch.input_audio = format
-                    } else {
-                        self.patch.output_audio = format
+                    let Lite::Obj(fields) = field else {
+                        // A null clears the format; no other value states one.
+                        supplied::<()>(field, || None)?;
+                        self.set_format(input, Field::Null);
+                        return Some(());
+                    };
+                    if !unique_members(fields, self.arena) {
+                        return None;
                     }
+                    let (paths, raw) = (self.paths.len(), self.raw.len());
+                    let format = match self.format(span, field, format_path) {
+                        Some(format) => Field::Value(format),
+                        // A format outside the model is reported like any other extension, and
+                        // the rest of the update still applies.
+                        None => {
+                            self.paths.truncate(paths);
+                            self.raw.truncate(raw);
+                            self.extension(path, name, span);
+                            Field::Absent
+                        }
+                    };
+                    self.set_format(input, format);
                 }
                 (true, "turn_detection") => {
                     self.patch.turn_detection = supplied(field, || Some(RawJson(span)))?
@@ -873,6 +968,14 @@ impl<'f> SessionReader<'f> {
             }
             Some(())
         })
+    }
+
+    fn set_format(&mut self, input: bool, format: Field<AudioFormat<'f>>) {
+        if input {
+            self.patch.input_audio = format
+        } else {
+            self.patch.output_audio = format
+        }
     }
 
     fn format(

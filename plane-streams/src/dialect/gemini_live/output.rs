@@ -14,6 +14,9 @@ pub(crate) struct Turn {
     input_transcript: String,
     text: String,
     thought: String,
+    /// What the held transcription frames state beside the turn's transcripts: their own members,
+    /// and each interim input transcript, a revision of the same speech rather than more of it.
+    noted: Document,
     held: Vec<HeldFrame>,
     bytes: usize,
     /// The arena every frame (and every caller `setup`) is read in, reset for each read.
@@ -149,6 +152,9 @@ impl<'f> Immediate<'f> {
 fn object(node: Node<'_>) -> Option<()> {
     (node.raw.first() == Some(&b'{') && matches!(node.value, Lite::Obj(_))).then_some(())
 }
+
+/// The members of a transcription beside its text and flag, each a string.
+const TRANSCRIPTION_NOTES: [&str; 3] = ["languageCode", "startOffset", "endOffset"];
 
 fn call_fields(node: Node<'_>) -> Option<()> {
     fields(node.value, &["id", "name", "args"])?;
@@ -328,6 +334,34 @@ impl Turn {
         facts.next().is_none().then_some(())
     }
 
+    /// One transcription's text, its other members noted for the turn's facts.
+    fn transcribed<'f>(
+        &mut self,
+        field: Node<'f>,
+        arena: &'f Bump,
+        input: bool,
+    ) -> Option<&'f str> {
+        let [language, start, end] = TRANSCRIPTION_NOTES;
+        fields(field.value, &["text", "finished", language, start, end])?;
+        let Down::TranscriptDelta { text, .. } = transcription(field, arena, input)? else {
+            return None;
+        };
+        let finished = match field.get("finished").map(|n| n.value) {
+            None => false,
+            Some(Lite::Bool(finished)) => *finished,
+            Some(_) => return None,
+        };
+        if text.is_none() && !finished {
+            return None;
+        }
+        for name in TRANSCRIPTION_NOTES {
+            if let Some(note) = field.get(name) {
+                self.noted.text("control", note.string()?)?;
+            }
+        }
+        Some(text.unwrap_or_default())
+    }
+
     /// The turn ended: its facts are stated and its held frames delivered (after the frames
     /// already delivered); its text is cleared for the next turn, its storage kept.
     fn finish(&mut self, out: &mut Delivery) -> Option<()> {
@@ -346,7 +380,9 @@ impl Turn {
         if !self.input_transcript.is_empty() {
             out.facts.text("input_transcript", &self.input_transcript)?;
         }
+        out.facts.append(&self.noted)?;
         out.frames.extend(self.held.drain(..).map(|f| f.bytes));
+        self.noted.clear();
         self.audio = false;
         self.transcript.clear();
         self.input_transcript.clear();
@@ -379,26 +415,7 @@ impl Turn {
                         match *key {
                             "modelTurn" => self.model(*field, arena, out, &mut now)?,
                             "outputTranscription" => {
-                                fields(field.value, &["text", "finished"])?;
-                                let Down::TranscriptDelta { text, .. } =
-                                    transcription(*field, arena, false)?
-                                else {
-                                    return None;
-                                };
-                                let text = text.unwrap_or_default();
-                                if field.get("text").is_none()
-                                    && !matches!(
-                                        field.get("finished").map(|n| n.value),
-                                        Some(Lite::Bool(true))
-                                    )
-                                {
-                                    return None;
-                                }
-                                if let Some(flag) = field.get("finished") {
-                                    if !matches!(flag.value, Lite::Bool(_)) {
-                                        return None;
-                                    }
-                                }
+                                let text = self.transcribed(*field, arena, false)?;
                                 self.account(field.raw.len())?;
                                 self.transcript.push_str(text);
                                 if self.requested {
@@ -419,27 +436,12 @@ impl Turn {
                                 self.boundaries.push(frame);
                             }
                             "inputTranscription" | "interimInputTranscription" => {
-                                fields(field.value, &["text", "finished"])?;
-                                let Down::TranscriptDelta { text, .. } =
-                                    transcription(*field, arena, true)?
-                                else {
-                                    return None;
-                                };
-                                if text.is_none()
-                                    && !matches!(
-                                        field.get("finished").map(|n| n.value),
-                                        Some(Lite::Bool(true))
-                                    )
-                                {
-                                    return None;
+                                let text = self.transcribed(*field, arena, true)?;
+                                if *key == "inputTranscription" {
+                                    self.input_transcript.push_str(text);
+                                } else if !text.is_empty() {
+                                    self.noted.text("input_transcript", text)?;
                                 }
-                                if field
-                                    .get("finished")
-                                    .is_some_and(|n| !matches!(n.value, Lite::Bool(_)))
-                                {
-                                    return None;
-                                }
-                                self.input_transcript.push_str(text.unwrap_or_default());
                                 self.hold(
                                     Wrap::Member("serverContent", key, field.raw),
                                     false,

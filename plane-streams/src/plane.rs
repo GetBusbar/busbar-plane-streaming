@@ -18,7 +18,7 @@ use busbar_plugin_sdk::typed::{Ctx, Describe, Endpoints, Fail, Full, Plugin};
 use crate::calls::{Attachment, Calls, ANONYMOUS_SUBJECT};
 use crate::codec::ir::codec::gemini::GeminiLiveCodec;
 use crate::codec::ir::codec::OpenAiRealtimeCodec;
-use crate::codec::ir::config::{MaxOutputTokens, SessionConfig};
+use crate::codec::ir::config::{MaxOutputTokens, SessionConfig, Voice};
 use crate::codec::ir::media::AudioFormat;
 use crate::config::StreamsCfg;
 use crate::dialect::output::{Gate, SocketOutput};
@@ -30,6 +30,11 @@ use crate::session_unit::{Carry, CumulativeUnits, SessionUnit, CLASSES};
 use crate::settings;
 
 const SETTINGS_SCHEMA: &str = include_str!("settings.schema.json");
+
+/// A sideband opened for a call its provider has not accepted yet: worth another try, unlike a call
+/// the caller does not have.
+pub(crate) const CALL_CONNECTING_TEXT: &str =
+    "the realtime call is still connecting; retry shortly";
 
 pub(crate) const GATED_TRANSLATION_TEXT: &str =
     "the gated voice session requires a far end that speaks the door's own protocol";
@@ -136,8 +141,20 @@ pub fn locked_for(
     with_ceilings(base, cfg)
 }
 
-/// The effective lock admitted for a new session, including an SDP ticket's recovered settings.
+/// The effective lock admitted for a new session, including an SDP ticket's recovered settings,
+/// judged by the rules of a member speaking the door's own protocol.
 fn admit_lock(door: Door, cfg: &StreamsCfg, base: SessionConfig) -> Result<SessionConfig, Fail> {
+    let locked = effective_lock(door, cfg, base);
+    judge_native_lock(door, &locked)?;
+    Ok(locked)
+}
+
+fn judge_native_lock(door: Door, locked: &SessionConfig) -> Result<(), Fail> {
+    crate::dialect::validate_native_lock(door, locked)
+        .map_err(|why| config_refusal(crate::cold::words(format_args!("{why}"))))
+}
+
+fn effective_lock(door: Door, cfg: &StreamsCfg, base: SessionConfig) -> SessionConfig {
     // A sealed SDP ticket retains its admitted history allowance and wire model. A tighter
     // current output cap still applies, without increasing history by the freed output reserve.
     let issued_limits = (base.context_window_tokens, base.max_output_tokens);
@@ -155,12 +172,7 @@ fn admit_lock(door: Door, cfg: &StreamsCfg, base: SessionConfig) -> Result<Sessi
             );
         }
     }
-    let validation = match door {
-        Door::Gemini => locked.validate_gemini(),
-        _ => locked.validate_openai(),
-    };
-    validation.map_err(|why| config_refusal(crate::cold::words(format_args!("{why}"))))?;
-    Ok(locked)
+    locked
 }
 
 /// Sink that drops all emitted frames when metering a rejected provider message.
@@ -409,6 +421,9 @@ struct Call {
     /// The deferred FORWARD was stated (in the wake after the browser's answer, never beside it).
     forwarded: bool,
     ended: bool,
+    /// The call carried media: a conversation the provider bills, whose usage only its event
+    /// channel reports.
+    relayed: bool,
     /// The usage core was last told, including whether the provider accepted the call (the fee).
     told: Told,
     /// How long the call has run since the provider accepted it.
@@ -435,6 +450,12 @@ impl Call {
             out.wake_at(mono_ns)?;
         }
         Ok(())
+    }
+
+    /// Whether the provider's leg named no event channel for a conversation it carried: nothing on
+    /// it can report what the conversation used.
+    fn unmetered(&self) -> bool {
+        self.relayed && self.far.channels().is_empty()
     }
 
     /// The selected catalog entry this call states as its member.
@@ -637,15 +658,22 @@ fn keep_text(slot: &mut Option<String>, text: &str) {
     held.push_str(text);
 }
 
-/// `slot` naming the voice `name`: written into the name it already holds, where it holds one.
-fn keep_voice(slot: &mut Option<crate::codec::ir::config::Voice>, name: &str) {
-    use crate::codec::ir::config::Voice;
-    if !matches!(slot, Some(Voice::Name(_))) {
-        *slot = Some(Voice::Name(String::new()));
+/// `slot` naming `voice`: written into the text it already holds, where it holds one of its kind.
+fn keep_voice(slot: &mut Option<Voice>, voice: &Voice) {
+    let custom = matches!(voice, Voice::Custom { .. });
+    let same = slot
+        .as_ref()
+        .is_some_and(|held| matches!(held, Voice::Custom { .. }) == custom);
+    if !same {
+        *slot = Some(if custom {
+            Voice::Custom { id: String::new() }
+        } else {
+            Voice::Name(String::new())
+        });
     }
-    if let Some(Voice::Name(held)) = slot {
+    if let Some(Voice::Name(held) | Voice::Custom { id: held }) = slot {
         held.clear();
-        held.push_str(name);
+        held.push_str(voice.as_str());
     }
 }
 
@@ -821,13 +849,6 @@ fn respond_json(out: &mut impl Sink, status: u32, body: &[u8]) -> Result<(), Ful
 /// emits is one TEXT message.
 fn to_client(out: &mut impl Sink, frame: &[u8]) -> Result<(), Full> {
     out.msg(p::MSG_TEXT | p::MSG_FIN, frame)
-}
-
-/// A session ending was rendered if its caller frame was written.
-fn to_client_rendered(h: &impl HostExt, out: &mut impl Sink, frame: &[u8]) -> Result<(), Full> {
-    to_client(out, frame)?;
-    rendered_cut(h);
-    Ok(())
 }
 
 /// One message to the upstream on exchange 0.
@@ -1596,14 +1617,18 @@ impl Streaming {
     }
 
     /// The lock a selected catalog entry opens with on `door`: the section's session, the entry's
-    /// wire model and the door's voice, admitted (and validated) for the door.
+    /// wire model and the door's voice, admitted for the door, and validated where its member is
+    /// known to speak the door's own protocol.
     fn selected_lock(&self, door: Door, entry: &str) -> Result<SessionConfig, Fail> {
         let mut base = self.cfg.session.clone();
         keep_text(&mut base.model, self.selection.wire_name(entry));
         if let Some(voice) = self.selection.voice(door) {
             keep_voice(&mut base.voice, voice);
         }
-        admit_lock(door, &self.cfg, base)
+        if crate::dialect::admits_native(door, self.selection.protocol(entry)) {
+            return admit_lock(door, &self.cfg, base);
+        }
+        Ok(effective_lock(door, &self.cfg, base))
     }
 
     fn open_mint(&self, body: &[u8], out: &mut impl Sink) -> Result<Session, Fail> {
@@ -1788,6 +1813,7 @@ impl Streaming {
             answered: false,
             forwarded: false,
             ended: false,
+            relayed: false,
             told: Told::default(),
             clock: SessionClock::default(),
             ceiling_at: None,
@@ -1816,12 +1842,19 @@ impl Streaming {
             let call =
                 sideband_call_id(req.path()).ok_or_else(|| Fail::refused(refused::R_NOT_FOUND))?;
             let subject = subject_of(req.identity());
-            let provider = lock(&self.calls).attach(call, subject, Self::now_ms(h));
+            let now_ms = Self::now_ms(h);
+            let mut calls = lock(&self.calls);
+            let provider = calls.attach(call, subject, now_ms);
             Some(provider.ok_or_else(|| {
-                Fail::refused_because(
-                    refused::R_NOT_FOUND,
-                    "no such realtime call for this caller",
-                )
+                // The browser learns its call's id before the provider answers the call.
+                if calls.connecting(call, subject) {
+                    Fail::refused_because(refused::R_RATE_LIMITED, CALL_CONNECTING_TEXT)
+                } else {
+                    Fail::refused_because(
+                        refused::R_NOT_FOUND,
+                        "no such realtime call for this caller",
+                    )
+                }
             })?)
         } else {
             None
@@ -1977,12 +2010,36 @@ impl Streaming {
                 m.stage = MintStage::Done;
                 let buffered = std::mem::take(&mut m.remote);
                 let body = inline_body.unwrap_or(&buffered);
-                let minted = if flags & p::P_ERROR == 0 && (200..300).contains(&m.status) {
-                    reply::ProviderMint::read(body, now_s)
-                } else {
-                    Err("the provider did not accept the mint")
-                };
-                match minted {
+                if !(200..300).contains(&m.status) {
+                    if m.status == 0 {
+                        respond_json(
+                            out,
+                            reply::MINT_FAILED_STATUS,
+                            &reply::mint_failed("the provider did not accept the mint"),
+                        )?;
+                        return Ok(true);
+                    }
+                    // Nothing was minted: another member may still take it, and core answers with
+                    // P_EXHAUSTED once none does.
+                    m.stage = MintStage::Upstream;
+                    let (verdict, class) = attempt_verdict(m.status);
+                    out.attempt(
+                        verdict,
+                        class,
+                        0,
+                        &crate::cold::words(format_args!(
+                            "the provider refused the mint (status {})",
+                            m.status
+                        )),
+                    )?;
+                    return Ok(false);
+                }
+                if flags & p::P_ERROR != 0 {
+                    // Accepted, then cut short: the credential may exist, so none is asked again.
+                    m.failed_provider("provider mint response was interrupted", out)?;
+                    return Ok(false);
+                }
+                match reply::ProviderMint::read(body, now_s) {
                     Ok(minted) => {
                         let target = m.target.as_ref().ok_or_else(internal)?;
                         if ask_issue_or_respond(
@@ -2000,13 +2057,7 @@ impl Streaming {
                             return Ok(true);
                         }
                     }
-                    Err(reason) if flags & p::P_ERROR == 0 && (200..300).contains(&m.status) => {
-                        m.failed_provider(reason, out)?;
-                    }
-                    Err(reason) => {
-                        respond_json(out, reply::MINT_FAILED_STATUS, &reply::mint_failed(reason))?;
-                        return Ok(true);
-                    }
+                    Err(reason) => m.failed_provider(reason, out)?,
                 }
             }
         } else if from == p::FROM_CORE && flags & p::P_EXHAUSTED != 0 {
@@ -2071,6 +2122,13 @@ impl Streaming {
                             out,
                         )?;
                     }
+                } else if checkpoint_due && call.unmetered() {
+                    // Its event channel had a whole period to open beside the media.
+                    crate::log_bridge::plane_warn!(
+                        "the provider's call carries media but named no event channel; its usage \
+                         cannot be read, so the call ends"
+                    );
+                    Self::finish_call(h, call, None, out)?;
                 } else if checkpoint_due {
                     // A checkpoint: the call's duration grew, measured on this timer.
                     Self::call_checkpoint(call, now, out)?;
@@ -2204,6 +2262,7 @@ impl Streaming {
                     // never read (or reassembled) as one.
                     let event =
                         if relay_media(out, &call.client, &call.far, RTC_EXCHANGE, flags, bytes)? {
+                            call.relayed = true;
                             None
                         } else {
                             split_stream(bytes).and_then(|(stream, piece)| {
@@ -2251,6 +2310,7 @@ impl Streaming {
                         flags,
                         bytes,
                     )? {
+                        call.relayed = true;
                         None
                     } else {
                         split_stream(bytes).and_then(|(stream, piece)| {
@@ -2297,27 +2357,30 @@ impl Streaming {
         reason: Option<(&str, Duration)>,
         out: &mut impl Sink,
     ) -> Result<(), Fail> {
+        call.ended = true;
         if let Some((code, window)) = reason {
             let near = call.client.first_channel();
+            let mut rendered = false;
             let mut writer = PieceWriter::new(
                 out,
                 |_, _| Ok(()),
                 |o, frame| match near {
                     Some(stream) => {
-                        on_exchange(o, CLIENT_EXCHANGE, stream, frame)?;
-                        rendered_cut(h);
-                        Ok(())
+                        rendered = true;
+                        on_exchange(o, CLIENT_EXCHANGE, stream, frame)
                     }
                     None => Ok(()),
                 },
             );
             call.unit.close_with_reason_into(code, window, &mut writer);
             writer.result?;
+            if rendered {
+                rendered_cut(h);
+            }
         } else {
             each!(&mut call.unit, |u| u.end_session());
         }
         Self::call_usage(call, out)?;
-        call.ended = true;
         out.finish()?;
         Ok(())
     }
@@ -2342,6 +2405,8 @@ impl Streaming {
         }
         if !sdp_accepted(call.status) {
             let status = call.status;
+            // The browser is usually answered already, so only the log can say why its call ended.
+            crate::log_bridge::plane_warn!(status, "the provider did not accept the realtime call");
             return Self::fail_call(call, status, out);
         }
         let remote = std::mem::take(&mut call.remote);
@@ -2393,8 +2458,15 @@ impl Streaming {
     }
 
     fn call_totals(call: &Call) -> Told {
+        let mut units = each!(&call.unit, |u| u.units());
+        if call.ended && call.unmetered() && units.unread.is_none() {
+            units.unread = Some(crate::session_unit::UsageUnread {
+                reason: crate::codec::ir::codec::UNREAD_TRUNCATED,
+                dialect: Door::Sdp.provider().unwrap_or_default(),
+            });
+        }
         Told {
-            units: each!(&call.unit, |u| u.units()),
+            units,
             accepted: call.told.accepted,
             session_ms: call.clock.ms,
         }
@@ -2658,12 +2730,17 @@ impl Streaming {
                     if let (Some(seconds), Some(unit)) =
                         (self.cfg.session_max_secs, live.unit.as_mut())
                     {
+                        let mut rendered = false;
                         let mut writer = PieceWriter::new(out, to_far, |o, frame| {
-                            to_client_rendered(h, o, frame)
+                            rendered = true;
+                            to_client(o, frame)
                         });
                         each!(unit, |u| u
                             .close_at_ceiling_into(u64::from(seconds.get()), &mut writer));
                         writer.result?;
+                        if rendered {
+                            rendered_cut(h);
+                        }
                     }
                     Self::live_usage(live, out)?;
                     live.ended = true;
@@ -2798,6 +2875,9 @@ impl Streaming {
         let Some(delivery) = output.gate.read(&frame) else {
             return Ok(false);
         };
+        if !delivery.delivers() {
+            ended |= unit.hold_output(&frame);
+        }
         let mut sent = false;
         {
             let mut writer = PieceWriter::new(out, to_far, |o, frame| {
@@ -2879,18 +2959,23 @@ impl Streaming {
                         state_answer(answer, out, !last_words.is_empty())?;
                         for frame in last_words.each() {
                             to_client(out, frame)?;
+                        }
+                        if !last_words.is_empty() {
                             rendered_cut(h);
                         }
                         last_words.clear();
                     }
                     None => {
+                        let mut rendered = false;
                         let mut writer = PieceWriter::new(out, to_far, |o, frame| {
-                            to_client(o, frame)?;
-                            rendered_cut(h);
-                            Ok(())
+                            rendered = true;
+                            to_client(o, frame)
                         });
                         unit.close_with_reason_into(code, window, &mut writer);
                         writer.result?;
+                        if rendered {
+                            rendered_cut(h);
+                        }
                     }
                 }
             } else {
@@ -3093,7 +3178,9 @@ impl Plane for Streaming {
                         None => lock.voice = None,
                     }
                 }
-                if far != live.door {
+                if far == live.door {
+                    judge_native_lock(far, &lock)?;
+                } else {
                     crate::dialect::project_lock(&mut lock, live.door, far)?;
                 }
                 // The caller socket survives a provider retry. Drop just that provider's partial message.
@@ -3309,6 +3396,7 @@ impl Plane for Streaming {
             State::Call(mut call) => {
                 each!(&mut call.unit, |u| u.end_session());
                 call.clock.last(h.mono_ns(), call.ended);
+                call.ended = true;
                 let now = Self::call_totals(&call);
                 usage(out, &mut call.told, now).map_err(Fail::from)
             }

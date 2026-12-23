@@ -100,3 +100,47 @@ fn setup_scan_skips_nested_escapes_and_detects_escaped_top_level_setup() {
     turn.setup(br#"{"setup":{"output_audio_transcription":{}}}"#, &mut out);
     assert!(turn.requested, "literal top-level setup must be detected");
 }
+
+/// A transcription may state its language and where its speech starts and ends: the gate reads them,
+/// and screens them as it does any other text of the frame.
+#[test]
+fn the_gate_reads_a_transcriptions_documented_members() {
+    let mut turn = Turn::default();
+    let mut out = Delivery::default();
+    for frame in [
+        &br#"{"serverContent":{"inputTranscription":{"text":"hello","languageCode":"en-GB","startOffset":"0s","endOffset":"0.5s"}}}"#[..],
+        br#"{"serverContent":{"outputTranscription":{"text":"hi","finished":true,"languageCode":"fr-FR"}}}"#,
+        br#"{"serverContent":{"turnComplete":true}}"#,
+    ] {
+        assert!(
+            turn.read(frame, &mut out).is_some(),
+            "{}",
+            String::from_utf8_lossy(frame)
+        );
+    }
+    let facts = String::from_utf8_lossy(out.facts.bytes());
+    for word in ["en-GB", "0.5s", "fr-FR"] {
+        assert!(facts.contains(word), "{word} is screened: {facts}");
+    }
+    assert!(!reads(
+        br#"{"serverContent":{"inputTranscription":{"text":"hello","languageCode":7}}}"#
+    ));
+}
+
+/// Interim transcripts revise the same speech: the screened transcript is the final one alone.
+#[test]
+fn interim_input_transcripts_are_not_joined_to_the_final_one() {
+    let mut turn = Turn::default();
+    let mut out = Delivery::default();
+    for frame in [
+        &br#"{"serverContent":{"interimInputTranscription":{"text":"my card"}}}"#[..],
+        br#"{"serverContent":{"interimInputTranscription":{"text":"my card is"}}}"#,
+        br#"{"serverContent":{"inputTranscription":{"text":"my card is 42"}}}"#,
+        br#"{"serverContent":{"turnComplete":true}}"#,
+    ] {
+        assert!(turn.read(frame, &mut out).is_some());
+    }
+    let facts = String::from_utf8_lossy(out.facts.bytes());
+    assert!(facts.contains(r#""text":"my card is 42""#), "{facts}");
+    assert!(!facts.contains("my cardmy card"), "{facts}");
+}

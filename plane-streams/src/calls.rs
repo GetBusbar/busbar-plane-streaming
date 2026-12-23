@@ -102,6 +102,8 @@ impl Calls {
     /// Free rows at least [`REALTIME_CALL_MAX_MS`] old when any row could have expired.
     fn expire(&mut self, now_ms: u64) {
         while let Some((recorded, _)) = self.recorded.first() {
+            #[cfg(test)]
+            crate::counts::bump(&crate::counts::EXPIRY_READS);
             if now_ms.saturating_sub(*recorded) < REALTIME_CALL_MAX_MS {
                 break;
             }
@@ -216,6 +218,15 @@ impl Calls {
             .get(call)
             .filter(|row| !subject.is_empty() && row.owner == subject)
             .and_then(|row| row.attachment.as_ref().map(Arc::clone))
+    }
+
+    /// Whether `call` is held for `subject` and its provider has yet to accept it. Read after
+    /// [`Self::attach`], which frees an expired row.
+    pub(crate) fn connecting(&self, call: &str, subject: &str) -> bool {
+        let subject = owner(subject);
+        self.rows.get(call).is_some_and(|row| {
+            !subject.is_empty() && row.owner == subject && row.attachment.is_none()
+        })
     }
 
     /// Whether busbar's call `call` is held at all (any subject's): the tests' reading.

@@ -55,16 +55,25 @@ pub(crate) mod output;
 mod realtime_output;
 pub mod twilio_media_streams;
 
-use crate::ir::event::{AudioFormat, Chunk, Down, Event};
+use crate::ir::event::{AudioFormat, Chunk, Down, Event, Up};
+use crate::ir::Lite;
 use bumpalo::Bump;
 use bytes::BytesMut;
+
+/// One provider frame's facts, from the tree the meter already parsed where it parsed one.
+type ReadDown = for<'f> fn(
+    &'f [u8],
+    Option<&'f Lite<'f>>,
+    &'f Bump,
+    AudioFormat<'f>,
+) -> Option<Event<'f, Down<'f>>>;
 
 /// The audio reader and writer selected for the provider at admission.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ModelAudio {
     pub dialect: &'static str,
     pub pcm: bool,
-    pub read: for<'f> fn(&'f [u8], &'f Bump, AudioFormat<'f>) -> Option<Event<'f, Down<'f>>>,
+    pub read: ReadDown,
     pub write: fn(&Chunk<'_>, &mut BytesMut) -> Option<()>,
 }
 
@@ -74,14 +83,16 @@ impl ModelAudio {
             Self {
                 dialect,
                 pcm: true,
-                read: |frame, arena, _| Some(gemini_live::read::down(frame, arena)?.event),
+                read: |frame, tree, arena, _| {
+                    Some(gemini_live::read::down_facts(frame, tree, arena)?.event)
+                },
                 write: far::append_audio,
             }
         } else {
             Self {
                 dialect,
                 pcm: false,
-                read: openai_realtime::read::down,
+                read: |frame, _, arena, format| member_reader(frame, arena, format),
                 write: openai_realtime::write::append_audio,
             }
         }
@@ -121,8 +132,37 @@ mod caller;
 mod far;
 // The translated pairs' readers, chosen here (the one entry to dialect policy) so each duplex
 // connects its caller and far ends only through the event IR.
-use gemini_live::read::down as far_reader;
-use openai_realtime::read::up as caller_reader;
+use gemini_live::read::down_facts as far_reader;
+
+/// A Realtime caller's event, never written back: only a session's unmodeled members are kept.
+fn caller_reader<'f>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    format: AudioFormat<'f>,
+) -> Option<Event<'f, Up<'f>>> {
+    let layout = false;
+    let source = openai_realtime::read::Source {
+        frame,
+        arena,
+        layout,
+    };
+    openai_realtime::read::caller(source, format)
+}
+
+/// A Realtime member's event, kept as [`caller_reader`] keeps its caller's.
+fn member_reader<'f>(
+    frame: &'f [u8],
+    arena: &'f Bump,
+    format: AudioFormat<'f>,
+) -> Option<Event<'f, Down<'f>>> {
+    let layout = false;
+    let source = openai_realtime::read::Source {
+        frame,
+        arena,
+        layout,
+    };
+    openai_realtime::read::server(source, format)
+}
 // A Live caller served by a Realtime member: its reader, the member's reader, and the two
 // writers, the caller dialect's server messages and the member dialect's client events.
 #[path = "openai_realtime/dial.rs"]
@@ -130,9 +170,8 @@ mod dial;
 mod live_caller;
 #[path = "gemini_live/serve.rs"]
 mod serve;
-use gemini_live::read::up as live_reader;
+use gemini_live::read::up_facts as live_reader;
 pub(crate) use live_caller::LiveDuplex;
-use openai_realtime::read::down as member_reader;
 
 /// The session's bridge across the event IR, by the caller's dialect.
 #[derive(Debug)]
@@ -345,6 +384,16 @@ impl crate::plane::Unit {
         }
     }
 
+    /// Tell the unit of a far-end frame the output gate holds. `true` when that ends the session.
+    /// A gated session is never bridged, so a translated unit has nothing to track.
+    pub(crate) fn hold_output(&mut self, frame: &[u8]) -> bool {
+        match self {
+            Self::Translated(_) => false,
+            Self::Realtime(u) => u.hold_output(frame),
+            Self::Gemini(u) => u.hold_output(frame),
+        }
+    }
+
     /// A carrier's playback checkpoint for screened output with no caller frame of its own.
     pub(crate) fn output_mark(&mut self, to: &mut dyn crate::session_unit::Carry) {
         match self {
@@ -416,6 +465,28 @@ pub(crate) fn refusal(door: Option<Door>, status: u32, code: u32, text: &str) ->
 pub(crate) fn speaks(door: Door, dialect: &str) -> bool {
     far_door(door, dialect).provider() == Some(dialect)
 }
-pub(crate) fn validate_lock(lock: &SessionConfig) -> Result<(), &'static str> {
+/// The lock rules of a Live member.
+pub(crate) fn validate_live_lock(lock: &SessionConfig) -> Result<(), &'static str> {
     lock.validate_gemini()
+}
+/// The lock rules of a Realtime member.
+pub(crate) fn validate_realtime_lock(lock: &SessionConfig) -> Result<(), &'static str> {
+    lock.validate_openai()
+}
+/// The lock rules of a member speaking the door's own protocol.
+pub(crate) fn validate_native_lock(door: Door, lock: &SessionConfig) -> Result<(), &'static str> {
+    if door == Door::Gemini {
+        validate_live_lock(lock)
+    } else {
+        validate_realtime_lock(lock)
+    }
+}
+/// Whether a session of `door` is known at admission to reach a member speaking the door's own
+/// protocol, `stated` the one its entry states. Any other member judges the lock by its own rules at
+/// the attempt, where its protocol is known ([`project_lock`]).
+pub(crate) fn admits_native(door: Door, stated: Option<&str>) -> bool {
+    match stated {
+        Some(protocol) => far_door(door, protocol) == door,
+        None => !matches!(door, Door::Realtime | Door::Gemini | Door::Twilio),
+    }
 }

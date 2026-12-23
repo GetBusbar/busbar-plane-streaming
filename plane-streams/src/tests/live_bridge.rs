@@ -1110,7 +1110,7 @@ fn open_and_told_calls_are_bounded() {
             ..Default::default()
         },
         Limits {
-            item_ids: 2,
+            calls: 2,
             ..Default::default()
         },
     );
@@ -1607,4 +1607,119 @@ fn interrupted_text_only_response_before_done_marks_truncated() {
         truncated,
         "closing while a text-only response is active before response.done must mark truncated"
     );
+}
+
+/// The member's own detection may start a response just before it reads the bridge's request, which
+/// it then refuses: the request the starting response was taken for is owed again.
+#[test]
+fn a_request_refused_after_another_response_started_is_asked_for_again() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    let p = send(&mut u, true, json!({"realtimeInput":{"text":"hi"}}));
+    assert_eq!(frames(&p, false)[1], json!({"type":"response.create"}));
+    send(&mut u, false, created("resp_vad"));
+    send(
+        &mut u,
+        false,
+        json!({"type":"error","event_id":"e_x","error":{"type":"invalid_request_error",
+            "code":"conversation_already_has_active_response","message":"active"}}),
+    );
+    let p = send(&mut u, false, usage_done("resp_vad", "completed"));
+    assert_eq!(frames(&p, false), [json!({"type":"response.create"})]);
+}
+
+/// One part the member cannot take is dropped alone: the rest of its message, and the turn's
+/// completion, still reach the member.
+#[test]
+fn an_unsupported_part_does_not_drop_its_message() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    let p = send(
+        &mut u,
+        true,
+        json!({"clientContent":{"turns":[{"role":"user","parts":[
+            {"inlineData":{"mimeType":"audio/ogg","data":"AAAA"}},
+            {"functionResponse":{"name":"f","response":{}}},
+            {"text":"hi"}]}],"turnComplete":true}}),
+    );
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 2, "{far:?}");
+    assert_eq!(far[0]["item"]["content"][0]["text"], "hi");
+    assert_eq!(far[1], json!({"type":"response.create"}));
+    assert!(says(&p, "clientContent.turns.parts"));
+}
+
+/// A function response with no id answers nothing, and costs its valid sibling nothing.
+#[test]
+fn a_function_response_with_no_id_is_dropped_beside_its_siblings() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    send(&mut u, false, call_done("resp_1", "call_1"));
+    send(&mut u, false, usage_done("resp_1", "completed"));
+    let p = send(
+        &mut u,
+        true,
+        json!({"toolResponse":{"functionResponses":[
+            {"name":"f","response":{}},{"id":"call_1","name":"f","response":{"r":1}}]}}),
+    );
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 2, "{far:?}");
+    assert_eq!(far[0]["item"]["call_id"], "call_1");
+    assert_eq!(far[1], json!({"type":"response.create"}));
+    assert!(says(&p, "toolResponse.functionResponses.id"));
+}
+
+/// A message no part of which can be read is recorded, for Live has no in-band error to answer with.
+#[test]
+fn an_unreadable_caller_message_is_recorded() {
+    let mut u = plain();
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    let p = send(
+        &mut u,
+        true,
+        json!({"realtimeInput":{"audio":{"mimeType":"audio/ogg","data":"AAAA"}}}),
+    );
+    assert!(p.to_far_end.is_empty() && p.to_caller.is_empty());
+    assert_eq!(audits(&p), 1);
+}
+
+/// The bridge has no timer for the member's answer to the setup, so one it cannot read ends the
+/// session rather than leaving the caller to wait.
+#[test]
+fn an_unreadable_answer_to_the_setup_ends_the_session() {
+    for answer in [&b"not json"[..], br#"{"type":"error"}"#] {
+        let mut u = plain();
+        send(
+            &mut u,
+            true,
+            json!({"setup":{"model":"models/gpt-realtime"}}),
+        );
+        let p = raw(&mut u, false, answer);
+        assert!(p.end, "{}", String::from_utf8_lossy(answer));
+        assert_eq!(frames(&p, true), [json!({"goAway":{"timeLeft":"0s"}})]);
+    }
+}
+
+/// `item_ids` only bounds what is remembered: a low value never ends the session.
+#[test]
+fn a_low_item_id_bound_ends_no_tool_turn() {
+    let mut u = LiveDuplex::new(
+        SessionConfig {
+            model: Some("gpt-realtime".into()),
+            ..Default::default()
+        },
+        Limits {
+            item_ids: 1,
+            ..Default::default()
+        },
+    );
+    ready(&mut u, json!({"model":"models/gpt-realtime"}));
+    send(&mut u, false, created("resp_1"));
+    for call in ["call_a", "call_b", "call_c"] {
+        assert!(
+            !send(&mut u, false, call_done("resp_1", call)).end,
+            "{call}"
+        );
+    }
 }

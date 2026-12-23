@@ -1056,10 +1056,17 @@ fn every_relayed_row_hands_its_member_each_request_fact_of_its_case() {
             if !at.starts_with("/frames/") {
                 continue;
             }
-            if envelope.pointer(at).is_none() {
+            let id = fact["id"].as_str().unwrap_or_default();
+            let Some(carried) = envelope.pointer(at) else {
                 faults.push(format!(
-                    "{label}: fact `{}` was not carried: the far end has nothing at {at} (it read {far:?})",
-                    fact["id"].as_str().unwrap_or_default()
+                    "{label}: fact `{id}` was not carried: the far end has nothing at {at} (it read {far:?})"
+                ));
+                continue;
+            };
+            let declared = fact["value"].get(row.upstream.as_str());
+            if let Some(want) = declared.filter(|want| *want != carried) {
+                faults.push(format!(
+                    "{label}: fact `{id}` reached the far end as {carried}, not {want}"
                 ));
             }
         }

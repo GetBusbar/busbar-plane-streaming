@@ -560,3 +560,23 @@ fn cached_tokens_breakdown_without_scalar_derives_cached_count() {
     });
     assert!(unread_of(&overflow), "{:?}", down(&overflow));
 }
+
+/// Audio in a replayed assistant part is uplink audio like the caller's own: counted, and refused
+/// where it cannot be.
+#[test]
+fn replayed_assistant_audio_is_metered() {
+    let item = |part: Value| {
+        json!({"type":"conversation.item.create","item":{"type":"message","role":"assistant",
+            "content":[part]}})
+    };
+    assert_eq!(
+        up(&item(
+            json!({"type":"output_audio","audio":b64(&[0; 16]),"transcript":"hi"})
+        )),
+        vec![(None, 16)]
+    );
+    let bad = item(json!({"type":"output_audio","audio":"!!!!"})).to_string();
+    assert!(OpenAiRealtimeCodec
+        .uplink_audio(&peek::Lite::read(bad.as_bytes()).unwrap(), &mut |_, _| {})
+        .is_err());
+}

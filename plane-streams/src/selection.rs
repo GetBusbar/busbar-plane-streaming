@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
+use crate::codec::ir::config::Voice;
 use crate::door::Door;
 use crate::provider::{GEMINI_LIVE, OPENAI_REALTIME};
 use serde::Deserialize;
@@ -11,7 +12,7 @@ use std::collections::BTreeMap;
 pub(crate) struct Selection {
     models: BTreeMap<String, Member>,
     doors: Doors,
-    voices: Option<BTreeMap<String, String>>,
+    voices: Option<BTreeMap<String, Voice>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,10 +52,10 @@ fn name_in<'a>(protocol: Option<&str>, name: &'a str) -> &'a str {
     }
 }
 
-pub(crate) fn legacy_voices(name: &str) -> BTreeMap<String, String> {
+pub(crate) fn legacy_voices(voice: &Voice) -> BTreeMap<String, Voice> {
     let mut map = BTreeMap::new();
-    map.insert(OPENAI_REALTIME.to_owned(), name.to_owned());
-    map.insert(GEMINI_LIVE.to_owned(), name.to_owned());
+    map.insert(OPENAI_REALTIME.to_owned(), voice.clone());
+    map.insert(GEMINI_LIVE.to_owned(), voice.clone());
     map
 }
 
@@ -62,7 +63,7 @@ impl Selection {
     pub(crate) fn read(
         mut models: BTreeMap<String, Member>,
         doors: Option<Doors>,
-        voices: Option<BTreeMap<String, String>>,
+        voices: Option<BTreeMap<String, Voice>>,
         legacy: Option<&str>,
     ) -> Result<Self, String> {
         let doors = match (doors, legacy) {
@@ -88,7 +89,8 @@ impl Selection {
         };
         if let Some(map) = &voices {
             for (protocol, voice) in map {
-                if ![OPENAI_REALTIME, GEMINI_LIVE].contains(&protocol.as_str()) || voice.is_empty()
+                if ![OPENAI_REALTIME, GEMINI_LIVE].contains(&protocol.as_str())
+                    || voice.as_str().is_empty()
                 {
                     return Err(format!("streams.session.voice.{protocol}: expected a voice for a streams provider protocol"));
                 }
@@ -251,11 +253,28 @@ impl Selection {
         matches.next().is_none().then_some(entry.as_str())
     }
 
-    fn voice_for_member(&self, door: Door, member: &Member) -> Option<&str> {
+    fn voice_for_member(&self, door: Door, member: &Member) -> Option<&Voice> {
         self.voices
             .as_ref()?
             .get(member.protocol.as_deref().or(door.provider())?)
-            .map(String::as_str)
+    }
+    /// The protocol the configuration states for `entry`'s member, where it states one.
+    pub(crate) fn protocol(&self, entry: &str) -> Option<&str> {
+        self.models.get(entry)?.protocol.as_deref()
+    }
+    /// Whether a configured door reaches a member stated to speak `protocol`.
+    fn reaches(&self, protocol: &str) -> bool {
+        Door::ALL.into_iter().any(|door| {
+            self.default_entry(door).is_some()
+                && crate::dialect::speaks(door, protocol)
+                && self
+                    .models
+                    .values()
+                    .any(|m| m.protocol.as_deref() == Some(protocol))
+        })
+    }
+    pub(crate) fn can_reach_realtime(&self) -> bool {
+        self.reaches(OPENAI_REALTIME)
     }
     pub(crate) fn can_reach_live(&self) -> bool {
         // The Live door no longer fixes its member's protocol (it bridges a Realtime member), so
@@ -264,21 +283,10 @@ impl Selection {
             .default_entry(Door::Gemini)
             .and_then(|name| self.models.get(name))
             .is_some_and(|m| m.protocol.is_none());
-        unstated
-            || Door::ALL.into_iter().any(|door| {
-                self.default_entry(door).is_some()
-                    && crate::dialect::speaks(door, GEMINI_LIVE)
-                    && self
-                        .models
-                        .values()
-                        .any(|m| m.protocol.as_deref() == Some(GEMINI_LIVE))
-            })
+        unstated || self.reaches(GEMINI_LIVE)
     }
-    pub(crate) fn voice(&self, door: Door) -> Option<&str> {
-        self.voices
-            .as_ref()?
-            .get(door.provider()?)
-            .map(String::as_str)
+    pub(crate) fn voice(&self, door: Door) -> Option<&Voice> {
+        self.voices.as_ref()?.get(door.provider()?)
     }
 
     pub(crate) fn requested(

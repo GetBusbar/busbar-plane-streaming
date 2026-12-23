@@ -176,7 +176,10 @@ fn example_selects_its_own_members_and_far_voices() {
         (Door::Sideband, "gpt-realtime-2", "marin"),
     ] {
         assert_eq!(read.selection.default_entry(door), Some(entry));
-        assert_eq!(read.selection.voice(door), Some(voice));
+        assert_eq!(
+            read.selection.voice(door).map(|held| held.as_str()),
+            Some(voice)
+        );
     }
     for name in [
         "gemini-live",
@@ -278,4 +281,23 @@ fn a_live_caller_on_a_realtime_member_is_refused_a_lock_the_member_refuses() {
     let ok = r#"{"turn_detection":{"type":"server_vad","threshold":0.5}}"#;
     let mut admissible: SessionConfig = serde_json::from_str(ok).expect("a lock");
     assert!(crate::dialect::project_lock(&mut admissible, Door::Gemini, Door::Realtime).is_ok());
+}
+
+/// A lock every OpenAI Realtime session would be refused is refused at load, where a door reaches
+/// such a member.
+#[test]
+fn a_lock_a_reachable_realtime_member_refuses_is_refused_at_load() {
+    let bag = |door: &str, protocol: &str, vad: &str| {
+        format!(
+            r#"{{"doors":{{"{door}":"a"}},"models":{{"a":{{"provider":"p","protocol":"{protocol}"}}}},"session":{{"turn_detection":{{"type":"server_vad",{vad}}}}}}}"#
+        )
+    };
+    for vad in [r#""threshold":5"#, r#""idle_timeout_ms":1000"#] {
+        for door in ["realtime", "gemini"] {
+            let bag = bag(door, "openai_realtime", vad);
+            assert!(read(bag.as_bytes()).is_err(), "{bag}");
+        }
+        let live = bag("gemini", "gemini_live", vad);
+        assert!(read(live.as_bytes()).is_ok(), "{live}");
+    }
 }

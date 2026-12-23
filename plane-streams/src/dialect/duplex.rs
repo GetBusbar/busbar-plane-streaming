@@ -133,6 +133,9 @@ pub(crate) struct Duplex {
     activity: bool,
     suppress: bool,
     implicit: bool,
+    /// The bridge itself sent the member a message since the caller was last heard or the model
+    /// last spoke: an interruption now answers that message, not the caller's voice.
+    own: bool,
     go_away: bool,
 }
 impl std::fmt::Debug for Duplex {
@@ -184,6 +187,7 @@ impl Duplex {
             activity: false,
             suppress: false,
             implicit: false,
+            own: false,
             go_away: false,
         }
     }
@@ -418,6 +422,13 @@ impl Duplex {
         to: &mut dyn Carry,
     ) -> bool {
         let Some(e) = caller_reader(bytes, arena, Self::input_format_for(input)) else {
+            // Nothing of the event can be carried: the caller is told, by its own id where one
+            // can still be read.
+            let id = crate::spans::last_member(bytes, "event_id")
+                .flatten()
+                .filter(|raw| raw.len() <= crate::playback::MAX_ID_BYTES)
+                .and_then(crate::spans::text_of);
+            self.invalid("client_event", id.as_deref(), to);
             return false;
         };
         if self.needs_configure() {
@@ -499,6 +510,9 @@ impl Duplex {
                         far::audio(data, &mut self.buf, to);
                         self.admit(n);
                         self.pending_audio = true;
+                        self.own = false;
+                    } else {
+                        self.loss("input_audio_buffer.append", Direction::Request, to)
                     }
                 }
             }
@@ -623,6 +637,15 @@ impl Duplex {
                         self.implicit = true;
                     }
                 }
+                // A turn left open waits for its completion, whatever the member was to answer.
+                if item
+                    .parts
+                    .iter()
+                    .any(|p| !matches!(p, Part::ToolResult(_) | Part::Media(_)))
+                {
+                    self.implicit = false;
+                    self.own = true;
+                }
                 self.staged.send(to);
                 let heard = std::mem::take(&mut self.staged.heard);
                 for &n in &heard {
@@ -654,11 +677,14 @@ impl Duplex {
                 if r.overrides.is_some() {
                     self.loss("response.create.overrides", Direction::Request, to)
                 }
-                if let Field::Value(raw) = r.metadata {
-                    self.caller.metadata = serde_json::from_slice(raw.0).ok();
-                }
+                // Each request states its own metadata: an earlier one's names another response.
+                self.caller.metadata = match r.metadata {
+                    Field::Value(raw) => serde_json::from_slice(raw.0).ok(),
+                    _ => None,
+                };
                 if !std::mem::take(&mut self.implicit) {
                     to.far_end(far::GREET);
+                    self.own = true;
                     self.loss("response.create.greet_first", Direction::Request, to)
                 }
             }
@@ -762,7 +788,7 @@ impl Duplex {
         self.arena = arena;
     }
     fn far_end_piece_in(&mut self, bytes: &[u8], arena: &bumpalo::Bump, to: &mut dyn Carry) {
-        let Some(frame) = far_reader(bytes, arena) else {
+        let Some(frame) = far_reader(bytes, None, arena) else {
             // Unreadable frames state nothing; mark unread only if a top-level usage member was lost.
             crate::log_bridge::plane_debug!(
                 delivered = bytes.len(),
@@ -867,6 +893,10 @@ impl Duplex {
                     if let Some(u) = frame_report.take() {
                         self.usage(u);
                     }
+                    crate::log_bridge::plane_warn!(
+                        provider = *message,
+                        "the member refused the bridged session"
+                    );
                     self.fail(
                         crate::reply::BRIDGE_UNAVAILABLE,
                         "bridge_unavailable",
@@ -886,10 +916,16 @@ impl Duplex {
                 Down::TurnComplete => complete = true,
                 Down::Interrupted => {
                     self.down.reset();
-                    self.suppress = true;
+                    // The member reports an interruption for a message as it does for speech: with
+                    // no caller audio waiting, one after the caller's own cancel or after a message
+                    // the bridge sent is no speech of the caller's.
+                    let cancelled = std::mem::replace(&mut self.suppress, true);
+                    let own = std::mem::take(&mut self.own) || cancelled;
                     resume = true;
                     self.caller.finish(Some("turn_detected"), to);
-                    self.caller.start_speech(self.audio_ticks / 48, to);
+                    if self.pending_audio || !own {
+                        self.caller.start_speech(self.audio_ticks / 48, to);
+                    }
                     self.flush(true, to)
                 }
                 Down::ToolOpens(_) => {
@@ -912,13 +948,23 @@ impl Duplex {
                     self.pending_audio = false
                 }
                 Down::ItemAdded(item) => {
-                    if self.pending_audio || self.caller.speaking() {
+                    self.own = false;
+                    // Only output that opens a response ends the caller's turn: audio sent while
+                    // the model speaks belongs to the turn after it.
+                    if !self.caller.active() && (self.pending_audio || self.caller.speaking()) {
                         self.caller.commit(self.audio_ticks / 48, to);
                         self.pending_audio = false
                     }
                     self.implicit = false;
                     for part in item.parts {
                         match part {
+                            // The model's reasoning is never its answer.
+                            Part::Text {
+                                kind: "thought", ..
+                            } => self.loss("serverContent.modelTurn.part", Direction::Response, to),
+                            Part::Native {
+                                kind: "thought", ..
+                            } => {}
                             Part::Text { text, .. } => {
                                 if !self.caller.delta(false, text, to) {
                                     self.overflow(to);
@@ -983,6 +1029,11 @@ impl Duplex {
         if complete {
             self.settle_turn_end(frame_report.take());
             self.implicit = false;
+            self.own = false;
+            // A turn that ended with no output answers the request its metadata came with.
+            if !self.suppress && !self.caller.active() {
+                self.caller.metadata = None;
+            }
         } else if let Some(u) = frame_report.take() {
             self.usage(u);
         }

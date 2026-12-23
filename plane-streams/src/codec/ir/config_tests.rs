@@ -224,6 +224,54 @@ fn the_gemini_drop_is_declared_and_audited_under_the_seam_action() {
         .contains(&format!("\"number\": {}", reply::FIELD_DROPPED)));
 }
 
+/// Each knob a Live member cannot take is audited once per session as the caller's request loss.
+#[test]
+fn a_dropped_vad_knob_is_audited_once_on_the_session() {
+    use crate::door::Door;
+    use busbar_plugin_sdk::records::Records;
+    let locked = SessionConfig {
+        turn_detection: Some(Some(IrVad::ServerVad {
+            threshold: "0.9".parse().unwrap(),
+            prefix_padding_ms: 300,
+            silence_duration_ms: 500,
+            create_response: false,
+            interrupt_response: true,
+            idle_timeout_ms: Some(1000),
+        })),
+        ..SessionConfig::default()
+    };
+    let mut drops = crate::ir::seam::Drops::default();
+    let mut noted = || {
+        let mut out = busbar_plugin_sdk::typed::plane::Staged::new();
+        assert!(crate::dialect::note_locked(
+            Door::Gemini,
+            crate::provider::GEMINI_LIVE,
+            &locked,
+            &locked,
+            &mut drops,
+            &mut out,
+        )
+        .is_ok());
+        Records::new(out.as_bytes())
+            .map(|rec| String::from_utf8_lossy(rec.expect("a record").body).into_owned())
+            .collect::<Vec<_>>()
+    };
+    let rows = noted();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for (row, path) in rows
+        .iter()
+        .zip(["threshold", "create_response", "idle_timeout_ms"])
+    {
+        assert!(
+            row.contains(&format!(
+                "streams.request_unrepresentable{path} on gemini_live"
+            )),
+            "{row:?}"
+        );
+    }
+    assert!(noted().is_empty(), "each is said once");
+}
+
 #[test]
 fn every_declared_diagnostic_has_its_documented_entry() {
     use crate::reply;
@@ -400,4 +448,35 @@ fn locked_function_tools_reach_each_provider_in_its_own_shape() {
         setup_from_session_config(&cfg)["setup"]["tools"],
         serde_json::json!([live, search])
     );
+}
+
+/// A declaration states its schema under either spelling the Live API takes: both reach an OpenAI
+/// Realtime member, natively and bridged.
+#[test]
+fn a_json_schema_declaration_keeps_its_parameters_when_translated() {
+    let schema = serde_json::json!({"type":"object","required":["city"]});
+    for key in ["parametersJsonSchema", "parameters_json_schema"] {
+        let tools = vec![RawJson::from_value(
+            &serde_json::json!({"functionDeclarations":[{"name":"lookup",(key):schema}]}),
+        )];
+        let (declared, lost) = realtime_functions(&tools);
+        assert_eq!((declared.len(), lost), (1, 0), "{key}");
+        let bridged = declared[0].parameters.as_ref().map(|raw| raw.get());
+        assert_eq!(bridged, Some(schema.to_string().as_str()), "{key}");
+        let cfg = SessionConfig {
+            tools,
+            ..SessionConfig::default()
+        };
+        assert_eq!(cfg.ga_session()["tools"][0]["parameters"], schema, "{key}");
+    }
+}
+
+/// A tool object can carry a function list beside a tool only Live runs: the other is counted lost.
+#[test]
+fn a_native_tool_beside_function_declarations_is_counted_lost() {
+    let tools = [RawJson::from_value(&serde_json::json!({
+        "functionDeclarations":[{"name":"lookup"}],"googleSearch":{},"codeExecution":null
+    }))];
+    let (declared, lost) = realtime_functions(&tools);
+    assert_eq!((declared.len(), lost), (1, 1));
 }

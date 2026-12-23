@@ -72,6 +72,10 @@ impl Envelope {
 pub fn up(frame: &super::read::Frame<'_>, out: &mut BytesMut) -> Option<()> {
     use super::read::Field;
     use crate::ir::event::{Carrier, Up};
+    // A frame read for its facts alone has no source to write back.
+    if frame.fields.is_empty() {
+        return None;
+    }
     let start = out.len();
     for binding in frame.fields {
         out.put_slice(binding.before);

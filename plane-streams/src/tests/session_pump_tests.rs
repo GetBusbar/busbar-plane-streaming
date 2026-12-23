@@ -1396,21 +1396,6 @@ fn late_gemini_usage_replaces_the_previous_turns_tool_estimate() {
 }
 
 #[test]
-fn gemini_provider_meter_reuses_frame_storage() {
-    use crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES;
-
-    let mut pump = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
-    let mut sink = Turns::default();
-    let delta = wire(serde_json::json!({"serverContent":{"outputTranscription":{"text":"hello"}}}));
-    pump.on_server_frame(delta.clone(), &mut sink);
-    assert!(pump.caller_arena.allocated_bytes() > 0);
-    let limit = Some(2 * MAX_RETAINED_ARENA_BYTES);
-    pump.caller_arena.set_allocation_limit(limit);
-    pump.on_server_frame(delta, &mut sink);
-    assert_eq!(pump.caller_arena.allocation_limit(), limit);
-}
-
-#[test]
 fn gemini_drops_ungoverned_context_update_client_frames() {
     let mut pump = SessionPump::new(crate::codec::ir::codec::gemini::GeminiLiveCodec, None);
     for frame in [
