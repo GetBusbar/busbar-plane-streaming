@@ -927,8 +927,9 @@ fn a_ticket_redeems_for_the_member_it_was_minted_for() {
             answers.iter().all(|(status, _)| *status == 0),
             "{answers:?}"
         );
+        // After the session record: the offer is accepted, then the walk's member is stated.
         assert_eq!(
-            tags(&answers[0]),
+            tags(&answers[0])[1..],
             [wire::tag::RENDEZVOUS, rtag::FACT_TEXT],
             "{answers:?}"
         );

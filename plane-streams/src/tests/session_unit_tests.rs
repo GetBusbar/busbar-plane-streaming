@@ -1730,3 +1730,18 @@ fn a_gemini_carrier_frame_is_parsed_once() {
     assert!(!plan.to_caller.is_empty(), "the carrier hears it");
     assert_eq!(get(&LITE_READS) - before, 1);
 }
+
+/// Each Gemini Live frame is parsed into the session's one head arena, kept between frames.
+#[test]
+fn gemini_provider_meter_reuses_frame_storage() {
+    use crate::codec::ir::codec::gemini::GeminiLiveCodec;
+    use crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES;
+    let mut s = SessionUnit::open(GeminiLiveCodec, SessionConfig::default(), false);
+    let delta = br#"{"serverContent":{"outputTranscription":{"text":"hello"}}}"#;
+    s.from_far_end(delta);
+    assert!(s.head_arena.allocated_bytes() > 0);
+    let limit = Some(2 * MAX_RETAINED_ARENA_BYTES);
+    s.head_arena.set_allocation_limit(limit);
+    s.from_far_end(delta);
+    assert_eq!(s.head_arena.allocation_limit(), limit);
+}

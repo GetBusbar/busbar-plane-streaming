@@ -937,6 +937,14 @@ fn a_frame_with_invalid_utf8_inside_a_string_is_not_json_and_is_not_billed_a_flo
     let mut frame = br#"{"usageMetadata":""#.to_vec();
     frame.push(0xff);
     frame.extend_from_slice(br#""}"#);
+    // No count is made up for the report it names; the session says it lost one.
+    assert!(matches!(
+        GeminiLiveCodec.meter_down(&frame).as_slice(),
+        [Metered::Unread(UNREAD_DECODE)]
+    ));
+    let mut frame = br#"{"serverContent":""#.to_vec();
+    frame.push(0xff);
+    frame.extend_from_slice(br#""}"#);
     assert!(GeminiLiveCodec.meter_down(&frame).is_empty());
 }
 
