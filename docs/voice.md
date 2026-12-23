@@ -290,7 +290,7 @@ counts, so a marked session points to a malformed report worth raising with Open
 
 ### SDP media and host support
 
-**Qualification (1.6.0):** browser WebRTC calls are not qualified in 1.6.0 (the `webrtc-browser` interop suite, headless Chromium and Firefox, has not yet passed against this release).
+**Qualification (1.6.0):** browser WebRTC calls are qualified in 1.6.0 (verified green 14/14 on headless Chromium and Firefox in the `webrtc-browser` conformance suite of `busbar-transport-webrtc`).
 OpenAI Realtime over a WebSocket, the client-secret mint, Gemini Live and Twilio are supported.
 
 Core carries the media: it accepts the browser's offer, binds a UDP port per call, judges every

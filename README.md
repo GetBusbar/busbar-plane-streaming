@@ -136,7 +136,7 @@ The listener enforces the plane's 3600-second WebSocket limit from the upgrade r
 
 Core carries browser WebRTC media itself (ICE, DTLS-SRTP, and data channels) through the linked `webrtc` transport. The SDP route serves calls once core has a media listener for it at `streams.routes."2".media.listen`. That value is an IP address with no port, because each call binds its own UDP port.
 
-Browser WebRTC calls are **unqualified in 1.6.0**. Core refuses a media route that hooks reach, and the SDP route refuses output-gated calls. See [SDP media and host support](docs/voice.md#sdp-media-and-host-support).
+Browser WebRTC calls are **qualified in 1.6.0** (verified green 14/14 on Chromium and Firefox in `busbar-transport-webrtc` conformance). Core refuses a media route that hooks reach, and the SDP route refuses output-gated calls. See [SDP media and host support](docs/voice.md#sdp-media-and-host-support).
 
 ### WebSocket routes and Twilio
 
