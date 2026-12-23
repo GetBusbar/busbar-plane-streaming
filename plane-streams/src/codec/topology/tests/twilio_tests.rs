@@ -403,3 +403,24 @@ fn gemini_go_away_keeps_playing_url_safe_audio_until_expiry() {
     bridge.carry(br#"{"goAway":{"timeLeft":"0s"}}"#);
     assert!(bridge.closed);
 }
+
+/// A provider that refuses the locked session leaves the call on its own instructions, ceiling and
+/// audio format: the call ends. An error after the session was taken ends nothing.
+#[test]
+fn a_provider_that_refuses_the_lock_ends_the_call() {
+    use super::TwilioBridge;
+    let error =
+        br#"{"type":"error","error":{"type":"invalid_request_error","message":"no such voice"}}"#;
+    let started = || {
+        let mut bridge = TwilioBridge::default();
+        bridge.caller_event(&start_of("MZ1", "audio/x-mulaw", 8000));
+        bridge
+    };
+    let mut refused = started();
+    refused.carry(error);
+    assert!(refused.closed, "the lock was refused");
+    let mut taken = started();
+    taken.carry(br#"{"type":"session.updated","session":{"type":"realtime"}}"#);
+    taken.carry(error);
+    assert!(!taken.closed, "a later error is not the lock's");
+}

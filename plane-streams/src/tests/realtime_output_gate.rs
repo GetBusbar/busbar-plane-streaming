@@ -295,3 +295,106 @@ fn replacing_completed_audio_releases_the_last_response_entry() {
         assert!(items.completed.is_empty());
     }
 }
+
+/// Read `frames` in order: whether each was accepted, and how many frames the gate delivered.
+fn gate(items: &mut Items, frames: &[&str]) -> Vec<Option<usize>> {
+    frames
+        .iter()
+        .map(|frame| {
+            let mut out = Delivery::default();
+            items.read(frame.as_bytes(), &mut out)?;
+            Some(out.each(frame.as_bytes()).count())
+        })
+        .collect()
+}
+
+const CUT_CALL: [&str; 3] = [
+    r#"{"type":"response.output_item.added","response_id":"r1","item":{"id":"i1","type":"function_call","status":"in_progress","call_id":"c1","name":"pay","arguments":""}}"#,
+    r#"{"type":"response.function_call_arguments.delta","response_id":"r1","item_id":"i1","call_id":"c1","delta":"{\"amount\":1"}"#,
+    r#"{"type":"response.function_call_arguments.done","response_id":"r1","item_id":"i1","call_id":"c1","name":"pay","arguments":"{\"amount\":1"}"#,
+];
+
+/// A function call cut short by a barge-in or a token limit is no call: it is dropped, and the gated
+/// session goes on. The same arguments on a completed item are still refused.
+#[test]
+fn a_function_call_cut_short_is_dropped_and_ends_nothing() {
+    let item = |status: &str| {
+        format!(
+            r#"{{"id":"i1","type":"function_call","status":"{status}","call_id":"c1","name":"pay","arguments":"{{\"amount\":1"}}"#
+        )
+    };
+    let done = |status: &str| {
+        format!(
+            r#"{{"type":"response.output_item.done","response_id":"r1","item":{}}}"#,
+            item(status)
+        )
+    };
+    let closing = |status: &str| {
+        format!(
+            r#"{{"type":"response.done","response":{{"id":"r1","status":"cancelled","output":[{}]}}}}"#,
+            item(status)
+        )
+    };
+    let mut items = Items::default();
+    assert_eq!(gate(&mut items, &CUT_CALL), [Some(0), Some(0), Some(0)]);
+    assert_eq!(gate(&mut items, &[&done("incomplete")]), [Some(0)]);
+    assert_eq!(gate(&mut items, &[&closing("incomplete")]), [Some(1)]);
+    assert!(!items.incomplete());
+
+    // The response's own end can be the first to say so.
+    let mut items = Items::default();
+    gate(&mut items, &CUT_CALL);
+    assert_eq!(gate(&mut items, &[&closing("incomplete")]), [Some(1)]);
+    assert_eq!(items.bytes, 0);
+
+    let mut items = Items::default();
+    gate(&mut items, &CUT_CALL);
+    assert_eq!(gate(&mut items, &[&done("completed")]), [None]);
+}
+
+/// The provider's echo of the caller's own image is delivered, stated as unread media.
+#[test]
+fn the_gate_delivers_the_callers_own_image_as_unread() {
+    let frame = br#"{"type":"conversation.item.added","item":{"id":"i1","type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA","detail":"auto"}]}}"#;
+    let mut out = Delivery::default();
+    assert!(Items::default().read(frame, &mut out).is_some());
+    assert!(out.current && out.unread);
+    assert!(!String::from_utf8_lossy(out.facts.bytes()).contains("AAAA"));
+}
+
+/// A provider that completes one item again and again under new responses it never closes keeps
+/// nothing but the last.
+#[test]
+fn an_item_completed_again_leaves_nothing_under_its_old_response() {
+    let mut items = Items::default();
+    for n in 0..8 {
+        for item in [
+            r#"{"id":"i1","type":"message","role":"assistant","content":[{"type":"output_audio","transcript":"hello"}]}"#,
+            r#"{"id":"i2","type":"function_call","call_id":"c1","name":"f","arguments":"{}"}"#,
+        ] {
+            let frame = format!(
+                r#"{{"type":"conversation.item.done","response_id":"r{n}","item":{item}}}"#
+            );
+            // A call completed under another response contradicts the kept one.
+            items.take_completed_call("i2");
+            assert_eq!(gate(&mut items, &[&frame]), [Some(1)], "{frame}");
+        }
+    }
+    assert_eq!(items.completed_responses.len(), 1);
+    assert_eq!(items.completed_call_responses.len(), 1);
+}
+
+/// A response's end that omits one part's transcript is held to the others it restates.
+#[test]
+fn a_responses_end_cannot_restate_a_completed_part_with_other_words() {
+    let done = r#"{"type":"response.output_item.done","response_id":"r1","item":{"id":"i1","type":"message","role":"assistant","content":[{"type":"output_audio","transcript":"hello"},{"type":"output_audio","transcript":"there"}]}}"#;
+    let end = |first: &str| {
+        format!(
+            r#"{{"type":"response.done","response":{{"id":"r1","output":[{{"id":"i1","type":"message","role":"assistant","content":[{{"type":"output_audio","transcript":"{first}"}},{{"type":"output_audio"}}]}}]}}}}"#
+        )
+    };
+    let mut items = Items::default();
+    assert_eq!(gate(&mut items, &[done, &end("goodbye")]), [Some(1), None]);
+    let mut items = Items::default();
+    assert_eq!(gate(&mut items, &[done, &end("hello")]), [Some(1), Some(1)]);
+}

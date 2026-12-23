@@ -621,3 +621,237 @@ fn an_unread_session_states_one_ledger_unread_with_its_reason() {
     assert_eq!(unread_reasons(&wire, "truncated"), [LU_TRUNCATED], "{wire}");
     assert!(unread_reasons(&wire, "read").is_empty(), "{wire}");
 }
+
+/// One crossing: its status and its answer's records (tag, body).
+type Crossing = (i64, Vec<(u16, Vec<u8>)>);
+
+/// Every crossing of the script `label`, in order.
+fn answers(wire: &str, label: &str) -> Vec<Crossing> {
+    let prefix = format!("{label}.");
+    wire.lines()
+        .filter(|line| line.starts_with(&prefix))
+        .map(|line| {
+            let mut words = line.splitn(3, ' ').skip(1);
+            let status = words.next().expect("a status").parse().expect("a number");
+            let hex = words.next().unwrap_or_default();
+            let bytes: Vec<u8> = (0..hex.len() / 2)
+                .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex"))
+                .collect();
+            let records = busbar_plugin_sdk::records::Records::new(&bytes)
+                .map(|rec| rec.expect("a record"))
+                .map(|rec| (rec.tag, rec.body.to_vec()))
+                .collect();
+            (status, records)
+        })
+        .collect()
+}
+
+/// One session of the image under `settings`: its crossings, and what it logged.
+fn one(settings: &[u8], script: Script<'_>) -> (Vec<Crossing>, Vec<String>) {
+    let label = script.label;
+    let _ = golden::logged();
+    let wire = golden::plane(&busbar_plane_streams::PLUGIN, settings, &[script], &[]);
+    let lines = golden::logged()
+        .into_iter()
+        .map(|(_, number, text)| format!("{number} {text}"))
+        .collect();
+    (answers(&wire, label), lines)
+}
+
+fn tags(crossing: &Crossing) -> Vec<u16> {
+    crossing.1.iter().map(|(tag, _)| *tag).collect()
+}
+
+/// A provider that refuses the mint minted nothing: its refusal is that attempt's, and another
+/// member can still serve the caller.
+#[test]
+fn a_refused_mint_is_retried_on_the_next_member() {
+    let (answers, _) = one(
+        SETTINGS,
+        Script {
+            label: "refused-mint",
+            open: Open::Request(req(1, "POST", "/v1/realtime/client_secrets", b"{}")),
+            steps: vec![
+                core(P_ENTITLE, entitle(1)),
+                Step::Upstream(member(OAI, "voice")),
+                up(P_HEAD, head(429, &[])),
+                up(P_END, Vec::new()),
+                Step::Upstream(Tgt {
+                    attempt: 1,
+                    ..member(OAI, "voice")
+                }),
+                up(P_HEAD, head(200, &[])),
+                up(P_BODY, MINT_ANSWER.to_vec()),
+                up(P_END, Vec::new()),
+                Step::End,
+            ],
+        },
+    );
+    assert_eq!(tags(&answers[4]), [wire::tag::ATTEMPT], "{answers:?}");
+    assert_eq!(answers[5].0, 0, "{answers:?}");
+    assert!(
+        tags(&answers[8]).contains(&wire::tag::I_ISSUE_FOR_RESOURCE),
+        "{answers:?}"
+    );
+}
+
+/// A mint the provider accepted and then cut short marks that member failed: the credential may
+/// exist, so no other member is asked for one.
+#[test]
+fn a_mint_cut_short_marks_its_member_failed_and_is_not_replayed() {
+    let (answers, _) = one(
+        SETTINGS,
+        Script {
+            label: "cut-mint",
+            open: Open::Request(req(1, "POST", "/v1/realtime/client_secrets", b"{}")),
+            steps: vec![
+                core(P_ENTITLE, entitle(1)),
+                Step::Upstream(member(OAI, "voice")),
+                up(P_HEAD, head(200, &[])),
+                up(P_BODY, MINT_ANSWER[..20].to_vec()),
+                up(P_ERROR, refusal(502, refused::R_NO_ROUTE, "reset")),
+                Step::Upstream(Tgt {
+                    attempt: 1,
+                    ..member(OAI, "voice")
+                }),
+                core(
+                    P_EXHAUSTED,
+                    refusal(502, refused::R_NO_ROUTE, "every member failed"),
+                ),
+                Step::End,
+            ],
+        },
+    );
+    assert_eq!(tags(&answers[5]), [wire::tag::ATTEMPT], "{answers:?}");
+    assert_eq!(tags(&answers[6]), [wire::tag::ATTEMPT], "{answers:?}");
+    let body = answers[7]
+        .1
+        .iter()
+        .find(|(tag, _)| *tag == wire::tag::BODY)
+        .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+        .expect("the caller is answered");
+    assert!(body.contains("interrupted"), "{body}");
+}
+
+/// The browser has its answer before the provider refuses the call, so only the log can say why the
+/// call ended.
+#[test]
+fn a_provider_that_refuses_the_call_is_logged_with_its_status() {
+    let (_, lines) = one(
+        SETTINGS,
+        Script {
+            label: "refused-call",
+            open: Open::Request(req(2, "POST", "/v1/realtime/calls", OFFER)),
+            steps: vec![
+                core(P_ENTITLE, entitle(1)),
+                piece(FROM_CORE, 1, P_RENDEZVOUS, ANSWER.to_vec()),
+                core(P_TIMER, Vec::new()),
+                Step::Upstream(member(OAI, "voice")),
+                piece(FROM_CORE, 0, P_RENDEZVOUS, OFFER.to_vec()),
+                piece(FROM_UPSTREAM, 1, P_HEAD, head(401, &[])),
+                piece(FROM_UPSTREAM, 1, P_END, Vec::new()),
+                Step::End,
+            ],
+        },
+    );
+    assert!(lines.iter().any(|line| line.contains("401")), "{lines:?}");
+}
+
+/// A cut is said once, however many frames it writes: here an open response's own ending goes ahead
+/// of the session's.
+#[test]
+fn a_cut_that_writes_several_frames_is_logged_once() {
+    let (answers, lines) = one(
+        SETTINGS,
+        Script {
+            label: "cut-response",
+            open: Open::Request(Req {
+                query: "model=live",
+                ..req(6, "GET", "/v1/realtime", b"")
+            }),
+            steps: vec![
+                Step::Upstream(member(GEM, "gemini-live")),
+                up(P_HEAD, head(101, &[])),
+                piece(FROM_CLIENT, 0, TEXT_FIN, SESSION_UPDATE.to_vec()),
+                piece(
+                    FROM_UPSTREAM,
+                    0,
+                    TEXT_FIN,
+                    br#"{"setupComplete":{}}"#.to_vec(),
+                ),
+                piece(
+                    FROM_UPSTREAM,
+                    0,
+                    TEXT_FIN,
+                    br#"{"serverContent":{"modelTurn":{"parts":[{"text":"hi"}]}}}"#.to_vec(),
+                ),
+                core(P_ENDING, ending(END_DRAINING)),
+                Step::End,
+            ],
+        },
+    );
+    let written = tags(&answers[6])
+        .into_iter()
+        .filter(|tag| *tag == wire::tag::MSG)
+        .count();
+    assert!(written > 1, "{answers:?}");
+    let cuts = lines.iter().filter(|line| line.starts_with("7113 "));
+    assert_eq!(cuts.count(), 1, "{lines:?}");
+}
+
+/// The lock is judged by the member the session reaches, not by the door: an OpenAI Realtime member
+/// behind the Gemini door takes a tool choice no Live member does.
+#[test]
+fn the_gemini_door_admits_a_lock_its_realtime_member_takes() {
+    const BAG: &[u8] = br#"{"doors":{"gemini":"voice"},"models":{"voice":{"provider":"rt","protocol":"openai_realtime"}},"session":{"tool_choice":"required","output_audio_format":"g711_ulaw"}}"#;
+    let (answers, _) = one(
+        BAG,
+        Script {
+            label: "bridged-lock",
+            open: Open::Request(req(4, "GET", "/v1/realtime/gemini/rtc_a", b"")),
+            steps: vec![
+                Step::Upstream(member(OAI, "voice")),
+                up(P_HEAD, head(101, &[])),
+                Step::End,
+            ],
+        },
+    );
+    assert_eq!(answers.len(), 4, "{answers:?}");
+    assert!(
+        answers.iter().all(|(status, _)| *status == 0),
+        "{answers:?}"
+    );
+}
+
+/// A custom voice is an object on the provider's wire, never a bare name.
+#[test]
+fn a_configured_custom_voice_reaches_the_provider_as_an_object() {
+    const BAG: &[u8] = br#"{"models":{"voice":{"provider":"rt","protocol":"openai_realtime"}},"session":{"model":"voice","voice":{"id":"voice_operator"}}}"#;
+    let (answers, _) = one(
+        BAG,
+        Script {
+            label: "custom-voice",
+            open: Open::Request(req(6, "GET", "/v1/realtime", b"")),
+            steps: vec![
+                Step::Upstream(member(OAI, "voice")),
+                up(P_HEAD, head(101, &[])),
+                piece(
+                    FROM_CLIENT,
+                    0,
+                    TEXT_FIN,
+                    br#"{"type":"response.create"}"#.to_vec(),
+                ),
+                Step::End,
+            ],
+        },
+    );
+    let sent: String = answers[3]
+        .1
+        .iter()
+        .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+        .collect();
+    assert!(
+        sent.contains(r#""voice":{"id":"voice_operator"}"#),
+        "{sent}"
+    );
+}

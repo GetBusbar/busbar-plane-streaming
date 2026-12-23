@@ -1670,3 +1670,209 @@ fn bridged_current_turn_content_usage_marks_prior_reportless_turn_cut_and_bills_
         "bridged turn 2 must bill cumulative 9 once, not 5 + 9 = 14"
     );
 }
+
+fn said(p: &Plan) -> String {
+    frames(p, true)
+        .iter()
+        .filter(|e| e["type"] == "response.output_text.delta")
+        .filter_map(|e| e["delta"].as_str().map(String::from))
+        .collect()
+}
+fn model_text(text: &str) -> Value {
+    json!({"serverContent":{"modelTurn":{"role":"model","parts":[{"text":text}]}}})
+}
+fn user_text(text: &str) -> Value {
+    json!({"type":"conversation.item.create","item":{"type":"message","role":"user",
+        "content":[{"type":"input_text","text":text}]}})
+}
+
+/// A client that streams its microphone while the model talks spoke once, not once per pair of
+/// frames: only the output that opens a response ends the caller's turn.
+#[test]
+fn microphone_audio_beside_the_models_output_is_one_user_turn() {
+    let mut u = bridge();
+    ready(&mut u);
+    let mut committed = 0;
+    for _ in 0..3 {
+        send(
+            &mut u,
+            true,
+            json!({"type":"input_audio_buffer.append","audio":"AAAAAAAA"}),
+        );
+        let p = send(&mut u, false, model_text("hi"));
+        committed += kinds(&p)
+            .iter()
+            .filter(|k| *k == "input_audio_buffer.committed")
+            .count();
+    }
+    assert_eq!(committed, 1);
+}
+
+/// The model's reasoning is never told to the caller as its answer.
+#[test]
+fn a_thought_part_is_dropped_with_a_row() {
+    let mut u = bridge();
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        false,
+        json!({"serverContent":{"modelTurn":{"role":"model","parts":[
+            {"text":"Let me think.","thought":true},{"text":"Hi"}]}}}),
+    );
+    assert_eq!(said(&p), "Hi");
+    assert_eq!(rows(&p), 1);
+}
+
+/// An event the bridge cannot read is answered, by the caller's own event id, and recorded.
+#[test]
+fn an_unreadable_caller_event_is_answered_and_recorded() {
+    let mut u = bridge();
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","event_id":"e7","item":{"type":"future"}}),
+    );
+    assert!(p.to_far_end.is_empty());
+    let out = frames(&p, true);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["error"]["event_id"], "e7");
+    assert_eq!(out[0]["error"]["type"], "invalid_request_error");
+    assert_eq!(rows(&p), 1);
+}
+
+/// Replayed history whose assistant turn was spoken reaches the member as the words it spoke.
+#[test]
+fn replayed_assistant_audio_is_carried_as_its_transcript() {
+    let mut u = bridge();
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","item":{"type":"message","role":"assistant",
+            "content":[{"type":"output_audio","transcript":"hello"}]}}),
+    );
+    assert_eq!(
+        frames(&p, false),
+        [
+            json!({"clientContent":{"turns":[{"role":"model","parts":[{"text":"hello"}]}],"turnComplete":false}})
+        ]
+    );
+}
+
+/// A format the bridge cannot convert is dropped alone: the rest of the update still applies.
+#[test]
+fn an_unsupported_format_does_not_drop_the_rest_of_its_update() {
+    let mut u = bridge();
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"session.update","session":{"type":"realtime","output_modalities":["text"],
+            "audio":{"input":{"format":{"type":"audio/pcm","rate":16000}}}}}),
+    );
+    let far = frames(&p, false);
+    assert_eq!(far.len(), 1, "{far:?}");
+    assert_eq!(
+        far[0]["setup"]["generationConfig"]["responseModalities"],
+        json!(["TEXT"])
+    );
+    assert_eq!(rows(&p), 1);
+}
+
+/// Audio that does not convert is recorded as lost, never dropped unseen.
+#[test]
+fn audio_that_does_not_convert_is_recorded() {
+    let mut u = bridge();
+    ready(&mut u);
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"input_audio_buffer.append","audio":"AAAA"}),
+    );
+    assert!(p.to_far_end.is_empty());
+    assert_eq!(rows(&p), 1, "three bytes are no whole PCM16 samples");
+}
+
+/// The member says `interrupted` for a client message too: a caller that sent no audio did not
+/// speak.
+#[test]
+fn an_interruption_by_text_is_no_speech_of_the_callers() {
+    let mut u = bridge();
+    ready(&mut u);
+    send(&mut u, true, json!({"type":"response.create"}));
+    send(&mut u, false, model_text("one"));
+    send(&mut u, true, json!({"type":"response.cancel"}));
+    send(&mut u, true, user_text("again"));
+    send(&mut u, true, json!({"type":"response.create"}));
+    let mut heard = kinds(&send(
+        &mut u,
+        false,
+        json!({"serverContent":{"interrupted":true}}),
+    ));
+    heard.extend(kinds(&send(&mut u, false, model_text("two"))));
+    assert!(
+        !heard.iter().any(|k| k.starts_with("input_audio_buffer.")),
+        "{heard:?}"
+    );
+}
+
+/// With turn detection off the caller signals its own turns: its audio never cuts the model off.
+#[test]
+fn manual_turns_ask_the_member_for_no_interruption() {
+    let mut u = bridge();
+    let p = send(
+        &mut u,
+        true,
+        json!({"type":"session.update","session":{"type":"realtime",
+            "audio":{"input":{"turn_detection":null}}}}),
+    );
+    assert_eq!(
+        frames(&p, false)[0]["setup"]["realtimeInputConfig"],
+        json!({"automaticActivityDetection":{"disabled":true},"activityHandling":"NO_INTERRUPTION"})
+    );
+}
+
+/// A tool result is answered by itself, but a text item after it leaves the member waiting for the
+/// turn's completion, which the caller's `response.create` is.
+#[test]
+fn a_text_item_after_a_tool_result_is_completed_by_the_response_create() {
+    let mut u = bridge();
+    ready(&mut u);
+    send(
+        &mut u,
+        false,
+        json!({"toolCall":{"functionCalls":[{"id":"c1","name":"f","args":{}}]}}),
+    );
+    send(
+        &mut u,
+        true,
+        json!({"type":"conversation.item.create","item":{"type":"function_call_output","call_id":"c1","output":"{}"}}),
+    );
+    send(&mut u, true, user_text("and in Lyon?"));
+    let p = send(&mut u, true, json!({"type":"response.create"}));
+    assert_eq!(
+        frames(&p, false),
+        [json!({"clientContent":{"turnComplete":true}})]
+    );
+}
+
+/// Metadata names the response it was asked with: one that never came leaves none for the next.
+#[test]
+fn metadata_of_a_turn_with_no_output_is_not_the_next_responses() {
+    let mut u = bridge();
+    ready(&mut u);
+    send(
+        &mut u,
+        true,
+        json!({"type":"response.create","response":{"metadata":{"turn":"first"}}}),
+    );
+    send(
+        &mut u,
+        false,
+        json!({"serverContent":{"turnComplete":true}}),
+    );
+    let p = send(&mut u, false, model_text("hi"));
+    let created = &frames(&p, true)[0];
+    assert_eq!(created["type"], "response.created");
+    assert_eq!(created["response"]["metadata"], Value::Null);
+}

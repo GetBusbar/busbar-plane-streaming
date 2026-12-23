@@ -1190,3 +1190,21 @@ fn quoted_gemini_counts_state_nothing_and_mark_the_report_unread() {
         );
     }
 }
+
+/// A frame whose text is not valid Unicode is not read, but it named a usage report: the report is
+/// lost, and the session says so.
+#[test]
+fn an_unreadable_frame_that_names_its_usage_is_marked_unread() {
+    let prefix = br#"{"usageMetadata":{"promptTokenCount":3},"serverContent":{"outputTranscription":{"text":"#;
+    for text in [&br#""\ud800"}}}"#[..], b"\"\xff\"}}}"] {
+        let frame = [&prefix[..], text].concat();
+        assert!(
+            matches!(
+                GeminiLiveCodec.meter_down(&frame).as_slice(),
+                [Metered::Unread(UNREAD_DECODE)]
+            ),
+            "{}",
+            String::from_utf8_lossy(&frame)
+        );
+    }
+}

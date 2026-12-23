@@ -125,13 +125,35 @@ extern "C" fn fixed_mono(_: Ctx<'_>) -> u64 {
     MONO_NS
 }
 
-/// Core's host table over the golden crypto, with both clocks fixed.
+thread_local! {
+    /// The lines the image logged on this thread: (level, diagnostic, text).
+    static LINES: std::cell::RefCell<Vec<(u32, u32, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The lines the image logged since the last call, on this thread.
+pub fn logged() -> Vec<(u32, u32, String)> {
+    LINES.take()
+}
+
+extern "C" fn keep_line(_: Ctx<'_>, level: u32, number: u32, text: Str<'_>) {
+    let text = String::from_utf8_lossy(text.bytes().get()).into_owned();
+    LINES.with(|lines| lines.borrow_mut().push((level, number, text)));
+}
+
+extern "C" fn every_level(_: Ctx<'_>) -> u32 {
+    busbar_plugin_sdk::host::level::TRACE
+}
+
+/// Core's host table over the golden crypto, with both clocks fixed and every logged line kept.
 const BASE: Host = host::<GoldenCrypto>();
 static HOST: Host = Host::new(
     0,
     HostFns {
         now: Some(fixed_now),
         mono: Some(fixed_mono),
+        log: Some(keep_line),
+        log_level: Some(every_level),
         ..*BASE.fns()
     },
 );

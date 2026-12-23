@@ -401,3 +401,34 @@ fn locked_function_tools_reach_each_provider_in_its_own_shape() {
         serde_json::json!([live, search])
     );
 }
+
+/// A declaration states its schema under either spelling the Live API takes: both reach an OpenAI
+/// Realtime member, natively and bridged.
+#[test]
+fn a_json_schema_declaration_keeps_its_parameters_when_translated() {
+    let schema = serde_json::json!({"type":"object","required":["city"]});
+    for key in ["parametersJsonSchema", "parameters_json_schema"] {
+        let tools = vec![RawJson::from_value(
+            &serde_json::json!({"functionDeclarations":[{"name":"lookup",(key):schema}]}),
+        )];
+        let (declared, lost) = realtime_functions(&tools);
+        assert_eq!((declared.len(), lost), (1, 0), "{key}");
+        let bridged = declared[0].parameters.as_ref().map(|raw| raw.get());
+        assert_eq!(bridged, Some(schema.to_string().as_str()), "{key}");
+        let cfg = SessionConfig {
+            tools,
+            ..SessionConfig::default()
+        };
+        assert_eq!(cfg.ga_session()["tools"][0]["parameters"], schema, "{key}");
+    }
+}
+
+/// A tool object can carry a function list beside a tool only Live runs: the other is counted lost.
+#[test]
+fn a_native_tool_beside_function_declarations_is_counted_lost() {
+    let tools = [RawJson::from_value(&serde_json::json!({
+        "functionDeclarations":[{"name":"lookup"}],"googleSearch":{},"codeExecution":null
+    }))];
+    let (declared, lost) = realtime_functions(&tools);
+    assert_eq!((declared.len(), lost), (1, 1));
+}

@@ -2399,3 +2399,128 @@ fn single_ask_piece_live_coalesced_upgrade_refusal_parses_status() {
         .flatten()
         .any(|r| r.tag == t::ATTEMPT));
 }
+
+/// MONEY: the provider reports a call's usage on its event channel alone. A call that carries media
+/// with no such channel ends at its first checkpoint, stating its usage unread; one with a channel
+/// goes on.
+#[test]
+fn a_call_carrying_media_with_no_event_channel_ends_with_its_usage_unread() {
+    use busbar_plugin_sdk::host::{Ctx as HostCtx, Host, HostFns};
+    use busbar_plugin_sdk::records::ledger::LU_TRUNCATED;
+
+    const NOW: u64 = 50_000_000_000;
+    extern "C" fn fixed_mono(_: HostCtx<'_>) -> u64 {
+        NOW
+    }
+    static HOST: Host = Host::new(
+        0,
+        HostFns {
+            now: None,
+            mono: Some(fixed_mono),
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    for named in [false, true] {
+        let read = settings::read(b"{}").expect("valid settings");
+        let calls = std::sync::Arc::new(Mutex::new(Calls::default()));
+        let session = Streaming::accept_call(
+            &calls,
+            "rtc_media".into(),
+            "alice",
+            0,
+            ("voice", read.cfg.session.clone(), None),
+            b"v=0",
+            &mut Reply::new(),
+        )
+        .expect("call accepted");
+        let State::Call(mut call) = session.state else {
+            unreachable!("accept_call returns a Call session");
+        };
+        call.answered = true;
+        call.forwarded = true;
+        call.told.accepted = true;
+        for (leg, stream) in [(&mut call.client, 5), (&mut call.far, 10)] {
+            leg.media[0] = (1, stream);
+            leg.media_count = 1;
+        }
+        if named {
+            call.far.channels[0] = (0, 9);
+            call.far.channel_count = 1;
+        }
+        call.checkpoint_at = Some(NOW);
+        let plane = Streaming {
+            log: tracing::Dispatch::none(),
+            cfg: read.cfg,
+            selection: read.selection,
+            calls,
+        };
+        let mut out = Reply::new();
+        let media = [&5_u64.to_le_bytes()[..], b"media"].concat();
+        for (source, flags, bytes) in [
+            (
+                (p::FROM_CLIENT, CLIENT_EXCHANGE),
+                p::P_BINARY | p::P_FIN,
+                &media[..],
+            ),
+            ((p::FROM_CORE, 0), p::P_TIMER, &media[..0]),
+        ] {
+            assert!(plane
+                .piece_call(&HOST, &mut call, source, flags, bytes, &mut out)
+                .is_ok());
+        }
+        assert_eq!(call.ended, !named);
+        let unread: Vec<u8> = Records::new(out.as_bytes())
+            .filter_map(Result::ok)
+            .filter(|rec| rec.tag == gt::LEDGER_UNREAD)
+            .map(|rec| rec.body.first().copied().unwrap_or_default())
+            .collect();
+        if named {
+            assert!(unread.is_empty(), "{unread:?}");
+        } else {
+            assert_eq!(unread, [LU_TRUNCATED]);
+        }
+    }
+}
+
+/// The output gate holds an item's announcement while its audio passes: a barge-in before the first
+/// audio still silences the item, as on a route with no gate.
+#[test]
+fn a_gated_carrier_barge_in_silences_an_item_announced_and_not_yet_heard() {
+    let mut live = accepted_live(Door::Twilio);
+    live.output = Some(Box::new(SocketOutput::new(Door::Twilio)));
+    let Some(Unit::Realtime(unit)) = live.unit.as_mut() else {
+        unreachable!("the carrier's member speaks OpenAI Realtime")
+    };
+    let _ = unit.from_caller(
+        br#"{"event":"start","streamSid":"MZ1","start":{"streamSid":"MZ1","mediaFormat":{"encoding":"audio/x-mulaw","sampleRate":8000,"channels":1}}}"#,
+    );
+    let mut carried = Vec::new();
+    for far in [
+        &br#"{"type":"response.output_item.added","response_id":"r1","output_index":0,"item":{"id":"i1","type":"message","status":"in_progress","role":"assistant","content":[]}}"#[..],
+        br#"{"type":"input_audio_buffer.speech_started","item_id":"u1","audio_start_ms":10}"#,
+        br#"{"type":"response.output_audio.delta","response_id":"r1","item_id":"i1","output_index":0,"content_index":0,"delta":"AAAA"}"#,
+    ] {
+        let mut out = Reply::new();
+        assert!(matches!(
+            Streaming::screen_piece(&mut live, p::P_TEXT | p::P_FIN, far, &mut out),
+            Ok(true)
+        ));
+        carried.push(
+            Records::new(out.as_bytes())
+                .filter_map(Result::ok)
+                .filter(|rec| rec.tag == t::MSG)
+                .count(),
+        );
+    }
+    assert_eq!(
+        carried,
+        [0, 1, 0],
+        "the clear, and none of the item's audio"
+    );
+}
