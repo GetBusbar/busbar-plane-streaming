@@ -1110,7 +1110,7 @@ fn open_and_told_calls_are_bounded() {
             ..Default::default()
         },
         Limits {
-            item_ids: 2,
+            calls: 2,
             ..Default::default()
         },
     );

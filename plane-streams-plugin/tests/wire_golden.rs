@@ -855,3 +855,104 @@ fn a_configured_custom_voice_reaches_the_provider_as_an_object() {
         "{sent}"
     );
 }
+
+const TICKET_SETTINGS: &[u8] = br#"{"doors":{"sdp":"voice"},"models":{"voice":{"provider":"rt","protocol":"openai_realtime","upstream_model":"gpt-rt"}}}"#;
+
+/// The record the mint asks core to keep with its ticket.
+fn issued_record() -> serde_json::Value {
+    let (answers, _) = one(
+        TICKET_SETTINGS,
+        Script {
+            label: "ticket",
+            open: Open::Request(req(1, "POST", "/v1/realtime/client_secrets", b"{}")),
+            steps: vec![
+                core(P_ENTITLE, entitle(1)),
+                Step::Upstream(member(OAI, "gpt-rt")),
+                up(P_HEAD, head(200, &[])),
+                up(P_BODY, MINT_ANSWER.to_vec()),
+                up(P_END, Vec::new()),
+            ],
+        },
+    );
+    let (_, intent) = answers[5]
+        .1
+        .iter()
+        .find(|(tag, _)| *tag == wire::tag::I_ISSUE_FOR_RESOURCE)
+        .expect("the mint asks core to issue");
+    let start = intent
+        .windows(10)
+        .position(|bytes| bytes == br#"{"version""#)
+        .expect("the record is JSON");
+    serde_json::Deserializer::from_slice(&intent[start..])
+        .into_iter()
+        .next()
+        .expect("one record")
+        .expect("the record reads")
+}
+
+/// The SDP door's crossings for a browser presenting the ticket whose record is `record`.
+fn redeemed(record: &serde_json::Value) -> Vec<Crossing> {
+    let record = serde_json::to_vec(record).expect("JSON");
+    one(
+        TICKET_SETTINGS,
+        Script {
+            label: "redeem",
+            open: Open::Request(Req {
+                ticket_record: &record,
+                ..req(2, "POST", "/v1/realtime/calls", OFFER)
+            }),
+            steps: vec![
+                piece(FROM_CORE, 1, P_RENDEZVOUS, ANSWER.to_vec()),
+                core(P_TIMER, Vec::new()),
+                Step::Upstream(member(OAI, "gpt-rt")),
+                Step::End,
+            ],
+        },
+    )
+    .0
+}
+
+/// A ticket opens a call for the member it was minted for, named by its catalog entry; an earlier
+/// ticket, whose record names none, for the one its wire model resolves to.
+#[test]
+fn a_ticket_redeems_for_the_member_it_was_minted_for() {
+    let named = issued_record();
+    assert_eq!(named["entry"], "voice");
+    let mut earlier = named.clone();
+    earlier.as_object_mut().expect("an object").remove("entry");
+    for record in [named, earlier] {
+        let answers = redeemed(&record);
+        assert_eq!(answers.len(), 5, "{answers:?}");
+        assert!(
+            answers.iter().all(|(status, _)| *status == 0),
+            "{answers:?}"
+        );
+        assert_eq!(
+            tags(&answers[0]),
+            [wire::tag::RENDEZVOUS, rtag::FACT_TEXT],
+            "{answers:?}"
+        );
+        for walk in [&answers[0], &answers[2]] {
+            let (_, want) = walk.1.last().expect("the walk's member");
+            assert!(want.windows(5).any(|word| word == b"voice"), "{want:?}");
+        }
+    }
+}
+
+/// A ticket whose provider credential has expired, or whose entry is only another name for a member,
+/// opens nothing.
+#[test]
+fn an_expired_or_aliased_ticket_is_refused_at_the_door() {
+    let record = issued_record();
+    let mut expired = record.clone();
+    expired["expires_at"] = serde_json::json!(1_767_225_600_u64);
+    let mut aliased = record;
+    aliased["entry"] = serde_json::json!("gpt-rt");
+    for record in [expired, aliased] {
+        let answers = redeemed(&record);
+        assert_eq!(answers.len(), 1, "no session opens: {answers:?}");
+        assert_eq!(answers[0].0, 1, "{answers:?}");
+        let said = String::from_utf8_lossy(&answers[0].1[0].1).into_owned();
+        assert!(said.contains("ticket"), "{said}");
+    }
+}

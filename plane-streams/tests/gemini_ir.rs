@@ -217,13 +217,25 @@ fn gemini_pcm_rate_uses_mime_parameters_and_tracks_converted_audio() {
         "audio/pcm;rate=0",
     ] {
         let blob = json!({"mimeType":mime,"data":"AA=="});
-        for frame in [
-            json!({"realtimeInput":{"mediaChunks":[&blob]}}),
-            json!({"clientContent":{"turns":[{"parts":[{"inlineData":&blob}]}]}}),
-        ] {
-            let bytes = serde_json::to_vec(&frame).unwrap();
-            assert!(gemini_live::read::up(&bytes, &arena).is_none(), "{mime}");
-        }
+        let bytes = serde_json::to_vec(&json!({"realtimeInput":{"mediaChunks":[&blob]}})).unwrap();
+        assert!(gemini_live::read::up(&bytes, &arena).is_none(), "{mime}");
+        // In a caller's history it is a part of its own that no member takes.
+        let turns = json!({"clientContent":{"turns":[{"parts":[{"inlineData":&blob}]}]}});
+        let bytes = serde_json::to_vec(&turns).unwrap();
+        let frame = gemini_live::read::up(&bytes, &arena).expect("the history is read");
+        let Up::Batch([Up::Item(item)]) = frame.event.kind else {
+            panic!("one turn")
+        };
+        assert!(
+            matches!(
+                item.parts,
+                [event::Part::Native {
+                    kind: "inlineData",
+                    ..
+                }]
+            ),
+            "{mime}"
+        );
     }
 }
 

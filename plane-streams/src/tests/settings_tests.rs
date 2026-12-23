@@ -176,7 +176,10 @@ fn example_selects_its_own_members_and_far_voices() {
         (Door::Sideband, "gpt-realtime-2", "marin"),
     ] {
         assert_eq!(read.selection.default_entry(door), Some(entry));
-        assert_eq!(read.selection.voice(door), Some(voice));
+        assert_eq!(
+            read.selection.voice(door).map(|held| held.as_str()),
+            Some(voice)
+        );
     }
     for name in [
         "gemini-live",

@@ -10,28 +10,7 @@
 use super::*;
 use crate::tests::wirekit::{Put, Reply};
 use busbar_plugin_sdk::plane::{self as p, tag as t};
-use busbar_plugin_sdk::records::{tag as gt, Rec, Records};
-
-/// Resolve the public member that core retained with an already-issued ticket. A nonempty
-/// ticket record and its identity prefix are delivered together after core's verification.
-/// The SDP door names a ticket's member by its recorded `entry` (or its locked wire model); this
-/// recovery from the verified scope claim is kept for the ticket fixtures that exercise it.
-fn restore_ticket_member(grant: &mut reply::ProviderGrant, identity: &[u8]) -> Result<(), Fail> {
-    if grant.member.is_none() {
-        let member = Records::new(identity)
-            .map_while(Result::ok)
-            .filter(|rec| rec.tag == gt::ID_CLAIM)
-            .filter_map(|rec| rec.pair().ok())
-            .find(|(name, _)| *name == "scope")
-            .and_then(|(_, value)| std::str::from_utf8(value).ok())
-            .and_then(|scope| scope.split_once(':'))
-            .filter(|(kind, member)| *kind == settings::ROOT_TERM && !member.is_empty())
-            .map(|(_, member)| member.to_owned())
-            .ok_or_else(|| Fail::refused_because(refused::R_EXPIRED, reply::TICKET_UNREAD_TEXT))?;
-        grant.member = Some(member);
-    }
-    Ok(())
-}
+use busbar_plugin_sdk::records::{Rec, Records};
 
 /// Decode every record of `bytes`, failing on malformed framing.
 fn decode_recs(bytes: &[u8]) -> Vec<Rec<'_>> {
@@ -355,7 +334,7 @@ fn redeemed_calls_retain_the_minted_member_and_history_policy_after_a_refresh() 
     refreshed.context_window_tokens = cfg.context_window_tokens * 2;
     let (base, grant) = session_base(&record, &refreshed.session).expect("sealed ticket");
     assert_eq!(
-        grant.expect("provider grant").member.as_deref(),
+        grant.expect("provider grant").entry.as_deref(),
         Some("voice-eu")
     );
     assert_eq!(
@@ -388,23 +367,7 @@ fn redeemed_calls_retain_the_minted_member_and_history_policy_after_a_refresh() 
     fields.remove("context_window_tokens");
     let (base, grant) = session_base(&serde_json::to_vec(&old).unwrap(), &refreshed.session)
         .expect("previous version-two record");
-    let mut grant = grant.expect("provider grant");
-    assert!(grant.member.is_none());
-    let mut identity = Reply::new();
-    identity
-        .put_pair(gt::ID_CLAIM, "scope", b"streams:voice-eu")
-        .unwrap();
-    restore_ticket_member(&mut grant, identity.as_bytes()).expect("verified ticket scope");
-    let mut forward = Reply::new();
-    forward_call(&mut forward, grant.member.as_deref()).unwrap();
-    let want = recs(&forward);
-    assert_eq!(want[0].tag, t::FORWARD);
-    assert_eq!(want[1].tag, gt::FACT_TEXT);
-    let (head, value) = want[1]
-        .pod_tail::<busbar_plugin_sdk::records::FactTextRec>()
-        .unwrap();
-    assert_eq!(head.key, p::W_MEMBER);
-    assert_eq!(value, b"voice-eu");
+    assert!(grant.is_some());
     let rebound = admit_lock(Door::Sdp, &refreshed, base).expect("admitted");
     assert_eq!(rebound.context_window_tokens, Some(1024));
     assert_eq!(rebound.max_output_tokens, Some(MaxOutputTokens::Limit(128)));

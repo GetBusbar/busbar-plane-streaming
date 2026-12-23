@@ -14,6 +14,7 @@ fn a_current_control_frame_needs_no_owned_delivery_copy() {
         delivery.frames.is_empty(),
         "the current frame must not be copied into owned delivery storage"
     );
+    assert!(delivery.current, "the frame is delivered as it arrived");
 }
 
 /// Only earlier frames need ownership while an item is incomplete; its completing frame stays borrowed.
@@ -33,6 +34,7 @@ fn an_item_completion_retains_only_the_two_earlier_frames() {
     );
     assert_eq!(delivery.frames[0], added);
     assert_eq!(delivery.frames[1], delta);
+    assert!(delivery.current, "the completing frame follows them");
     assert!(!gate.incomplete());
 }
 
@@ -47,4 +49,5 @@ fn a_gemini_frame_of_one_member_is_delivered_as_it_arrived() {
         delivery.frames.is_empty(),
         "the frame must not be rebuilt into owned delivery storage"
     );
+    assert!(delivery.current, "the frame is delivered as it arrived");
 }

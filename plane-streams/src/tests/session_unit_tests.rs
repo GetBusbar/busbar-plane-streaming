@@ -1181,6 +1181,8 @@ fn the_callers_own_session_update_carries_the_lock_in_its_place() {
         up["session"]["max_output_tokens"], 100,
         "the lock rides the caller's own update: {up}"
     );
+    let taken = json(serde_json::json!({"type":"session.updated","session":{"type":"realtime"}}));
+    assert!(s.from_far_end(&taken).to_far_end.is_empty());
     let item = json(serde_json::json!({"type":"conversation.item.create",
         "item":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}));
     assert_eq!(

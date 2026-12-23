@@ -190,9 +190,29 @@ fn audit_twilio_owned_decode_and_item_paths_enforce_node_budget() {
     assert!(!bridge.started());
     let limit = crate::codec::ir::codec::peek::MAX_RETAINED_ARENA_BYTES;
     assert!(bridge.arena.allocated_bytes_including_metadata() <= limit);
-    let item = serde_json::to_vec(&serde_json::json!({"type":"response.output_item.added","item":{"type":"function_call"},"padding":padding})).unwrap();
-    assert!(bridge.carry_to_caller(&item).is_none());
+    // An item past the budget is still tracked, so a barge-in before its audio silences it.
+    bridge.caller_event(&start_of("MZ1", "audio/x-mulaw", 8000));
+    let mut playback = crate::playback::Playback::default();
+    let mut carried = |bridge: &mut TwilioBridge, event: serde_json::Value| {
+        let mut plan = crate::session_unit::Plan::default();
+        let event = serde_json::to_vec(&event).unwrap();
+        assert!(bridge
+            .rewrite_for_caller(&event, None, &mut playback, &mut plan, |_, _| {})
+            .is_ok());
+        plan.to_caller.len()
+    };
+    let audio = |id: &str| serde_json::json!({"type":"response.output_audio.delta","item_id":id,"content_index":0,"delta":"AQID"});
+    let item = serde_json::json!({"type":"response.output_item.added","item":{"id":"i1","type":"message","role":"assistant","content":[]},"padding":padding});
+    assert_eq!(carried(&mut bridge, item), 0);
     assert!(bridge.arena.allocated_bytes_including_metadata() <= limit);
+    let speech = serde_json::json!({"type":"input_audio_buffer.speech_started","audio_start_ms":0,"item_id":"u1"});
+    assert_eq!(carried(&mut bridge, speech), 1, "the carrier is cleared");
+    assert_eq!(carried(&mut bridge, audio("i1")), 0, "the item was cut");
+    assert_eq!(
+        carried(&mut bridge, audio("i2")),
+        2,
+        "another item is played, and marked"
+    );
 }
 
 /// The envelopes the bridge writes are, byte for byte, the ones its templates wrote: the uplink

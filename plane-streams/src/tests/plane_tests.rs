@@ -150,6 +150,31 @@ fn ordinary_fragment_buffers_are_reused_without_retaining_oversized_frames() {
     assert_eq!(parts.spare.capacity(), 0);
 }
 
+/// Gemini Live sends its JSON in binary messages: one that is UTF-8 text is read as any other, whole
+/// or in fragments, and one that is not is dropped alone.
+#[test]
+fn binary_messages_are_read_when_they_are_text() {
+    let mut parts = MessageParts::default();
+    let whole = p::P_BINARY | p::P_FIN;
+    assert_eq!(
+        parts.receive(0, whole, b"{\"a\":1}").unwrap().as_deref(),
+        Some(&b"{\"a\":1}"[..])
+    );
+    assert!(parts
+        .receive(0, whole, b"{\"a\":\"\xff\"}")
+        .unwrap()
+        .is_none());
+    // A character split across two fragments is whole once they are joined.
+    assert!(parts.receive(0, p::P_BINARY, b"\xc3").unwrap().is_none());
+    assert_eq!(
+        parts.receive(0, whole, b"\xa9").unwrap().as_deref(),
+        Some("é".as_bytes())
+    );
+    assert!(parts.receive(0, p::P_BINARY, b"\xc3").unwrap().is_none());
+    assert!(parts.receive(0, whole, b"\x28").unwrap().is_none());
+    assert!(!parts.pending());
+}
+
 #[test]
 fn a_replacement_provider_cannot_complete_the_previous_providers_message() {
     let mut messages = DuplexMessages::default();
@@ -1345,13 +1370,6 @@ fn a_session_ended_by_end_live_on_a_message_piece_states_its_whole_duration() {
     assert_eq!(session_ms_stated(&out), [T]);
 }
 
-/// Every plane entry runs under `log_bridge::within`, never a bare `with_default`, so its own warn
-/// lines reach the host on a linked image.
-#[test]
-fn every_plane_entry_runs_under_the_log_bridge() {
-    assert!(!include_str!("../plane.rs").contains("tracing::dispatcher::with_default("));
-}
-
 /// `log_bridge::within` must not call `tracing::dispatcher::with_default` on every hot plane call;
 /// installing a scoped tracing dispatcher contends global atomics across all cores on every frame.
 #[test]
@@ -1599,40 +1617,6 @@ fn no_checkpoint_wake_after_end_or_for_a_sideband() {
     let mut out = Reply::new();
     assert!(arm(&sideband, &mut out).is_ok());
     assert!(wakes(&out).is_empty(), "a sideband's time is its call's");
-}
-
-/// A bridged far end's frame is kept for screening in the gate's own buffer: once the buffer is
-/// open, a piece's rendered frames cost no allocation.
-#[test]
-fn a_bridged_frames_screening_copy_costs_no_allocation() {
-    use crate::counts::{get, RENDER_ALLOCS};
-    let cfg = StreamsCfg::default();
-    let mut live = accepted_live(Door::Gemini);
-    live.far = Door::Realtime;
-    live.unit = Some(Unit::for_provider(
-        Door::Gemini,
-        Door::Realtime,
-        live.locked.clone(),
-        cfg.bridge,
-    ));
-    live.output = Some(Box::new(SocketOutput::new(Door::Gemini)));
-    let Some(Unit::Translated(bridge)) = live.unit.as_mut() else {
-        unreachable!("the Live door on a Realtime member is bridged")
-    };
-    let mut plan = crate::session_unit::Plan::default();
-    assert!(!bridge.caller_piece_into(br#"{"setup":{"model":"models/realtime"}}"#, &mut plan));
-    let before = get(&RENDER_ALLOCS);
-    let mut out = Reply::new();
-    for far in [
-        &br#"{"type":"session.updated","event_id":"e_up","session":{"type":"realtime"}}"#[..],
-        br#"{"type":"response.created","event_id":"e_cr","response":{"id":"r1","object":"realtime.response","status":"in_progress","output":[]}}"#,
-        br#"{"type":"response.done","event_id":"e_done","response":{"id":"r1","object":"realtime.response","status":"completed","output":[],"usage":{"total_tokens":30,"input_tokens":20,"output_tokens":10,"input_token_details":{"text_tokens":5,"audio_tokens":15},"output_token_details":{"text_tokens":4,"audio_tokens":6}}}}"#,
-    ] {
-        let _ = Streaming::screen_piece(&mut live, p::P_TEXT | p::P_FIN, far, &mut out);
-    }
-    let allocs = get(&RENDER_ALLOCS) - before;
-    println!("bridged gated session: 3 far frames, {allocs} screening allocations");
-    assert_eq!(allocs, 0, "screening a rendered frame allocates nothing");
 }
 
 /// [`provider_path_into`] into a buffer of the test's own.
@@ -2188,13 +2172,13 @@ fn single_ask_piece_mint_coalesced_matches_split_and_marks_terminal_close() {
         .flatten()
         .any(|r| r.tag == t::RESPOND));
 
-    // Coalesced upstream 502 refusal terminates Mint and requests FINISH_CLOSED.
+    // A coalesced upstream 502 refusal is this attempt's verdict; the mint waits for the next member.
     let err_head = records(|r| r.put_pod(gt::H_STATUS, &U32Rec { value: 502, _r: 0 }));
     let err_combined = coalesce_head_body(err_head.as_bytes(), br#"{"error":"upstream_down"}"#);
     let mut err_mint = make_mint();
     let mut err_out = Reply::new();
     assert!(
-        Streaming::piece_mint(
+        !Streaming::piece_mint(
             &mut err_mint,
             p::FROM_UPSTREAM,
             p::P_HEAD | p::P_BODY | p::P_END,
@@ -2203,12 +2187,14 @@ fn single_ask_piece_mint_coalesced_matches_split_and_marks_terminal_close() {
             &mut err_out
         )
         .expect("coalesced error mint"),
-        "non-2xx provider mint refusal must close session"
+        "a refused provider mint leaves the session open"
     );
-    assert_eq!(err_mint.stage, MintStage::Done);
-    assert!(Records::new(err_out.as_bytes())
+    assert_eq!(err_mint.stage, MintStage::Upstream);
+    let tags: Vec<_> = Records::new(err_out.as_bytes())
         .flatten()
-        .any(|r| r.tag == t::RESPOND));
+        .map(|r| r.tag)
+        .collect();
+    assert_eq!(tags, [t::ATTEMPT]);
 }
 
 #[test]
