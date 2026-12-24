@@ -2061,6 +2061,30 @@ impl Streaming {
                 }
             }
         } else if from == p::FROM_CORE && flags & p::P_EXHAUSTED != 0 {
+            // Core may stop the walk before any provider answers, for example when audit
+            // durability or credentials are unavailable. Keep its status, not its private text.
+            let mut answers = Answers::new(bytes);
+            let unavailable = matches!(
+                answers.next(),
+                Some(Ok(Answer::Refusal {
+                    status: 503,
+                    code: busbar_plugin_sdk::fail::failed::F_UNAVAILABLE,
+                    ..
+                }))
+            ) && answers.next().is_none();
+            if m.stage == MintStage::Upstream && m.status == 0 && unavailable {
+                m.stage = MintStage::Done;
+                respond_json(
+                    out,
+                    503,
+                    &reply::refusal_render(
+                        503,
+                        busbar_plugin_sdk::fail::failed::F_UNAVAILABLE,
+                        "The gateway is temporarily unavailable. Please retry shortly.",
+                    ),
+                )?;
+                return Ok(true);
+            }
             let reason = match m.stage {
                 MintStage::Upstream if (200..300).contains(&m.status) => {
                     "provider mint response was interrupted"
