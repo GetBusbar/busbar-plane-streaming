@@ -2061,14 +2061,29 @@ impl Streaming {
                 }
             }
         } else if from == p::FROM_CORE && flags & p::P_EXHAUSTED != 0 {
-            // Before upstream() selects a target, this is core's admission/routing refusal,
-            // not a failed provider mint. Keep its status (and thus core's Retry-After policy).
-            // Once a target was selected, preserve the mint's existing failure semantics.
-            if m.stage == MintStage::Upstream && m.target.is_none() {
-                if let Some((status, code, text)) = core_refusal(bytes) {
+            // Core may stop the walk before any provider answers. Recognize only known
+            // unavailable/no-route refusals, without exposing core's private diagnostic text.
+            let mut answers = Answers::new(bytes);
+            let refusal = match answers.next() {
+                Some(Ok(Answer::Refusal {
+                    status: 503, code, ..
+                })) => match code {
+                    busbar_plugin_sdk::fail::failed::F_UNAVAILABLE => Some((
+                        code,
+                        "The gateway is temporarily unavailable. Please retry shortly.",
+                    )),
+                    refused::R_NO_ROUTE if m.target.is_none() => {
+                        Some((code, "no upstream is available"))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if m.stage == MintStage::Upstream && m.status == 0 && answers.next().is_none() {
+                if let Some((code, text)) = refusal {
                     m.stage = MintStage::Done;
-                    write_refusal(Some(Door::Mint), out, status, code, text)?;
-                    return Ok(());
+                    respond_json(out, 503, &reply::refusal_render(503, code, text))?;
+                    return Ok(true);
                 }
             }
             let reason = match m.stage {

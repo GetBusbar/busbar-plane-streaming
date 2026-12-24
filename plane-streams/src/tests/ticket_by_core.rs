@@ -655,7 +655,7 @@ fn mint_exhaustion_preserves_core_refusal_only_before_a_provider_attempt() {
                 status: 503,
                 code: refused::R_NO_ROUTE,
             },
-            b"no upstream is available",
+            b"private routing diagnostic",
         )
         .unwrap();
         let mut out = Reply::new();
