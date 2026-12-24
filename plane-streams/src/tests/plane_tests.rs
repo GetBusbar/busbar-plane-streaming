@@ -2578,7 +2578,7 @@ fn mint_preserves_core_capacity_status_without_internal_text() {
 #[test]
 fn mint_keeps_bad_gateway_for_provider_failures_and_unrecognized_refusals() {
     let unavailable = busbar_plugin_sdk::fail::failed::F_UNAVAILABLE;
-    for (status, code) in [(502, unavailable), (503, refused::R_NO_ROUTE)] {
+    for (status, code) in [(502, unavailable), (503, u32::MAX)] {
         let refusal = records(|r| {
             r.put_pod_tail(
                 t::REFUSAL,
