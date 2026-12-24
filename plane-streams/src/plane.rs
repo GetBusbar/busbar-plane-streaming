@@ -2073,6 +2073,16 @@ impl Streaming {
                 }
             }
         } else if from == p::FROM_CORE && flags & p::P_EXHAUSTED != 0 {
+            // Before upstream() selects a target, this is core's admission/routing refusal,
+            // not a failed provider mint. Keep its status (and thus core's Retry-After policy).
+            // Once a target was selected, preserve the mint's existing failure semantics.
+            if m.stage == MintStage::Upstream && m.target.is_none() {
+                if let Some((status, code, text)) = core_refusal(bytes) {
+                    m.stage = MintStage::Done;
+                    write_refusal(Some(Door::Mint), out, status, code, text)?;
+                    return Ok(());
+                }
+            }
             let reason = match m.stage {
                 MintStage::Upstream if (200..300).contains(&m.status) => {
                     "provider mint response was interrupted"
