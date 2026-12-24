@@ -2574,3 +2574,49 @@ fn mint_preserves_core_capacity_status_without_internal_text() {
     assert_eq!(body["error"]["type"], "server_error");
     assert!(!body.to_string().contains("private operator detail"));
 }
+
+#[test]
+fn mint_keeps_bad_gateway_for_provider_failures_and_unrecognized_refusals() {
+    let unavailable = busbar_plugin_sdk::fail::failed::F_UNAVAILABLE;
+    for (status, code) in [(502, unavailable), (503, refused::R_NO_ROUTE)] {
+        let refusal = records(|r| {
+            r.put_pod_tail(
+                t::REFUSAL,
+                &p::RefusalRec { status, code },
+                b"internal detail",
+            )
+        });
+        let (status, body) = exhausted_mint(MintStage::Upstream, 0, refusal.as_bytes());
+        assert_eq!(status, 502);
+        assert_eq!(body["error"]["code"], "mint_failed");
+    }
+    let refusal = records(|r| {
+        r.put_pod_tail(
+            t::REFUSAL,
+            &p::RefusalRec {
+                status: 503,
+                code: unavailable,
+            },
+            b"internal detail",
+        )
+    });
+    for (stage, upstream_status) in [
+        (MintStage::Upstream, 503),
+        (MintStage::Upstream, 200),
+        (
+            MintStage::FailedProvider("provider mint response was interrupted"),
+            200,
+        ),
+    ] {
+        let (status, body) = exhausted_mint(stage, upstream_status, refusal.as_bytes());
+        assert_eq!(status, 502);
+        assert_eq!(body["error"]["code"], "mint_failed");
+    }
+    let mut malformed = refusal.as_bytes().to_vec();
+    malformed.push(1);
+    for bytes in [&[][..], &[1, 2, 3][..], malformed.as_slice()] {
+        let (status, body) = exhausted_mint(MintStage::Upstream, 0, bytes);
+        assert_eq!(status, 502);
+        assert_eq!(body["error"]["code"], "mint_failed");
+    }
+}
