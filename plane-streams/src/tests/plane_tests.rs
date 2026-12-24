@@ -2510,3 +2510,67 @@ fn a_gated_carrier_barge_in_silences_an_item_announced_and_not_yet_heard() {
         "the clear, and none of the item's audio"
     );
 }
+
+/// Exercise the mint continuation, where core admission failures used to become 502s.
+fn exhausted_mint(
+    stage: MintStage,
+    upstream_status: u32,
+    refusal: &[u8],
+) -> (u32, serde_json::Value) {
+    let mut mint = Mint {
+        locked: SessionConfig::default(),
+        entry: "m-rt".into(),
+        dial: String::new(),
+        request: None,
+        ttl_s: 60,
+        target: None,
+        status: upstream_status,
+        remote: Vec::new(),
+        minted: None,
+        stage,
+    };
+    let mut out = Reply::new();
+    assert!(Streaming::piece_mint(
+        &mut mint,
+        p::FROM_CORE,
+        p::P_EXHAUSTED,
+        refusal,
+        1,
+        &mut out
+    )
+    .unwrap());
+    assert_eq!(mint.stage, MintStage::Done);
+    let (respond, _) = Records::new(out.as_bytes())
+        .map(Result::unwrap)
+        .find(|rec| rec.tag == t::RESPOND)
+        .unwrap()
+        .pod_tail::<p::Respond>()
+        .unwrap();
+    let body = Records::new(out.as_bytes())
+        .map(Result::unwrap)
+        .find(|rec| rec.tag == t::BODY)
+        .unwrap();
+    (respond.status, serde_json::from_slice(body.body).unwrap())
+}
+
+#[test]
+fn mint_preserves_core_capacity_status_without_internal_text() {
+    let refusal = records(|r| {
+        r.put_pod_tail(
+            t::REFUSAL,
+            &p::RefusalRec {
+                status: 503,
+                code: busbar_plugin_sdk::fail::failed::F_UNAVAILABLE,
+            },
+            b"audit journal is at capacity; private operator detail",
+        )
+    });
+    let (status, body) = exhausted_mint(MintStage::Upstream, 0, refusal.as_bytes());
+    assert_eq!(status, 503);
+    assert_eq!(
+        body["error"]["message"],
+        "The gateway is temporarily unavailable. Please retry shortly."
+    );
+    assert_eq!(body["error"]["type"], "server_error");
+    assert!(!body.to_string().contains("private operator detail"));
+}
