@@ -635,3 +635,88 @@ fn the_advertised_expiry_is_the_earlier_of_cores_and_the_providers() {
 fn ticket_record_decoder_rejects_malformed_records() {
     let _ = decode_recs(&[0xff]);
 }
+
+/// Core can refuse a mint before selecting any provider (for example while its only lane
+/// is cooling down). Preserve that refusal; a provider attempt remains a mint failure.
+#[test]
+fn mint_exhaustion_preserves_core_refusal_only_before_a_provider_attempt() {
+    for (target, upstream_status, stage, expected_status, expected_message) in [
+        (
+            None,
+            0,
+            MintStage::Upstream,
+            503,
+            "no upstream is available",
+        ),
+        (
+            Some(mint_target()),
+            0,
+            MintStage::Upstream,
+            502,
+            "streaming ephemeral-secret mint failed: no provider accepted the mint",
+        ),
+        (
+            Some(mint_target()),
+            200,
+            MintStage::Upstream,
+            502,
+            "streaming ephemeral-secret mint failed: provider mint response was interrupted",
+        ),
+        (
+            Some(mint_target()),
+            200,
+            MintStage::FailedProvider("invalid provider body"),
+            502,
+            "streaming ephemeral-secret mint failed: invalid provider body",
+        ),
+    ] {
+        let mut mint = Mint {
+            locked: SessionConfig::default(),
+            entry: "m-rt".into(),
+            dial: String::new(),
+            request: None,
+            ttl_s: 60,
+            target,
+            status: upstream_status,
+            remote: Vec::new(),
+            minted: None,
+            stage,
+        };
+        let mut arg = Reply::new();
+        arg.put_pod_tail(
+            t::REFUSAL,
+            &p::RefusalRec {
+                status: 503,
+                code: refused::R_NO_ROUTE,
+            },
+            b"no upstream is available",
+        )
+        .unwrap();
+        let mut out = Reply::new();
+        Streaming::piece_mint(
+            &mut mint,
+            p::FROM_CORE,
+            p::P_EXHAUSTED,
+            arg.as_bytes(),
+            1,
+            &mut out,
+        )
+        .unwrap();
+        let answer = recs(&out);
+        let (respond, _) = answer
+            .iter()
+            .find(|r| r.tag == t::RESPOND)
+            .unwrap()
+            .pod_tail::<p::Respond>()
+            .unwrap();
+        assert_eq!(respond.status, expected_status);
+        let payload = answer
+            .iter()
+            .find(|rec| rec.tag == t::BODY)
+            .expect("refusal body");
+        let body: serde_json::Value = serde_json::from_slice(payload.body).unwrap();
+        assert_eq!(body["error"]["message"], expected_message);
+        assert_eq!(mint.stage, MintStage::Done);
+        assert!(!answer.iter().any(|r| r.tag == t::I_ISSUE_FOR_RESOURCE));
+    }
+}
